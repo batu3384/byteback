@@ -63,13 +63,16 @@ set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
 
-set(SOURCES
+set(BRIDGE_SOURCES
   src/bridge/napi_bridge.cpp
   src/bridge/bridge_drives.cpp
   src/bridge/bridge_scan.cpp
   src/bridge/bridge_imager.cpp
   src/bridge/bridge_wipe.cpp
   src/bridge/bridge_ops.cpp
+)
+
+set(CORE_SOURCES
   src/byteback_engine.cpp
   src/io/byte_source.cpp
   src/io/vhd_source.cpp
@@ -143,19 +146,21 @@ set(SOURCES
 )
 
 if(WIN32)
-  list(APPEND SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp)
+  list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp)
 else()
-  list(APPEND SOURCES src/io/disk_reader_posix.cpp)
+  list(APPEND CORE_SOURCES src/io/disk_reader_posix.cpp)
 endif()
 
 # Include directories
 include_directories(${CMAKE_SOURCE_DIR}/include)
 include_directories(${CMAKE_SOURCE_DIR}/third_party)
 
-# Build the addon
-add_library(${PROJECT_NAME} SHARED ${SOURCES} ${CMAKE_JS_SRC})
+# Build the core static library and the thin N-API addon
+add_library(byteback-core STATIC ${CORE_SOURCES})
+
+add_library(${PROJECT_NAME} SHARED ${BRIDGE_SOURCES} ${CMAKE_JS_SRC})
 set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "" SUFFIX ".node")
-target_link_libraries(${PROJECT_NAME} ${CMAKE_JS_LIB})
+target_link_libraries(${PROJECT_NAME} byteback-core ${CMAKE_JS_LIB})
 
 # Windows-specific libraries
 if(WIN32)
@@ -263,84 +268,10 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_crypto_fve.cpp
     tests/test_luks.cpp
     tests/test_shredder.cpp
-    # Compile the units under test directly into the test binary. The engine
-    # itself ships as a .node shared library whose symbols are not exported on
-    # MSVC by default, so linking the test against the shared target would
-    # leave symbols unresolved. Compiling the sources into the test gives full
-    # coverage without forcing a public export surface on the addon.
-    src/math/entropy.cpp
-    src/carver/bgc.cpp
-    src/fs/raid6_math.cpp
-    src/fs/fat_chain.cpp
-    src/fs/raid_layout.cpp
-    src/forensic/audit_logger.cpp
-    src/forensic/nsrl_lookup.cpp
-    src/crypto/md5.cpp
-    src/crypto/aes_xts.cpp
-    src/crypto/aes_kwp.cpp
-    src/crypto/aes_ccm.cpp
-    src/crypto/sha256.cpp
-    src/imager/ewf_writer.cpp
-    src/imager/ewf_reader.cpp
-    src/imager/disk_imager.cpp
-    src/io/byte_source.cpp
-    src/io/vhd_source.cpp
-  src/io/vhdx_source.cpp
-    src/carver/content_classifier.cpp
-    src/db/runs_codec.cpp
-    src/recovery/path_util.cpp
-    src/recovery/validation.cpp
-    src/recovery/preview_reader.cpp
-    src/recovery/process_util.cpp
-    src/recovery/recovery_engine.cpp
-    src/db/metadata_store.cpp
-    src/db/metadata_store_case.cpp
-    src/db/metadata_store_content.cpp
-    src/fs/partition_scanner.cpp
-    src/fs/lvm_parser.cpp
-    src/fs/ldm_parser.cpp
-    src/fs/iso9660_parser.cpp
-    src/fs/udf_parser.cpp
-    src/fs/unallocated_map.cpp
-    src/fs/ntfs_path_rebuild.cpp
-    src/fs/fat_parser.cpp
-    src/fs/ext4_parser.cpp
-    src/fs/hfs_parser.cpp
-    src/fs/apfs_parser.cpp
-    src/fs/apfs_container.cpp
-    src/fs/refs_parser.cpp
-    src/fs/refs_integrity.cpp
-    src/fs/hfs_catalog.cpp
-    src/fs/ntfs_logfile.cpp
-    src/fs/vss_scanner.cpp
-    src/fs/volume_identity.cpp
-    src/fs/bitlocker_fve.cpp
-    src/fs/bitlocker_unlock.cpp
-    src/fs/luks.cpp
-    src/search/content_search.cpp
-    src/search/hex_search.cpp
-    src/fs/ntfs_parser.cpp
-    src/fs/mft_record_view.cpp
-    src/fs/virtual_raid.cpp
-    src/fs/raid_detect.cpp
-    src/fs/xfs_parser.cpp
-    src/fs/btrfs_parser.cpp
-    src/scan_coordinator.cpp
-    src/scan/dedup_index.cpp
-    src/carver/signature_engine.cpp
-    src/carver/parsers/zip_family.cpp
-    src/carver/parsers/sqlite_carver.cpp
-    src/carver/parsers/mp4_carver.cpp
-    src/carver/parsers/bounded_size_parsers.cpp
-    src/io/disk_reader_win.cpp
-    src/io/volume_mapper_win.cpp
-    src/memory/memory_pool.cpp
-    src/security/data_shredder.cpp
-    third_party/sqlite3.c
-    ${ZLIB_SOURCES}
   )
   target_link_libraries(byteback_tests
     PRIVATE
+      byteback-core
       GTest::gtest_main
   )
   target_include_directories(byteback_tests PRIVATE
