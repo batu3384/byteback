@@ -236,7 +236,6 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_unallocated_map.cpp
     tests/test_ntfs_path_rebuild.cpp
     tests/test_ntfs_recycle.cpp
-    tests/test_volume_mapper.cpp
     tests/test_nsrl.cpp
     tests/test_case_info.cpp
     tests/test_fuzz_runs_codec.cpp
@@ -280,6 +279,7 @@ if(BYTEBACK_BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests
   )
   if(WIN32)
+    target_sources(byteback_tests PRIVATE tests/test_volume_mapper.cpp)
     target_link_libraries(byteback_tests PRIVATE setupapi winhttp)
   endif()
   include(GoogleTest)
