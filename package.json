@@ -1,7 +1,7 @@
 {
   "name": "byteback",
   "version": "0.1.0",
-  "description": "Byteback - Professional Disk Data Recovery Application",
+  "description": "Byteback - free, open-source disk recovery",
   "main": "./out/main/main.js",
   "scripts": {
     "build:native": "cmake-js compile -d native -O native/build --runtime electron --runtime-version 44.2.0 --arch x64",
@@ -12,12 +12,6 @@
     "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.e2e.json",
     "audit:prod": "npm audit --omit=dev",
     "verify:audit": "npm run audit:prod && npm audit && npm run typecheck && npm test",
-    "verify:audit:full": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-audit-roadmap.ps1",
-    "release:dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-dist.ps1",
-    "release:dist:unsigned": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-dist.ps1 -AllowUnsigned",
-    "field:usb:preflight": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/field-usb-preflight.ps1",
-    "phase4:status": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/phase4-status.ps1",
-    "verify:goal": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-goal-closure.ps1",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:native": "cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON && cmake --build native/build --config Release --target byteback_tests && ctest --test-dir native/build -C Release --output-on-failure",
