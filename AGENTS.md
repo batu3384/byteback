@@ -51,6 +51,14 @@ Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
 - Btrfs/APFS/ext4 fixtures must copy the real on-disk layout (kernel headers /
   specs), never invented assumptions.
 
+## Audit gate policy (2026-12-06, owner decision)
+
+ = prod dependencies zero-tolerance (found 0 vulnerabilities)
++ dev dependencies fail only at **critical** ().
+Rationale: dev-only packaging tooling (electron-builder chain) accumulates
+moderate/high CVEs with no upstream fixes (e.g. tar 8 breaks cmake-js API)
+and never ships in the product. Revisit when the Qt shell retires the toolchain.
+
 ## Repo hygiene
 
 - `release/`, `test-results/` are gitignored build artifacts — safe to wipe.

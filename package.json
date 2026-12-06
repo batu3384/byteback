@@ -11,7 +11,7 @@
     "start": "npm run dev",
     "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.e2e.json",
     "audit:prod": "npm audit --omit=dev",
-    "verify:audit": "npm run audit:prod && npm audit && npm run typecheck && npm test",
+    "verify:audit": "npm run audit:prod && npm audit --audit-level=critical && npm run typecheck && npm test",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:native": "cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON && cmake --build native/build --config Release --target byteback_tests && ctest --test-dir native/build -C Release --output-on-failure",
@@ -82,7 +82,6 @@
   },
   "author": "Batuhan Yuksel",
   "overrides": {
-    "tar": "^8.1.3",
     "@electron/universal": {
       "minimatch": "^11.0.9",
       "@electron/asar": "^4.3.4"
