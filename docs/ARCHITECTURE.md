@@ -1,6 +1,6 @@
 ﻿# Byteback — Architecture
 
-Module map and data flow for contributors. For the examiner-facing feature list,
+Module map and data flow for contributors. For the feature list,
 see [README.md](../README.md).
 
 ## Layers and data flow

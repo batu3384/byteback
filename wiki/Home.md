@@ -1,7 +1,8 @@
 # Byteback Wiki
 
-**Byteback** is a professional Windows forensic imaging and data recovery application:
-native C++17 engine + Electron/React examiner UI.
+**Byteback** is a free, open-source disk recovery application:
+professional-grade C++17 recovery engine, being rebuilt into a simple
+consumer app with a native Qt6 shell. Windows first, macOS after.
 
 | Page | Description |
 |------|-------------|
@@ -23,7 +24,7 @@ native C++17 engine + Electron/React examiner UI.
 
 | Area | State |
 |------|--------|
-| Native tests | 260+ `ctest` cases (3 optional skips) |
-| TypeScript | `tsc` + Vitest green |
-| CI workflow | Local `.github/workflows/build.yml` (push needs `workflow` OAuth scope) |
-| Latest audit | `docs/codebase-audit/2026-08-20-adversarial.md` — **CONCERNS** (documented limits) |
+| Native tests | 979 `ctest` cases green (few optional fixture skips) |
+| TypeScript | `tsc` + 500 Vitest green |
+| CI workflow | All three jobs green on `main` |
+| Direction | Consumer recovery pivot — Qt6 shell in progress (phase 1) |

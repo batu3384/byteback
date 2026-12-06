@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
-see [docs/release-checklist.md](docs/release-checklist.md) before tagging `v1.0.0`.
+pre-1.0 during the consumer/Qt transition.
 
 ## [Unreleased]
 

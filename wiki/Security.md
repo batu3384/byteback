@@ -29,5 +29,3 @@
 Private repository: open a maintainer-confidential channel or GitHub Security Advisory when enabled. Do not commit secrets, FVEK keys, or customer disk images.
 
 Audit trail: SHA-256 chained log at `<userData>/byteback.db.audit.log`.
-
-See also `docs/codebase-audit/` adversarial reports in the repo.

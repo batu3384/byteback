@@ -44,7 +44,7 @@ npm run test:native   # requires: cmake -S native -B native/build -DBYTEBACK_BUI
 npm run test:e2e      # requires npm run build first
 ```
 
-## First examiner workflow
+## First scan workflow
 
 1. Launch as Administrator.
 2. **Dashboard** — pick a drive, choose scan profile (Quick / Deep / Full carve).

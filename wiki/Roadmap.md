@@ -2,68 +2,45 @@
 
 **Status legend:** **Done** | **Now** | **Next** | **Later**
 
-Sources: `README.md`, `docs/superpowers/plans/`, `.superpowers/sdd/2026-08-20-recovery-mastery/progress.md`, `docs/codebase-audit/2026-08-20-adversarial.md`. No fictional features.
+Byteback is becoming a **free, open-source consumer disk recovery application** —
+simple wizard for everyone, professional-grade engine underneath, no subscriptions.
+Full rationale: `docs/superpowers/specs/2026-12-04-consumer-recovery-qt-design.md`.
 
-## Now
+## Direction (settled 2026-12-04)
 
-| Item | Status | Notes |
-|------|--------|-------|
-| GitHub Actions CI on `main` | Done | Typecheck, native, Vitest, Playwright, dist smoke |
-| GitHub Wiki publish | Now | `wiki/` + `scripts/sync-wiki.sh` |
-| Shared `diskReader_` hardening | Done | `heavyOps` serializes scan/imaging/wipe/content-search |
+- Consumer-first product: pick drive → scan → preview → recover. No jargon.
+- Shell rebuilt from Electron to native **Qt6/QML** (fast startup, low memory,
+  small installer). The C++17 recovery engine is unchanged and stays.
+- Windows is finished completely first — macOS work starts only after.
+- Free + open source (MIT). Windows ships unsigned in v1; macOS signed/notarized.
 
-## Next
+## Phases (strict order, each separately shippable)
 
-| Item | Status | Notes |
-|------|--------|-------|
-| APFS full container walk | Next | Partial omap btree only; documented limit |
-| 500 GB sparse deep-scan bench in CI | Next | README benchmark table — manual only |
-| Issue triage from audit CONCERNS | Next | Track in GitHub Issues |
+| Phase | Status | Scope |
+|-------|--------|-------|
+| 1. Core extraction | Now | `byteback-core` static lib + C facade (`byteback_api.h`); Electron unaffected; 979 native tests green |
+| 2. Qt skeleton | Next | Qt6 shell builds in CI, drives one real end-to-end scan |
+| 3. Consumer flow | Next | Drive picker, scan wizard, live results grid with thumbnails, preview, recover wizard |
+| 4. Expert mode port | Later | Power surface parity in QML; Electron retired after this |
+| 5. Windows distribution | Later | Installer + portable zip, field-test benchmark rows, v1 |
+| 6. macOS | Later | Disk-access layer, signed+notarized CI build |
 
-## Later
-
-| Item | Status | Notes |
-|------|--------|-------|
-| GPU PFAC carving | Later | Explicitly deferred (Task 6.1, CPU-only constraint) |
-| BitLocker user/recovery password (0x2000/0x0800) | Done | FVEK apply + scan; TPM-only still out of scope |
-| NIST 800-88 SSD sanitization | Later | PhysicalDrive wipe is DoD-style, not certified sanitization |
+Detailed implementation plan for the active phase:
+`docs/superpowers/plans/2026-12-04-phase1-core-extraction.md`.
 
 ## Done (selected milestones)
 
-| Item | Status | Notes |
-|------|--------|-------|
-| Phases 0–6 engine reliability | Done | NTFS depth, RAID, content search, Apple FS stubs, ops |
-| Recovery mastery plan (Tasks 0–6) | Done | 249 native tests; see SDD progress ledger |
-| Rebrand Wolf → Byteback | Done | Flat repo layout |
-| Recover IPC DB-only | Done | AR20-002 closed |
-| StopScan deadlock fix | Done | AR20-001 closed |
-| Resident NTFS recovery | Done | AR20-003 closed |
-| SSRF guard on HTTP images | Done | `test_http_url.cpp` |
-| Playwright + recovery-flow e2e | Done | `e2e/` |
-| Examiner Phase 7 surface | Done | Case/NSRL, scan profiles, preview panel |
-
-## Timeline (approximate)
-
-```mermaid
-gantt
-    title Byteback engineering timeline (2026)
-    dateFormat YYYY-MM-DD
-    section Done
-    Phases 0-6 engine           :done, p06, 2026-08-01, 2026-08-18
-    Recovery mastery 0-6        :done, rm, 2026-08-16, 2026-08-20
-    Rebrand and repo flatten    :done, rb, 2026-08-20, 2026-08-21
-    section Now
-    CI and Wiki on GitHub       :active, ci, 2026-08-20, 2026-09-01
-    diskReader hardening        :active, dr, 2026-08-21, 2026-09-15
-    section Next
-    VSS scan path               :vss, 2026-09-01, 2026-10-15
-    APFS depth                  :apfs, 2026-09-15, 2026-11-01
-    section Later
-    GPU PFAC deferred           :gpu, 2026-12-01, 2026-12-31
-```
+| Item | Notes |
+|------|-------|
+| Engine depth: 8 filesystem families | NTFS, FAT/exFAT, ext4, XFS, Btrfs, HFS+, APFS, ISO/UDF |
+| Carving with structural validation | ~230 signatures, phantom-free by design |
+| Virtual RAID 0/1/5/6/10 | GF(2^8) Reed–Solomon, all mdadm RAID 6 layouts |
+| BitLocker/LUKS unlock | FVEK / recovery password / user password |
+| RAW + E01 imaging | Inline hashing, multi-segment chains |
+| CI green on `main` | Typecheck, POSIX syntax gate, Windows native + tests |
 
 ## Where to track work
 
 - **Bugs / features:** https://github.com/batu3384/byteback/issues
-- **Security:** [Security](Security.md) page + private advisory when enabled
+- **Security:** [Security](Security.md) page
 - **Detailed plans:** `docs/superpowers/plans/` in the repository (not duplicated here)
