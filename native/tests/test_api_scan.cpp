@@ -274,6 +274,21 @@ TEST(ApiScan, TruncationNeverSplitsUtf8) {
     EXPECT_EQ(std::memcmp(buf, "ab\xC3\xA9", 5), 0);
 }
 
+TEST(ApiScan, AsciiLowerIsLocaleIndependent) {
+    // Turkish/Azeri locales turn std::tolower('I') into dotless 'ı' — type
+    // tags must be arithmetic ASCII so they are stable on every user machine.
+    using byteback::api::asciiLower;
+    EXPECT_EQ(asciiLower('I'), 'i');
+    for (char c = 'A'; c <= 'Z'; ++c)
+        EXPECT_EQ(asciiLower(c), static_cast<char>(c - 'A' + 'a')) << "at " << c;
+    for (char c = 'a'; c <= 'z'; ++c)
+        EXPECT_EQ(asciiLower(c), c) << "at " << c;
+    // Non-letters and non-ASCII bytes pass through unchanged.
+    EXPECT_EQ(asciiLower('0'), '0');
+    EXPECT_EQ(asciiLower('.'), '.');
+    EXPECT_EQ(asciiLower(static_cast<char>(0xC9)), static_cast<char>(0xC9));
+}
+
 TEST(ApiScan, SecondConcurrentStartRejected) {
     ApiScanTemp tmpA("byteback_api_scan_conc_a");
     ApiScanTemp tmpB("byteback_api_scan_conc_b");

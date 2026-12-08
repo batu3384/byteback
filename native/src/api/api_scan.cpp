@@ -19,7 +19,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cctype>
 #include <cstdint>
 #include <new>
 #include <string>
@@ -104,6 +103,7 @@ struct bb_scan_session {
 
 namespace {
 
+using byteback::api::asciiLower;
 using byteback::api::copyTruncated;
 using byteback::api::setError;
 
@@ -123,7 +123,7 @@ uint32_t typeTagOf(const byteback::FileRecord& fr) {
         key = "ext:";
         for (const char c : fr.extension) {
             if (c == '.' && key.size() == 4) continue; // strip one leading dot
-            key.push_back(static_cast<char>(tolower(static_cast<unsigned char>(c))));
+            key.push_back(asciiLower(c));
         }
     } else {
         key = "cat:" + fr.category;
@@ -357,8 +357,7 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
         for (size_t i = 0; i < sizeof(kPrefix) - 1; ++i) {
             // Case-insensitive across the whole prefix; the "\\.\" leader is
             // unaffected by case folding, so no special-casing is needed.
-            if (tolower(static_cast<unsigned char>(sourceId[i])) !=
-                tolower(static_cast<unsigned char>(kPrefix[i]))) {
+            if (asciiLower(sourceId[i]) != asciiLower(kPrefix[i])) {
                 hasPrefix = false;
                 break;
             }

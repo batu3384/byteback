@@ -15,6 +15,13 @@ namespace byteback::api {
 void setError(const std::string& msg);
 const char* errorSlot();
 
+// ASCII-only lowercase. std::tolower with the default C locale is
+// locale-dependent in practice ('I'→'ı' under Turkish/Azeri locales), which
+// would make type tags and prefix matching unstable across user machines.
+inline char asciiLower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
 // Length of the longest byte prefix of [data, data+n) that does not split a
 // UTF-8 multi-byte sequence. Input is UTF-8 per the facade contract; stray
 // continuation bytes (already-invalid input) pass through as single bytes —
