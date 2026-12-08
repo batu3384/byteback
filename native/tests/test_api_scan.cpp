@@ -6,6 +6,11 @@
 #include "fixtures/volume_fixtures.h"
 #include "test_temp_path.h"
 
+// White-box access to the facade's string marshalling: the truncation
+// contract is impossible to drive black-box (a fixture filename would have
+// to land exactly on the 256/1024-byte boundary in multi-byte UTF-8).
+#include "../src/api/api_common.h"
+
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
@@ -159,34 +164,183 @@ TEST(ApiScan, PauseResumeDeepScanCompletes) {
     std::memcpy(disk.data() + pngOff, png.data(), png.size());
     tmp.imagePath = writeImage(disk, "byteback_api_scan_pause");
 
-    ScanProbe probe;
+    // Paused(4) requires a mid-scan stop (0 < scanned < total — bridge
+    // flushScanToDb semantics), so pausing at a random wall-clock moment is
+    // not a valid test: the stop can land before the first progress tick.
+    // The latch freezes the scan thread inside the first progress callback —
+    // engine construction guarantees that tick is mid-scan — while pause
+    // lands, making the checkpoint-stop deterministic.
+    struct PauseProbe {
+        ScanProbe probe;
+        std::atomic<bool> latchEntered{false};
+        std::atomic<bool> latchRelease{false};
+        std::atomic<bool> latchUsed{false};
+    } pp;
+    const auto latchProgress = [](const bb_scan_progress* p, void* user) {
+        auto* x = static_cast<PauseProbe*>(user);
+        probeProgress(p, &x->probe);
+        if (!x->latchUsed.exchange(true, std::memory_order_acq_rel)) {
+            x->latchEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (!x->latchRelease.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+
     bb_scan_options opts{};
     opts.source_id = tmp.imagePath.c_str();
     opts.deep = 1;
     opts.db_path = tmp.dbPath.c_str();
 
+    const auto resultsCb = [](const bb_file_entry* b, uint32_t c, void* user) {
+        probeResults(b, c, &static_cast<PauseProbe*>(user)->probe);
+    };
+
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
-    ASSERT_EQ(bb_scan_start(session, probeProgress, probeResults, &probe), 0) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, latchProgress, resultsCb, &pp), 0) << bb_last_error();
 
-    // Pause lands while the scan is provably in flight (it cannot finish even
-    // this small image within the microseconds since start returned); resume
-    // blocks until the checkpoint-stop completes, then continues the scan.
+    ASSERT_TRUE(waitFor(pp.latchEntered, 15000))
+        << "scan never reached its first progress tick";
     ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    pp.latchRelease.store(true, std::memory_order_release);
+    // resume joins the checkpoint-stopping thread; scanFinished inside that
+    // join must land paused(4) because the scan is provably mid-scan.
     ASSERT_EQ(bb_scan_resume(session), 0) << bb_last_error();
 
-    EXPECT_TRUE(waitFor(probe.completed, 30000)) << "resumed deep scan never completed";
+    EXPECT_TRUE(waitFor(pp.probe.completed, 30000)) << "resumed deep scan never completed";
 
     bb_scan_destroy(session);
 
     // Assertions after destroy — see CreateStartProgressDestroy for the
     // ordering rationale.
-    EXPECT_TRUE(probe.sawTestTxt.load()) << "metadata results lost across pause/resume";
-    EXPECT_TRUE(probe.sawPng.load()) << "carved PNG not found after resume";
+    EXPECT_TRUE(pp.probe.sawTestTxt.load()) << "metadata results lost across pause/resume";
+    EXPECT_TRUE(pp.probe.sawPng.load()) << "carved PNG not found after resume";
 
-    probe.alive.store(false, std::memory_order_release);
+    pp.probe.alive.store(false, std::memory_order_release);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_FALSE(probe.callbackAfterDestroy.load());
+    EXPECT_FALSE(pp.probe.callbackAfterDestroy.load());
+}
+
+TEST(ApiScan, TruncationNeverSplitsUtf8) {
+    using byteback::api::copyTruncated;
+    char buf[16];
+
+    // ASCII baseline: cap 8 truncates to 7 bytes, NUL-terminated.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 8, "abcdefghijklmnopqrst");
+    EXPECT_EQ(std::strlen(buf), 7u);
+    EXPECT_EQ(std::memcmp(buf, "abcdefg", 8), 0);
+
+    // U+00E9 é = C3 A9 (2 bytes) after 6 ASCII bytes: cap-1 = 7 would cut
+    // inside the sequence — the copy backs off to the ASCII boundary.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 8, std::string("abcdef\xC3\xA9zzzz", 10));
+    EXPECT_EQ(std::strlen(buf), 6u);
+    EXPECT_EQ(std::memcmp(buf, "abcdef", 7), 0);
+
+    // Same input, cap-1 = 8: the sequence fits exactly and is kept whole.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 9, std::string("abcdef\xC3\xA9zzzz", 10));
+    EXPECT_EQ(std::strlen(buf), 8u);
+    EXPECT_EQ(std::memcmp(buf, "abcdef\xC3\xA9", 9), 0);
+
+    // U+20AC € = E2 82 AC (3 bytes) after 5 ASCII bytes: cap-1 = 6 or 7
+    // both land inside the sequence and must back off to 5.
+    for (const std::size_t cap : {std::size_t{7}, std::size_t{8}}) {
+        std::memset(buf, 0xFF, sizeof(buf));
+        copyTruncated(buf, cap, std::string("abcde\xE2\x82\xACzzzz", 11));
+        EXPECT_EQ(std::strlen(buf), 5u) << "cap=" << cap;
+        EXPECT_EQ(std::memcmp(buf, "abcde", 6), 0) << "cap=" << cap;
+    }
+
+    // U+1F600 = F0 9F 98 80 (4 bytes) after 4 ASCII bytes: only cap-1 >= 8
+    // may keep it; cap-1 = 5..7 back off to the 4 ASCII bytes.
+    for (const std::size_t cap : {std::size_t{6}, std::size_t{7}, std::size_t{8}}) {
+        std::memset(buf, 0xFF, sizeof(buf));
+        copyTruncated(buf, cap, std::string("abcd\xF0\x9F\x98\x80zzzz", 12));
+        EXPECT_EQ(std::strlen(buf), 4u) << "cap=" << cap;
+    }
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 9, std::string("abcd\xF0\x9F\x98\x80zzzz", 12));
+    EXPECT_EQ(std::strlen(buf), 8u);
+    EXPECT_EQ(std::memcmp(buf, "abcd\xF0\x9F\x98\x80", 9), 0);
+
+    // Short enough to fit: no truncation, no backoff — "ab" + é is 4 bytes.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 16, std::string("ab\xC3\xA9", 4));
+    EXPECT_EQ(std::strlen(buf), 4u);
+    EXPECT_EQ(std::memcmp(buf, "ab\xC3\xA9", 5), 0);
+}
+
+TEST(ApiScan, SecondConcurrentStartRejected) {
+    ApiScanTemp tmpA("byteback_api_scan_conc_a");
+    ApiScanTemp tmpB("byteback_api_scan_conc_b");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmpA.imagePath = writeImage(disk, "byteback_api_scan_conc_a");
+    // Separate image file: session B must reach the slot check, not fail
+    // early on a file-sharing conflict with scan A's open handle.
+    tmpB.imagePath = writeImage(disk, "byteback_api_scan_conc_b");
+
+    // The latch holds scan A's worker inside its first progress callback, so
+    // the scan is deterministically in flight — no timing window.
+    struct Latch {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+    } latch;
+    const auto latchProgress = [](const bb_scan_progress*, void* user) {
+        auto* l = static_cast<Latch*>(user);
+        l->entered.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!l->release.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+
+    bb_scan_options optsA{};
+    optsA.source_id = tmpA.imagePath.c_str();
+    optsA.deep = 0;
+    optsA.db_path = tmpA.dbPath.c_str();
+    bb_scan_session* sessionA = bb_scan_create(&optsA);
+    ASSERT_NE(sessionA, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(sessionA, latchProgress, nullptr, &latch), 0) << bb_last_error();
+    ASSERT_TRUE(waitFor(latch.entered, 15000)) << "scan A never reached its progress callback";
+
+    bb_scan_options optsB{};
+    optsB.source_id = tmpB.imagePath.c_str();
+    optsB.deep = 0;
+    optsB.db_path = tmpB.dbPath.c_str();
+    bb_scan_session* sessionB = bb_scan_create(&optsB);
+    ASSERT_NE(sessionB, nullptr) << bb_last_error();
+
+    // Single-active-scan: the second start fails while scan A is in flight.
+    EXPECT_LT(bb_scan_start(sessionB, nullptr, nullptr, nullptr), 0);
+    const char* err = bb_last_error();
+    ASSERT_NE(err, nullptr);
+    EXPECT_NE(std::string(err).find("already running"), std::string::npos) << err;
+
+    latch.release.store(true, std::memory_order_release);
+    bb_scan_destroy(sessionB); // never started: tears down cleanly
+
+    // destroy joins scan A; scanFinished inside that join must have released
+    // the slot, so a fresh scan starts first try — the release half of the
+    // slot contract.
+    bb_scan_destroy(sessionA);
+
+    ScanProbe probe;
+    bb_scan_options optsC{};
+    optsC.source_id = tmpA.imagePath.c_str();
+    optsC.deep = 0;
+    optsC.db_path = tmpB.dbPath.c_str();
+    bb_scan_session* sessionC = bb_scan_create(&optsC);
+    ASSERT_NE(sessionC, nullptr) << bb_last_error();
+    EXPECT_EQ(bb_scan_start(sessionC, probeProgress, probeResults, &probe), 0)
+        << "scan slot not released with scan A teardown: " << bb_last_error();
+
+    EXPECT_TRUE(waitFor(probe.completed, 15000));
+    bb_scan_destroy(sessionC);
 }
 
 TEST(ApiScan, ListDrivesReturnsWithoutCrash) {

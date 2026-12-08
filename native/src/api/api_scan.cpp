@@ -37,11 +37,30 @@ const char* errorSlot() { return g_error.c_str(); }
 
 } // namespace byteback::api
 
+namespace {
+
+// Single-active-scan enforcement, mirroring the bridge's heavyOps
+// serialization: scan phase/progress state in scan_coordinator.cpp is
+// process-global (g_scanPhase, g_phaseCurrent, ...), so concurrent scans
+// would interleave it. A session holds the slot only while its scan thread
+// is alive — a checkpoint-stopped (paused) scan releases it exactly like the
+// bridge releases the heavy op when a stopped scan tears down, and resume
+// re-acquires it.
+std::atomic<bool> g_facadeScanActive{false};
+
+bool tryAcquireScanSlot() {
+    bool expected = false;
+    return g_facadeScanActive.compare_exchange_strong(expected, true);
+}
+
+} // namespace
+
 struct bb_scan_session {
     // Options copied at create; the caller keeps ownership of the originals.
     std::string sourceId;
     bool deep = false;
     std::string dbPath;
+    std::atomic<bool> holdsScanSlot{false};
 
     byteback::MetadataStore store;
     byteback::ScanCoordinator coordinator;
@@ -88,13 +107,29 @@ namespace {
 using byteback::api::copyTruncated;
 using byteback::api::setError;
 
-// The engine has no numeric file-type id; the category string IS its type
-// classification ("Image", "Document", ...). type_tag is FNV-1a of the
-// category — a stable opaque grouping key the shell can reproduce for the
-// categories it knows, without pinning a fragile enum of an open-ended table.
-uint32_t typeTagOf(const std::string& category) {
+// No numeric file-type id exists in scan results: the carver's signature id
+// (FileSignature.id / ActiveCarve.sigId) is internal to the carve state
+// machine and is never stamped on FileRecord — what crosses the scan
+// boundary is the subtype-resolved extension and the category. type_tag is
+// therefore FNV-1a of a normalized type key: the lowercased extension
+// without its leading dot when present (so "jpg" from metadata and ".jpg"
+// from the carver hash alike — the tag is stable across scan sources and
+// unique per type up to hash collision), falling back to the category for
+// extension-less records. The key namespaces are prefixed so an extension
+// can never collide with a category.
+uint32_t typeTagOf(const byteback::FileRecord& fr) {
+    std::string key;
+    if (!fr.extension.empty()) {
+        key = "ext:";
+        for (const char c : fr.extension) {
+            if (c == '.' && key.size() == 4) continue; // strip one leading dot
+            key.push_back(static_cast<char>(tolower(static_cast<unsigned char>(c))));
+        }
+    } else {
+        key = "cat:" + fr.category;
+    }
     uint32_t h = 2166136261u;
-    for (const unsigned char c : category) {
+    for (const unsigned char c : key) {
         h ^= c;
         h *= 16777619u;
     }
@@ -109,7 +144,7 @@ void marshalEntry(bb_file_entry& out, const byteback::FileRecord& fr) {
     // (results-view-utils.ts confidenceTier): >=80 good(2), >=50 fair(1),
     // everything below — including 0/unknown — poor(0).
     out.confidence_tier = fr.confidence >= 80 ? 2 : fr.confidence >= 50 ? 1 : 0;
-    out.type_tag = typeTagOf(fr.category);
+    out.type_tag = typeTagOf(fr);
 }
 
 void fireResults(bb_scan_session* s, const bb_file_entry* batch, uint32_t count) {
@@ -267,6 +302,12 @@ void scanCheckpoint(bb_scan_session* s, bool metadataComplete, uint64_t carveRes
     writeCheckpoint(s, metaChanged);
 }
 
+void releaseScanSlot(bb_scan_session* s) {
+    if (s->holdsScanSlot.exchange(false)) {
+        g_facadeScanActive.store(false, std::memory_order_release);
+    }
+}
+
 void scanFinished(bb_scan_session* s, int status) {
     if (!flushFiles(s) || !flushTimeline(s)) status = 3;
     if (s->dbFlushFailed.load(std::memory_order_relaxed)) status = 3;
@@ -279,19 +320,29 @@ void scanFinished(bb_scan_session* s, int status) {
     // terminal, so resume/destroy can never strand undelivered results.
     flushResultBatch(s);
 
-    // status: 1=complete 2=stopped 3=failed. The bridge maps every mid-scan
-    // stop to paused(4) because Electron's only stop IS the pause; the facade
-    // has distinct cancel/pause, so a stop is resumable only when pause was
-    // requested on a deep scan (quick scans have no carve checkpoint and
-    // cannot resume — they finish as stopped).
+    // status: 1=complete 2=stopped 3=failed. A pause-requested stop mirrors
+    // bridge_scan.cpp flushScanToDb exactly: stopped mid-scan — after first
+    // progress, before the last sector — is paused(4) for ANY scan type,
+    // quick included (the bridge then rejects the quick-scan resume; so does
+    // bb_scan_resume). bb_scan_cancel stays terminal at stopped(2): it is a
+    // facade-only concept with no bridge equivalent, and cancel wins over an
+    // in-flight pause because it is the terminal intent.
     int dbStatus = status;
     if (status == 2) {
-        // Cancel wins over an in-flight pause: it is the terminal intent.
-        dbStatus = (s->pauseRequested.load() && !s->cancelRequested.load() && s->deep) ? 4 : 2;
+        const uint64_t scanned = s->lastScanned.load(std::memory_order_relaxed);
+        const uint64_t total = s->store.getScanState(s->scanId).totalSectors;
+        if (s->pauseRequested.load() && !s->cancelRequested.load() &&
+            total > 0 && scanned > 0 && scanned < total) {
+            dbStatus = 4;
+        }
     }
     s->store.completeScan(s->scanId, dbStatus);
     s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
                    std::memory_order_release);
+    // The scan thread of this leg is done — paused or terminal alike — so
+    // the global scan slot frees here, mirroring the bridge releasing its
+    // heavy op when a stopped scan tears down. bb_scan_resume re-acquires.
+    releaseScanSlot(s);
 }
 
 // \\.\PhysicalDriveN (the bb_drive_info id form) or a bare number maps to a
@@ -414,9 +465,16 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
         s->sectorSize = ss ? ss : 512;
     }
 
+    if (!tryAcquireScanSlot()) {
+        setError("bb_scan_start: another scan is already running");
+        return -1;
+    }
+    s->holdsScanSlot.store(true);
+
     const char* scanType = s->deep ? "deep" : "quick";
     s->scanId = s->store.createScan(driveIndex, scanType, 0);
     if (s->scanId <= 0) {
+        releaseScanSlot(s);
         setError("bb_scan_start: cannot create scan row in database");
         return -1;
     }
@@ -439,7 +497,23 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
     s->lastProgCb = {};
     s->dedup.clear();
     s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
-    startLeg(s, drivePath, std::move(target));
+    try {
+        startLeg(s, drivePath, std::move(target));
+    } catch (const std::exception& e) {
+        // Thread spawn failed: no scan worker means scanFinished never runs,
+        // so the slot, the state machine and the scan row all unwind here.
+        s->state.store(bb_scan_session::StateCreated, std::memory_order_release);
+        s->store.completeScan(s->scanId, 3);
+        releaseScanSlot(s);
+        setError(std::string("bb_scan_start: cannot start scan thread: ") + e.what());
+        return -1;
+    } catch (...) {
+        s->state.store(bb_scan_session::StateCreated, std::memory_order_release);
+        s->store.completeScan(s->scanId, 3);
+        releaseScanSlot(s);
+        setError("bb_scan_start: cannot start scan thread");
+        return -1;
+    }
     return 0;
 }
 
@@ -511,16 +585,13 @@ int bb_scan_resume(bb_scan_session* s) {
         return -1;
     }
     if (!s->deep) {
-        // Unreachable through StatePaused today (quick stops finish as
-        // stopped(2)); kept as the explicit mirror of the bridge rule.
+        // Reachable now that any mid-scan pause stores paused(4): quick
+        // scans have no carve checkpoint, so the bridge rejects their resume
+        // outright (bridge_scan.cpp resumeScanId path) and the facade
+        // mirrors it.
         setError("bb_scan_resume: quick scan cannot resume; start a new scan");
         return -1;
     }
-    if (!s->store.setScanRunning(s->scanId)) {
-        setError("bb_scan_resume: cannot mark scan running in database");
-        return -1;
-    }
-
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
@@ -554,10 +625,35 @@ int bb_scan_resume(bb_scan_session* s) {
         s->dedup.loadFromRecords(all);
     }
 
+    if (!tryAcquireScanSlot()) {
+        // Another session took the slot while this one was paused — the
+        // pause itself stays valid (row still paused(4)); resume can be
+        // retried once the other scan finishes.
+        setError("bb_scan_resume: another scan is already running");
+        return -1;
+    }
+    s->holdsScanSlot.store(true);
+    if (!s->store.setScanRunning(s->scanId)) {
+        releaseScanSlot(s);
+        setError("bb_scan_resume: cannot mark scan running in database");
+        return -1;
+    }
     s->pauseRequested.store(false);
     s->cancelRequested.store(false);
     s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
-    startLeg(s, drivePath, std::move(target));
+    try {
+        startLeg(s, drivePath, std::move(target));
+    } catch (...) {
+        // No scan worker spawned: the session goes back to Paused so the
+        // resume can be retried, and the row goes back to paused(4) with it
+        // (completeScan is a plain status UPDATE — safe to reuse here).
+        s->state.store(bb_scan_session::StatePaused, std::memory_order_release);
+        s->pauseRequested.store(true);
+        s->store.completeScan(s->scanId, 4);
+        releaseScanSlot(s);
+        setError("bb_scan_resume: cannot start scan thread");
+        return -1;
+    }
     return 0;
 }
 
