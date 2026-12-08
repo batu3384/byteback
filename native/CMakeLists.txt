@@ -191,6 +191,7 @@ if(BYTEBACK_BUILD_TESTS)
 
   enable_testing()
   add_executable(byteback_tests
+    tests/test_api_header.cpp
     tests/test_entropy.cpp
     tests/test_ntfs_util.cpp
     tests/test_lznt1.cpp
