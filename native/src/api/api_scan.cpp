@@ -12,6 +12,7 @@
 // thread is joined. bb_scan_destroy joins it; no callback outlives it.
 #include "byteback_api.h"
 #include "api_common.h"
+#include "api_session.h"
 #include "scan_coordinator.h"
 #include "byteback_db.h"
 #include "byteback_io.h"
@@ -54,52 +55,8 @@ bool tryAcquireScanSlot() {
 
 } // namespace
 
-struct bb_scan_session {
-    // Options copied at create; the caller keeps ownership of the originals.
-    std::string sourceId;
-    bool deep = false;
-    std::string dbPath;
-    std::atomic<bool> holdsScanSlot{false};
-
-    byteback::MetadataStore store;
-    byteback::ScanCoordinator coordinator;
-    byteback::DedupIndex dedup;
-
-    bb_progress_cb progCb = nullptr;
-    bb_result_cb resCb = nullptr;
-    void* user = nullptr;
-
-    enum State : int {
-        StateCreated = 0, // never started
-        StateRunning = 1, // scan thread live or checkpoint-stop in flight
-        StatePaused  = 2, // checkpoint-stop finished, resumable
-        StateFinished = 3 // terminal: complete, cancelled, or failed
-    };
-    std::atomic<int> state{StateCreated};
-    std::atomic<bool> pauseRequested{false};
-    std::atomic<bool> cancelRequested{false};
-
-    int64_t scanId = -1;
-    uint64_t sectorSize = 512;
-
-    // Resume cursor, fed by the engine checkpoint callback and progress.
-    std::atomic<bool> checkpointMeta{false};
-    std::atomic<uint64_t> checkpointCarve{0};
-    std::atomic<uint64_t> lastScanned{0};
-    std::atomic<uint32_t> filesFound{0};
-    std::atomic<bool> dbFlushFailed{false};
-    std::atomic<bool> clearRecordsOnFirstFile{false};
-    std::atomic<bool> checkpointPending{false};
-
-    // Scan-thread-only state (no concurrency — see file header comment).
-    std::vector<byteback::FileRecord> fileBuffer;
-    std::vector<byteback::TimelineEvent> timelineBuffer;
-    std::vector<bb_file_entry> resultBatch;
-    std::chrono::steady_clock::time_point lastDbProgress{};
-    std::chrono::steady_clock::time_point lastCheckpointWrite{};
-    std::chrono::steady_clock::time_point lastProgCb{};
-    bool totalSectorsSet = false;
-};
+// struct bb_scan_session lives in api_session.h — shared with
+// api_recovery.cpp, which extends it with the recovery worker state.
 
 namespace {
 
@@ -345,10 +302,22 @@ void scanFinished(bb_scan_session* s, int status) {
     releaseScanSlot(s);
 }
 
-// \\.\PhysicalDriveN (the bb_drive_info id form) or a bare number maps to a
-// physical drive; anything else is an evidence image path. Volume device
-// paths (\\.\X:) are not a facade source form — they fall into the image
-// branch and fail cleanly in attachEvidenceImage.
+void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target) {
+    auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
+    auto onProgress = [s](uint64_t cur, uint64_t total) { scanProgress(s, cur, total); };
+    auto onFinished = [s](int status) { scanFinished(s, status); };
+    byteback::ScanCheckpointCallback onCheckpoint =
+        [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
+    s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
+                             onFileFound, onProgress, nullptr, nullptr, onFinished,
+                             nullptr, std::move(target), onCheckpoint);
+}
+
+} // namespace
+
+namespace byteback::api {
+
+// See api_session.h for the contract comment.
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
     static const char kPrefix[] = "\\\\.\\PhysicalDrive";
@@ -381,18 +350,7 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
     return true;
 }
 
-void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target) {
-    auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
-    auto onProgress = [s](uint64_t cur, uint64_t total) { scanProgress(s, cur, total); };
-    auto onFinished = [s](int status) { scanFinished(s, status); };
-    byteback::ScanCheckpointCallback onCheckpoint =
-        [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
-    s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
-                             onFileFound, onProgress, nullptr, nullptr, onFinished,
-                             nullptr, std::move(target), onCheckpoint);
-}
-
-} // namespace
+} // namespace byteback::api
 
 bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
     if (!opts) {
@@ -436,7 +394,7 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
         setError("bb_scan_start: invalid source id: " + s->sourceId);
         return -1;
     }
@@ -594,7 +552,7 @@ int bb_scan_resume(bb_scan_session* s) {
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
         setError("bb_scan_resume: invalid source id: " + s->sourceId);
         return -1;
     }
@@ -663,6 +621,13 @@ void bb_scan_destroy(bb_scan_session* s) {
     // thread — the header documents that as forbidden.
     if (!s) return;
     s->coordinator.stopScan(); // requestStop + join; no callback outlives this
+    {
+        // A recovery batch (api_recovery.cpp) can still be in flight; join
+        // it before closing the store it reads through, so no recovery
+        // callback outlives destroy either.
+        std::lock_guard<std::mutex> lock(s->recoverMu);
+        if (s->recoverThread.joinable()) s->recoverThread.join();
+    }
     s->store.close();
     delete s;
 }
