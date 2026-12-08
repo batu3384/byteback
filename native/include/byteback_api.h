@@ -17,6 +17,14 @@ extern "C" {
  * Ownership contract: the user pointer passed to callbacks remains
  * caller-owned. The engine copies scan options, paths, and callback payload
  * data that it needs to retain.
+ *
+ * String contract: all strings are UTF-8 and NUL-terminated. Fixed-size char
+ * arrays are always NUL-terminated; overlong input is truncated, never
+ * unterminated.
+ *
+ * Reentrancy contract: no bb_* function may be called from inside a callback
+ * for the same session. In particular bb_scan_destroy called from a callback
+ * of that session is a self-join deadlock.
  */
 
 // opaque handles
@@ -120,8 +128,10 @@ int  bb_recover_files(bb_scan_session*, const char** paths, uint32_t count,
 
 // error strings
 /*
- * Return the most recent error string.
- * The returned string is owned by the engine and must not be freed.
+ * Return the most recent error string for the calling thread.
+ * Thread-local: each thread has its own error slot, overwritten by the next
+ * failing bb_* call on that same thread. The returned string is owned by the
+ * engine and must not be freed.
  */
 const char* bb_last_error(void);
 
