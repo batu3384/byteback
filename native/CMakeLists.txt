@@ -141,6 +141,8 @@ set(CORE_SOURCES
   src/recovery/validation.cpp
   src/recovery/preview_reader.cpp
   src/recovery/process_util.cpp
+  src/api/api_drives.cpp
+  src/api/api_scan.cpp
   ${SQLITE_SOURCES}
   ${ZLIB_SOURCES}
 )
@@ -192,6 +194,7 @@ if(BYTEBACK_BUILD_TESTS)
   enable_testing()
   add_executable(byteback_tests
     tests/test_api_header.cpp
+    tests/test_api_scan.cpp
     tests/test_entropy.cpp
     tests/test_ntfs_util.cpp
     tests/test_lznt1.cpp

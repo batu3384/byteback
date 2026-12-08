@@ -1,0 +1,100 @@
+// api_drives.cpp — bb_list_drives: the plain-C port of the bridge's
+// ListDrives (bridge_drives.cpp), which enumerates through
+// DiskReader::enumerateDrives. On POSIX enumerateDrives returns an empty
+// vector, so the facade degrades to an empty list without erroring — drive
+// access is Windows-only in this engine generation.
+#include "byteback_api.h"
+#include "api_common.h"
+#include "byteback_io.h"
+
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#define NOMINMAX // windows.h min/max macros break std::min/std::max
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+namespace {
+
+// Best-effort system-disk detection: the physical disk index backing the
+// Windows system volume, or -1 when unknown (non-Windows, no permission,
+// spanned volume — a dynamic volume spanning several disks reports only one).
+// Uses GetSystemDirectoryW like the bridge wipe guard, not the spoofable
+// SystemDrive env var.
+int systemDiskIndex() {
+#ifdef _WIN32
+    wchar_t dir[32768]{};
+    if (GetSystemDirectoryW(dir, 32768) == 0) return -1;
+    const wchar_t letter = dir[0];
+    if (!((letter >= L'A' && letter <= L'Z') || (letter >= L'a' && letter <= L'z'))) return -1;
+    wchar_t volPath[8] = L"\\\\.\\A:";
+    volPath[4] = letter;
+    HANDLE h = CreateFileW(volPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    STORAGE_DEVICE_NUMBER num{};
+    DWORD bytesReturned = 0;
+    int index = -1;
+    if (DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                        &num, sizeof(num), &bytesReturned, nullptr)) {
+        index = static_cast<int>(num.DeviceNumber);
+    }
+    CloseHandle(h);
+    return index;
+#else
+    return -1;
+#endif
+}
+
+} // namespace
+
+int bb_list_drives(bb_drive_cb cb, void* user) {
+    if (!cb) {
+        byteback::api::setError("bb_list_drives: callback is null");
+        return -1;
+    }
+
+    // Threading contract: cb fires on an engine worker thread, never on the
+    // caller's thread. Enumeration is synchronous inside the worker; the
+    // caller joins it and then returns the count, so no callback is ever in
+    // flight after return.
+    int count = 0;
+    std::string error;
+    try {
+        std::thread worker([&] {
+            try {
+                byteback::DiskReader reader;
+                const int sysIndex = systemDiskIndex();
+                const auto drives = reader.enumerateDrives();
+                for (const auto& d : drives) {
+                    bb_drive_info info{};
+                    // The id doubles as the bb_scan_options.source_id form:
+                    // api_scan maps \\.\PhysicalDriveN back to drive index N.
+                    const std::string id = "\\\\.\\PhysicalDrive" + std::to_string(d.index);
+                    byteback::api::copyTruncated(info.id, sizeof(info.id), id);
+                    byteback::api::copyTruncated(info.label, sizeof(info.label),
+                                                 d.model.empty() ? id : d.model);
+                    info.size_bytes = d.sizeBytes;
+                    info.is_removable = d.type == "USB" ? 1 : 0;
+                    info.is_system = d.index == sysIndex ? 1 : 0;
+                    cb(&info, user);
+                    ++count;
+                }
+            } catch (...) {
+                error = "bb_list_drives: enumeration failed";
+                count = -1;
+            }
+        });
+        worker.join();
+    } catch (...) {
+        byteback::api::setError("bb_list_drives: could not start worker thread");
+        return -1;
+    }
+    if (count < 0) {
+        byteback::api::setError(error);
+        return -1;
+    }
+    return count;
+}

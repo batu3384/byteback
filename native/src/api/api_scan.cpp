@@ -1,0 +1,577 @@
+// api_scan.cpp — scan lifecycle of the plain-C facade, wrapping
+// ScanCoordinator. Mirrors the bridge scan pipeline (bridge_scan.cpp)
+// without the N-API delivery machinery: records stream to the scan database
+// in batches AND to the caller as marshalled bb_file_entry arrays, pause is
+// the engine's checkpoint-stop model, and resume restarts the scan from the
+// captured checkpoint inside the same session.
+//
+// Threading: ScanCoordinator emits every record/progress/checkpoint callback
+// on its single scan thread (the parallel carve phase funnels emission
+// through one consumer — see scan_coordinator.cpp), so the session's buffers
+// are only ever touched by that thread, or by a caller thread after the scan
+// thread is joined. bb_scan_destroy joins it; no callback outlives it.
+#include "byteback_api.h"
+#include "api_common.h"
+#include "scan_coordinator.h"
+#include "byteback_db.h"
+#include "byteback_io.h"
+#include "scan/dedup_index.h"
+
+#include <atomic>
+#include <chrono>
+#include <cctype>
+#include <cstdint>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace byteback::api {
+
+namespace {
+thread_local std::string g_error;
+} // namespace
+
+void setError(const std::string& msg) { g_error = msg; }
+const char* errorSlot() { return g_error.c_str(); }
+
+} // namespace byteback::api
+
+struct bb_scan_session {
+    // Options copied at create; the caller keeps ownership of the originals.
+    std::string sourceId;
+    bool deep = false;
+    std::string dbPath;
+
+    byteback::MetadataStore store;
+    byteback::ScanCoordinator coordinator;
+    byteback::DedupIndex dedup;
+
+    bb_progress_cb progCb = nullptr;
+    bb_result_cb resCb = nullptr;
+    void* user = nullptr;
+
+    enum State : int {
+        StateCreated = 0, // never started
+        StateRunning = 1, // scan thread live or checkpoint-stop in flight
+        StatePaused  = 2, // checkpoint-stop finished, resumable
+        StateFinished = 3 // terminal: complete, cancelled, or failed
+    };
+    std::atomic<int> state{StateCreated};
+    std::atomic<bool> pauseRequested{false};
+    std::atomic<bool> cancelRequested{false};
+
+    int64_t scanId = -1;
+    uint64_t sectorSize = 512;
+
+    // Resume cursor, fed by the engine checkpoint callback and progress.
+    std::atomic<bool> checkpointMeta{false};
+    std::atomic<uint64_t> checkpointCarve{0};
+    std::atomic<uint64_t> lastScanned{0};
+    std::atomic<uint32_t> filesFound{0};
+    std::atomic<bool> dbFlushFailed{false};
+    std::atomic<bool> clearRecordsOnFirstFile{false};
+    std::atomic<bool> checkpointPending{false};
+
+    // Scan-thread-only state (no concurrency — see file header comment).
+    std::vector<byteback::FileRecord> fileBuffer;
+    std::vector<byteback::TimelineEvent> timelineBuffer;
+    std::vector<bb_file_entry> resultBatch;
+    std::chrono::steady_clock::time_point lastDbProgress{};
+    std::chrono::steady_clock::time_point lastCheckpointWrite{};
+    std::chrono::steady_clock::time_point lastProgCb{};
+    bool totalSectorsSet = false;
+};
+
+namespace {
+
+using byteback::api::copyTruncated;
+using byteback::api::setError;
+
+// The engine has no numeric file-type id; the category string IS its type
+// classification ("Image", "Document", ...). type_tag is FNV-1a of the
+// category — a stable opaque grouping key the shell can reproduce for the
+// categories it knows, without pinning a fragile enum of an open-ended table.
+uint32_t typeTagOf(const std::string& category) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char c : category) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void marshalEntry(bb_file_entry& out, const byteback::FileRecord& fr) {
+    copyTruncated(out.path, sizeof(out.path), fr.path);
+    copyTruncated(out.name, sizeof(out.name), fr.name);
+    out.size_bytes = fr.sizeBytes;
+    // confidence_tier mirrors the renderer's triage mapping
+    // (results-view-utils.ts confidenceTier): >=80 good(2), >=50 fair(1),
+    // everything below — including 0/unknown — poor(0).
+    out.confidence_tier = fr.confidence >= 80 ? 2 : fr.confidence >= 50 ? 1 : 0;
+    out.type_tag = typeTagOf(fr.category);
+}
+
+void fireResults(bb_scan_session* s, const bb_file_entry* batch, uint32_t count) {
+    if (!s->resCb) return;
+    try {
+        s->resCb(batch, count, s->user);
+    } catch (...) {
+        // A throwing user callback must not corrupt scan state; the scan db
+        // rows are already written independently of callback delivery.
+    }
+}
+
+void fireProgress(bb_scan_session* s, const bb_scan_progress& p) {
+    if (!s->progCb) return;
+    try {
+        s->progCb(&p, s->user);
+    } catch (...) {
+    }
+}
+
+// ---- scan db batching (mirror of bridge_scan.cpp flush helpers) ----
+
+bool flushFiles(bb_scan_session* s) {
+    if (s->fileBuffer.empty()) return true;
+    if (!s->store.insertFilesBatch(s->scanId, s->fileBuffer)) {
+        s->dbFlushFailed.store(true);
+        return false;
+    }
+    s->fileBuffer.clear();
+    return true;
+}
+
+bool flushTimeline(bb_scan_session* s) {
+    if (s->timelineBuffer.empty()) return true;
+    if (!s->store.appendTimelineEventsBatch(s->scanId, s->timelineBuffer)) {
+        s->dbFlushFailed.store(true);
+        return false;
+    }
+    s->timelineBuffer.clear();
+    return true;
+}
+
+void flushResultBatch(bb_scan_session* s) {
+    if (s->resultBatch.empty()) return;
+    // The payload array is engine-owned for the duration of the callback;
+    // fireResults copies nothing but the contract only covers the call.
+    fireResults(s, s->resultBatch.data(), static_cast<uint32_t>(s->resultBatch.size()));
+    s->resultBatch.clear();
+}
+
+// The stored checkpoint must never be ahead of the stored records: rows
+// still buffered when the scan stops would be skipped by a resume.
+void writeCheckpoint(bb_scan_session* s, bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - s->lastCheckpointWrite < std::chrono::seconds(1)) return;
+    if (!flushFiles(s) || !flushTimeline(s)) {
+        s->coordinator.requestStop();
+        return;
+    }
+    if (!s->checkpointPending.exchange(false)) return;
+    s->lastCheckpointWrite = now;
+    s->store.updateScanCheckpoint(s->scanId, s->checkpointMeta.load(), s->checkpointCarve.load());
+}
+
+// ---- engine callback wiring (all run on the scan thread) ----
+
+void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
+    if (s->clearRecordsOnFirstFile.exchange(false) &&
+        !s->store.clearScanRecords(s->scanId)) {
+        s->dbFlushFailed.store(true);
+        s->coordinator.requestStop();
+        return;
+    }
+    // USN journal records are timeline events, not files; logfile hints are
+    // discovery noise. Routing mirrors the bridge exactly.
+    if (fr.source == "usn_journal") {
+        byteback::TimelineEvent ev;
+        ev.scanId = s->scanId;
+        ev.timestamp = fr.createdAt;
+        ev.mftRef = fr.parentId > 0 ? static_cast<uint64_t>(fr.parentId) : 0;
+        ev.source = "usn_journal";
+        ev.fileName = fr.name;
+        const uint32_t reason = static_cast<uint32_t>(fr.status);
+        if (reason & 0x00000002)      ev.eventType = "delete";
+        else if (reason & 0x00010000) ev.eventType = "rename_old";
+        else if (reason & 0x00020000) ev.eventType = "rename_new";
+        else if (reason & 0x00000010) ev.eventType = "truncate";
+        else if (reason & 0x00000008) ev.eventType = "extend";
+        else if (reason & 0x00000004) ev.eventType = "overwrite";
+        else if (reason & 0x00000001) ev.eventType = "create";
+        else                          ev.eventType = "touch";
+        s->timelineBuffer.push_back(std::move(ev));
+        if (s->timelineBuffer.size() >= 500 && !flushTimeline(s)) {
+            s->coordinator.requestStop();
+        }
+        return;
+    }
+    if (fr.source == "ntfs_logfile" || fr.source == "ntfs_logfile_restart") {
+        return;
+    }
+
+    // A resumed carve re-reads the span behind its checkpoint: files found
+    // again must not double-enter results or the db.
+    if (s->dedup.isStoredCarve(fr)) return;
+
+    byteback::FileRecord out = fr;
+    s->dedup.observe(out);
+    s->dedup.markDuplicate(out);
+
+    s->fileBuffer.push_back(out);
+    if (s->fileBuffer.size() >= 500 && !flushFiles(s)) {
+        s->coordinator.requestStop();
+        return;
+    }
+    s->filesFound.fetch_add(1, std::memory_order_relaxed);
+
+    if (s->resCb) {
+        bb_file_entry entry{};
+        marshalEntry(entry, out);
+        s->resultBatch.push_back(entry);
+        if (s->resultBatch.size() >= 64) flushResultBatch(s);
+    }
+}
+
+void scanProgress(bb_scan_session* s, uint64_t current, uint64_t total) {
+    s->lastScanned.store(current, std::memory_order_relaxed);
+    const auto now = std::chrono::steady_clock::now();
+    if (total > 0 && !s->totalSectorsSet) {
+        s->totalSectorsSet = true;
+        s->store.setScanTotalSectors(s->scanId, total);
+    }
+    if (current == total ||
+        now - s->lastDbProgress >= std::chrono::milliseconds(500)) {
+        s->store.updateScanProgress(s->scanId, current);
+        s->lastDbProgress = now;
+    }
+
+    // Caller-visible progress is throttled like the bridge UI feed; the
+    // completion tick (current == total) is never dropped.
+    if (!s->progCb) return;
+    if (current != total && now - s->lastProgCb < std::chrono::milliseconds(250)) return;
+    s->lastProgCb = now;
+
+    bb_scan_progress p{};
+    p.bytes_scanned = current * s->sectorSize;
+    p.bytes_total = total * s->sectorSize;
+    p.files_found = s->filesFound.load(std::memory_order_relaxed);
+    fireProgress(s, p);
+}
+
+void scanCheckpoint(bb_scan_session* s, bool metadataComplete, uint64_t carveResumeSector) {
+    const bool metaChanged = s->checkpointMeta.exchange(metadataComplete) != metadataComplete;
+    s->checkpointCarve.store(carveResumeSector);
+    s->checkpointPending.store(true);
+    writeCheckpoint(s, metaChanged);
+}
+
+void scanFinished(bb_scan_session* s, int status) {
+    if (!flushFiles(s) || !flushTimeline(s)) status = 3;
+    if (s->dbFlushFailed.load(std::memory_order_relaxed)) status = 3;
+    if (status != 3 && s->checkpointPending.exchange(false)) {
+        s->store.updateScanCheckpoint(s->scanId, s->checkpointMeta.load(), s->checkpointCarve.load());
+    }
+    s->store.updateScanProgress(s->scanId, s->lastScanned.load(std::memory_order_relaxed));
+
+    // Every remaining record reaches the caller before the session flips
+    // terminal, so resume/destroy can never strand undelivered results.
+    flushResultBatch(s);
+
+    // status: 1=complete 2=stopped 3=failed. The bridge maps every mid-scan
+    // stop to paused(4) because Electron's only stop IS the pause; the facade
+    // has distinct cancel/pause, so a stop is resumable only when pause was
+    // requested on a deep scan (quick scans have no carve checkpoint and
+    // cannot resume — they finish as stopped).
+    int dbStatus = status;
+    if (status == 2) {
+        // Cancel wins over an in-flight pause: it is the terminal intent.
+        dbStatus = (s->pauseRequested.load() && !s->cancelRequested.load() && s->deep) ? 4 : 2;
+    }
+    s->store.completeScan(s->scanId, dbStatus);
+    s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
+                   std::memory_order_release);
+}
+
+// \\.\PhysicalDriveN (the bb_drive_info id form) or a bare number maps to a
+// physical drive; anything else is an evidence image path. Volume device
+// paths (\\.\X:) are not a facade source form — they fall into the image
+// branch and fail cleanly in attachEvidenceImage.
+bool resolveSource(const std::string& sourceId, std::string& drivePath,
+                   byteback::ScanTarget& target, int& driveIndex) {
+    static const char kPrefix[] = "\\\\.\\PhysicalDrive";
+    bool hasPrefix = sourceId.size() > sizeof(kPrefix) - 1;
+    if (hasPrefix) {
+        for (size_t i = 0; i < sizeof(kPrefix) - 1; ++i) {
+            // Case-insensitive across the whole prefix; the "\\.\" leader is
+            // unaffected by case folding, so no special-casing is needed.
+            if (tolower(static_cast<unsigned char>(sourceId[i])) !=
+                tolower(static_cast<unsigned char>(kPrefix[i]))) {
+                hasPrefix = false;
+                break;
+            }
+        }
+    }
+    std::string digits;
+    if (hasPrefix) {
+        digits = sourceId.substr(sizeof(kPrefix) - 1);
+    } else {
+        digits = sourceId; // bare-number convenience form
+    }
+    if (const auto idx = byteback::parseDriveIndex(digits)) {
+        drivePath = std::to_string(*idx);
+        driveIndex = *idx;
+        return true;
+    }
+    if (hasPrefix) return false; // "\\.\PhysicalDrive" with junk suffix: not an image
+    target.imagePath = sourceId;
+    drivePath = "image";
+    driveIndex = byteback::kScanImageDriveIndex;
+    return true;
+}
+
+void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target) {
+    auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
+    auto onProgress = [s](uint64_t cur, uint64_t total) { scanProgress(s, cur, total); };
+    auto onFinished = [s](int status) { scanFinished(s, status); };
+    byteback::ScanCheckpointCallback onCheckpoint =
+        [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
+    s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
+                             onFileFound, onProgress, nullptr, nullptr, onFinished,
+                             nullptr, std::move(target), onCheckpoint);
+}
+
+} // namespace
+
+bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
+    if (!opts) {
+        setError("bb_scan_create: options are null");
+        return nullptr;
+    }
+    if (!opts->source_id || opts->source_id[0] == '\0') {
+        setError("bb_scan_create: source_id is empty");
+        return nullptr;
+    }
+    if (!opts->db_path || opts->db_path[0] == '\0') {
+        setError("bb_scan_create: db_path is empty");
+        return nullptr;
+    }
+    auto* s = new (std::nothrow) bb_scan_session();
+    if (!s) {
+        setError("bb_scan_create: out of memory");
+        return nullptr;
+    }
+    s->sourceId = opts->source_id;
+    s->deep = opts->deep != 0;
+    s->dbPath = opts->db_path;
+    if (!s->store.open(s->dbPath)) {
+        setError("bb_scan_create: cannot open scan database: " + s->dbPath);
+        delete s;
+        return nullptr;
+    }
+    return s;
+}
+
+int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, void* user) {
+    if (!s) {
+        setError("bb_scan_start: session is null");
+        return -1;
+    }
+    if (s->state.load() != bb_scan_session::StateCreated) {
+        setError("bb_scan_start: scan already started");
+        return -1;
+    }
+
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_scan_start: invalid source id: " + s->sourceId);
+        return -1;
+    }
+
+    // Probe-open the source: scan failure is otherwise silent in this API
+    // (errors surface synchronously here or not at all), and the probe
+    // yields the sector size for byte conversion. The scan worker re-opens
+    // the same source on its own thread.
+    {
+        byteback::DiskReader probe;
+        bool opened = false;
+        std::string err;
+        if (!target.imagePath.empty()) {
+            opened = probe.attachEvidenceImage(target.imagePath, &err);
+        } else {
+            opened = probe.openDrive(driveIndex);
+            if (!opened) err = "openDrive failed (index " + std::to_string(driveIndex) + ")";
+        }
+        if (!opened) {
+            setError("bb_scan_start: cannot open scan source: " +
+                     (err.empty() ? std::string("unknown error") : err));
+            return -1;
+        }
+        const uint32_t ss = probe.getSectorSize();
+        s->sectorSize = ss ? ss : 512;
+    }
+
+    const char* scanType = s->deep ? "deep" : "quick";
+    s->scanId = s->store.createScan(driveIndex, scanType, 0);
+    if (s->scanId <= 0) {
+        setError("bb_scan_start: cannot create scan row in database");
+        return -1;
+    }
+
+    s->progCb = prog;
+    s->resCb = res;
+    s->user = user;
+    s->filesFound.store(0);
+    s->lastScanned.store(0);
+    s->checkpointMeta.store(false);
+    s->checkpointCarve.store(0);
+    s->checkpointPending.store(false);
+    s->dbFlushFailed.store(false);
+    s->clearRecordsOnFirstFile.store(false);
+    s->pauseRequested.store(false);
+    s->cancelRequested.store(false);
+    s->totalSectorsSet = false;
+    s->lastDbProgress = {};
+    s->lastCheckpointWrite = {};
+    s->lastProgCb = {};
+    s->dedup.clear();
+    s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
+    startLeg(s, drivePath, std::move(target));
+    return 0;
+}
+
+int bb_scan_cancel(bb_scan_session* s) {
+    if (!s) {
+        setError("bb_scan_cancel: session is null");
+        return -1;
+    }
+    const int st = s->state.load();
+    if (st == bb_scan_session::StateCreated || st == bb_scan_session::StateFinished) {
+        return 0; // nothing running: the cancelled end state already holds
+    }
+    if (st == bb_scan_session::StatePaused) {
+        // The scan already checkpoint-stopped and its row is paused(4);
+        // cancellation is final, so the row closes as stopped(2).
+        s->cancelRequested.store(true);
+        s->store.completeScan(s->scanId, 2);
+        s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+        return 0;
+    }
+    s->cancelRequested.store(true);
+    s->coordinator.requestStop();
+    return 0;
+}
+
+int bb_scan_pause(bb_scan_session* s) {
+    if (!s) {
+        setError("bb_scan_pause: session is null");
+        return -1;
+    }
+    if (s->state.load() != bb_scan_session::StateRunning) {
+        setError("bb_scan_pause: scan is not running");
+        return -1;
+    }
+    // Checkpoint-stop per spec: workers stop at the next checkpoint, the
+    // checkpoint cursor lands in the scan db, and the in-flight completion
+    // moves the session to StatePaused. The stop is asynchronous — the scan
+    // thread winds down inside bb_scan_resume/destroy if they come next.
+    s->pauseRequested.store(true);
+    s->coordinator.requestStop();
+    return 0;
+}
+
+int bb_scan_resume(bb_scan_session* s) {
+    if (!s) {
+        setError("bb_scan_resume: session is null");
+        return -1;
+    }
+    const int st = s->state.load();
+    if (st == bb_scan_session::StateCreated) {
+        setError("bb_scan_resume: scan never started");
+        return -1;
+    }
+    if (st == bb_scan_session::StateFinished) {
+        setError("bb_scan_resume: scan already finished; nothing to resume");
+        return -1;
+    }
+    if (st == bb_scan_session::StateRunning && !s->pauseRequested.load()) {
+        setError("bb_scan_resume: scan is running; pause it first");
+        return -1;
+    }
+    // The checkpoint-stop may still be in flight: join the scan thread so
+    // the resume cursor, dedup state and db row are final before continuing.
+    // scanFinished runs inside that join — by the time stopScan returns the
+    // session is either Paused or terminally Finished.
+    s->coordinator.stopScan();
+    if (s->state.load() != bb_scan_session::StatePaused) {
+        setError("bb_scan_resume: scan finished during stop; nothing to resume");
+        return -1;
+    }
+    if (!s->deep) {
+        // Unreachable through StatePaused today (quick stops finish as
+        // stopped(2)); kept as the explicit mirror of the bridge rule.
+        setError("bb_scan_resume: quick scan cannot resume; start a new scan");
+        return -1;
+    }
+    if (!s->store.setScanRunning(s->scanId)) {
+        setError("bb_scan_resume: cannot mark scan running in database");
+        return -1;
+    }
+
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_scan_resume: invalid source id: " + s->sourceId);
+        return -1;
+    }
+    target.resumeAtSector = s->lastScanned.load();
+    target.metadataComplete = s->checkpointMeta.load();
+    target.carveResumeSector = s->checkpointCarve.load();
+
+    if (!target.metadataComplete) {
+        // Resumed inside the metadata phase: the tables are walked again, so
+        // the old rows must go or every file is listed twice. They go with
+        // the first new record — a resume that cannot open its source keeps
+        // the browsable results (bridge semantics, copied).
+        s->clearRecordsOnFirstFile.store(true);
+    } else {
+        // Hydrate dedup from the stored rows so the resumed carve drops the
+        // files it already stored behind the checkpoint. Rows observed in
+        // this session are a subset of the db rows, so re-observing through
+        // loadFromRecords is additive noise, not corruption.
+        std::vector<byteback::FileRecord> all;
+        constexpr int kHydratePage = 1000;
+        for (int off = 0;; off += kHydratePage) {
+            auto batch = s->store.getFiles(s->scanId, off, kHydratePage);
+            if (batch.empty()) break;
+            all.insert(all.end(), batch.begin(), batch.end());
+            if (static_cast<int>(batch.size()) < kHydratePage) break;
+        }
+        s->dedup.loadFromRecords(all);
+    }
+
+    s->pauseRequested.store(false);
+    s->cancelRequested.store(false);
+    s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
+    startLeg(s, drivePath, std::move(target));
+    return 0;
+}
+
+void bb_scan_destroy(bb_scan_session* s) {
+    // Contract: destroying NULL is a no-op. Destroying the same non-null
+    // handle twice is undefined, as with any plain-C handle. Calling destroy
+    // from inside one of the session's own callbacks self-joins the scan
+    // thread — the header documents that as forbidden.
+    if (!s) return;
+    s->coordinator.stopScan(); // requestStop + join; no callback outlives this
+    s->store.close();
+    delete s;
+}
+
+const char* bb_last_error(void) {
+    return byteback::api::errorSlot();
+}
