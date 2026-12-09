@@ -130,6 +130,9 @@ std::string auditKeyForDb(const std::string& dbPath) {
 // entry would belong to a logger whose strong refs have not run out, which
 // cannot be this one. Erase-on-death also bounds registry memory to live
 // sessions. The notify wakes creators waiting for reincarnation safety.
+// const&: shared_ptr deleters must not throw, and copying the key string
+// inside the deleter could allocate — the copy happens once at capture time
+// instead, inside the claim-canceling try in auditLoggerForDb.
 void auditLoggerDelete(const std::string& key, forensic::AuditLogger* dying) {
     {
         std::lock_guard<std::mutex> registryLock(g_auditRegistryMu);
@@ -165,8 +168,18 @@ std::shared_ptr<forensic::AuditLogger> auditLoggerForDb(const std::string& dbPat
     g_auditRegistry[key] = {};
     lock.unlock();
 
+    // Exception-safety of the claim critical path: every allocation needed
+    // between the claim and the ownership transfer happens inside this try,
+    // so any throw lands in the catch, which cancels the claim and wakes
+    // the waiters — the claimed slot can never be orphaned into a permanent
+    // wait. (Allocation injection is impractical to test black-box; the
+    // guarantee is structural — enumerate the operations: keyHolder
+    // construction, new, Initialize, the path concatenation inside
+    // Initialize's argument, and nothing else throwing remains outside.)
+    std::shared_ptr<const std::string> keyHolder;
     forensic::AuditLogger* raw = nullptr;
     try {
+        keyHolder = std::make_shared<const std::string>(key);
         raw = new forensic::AuditLogger();
         raw->Initialize(dbPath + ".audit.log");
     } catch (...) {
@@ -177,12 +190,13 @@ std::shared_ptr<forensic::AuditLogger> auditLoggerForDb(const std::string& dbPat
         g_auditRegistryCv.notify_all();
         throw;
     }
-    // Ownership transfers here: if the shared_ptr constructor itself
-    // throws, it invokes the custom deleter — which erases the (empty,
-    // expired) slot, deletes the object, and notifies — so no further
-    // cleanup is needed on that path.
+    // The lambda captures the key through the shared_ptr, so copying the
+    // lambda into the control block is noexcept. The only fallible step
+    // left is the control-block allocation itself, and a throw there
+    // invokes the deleter by the shared_ptr contract — which erases the
+    // (empty, expired) claim, deletes the object, and notifies.
     std::shared_ptr<forensic::AuditLogger> fresh(
-        raw, [key](forensic::AuditLogger* dying) { auditLoggerDelete(key, dying); });
+        raw, [keyHolder](forensic::AuditLogger* dying) { auditLoggerDelete(*keyHolder, dying); });
 
     lock.lock();
     g_auditRegistry[key] = fresh;
