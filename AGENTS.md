@@ -9,6 +9,9 @@
 | One native test suite | `ctest --test-dir native/build -C Release -R "<pattern>" --output-on-failure` | seconds |
 | One e2e spec | `npx playwright test e2e/<spec>.spec.ts` | ~10-60s |
 | Typecheck only | `npm run typecheck` | ~10s |
+| Configure Qt shell | `cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 -DBYTEBACK_STANDALONE=ON` | seconds |
+| Build Qt shell | `cmake --build shell/build --config Release` | ~1-5 min |
+| Qt shell smoke | `ctest --test-dir shell/build -C Release` | seconds |
 | Pin e2e window geometry | `BYTEBACK_E2E_HEIGHT=420 npx playwright test ...` | reproduces small-screen clipping |
 
 **Full gate (typecheck + vitest + ctest + e2e + build) is CI's job.** Locally run it

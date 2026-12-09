@@ -67,6 +67,9 @@ byteback/
 - Visual Studio 2022 Build Tools ("Desktop development with C++")
 - Node.js 20+ (transition-era shell)
 - CMake 3.20+
+- Qt 6.8.3 (`win64_msvc2022_64`) for the new shell — provision with
+  `powershell -ExecutionPolicy Bypass -File scripts/setup-qt.ps1`
+  (downloads several GB to `C:\Qt`; safe to re-run)
 
 ## Quick start (developers)
 

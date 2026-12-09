@@ -1,0 +1,103 @@
+# Provision the pinned Qt kit used by the Byteback shell.
+# Idempotent: an existing complete C:\Qt\6.8.3\msvc2022_64 install is reused.
+$ErrorActionPreference = 'Stop'
+
+$QtVersion = '6.8.3'
+$QtArch = 'win64_msvc2022_64'
+$QtKitDir = 'msvc2022_64'
+$QtRoot = 'C:\Qt'
+$AqtPackage = 'aqtinstall'
+
+$QtHome = Join-Path $QtRoot (Join-Path $QtVersion $QtKitDir)
+$QmakePath = Join-Path $QtHome 'bin\qmake.exe'
+$QtQuickCmakePath = Join-Path $QtHome 'lib\cmake\Qt6Quick'
+
+function Test-CommandSuccess {
+  param(
+    [string]$Command,
+    [string[]]$Arguments
+  )
+
+  if (-not (Get-Command $Command -ErrorAction SilentlyContinue)) {
+    return $false
+  }
+
+  $ErrorActionPreference = 'Continue'
+  & $Command @Arguments *> $null
+  $success = ($LASTEXITCODE -eq 0)
+  $ErrorActionPreference = 'Stop'
+  return $success
+}
+
+function Resolve-Python {
+  foreach ($candidate in @('python', 'py')) {
+    if (Test-CommandSuccess $candidate @('-c', 'import sys, pip; sys.exit(0 if sys.version_info >= (3, 9) else 1)')) {
+      return $candidate
+    }
+  }
+
+  throw 'Python 3.9+ with pip was not found. Install Python or enable the py launcher, then re-run scripts/setup-qt.ps1.'
+}
+
+if (Test-Path $QmakePath) {
+  Write-Host "Qt $QtVersion already exists at $QtHome; skipping download."
+} else {
+  $python = Resolve-Python
+
+  if (-not (Test-CommandSuccess 'aqt' @('version')) -and
+      -not (Test-CommandSuccess $python @('-m', 'pip', 'show', $AqtPackage))) {
+    Write-Host "Installing $AqtPackage with pip..."
+    & $python -m pip install --user $AqtPackage
+    if ($LASTEXITCODE -ne 0) {
+      throw "pip failed to install $AqtPackage. Re-run scripts/setup-qt.ps1 after fixing the pip error above."
+    }
+  }
+
+  $aqtCommand = 'aqt'
+  $aqtPrefix = @()
+  if (-not (Test-CommandSuccess 'aqt' @('version'))) {
+    $aqtCommand = $python
+    $aqtPrefix = @('-m', 'aqt')
+  }
+
+  if (-not (Test-CommandSuccess $aqtCommand ($aqtPrefix + @('version')))) {
+    throw 'aqtinstall is present but the aqt command cannot run. Check the Python installation and PATH.'
+  }
+
+  Write-Host "Installing Qt $QtVersion ($QtArch) to $QtRoot..."
+  Write-Host 'This downloads several gigabytes and can take a long time.'
+  $installArgs = $aqtPrefix + @(
+    'install-qt',
+    'windows',
+    'desktop',
+    $QtVersion,
+    $QtArch,
+    '-O',
+    $QtRoot
+  )
+  & $aqtCommand @installArgs
+  if ($LASTEXITCODE -ne 0) {
+    throw "aqt install-qt failed with exit code $LASTEXITCODE. Re-run scripts/setup-qt.ps1; the existing-file check makes retry safe."
+  }
+}
+
+if (-not (Test-Path $QmakePath)) {
+  throw "Qt install finished but $QmakePath is missing. Remove $QtHome and re-run scripts/setup-qt.ps1."
+}
+if (-not (Test-Path $QtQuickCmakePath)) {
+  throw "Qt Quick is missing at $QtQuickCmakePath. The $QtKitDir desktop install is incomplete; remove $QtHome and re-run scripts/setup-qt.ps1."
+}
+
+$qmakeVersion = (& $QmakePath -v | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
+  throw "qmake exists but failed to run: $QmakePath"
+}
+if ($qmakeVersion -notmatch [regex]::Escape("Qt version $QtVersion")) {
+  throw "qmake did not report Qt $QtVersion. Output: $qmakeVersion"
+}
+
+Write-Host $qmakeVersion
+Write-Host "Qt Quick cmake package verified: $QtQuickCmakePath"
+$QtPrefixPath = $QtHome -replace '\\', '/'
+Write-Host "CMAKE_PREFIX_PATH=$QtPrefixPath"
+Write-Host "Use: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=$QtPrefixPath -DBYTEBACK_STANDALONE=ON"
