@@ -7,10 +7,15 @@ $QtArch = 'win64_msvc2022_64'
 $QtKitDir = 'msvc2022_64'
 $QtRoot = 'C:\Qt'
 $AqtPackage = 'aqtinstall'
+$AqtVersion = '3.3.0'
+$AqtSpec = "$AqtPackage==$AqtVersion"
+# Exact pin only: --require-hashes needs a large generated multi-interpreter lock
+# because aqtinstall's dependency closure uses platform/Python-version-specific wheels.
 
 $QtHome = Join-Path $QtRoot (Join-Path $QtVersion $QtKitDir)
 $QmakePath = Join-Path $QtHome 'bin\qmake.exe'
-$QtQuickCmakePath = Join-Path $QtHome 'lib\cmake\Qt6Quick'
+$QtQuickConfigPath = Join-Path $QtHome 'lib\cmake\Qt6Quick\Qt6QuickConfig.cmake'
+$QtQuickControls2ConfigPath = Join-Path $QtHome 'lib\cmake\Qt6QuickControls2\Qt6QuickControls2Config.cmake'
 
 function Test-CommandSuccess {
   param(
@@ -29,6 +34,22 @@ function Test-CommandSuccess {
   return $success
 }
 
+function Get-PythonPackageVersion {
+  param(
+    [string]$Python,
+    [string]$Package
+  )
+
+  $ErrorActionPreference = 'Continue'
+  $output = & $Python -c 'import importlib.metadata as m, sys; print(m.version(sys.argv[1]))' $Package 2>$null
+  $exitCode = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  if ($exitCode -ne 0 -or -not $output) {
+    return $null
+  }
+  return ($output | Select-Object -First 1).Trim()
+}
+
 function Resolve-Python {
   foreach ($candidate in @('python', 'py')) {
     if (Test-CommandSuccess $candidate @('-c', 'import sys, pip; sys.exit(0 if sys.version_info >= (3, 9) else 1)')) {
@@ -44,29 +65,25 @@ if (Test-Path $QmakePath) {
 } else {
   $python = Resolve-Python
 
-  if (-not (Test-CommandSuccess 'aqt' @('version')) -and
-      -not (Test-CommandSuccess $python @('-m', 'pip', 'show', $AqtPackage))) {
-    Write-Host "Installing $AqtPackage with pip..."
-    & $python -m pip install --user $AqtPackage
-    if ($LASTEXITCODE -ne 0) {
-      throw "pip failed to install $AqtPackage. Re-run scripts/setup-qt.ps1 after fixing the pip error above."
-    }
+  Write-Host "Ensuring $AqtSpec with pip..."
+  & $python -m pip install --user --upgrade $AqtSpec
+  if ($LASTEXITCODE -ne 0) {
+    throw "pip failed to install $AqtSpec. Re-run scripts/setup-qt.ps1 after fixing the pip error above."
   }
 
-  $aqtCommand = 'aqt'
-  $aqtPrefix = @()
-  if (-not (Test-CommandSuccess 'aqt' @('version'))) {
-    $aqtCommand = $python
-    $aqtPrefix = @('-m', 'aqt')
+  $installedAqtVersion = Get-PythonPackageVersion $python $AqtPackage
+  if ($installedAqtVersion -ne $AqtVersion) {
+    throw "$AqtPackage $AqtVersion is required, but Python reports version '$installedAqtVersion'. Fix the pip environment, then re-run scripts/setup-qt.ps1."
   }
-
-  if (-not (Test-CommandSuccess $aqtCommand ($aqtPrefix + @('version')))) {
-    throw 'aqtinstall is present but the aqt command cannot run. Check the Python installation and PATH.'
+  if (-not (Test-CommandSuccess $python @('-m', 'aqt', 'version'))) {
+    throw "$AqtPackage $AqtVersion is installed but '$python -m aqt' cannot run. Reinstall it with: $python -m pip install --user --force-reinstall $AqtSpec"
   }
 
   Write-Host "Installing Qt $QtVersion ($QtArch) to $QtRoot..."
   Write-Host 'This downloads several gigabytes and can take a long time.'
-  $installArgs = $aqtPrefix + @(
+  $installArgs = @(
+    '-m',
+    'aqt',
     'install-qt',
     'windows',
     'desktop',
@@ -75,7 +92,7 @@ if (Test-Path $QmakePath) {
     '-O',
     $QtRoot
   )
-  & $aqtCommand @installArgs
+  & $python @installArgs
   if ($LASTEXITCODE -ne 0) {
     throw "aqt install-qt failed with exit code $LASTEXITCODE. Re-run scripts/setup-qt.ps1; the existing-file check makes retry safe."
   }
@@ -84,8 +101,10 @@ if (Test-Path $QmakePath) {
 if (-not (Test-Path $QmakePath)) {
   throw "Qt install finished but $QmakePath is missing. Remove $QtHome and re-run scripts/setup-qt.ps1."
 }
-if (-not (Test-Path $QtQuickCmakePath)) {
-  throw "Qt Quick is missing at $QtQuickCmakePath. The $QtKitDir desktop install is incomplete; remove $QtHome and re-run scripts/setup-qt.ps1."
+foreach ($QtCmakeConfig in @($QtQuickConfigPath, $QtQuickControls2ConfigPath)) {
+  if (-not (Test-Path $QtCmakeConfig)) {
+    throw "Qt Quick cmake config is missing at $QtCmakeConfig. The $QtKitDir desktop install is incomplete; remove $QtHome and re-run scripts/setup-qt.ps1."
+  }
 }
 
 $qmakeVersion = (& $QmakePath -v | Out-String).Trim()
@@ -97,7 +116,7 @@ if ($qmakeVersion -notmatch [regex]::Escape("Qt version $QtVersion")) {
 }
 
 Write-Host $qmakeVersion
-Write-Host "Qt Quick cmake package verified: $QtQuickCmakePath"
+Write-Host "Qt Quick cmake packages verified: $QtQuickConfigPath, $QtQuickControls2ConfigPath"
 $QtPrefixPath = $QtHome -replace '\\', '/'
 Write-Host "CMAKE_PREFIX_PATH=$QtPrefixPath"
 Write-Host "Use: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=$QtPrefixPath -DBYTEBACK_STANDALONE=ON"
