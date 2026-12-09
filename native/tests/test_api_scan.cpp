@@ -10,6 +10,9 @@
 // contract is impossible to drive black-box (a fixture filename would have
 // to land exactly on the 256/1024-byte boundary in multi-byte UTF-8).
 #include "../src/api/api_common.h"
+// White-box access to source classification: a physical-drive scan cannot
+// be fixture-generated unprivileged, so the classifier is probed directly.
+#include "../src/api/api_session.h"
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -422,4 +425,63 @@ TEST(ApiScan, InvalidOptionsRejected) {
     opts2.db_path = nullptr;
     EXPECT_EQ(bb_scan_create(&opts2), nullptr);
     EXPECT_STRNE(bb_last_error(), "");
+}
+
+TEST(ApiScan, DeviceSpellingsNeverImageClassify) {
+    // C1: the evidence guard's correctness depends on scan-source identity,
+    // not spelling. NT-device namespace forms that resolve to physical
+    // devices must scan-classify as drives; forms the facade cannot honour
+    // must be rejected outright — never image-classified, because image
+    // scans are exempt from the recovery overwrite guard.
+    using byteback::api::resolveSource;
+    byteback::ScanTarget target{};
+    std::string drivePath;
+    int driveIndex = -999;
+    auto classify = [&](const std::string& id) {
+        target = byteback::ScanTarget{};
+        drivePath.clear();
+        driveIndex = -999;
+        const bool ok = resolveSource(id, drivePath, target, driveIndex);
+        return std::make_pair(ok, driveIndex);
+    };
+
+    // Positive: the extended-length spelling is an alias of the same device
+    // object — "\\?\PhysicalDrive0" resolves to the real device (probed in
+    // review), so it must classify as the drive, not as a static image.
+    EXPECT_EQ(classify("\\\\?\\PhysicalDrive3"), std::make_pair(true, 3));
+    EXPECT_TRUE(target.imagePath.empty()) << "device spelling image-classified";
+    EXPECT_EQ(classify("\\\\?\\physicaldrive2"), std::make_pair(true, 2)) << "case variant";
+    // Pre-existing forms keep working.
+    EXPECT_EQ(classify("\\\\.\\PhysicalDrive7"), std::make_pair(true, 7));
+    EXPECT_EQ(classify("5"), std::make_pair(true, 5)) << "bare number";
+
+    // Rejected outright: NT device namespace forms that are neither the
+    // PhysicalDrive alias nor regular files. Each of these would scan the
+    // device while the scan row claims an evidence image.
+    for (const std::string bad : {
+        "\\\\?\\GLOBALROOT\\Device\\Harddisk0\\DR0",
+        "\\Device\\Harddisk0\\Partition1",
+        "\\??\\PhysicalDrive1",
+        "\\\\?\\Volume{26a3d8f6-1111-4222-8333-100000000000}",
+        "\\\\.\\Volume{26a3d8f6-1111-4222-8333-100000000000}",
+        "\\\\.\\C:",                       // volume device, not a file
+        "\\\\?\\PhysicalDrive",            // missing index
+        "\\\\?\\PhysicalDrive12x",         // junk suffix
+        "\\\\.\\PhysicalDriveX",           // junk suffix (pre-existing rule)
+    }) {
+        const auto [ok, idx] = classify(bad);
+        EXPECT_FALSE(ok) << bad << " accepted";
+        EXPECT_TRUE(target.imagePath.empty()) << bad << " image-classified";
+    }
+
+    // Still images: plain paths and extended-length FILE spellings.
+    EXPECT_EQ(classify("C:\\evidence\\case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+    EXPECT_EQ(target.imagePath, "C:\\evidence\\case.dd");
+    EXPECT_EQ(classify("\\\\?\\C:\\evidence\\case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+    EXPECT_EQ(classify("\\\\?\\UNC\\nas\\share\\case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+    EXPECT_EQ(classify("/tmp/case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
 }

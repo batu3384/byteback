@@ -317,33 +317,70 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
 
 namespace byteback::api {
 
-// See api_session.h for the contract comment.
+namespace {
+
+// ASCII case-insensitive prefix test — same discipline as asciiLower usage
+// elsewhere in the facade.
+bool startsWithNoCase(const std::string& s, const char* prefix) {
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (i >= s.size()) return false;
+        if (asciiLower(s[i]) != asciiLower(prefix[i])) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// See api_session.h for the contract comment. Device-namespace discipline
+// (C1): the evidence guard's correctness depends on scan-source identity,
+// not spelling. "\\?\PhysicalDriveN" is the extended-length alias of the
+// same device object as "\\.\PhysicalDriveN" and scan-classifies as the
+// drive. Every other NT device namespace form — GLOBALROOT, \Device\,
+// \??\, volume-device spellings, malformed PhysicalDrive suffixes — is
+// REJECTED outright: never image-classified, because image scans are
+// exempt from the recovery overwrite guard and a device scan posing as an
+// image scan makes overwriting evidence legal. Only regular-file spellings
+// (plain paths, "\\?\X:\..." and "\\?\UNC\..." file forms) reach the image
+// class; anything else carrying a device-namespace prefix fails closed.
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
-    static const char kPrefix[] = "\\\\.\\PhysicalDrive";
-    bool hasPrefix = sourceId.size() > sizeof(kPrefix) - 1;
-    if (hasPrefix) {
-        for (size_t i = 0; i < sizeof(kPrefix) - 1; ++i) {
-            // Case-insensitive across the whole prefix; the "\\.\" leader is
-            // unaffected by case folding, so no special-casing is needed.
-            if (asciiLower(sourceId[i]) != asciiLower(kPrefix[i])) {
-                hasPrefix = false;
-                break;
-            }
+    static const char kDosPrefix[] = "\\\\.\\PhysicalDrive";
+    static const char kExtPrefix[] = "\\\\?\\PhysicalDrive";
+    std::string digits;
+    bool driveSpelling = false;
+    for (const char* prefix : {kDosPrefix, kExtPrefix}) {
+        const size_t n = std::strlen(prefix);
+        if (sourceId.size() > n && startsWithNoCase(sourceId, prefix)) {
+            digits = sourceId.substr(n);
+            driveSpelling = true;
+            break;
         }
     }
-    std::string digits;
-    if (hasPrefix) {
-        digits = sourceId.substr(sizeof(kPrefix) - 1);
-    } else {
-        digits = sourceId; // bare-number convenience form
-    }
+    if (!driveSpelling) digits = sourceId; // bare-number convenience form
     if (const auto idx = byteback::parseDriveIndex(digits)) {
         drivePath = std::to_string(*idx);
         driveIndex = *idx;
         return true;
     }
-    if (hasPrefix) return false; // "\\.\PhysicalDrive" with junk suffix: not an image
+    if (driveSpelling) return false; // PhysicalDrive spelling with junk suffix
+
+    // Device namespace forms that are not regular files — fail closed.
+    if (startsWithNoCase(sourceId, "\\\\?\\GLOBALROOT\\") ||
+        startsWithNoCase(sourceId, "\\Device\\") ||
+        startsWithNoCase(sourceId, "\\??\\") ||
+        startsWithNoCase(sourceId, "\\\\?\\Volume{") ||
+        startsWithNoCase(sourceId, "\\\\.\\Volume{") ||
+        startsWithNoCase(sourceId, "\\\\.\\") ||
+        startsWithNoCase(sourceId, "\\\\?\\")) {
+        // The surviving "\\?\" cases after the drive-letter/UNC file forms
+        // below are unknown namespace shapes — fail closed rather than guess.
+        const bool fileForm =
+            (sourceId.size() > 6 && startsWithNoCase(sourceId, "\\\\?\\") &&
+             ((sourceId[4] >= 'A' && sourceId[4] <= 'Z') || (sourceId[4] >= 'a' && sourceId[4] <= 'z')) &&
+             sourceId[5] == ':') ||
+            startsWithNoCase(sourceId, "\\\\?\\UNC\\");
+        if (!fileForm) return false;
+    }
     target.imagePath = sourceId;
     drivePath = "image";
     driveIndex = byteback::kScanImageDriveIndex;
