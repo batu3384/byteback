@@ -574,6 +574,22 @@ bool MetadataStore::insertFilesBatch(int64_t scanId, const std::vector<FileRecor
     return true;
 }
 
+std::vector<int64_t> MetadataStore::getFileIdsAfter(int64_t scanId, int64_t afterId) {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::vector<int64_t> ids;
+    if (!db_) return ids;
+    const char* sql = "SELECT id FROM files WHERE scan_id = ? AND id > ? ORDER BY id ASC;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return ids;
+    sqlite3_bind_int64(stmt, 1, scanId);
+    sqlite3_bind_int64(stmt, 2, afterId);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        ids.push_back(sqlite3_column_int64(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    return ids;
+}
+
 int64_t MetadataStore::createScan(int driveIndex, const std::string& scanType, uint64_t totalSectors) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     const char* sql = R"(

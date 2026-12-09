@@ -60,6 +60,10 @@ static_assert(std::is_same<bb_result_cb, void (*)(const bb_file_entry*, uint32_t
               "bb_result_cb signature mismatch");
 static_assert(std::is_same<bb_recover_progress_cb, void (*)(uint32_t, uint32_t, void*)>::value,
               "bb_recover_progress_cb signature mismatch");
+static_assert(std::is_same<bb_scan_event_cb, void (*)(bb_scan_event_kind, const char*, void*)>::value,
+              "bb_scan_event_cb signature mismatch");
+static_assert(std::is_same<bb_recover_result_cb, void (*)(const bb_recover_result*, void*)>::value,
+              "bb_recover_result_cb signature mismatch");
 
 static_assert(offsetof(bb_drive_info, id) == 0, "bb_drive_info.id offset changed");
 static_assert(offsetof(bb_drive_info, label) == 256, "bb_drive_info.label offset changed");
@@ -68,24 +72,25 @@ static_assert(offsetof(bb_drive_info, is_removable) == 520, "bb_drive_info.is_re
 static_assert(offsetof(bb_drive_info, is_system) == 524, "bb_drive_info.is_system offset changed");
 static_assert(sizeof(bb_drive_info) == 528, "bb_drive_info size changed");
 
-static_assert(offsetof(bb_file_entry, path) == 0, "bb_file_entry.path offset changed");
-static_assert(offsetof(bb_file_entry, name) == 1024, "bb_file_entry.name offset changed");
-static_assert(offsetof(bb_file_entry, size_bytes) == 1280, "bb_file_entry.size_bytes offset changed");
-static_assert(offsetof(bb_file_entry, confidence_tier) == 1288, "bb_file_entry.confidence_tier offset changed");
-static_assert(offsetof(bb_file_entry, type_tag) == 1292, "bb_file_entry.type_tag offset changed");
-static_assert(sizeof(bb_file_entry) == 1296, "bb_file_entry size changed");
+static_assert(offsetof(bb_file_entry, file_id) == 0, "bb_file_entry.file_id offset changed");
+static_assert(offsetof(bb_file_entry, path) == 8, "bb_file_entry.path offset changed");
+static_assert(offsetof(bb_file_entry, name) == 1032, "bb_file_entry.name offset changed");
+static_assert(offsetof(bb_file_entry, size_bytes) == 1288, "bb_file_entry.size_bytes offset changed");
+static_assert(offsetof(bb_file_entry, confidence_tier) == 1296, "bb_file_entry.confidence_tier offset changed");
+static_assert(offsetof(bb_file_entry, type_tag) == 1300, "bb_file_entry.type_tag offset changed");
+static_assert(sizeof(bb_file_entry) == 1304, "bb_file_entry size changed");
 
 namespace {
 
 using bb_list_drives_fn = int (*)(bb_drive_cb, void*);
 using bb_scan_create_fn = bb_scan_session* (*)(const bb_scan_options*);
-using bb_scan_start_fn = int (*)(bb_scan_session*, bb_progress_cb, bb_result_cb, void*);
+using bb_scan_start_fn = int (*)(bb_scan_session*, bb_progress_cb, bb_result_cb, bb_scan_event_cb, void*);
 using bb_scan_cancel_fn = int (*)(bb_scan_session*);
 using bb_scan_pause_fn = int (*)(bb_scan_session*);
 using bb_scan_resume_fn = int (*)(bb_scan_session*);
 using bb_scan_destroy_fn = void (*)(bb_scan_session*);
-using bb_recover_files_fn = int (*)(bb_scan_session*, const char**, uint32_t,
-                                    const char*, bb_recover_progress_cb, void*);
+using bb_recover_files_fn = int (*)(bb_scan_session*, const uint64_t*, uint32_t,
+                                    const char*, bb_recover_progress_cb, bb_recover_result_cb, void*);
 using bb_last_error_fn = const char* (*)(void);
 
 #define BB_ASSERT_EXACT_SIGNATURE(api, fn_type) \

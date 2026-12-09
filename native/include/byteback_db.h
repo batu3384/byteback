@@ -155,6 +155,10 @@ public:
     // File records
     int64_t insertFile(int64_t scanId, const FileRecord& record);
     bool insertFilesBatch(int64_t scanId, const std::vector<FileRecord>& records);
+    /** Row ids of files for scanId with id > afterId, ascending. AUTOINCREMENT
+     *  makes id order identical to insertion order, so a batch inserted since
+     *  afterId zips positionally onto the caller's buffered records. */
+    std::vector<int64_t> getFileIdsAfter(int64_t scanId, int64_t afterId);
     std::vector<FileRecord> getFiles(int64_t scanId, int offset, int limit,
                                      const FileListFilter& filter = {});
     int64_t getFileCount(int64_t scanId, const FileListFilter& filter = {});

@@ -61,13 +61,43 @@ typedef struct {
 typedef void (*bb_progress_cb)(const bb_scan_progress*, void* user);
 
 typedef struct {
+  uint64_t file_id;         // stable scan-row identity for bb_recover_files.
+                            // Valid only within the current results generation:
+                            // BB_SCAN_EVENT_RESET invalidates every id streamed
+                            // before it. Never reused inside one generation.
   char     path[1024];
   char     name[256];
   uint64_t size_bytes;
   int      confidence_tier; // 0=poor 1=fair 2=good (mapping decided in impl from existing numeric confidence)
-  uint32_t type_tag;        // engine file-type id
+  uint32_t type_tag;        // stable type hash: FNV-1a of a normalized
+                            // "ext:<lowercased-extension>" key ("cat:<category>"
+                            // for extension-less records). NOT an engine
+                            // object id — no such id exists; the tag is only
+                            // for grouping/sorting and is collision-prone like
+                            // any 32-bit hash. Stable across scan sessions.
 } bb_file_entry;
 typedef void (*bb_result_cb)(const bb_file_entry* batch, uint32_t count, void* user);
+
+/*
+ * Scan lifecycle events. All fire on the scan worker thread, EXCEPT the one
+ * documented exception: BB_SCAN_EVENT_STOPPED may fire synchronously inside
+ * bb_scan_cancel when cancelling an already-paused scan (no scan worker
+ * exists at that point). The error string is engine-owned for the duration
+ * of the callback and is empty unless kind is BB_SCAN_EVENT_FAILED.
+ */
+typedef enum {
+  BB_SCAN_EVENT_COMPLETED = 1, // terminal: scan finished all phases; every
+                               // result batch has already been delivered
+  BB_SCAN_EVENT_STOPPED  = 2,  // terminal: cancelled by the consumer
+  BB_SCAN_EVENT_FAILED   = 3,  // terminal: scan failed; error carries detail
+                               // when known
+  BB_SCAN_EVENT_PAUSED   = 4,  // checkpoint-stopped, resumable — NOT terminal
+  BB_SCAN_EVENT_RESET    = 5,  // results generation reset: a resumed scan is
+                               // re-walking metadata; drop every entry and
+                               // file id streamed so far — everything is
+                               // re-streamed with new identities
+} bb_scan_event_kind;
+typedef void (*bb_scan_event_cb)(bb_scan_event_kind kind, const char* error, void* user);
 
 /*
  * Create a scan session.
@@ -78,11 +108,18 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts);
 
 /*
  * Start a scan session.
- * prog and res fire on engine worker threads; user is caller-owned and passed
- * through unchanged. Callback payload storage is owned by the engine for the
- * duration of each callback.
+ * prog, res and events fire on engine worker threads; user is caller-owned
+ * and passed through unchanged. Callback payload storage is owned by the
+ * engine for the duration of each callback.
+ *
+ * Progress is NOT the terminal signal: bytes_scanned can reach bytes_total
+ * before the final result batches are delivered. The terminal signal is the
+ * BB_SCAN_EVENT_COMPLETED/STOPPED/FAILED event, which always fires after the
+ * last result batch. consumers must gate end-of-scan behavior on the event,
+ * never on progress.
  */
-int  bb_scan_start(bb_scan_session*, bb_progress_cb prog, bb_result_cb res, void* user);
+int  bb_scan_start(bb_scan_session*, bb_progress_cb prog, bb_result_cb res,
+                   bb_scan_event_cb events, void* user);
 
 /*
  * Request scan cancellation.
@@ -111,17 +148,49 @@ int  bb_scan_resume(bb_scan_session*);
  * Blocks until engine worker threads are joined and no callbacks are in
  * flight. After return, the engine no longer uses the caller-owned user
  * pointer supplied with those callbacks.
+ * The session pointer is invalid the moment this call is entered. Calling
+ * bb_scan_destroy twice on the same session — or any other bb_* call on a
+ * session after it was destroyed — is undefined behavior.
  */
 void bb_scan_destroy(bb_scan_session*); // blocks until no callbacks in flight
 
 // recovery
+typedef enum {
+  BB_RECOVER_OK             = 0, // file recovered (or hash-validated copy)
+  BB_RECOVER_SOURCE_GONE    = 1, // the record's data can no longer be read:
+                                 // deleted-content reuse, dead source — the
+                                 // file is NOT in dest_dir (or is a
+                                 // documented zero-filled stub)
+  BB_RECOVER_WRITE_FAILED   = 2, // destination write failed mid-file
+  BB_RECOVER_ABORTED        = 3, // batch aborted before this file was
+                                 // attempted (e.g. worker exit)
+} bb_recover_status;
+
+/*
+ * Per-file recovery outcome. file_id echoes the requested id. path is the
+ * absolute path of the output file in the canonical destination when status
+ * is BB_RECOVER_OK, engine-owned for the duration of the callback; empty
+ * otherwise. error carries detail when known; empty when not.
+ */
+typedef struct {
+  uint64_t         file_id;
+  bb_recover_status status;
+  char             path[1024];
+  char             error[256];
+} bb_recover_result;
+typedef void (*bb_recover_result_cb)(const bb_recover_result* result, void* user);
 typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user);
 
 /*
- * Recover files into dest_dir.
- * The engine copies paths and dest_dir as needed; user is caller-owned. cb
- * fires on an engine worker thread, and bb_scan_destroy blocks until no
- * callbacks are in flight.
+ * Recover files into dest_dir, selected by the stable file_id values
+ * streamed in bb_file_entry. Ids are generation-scoped: an id streamed
+ * before a BB_SCAN_EVENT_RESET is invalid and fails this call with
+ * "not in scan results". The engine copies ids and dest_dir as needed;
+ * user is caller-owned. result_cb fires once per file in request order with
+ * that file's outcome — including per-file failure, which no longer hides
+ * inside progress — and progress_cb counts PROCESSED files. Both fire on an
+ * engine worker thread, and bb_scan_destroy blocks until no callbacks are
+ * in flight. Either callback may be null.
  *
  * Destination policy, validated synchronously before this call returns:
  * dest_dir must already exist as a directory (recovery never silently
@@ -139,19 +208,14 @@ typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user
  * The canonical destination — not the caller's spelling — is what the
  * worker writes into. One recovery batch at a time per session.
  *
- * Progress semantics: done counts PROCESSED files, not successes. The ABI
- * carries no per-file status, so a file whose data can no longer be read
- * still advances done. Consumers must verify recovery outcomes by checking
- * that each expected output file exists in dest_dir. Output files are
- * written flat into dest_dir under sanitized unique names.
- *
- * Round-trip limit: bb_file_entry.path is fixed-capacity and scan entries
- * with longer paths are truncated in the entry. A truncated path cannot
- * resolve back to its scan row, so such files are listable but not
- * recoverable through this ABI (the call fails with "not in scan results").
+ * Output files are written flat into dest_dir under sanitized unique names.
+ * A file whose source extents no longer carry data reports
+ * BB_RECOVER_SOURCE_GONE — even when the engine wrote a zero-filled stub —
+ * because zeros are not the file.
  */
-int  bb_recover_files(bb_scan_session*, const char** paths, uint32_t count,
-                      const char* dest_dir, bb_recover_progress_cb cb, void* user);
+int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count,
+                      const char* dest_dir, bb_recover_progress_cb cb,
+                      bb_recover_result_cb result_cb, void* user);
 
 // error strings
 /*

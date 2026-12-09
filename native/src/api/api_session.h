@@ -32,6 +32,7 @@ struct bb_scan_session {
 
     bb_progress_cb progCb = nullptr;
     bb_result_cb resCb = nullptr;
+    bb_scan_event_cb eventCb = nullptr;
     void* user = nullptr;
 
     enum State : int {
@@ -59,8 +60,17 @@ struct bb_scan_session {
     // Scan-thread-only state (no concurrency — see api_scan.cpp header
     // comment).
     std::vector<byteback::FileRecord> fileBuffer;
+    // Entries staged in parallel with fileBuffer (same ordering): a result
+    // entry cannot stream before its row exists, because bb_file_entry
+    // carries the row id as the recovery identity. At each files flush the
+    // inserted rowids zip onto the staged entries and they stream.
+    std::vector<bb_file_entry> pendingEntries;
     std::vector<byteback::TimelineEvent> timelineBuffer;
     std::vector<bb_file_entry> resultBatch;
+    // High-watermark of files.id zipped into entries. AUTOINCREMENT rowids
+    // are never reused — not even across the clearScanRecords of a metadata
+    // resume — so the watermark stays valid for the session's lifetime.
+    int64_t lastFileRowId = 0;
     std::chrono::steady_clock::time_point lastDbProgress{};
     std::chrono::steady_clock::time_point lastCheckpointWrite{};
     std::chrono::steady_clock::time_point lastProgCb{};

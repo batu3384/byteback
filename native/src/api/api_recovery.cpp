@@ -1,11 +1,12 @@
-// api_recovery.cpp — bb_recover_files: path-based recovery over the scan
+// api_recovery.cpp — bb_recover_files: id-based recovery over the scan
 // database, the plain-C port of the bridge's batch recovery path
 // (bridge_wipe.cpp BatchRecoverWorker) without the N-API promise machinery.
-// The facade contract hands paths back (bb_file_entry.path), not file ids,
-// so each path is resolved against the session's scan rows; the records are
-// then recovered exactly like the bridge recovers them — per-record reader
-// binding through bindReaderForRecord, flat output into dest_dir, scan-row
-// recovered-count bookkeeping on success.
+// The facade contract hands stable scan-row ids back in bb_file_entry, so
+// each id resolves straight to its row — no path round-trip, no truncation
+// limit — and the records are then recovered exactly like the bridge
+// recovers them: per-record reader binding through bindReaderForRecord,
+// flat output into dest_dir, scan-row recovered-count bookkeeping on
+// success, per-file outcome visible in the ABI.
 //
 // Threading: recovery runs on one worker thread per session, spawned here
 // and joined by bb_scan_destroy under recoverMu, so no recovery callback
@@ -20,12 +21,6 @@
 // through to openDrive. Per-record VSS bindings inside bindReaderForRecord
 // win over both, same as the bridge. BitLocker FVEK copying is a bridge-only
 // concern: the facade has no unlock API, so no key material exists to copy.
-//
-// Known limit: resolution is a point-in-time scan-db read. During an active
-// scan a result callback can deliver an entry whose row is still buffered
-// behind the 500-row db batch, so an immediate recovery request for it can
-// fail with "not in scan results" — the row appears within moments and the
-// call can be retried. After scan completion every row is flushed.
 //
 // Evidence protection (the cardinal rule of recovery software): a physical
 // drive scan must never write recovery output back onto the scanned disk —
@@ -61,6 +56,7 @@
 #include "byteback_recovery.h"
 #include "byteback_io.h"
 #include "recovery/path_util.h"
+#include "forensic/audit_logger.h"
 
 #include <algorithm>
 #include <atomic>
@@ -334,8 +330,10 @@ struct RecoverJob {
     std::vector<byteback::FileRecord> records;
     std::string destDir;
     bb_recover_progress_cb cb = nullptr;
+    bb_recover_result_cb resultCb = nullptr;
     void* user = nullptr;
     int driveIndex = 0;
+    std::vector<uint64_t> ids; // request-order echo for per-file results
     std::string volumePath; // evidence image path; empty for physical drives
 };
 
@@ -347,6 +345,36 @@ void fireProgress(const RecoverJob& job, uint32_t done, uint32_t total) {
         // A throwing user callback must not corrupt recovery state — same
         // discipline as the scan callbacks in api_scan.cpp.
     }
+}
+
+void fireResult(const RecoverJob& job, size_t index, bb_recover_status status,
+                const std::string& path, const std::string& error) {
+    if (!job.resultCb) return;
+    bb_recover_result r{};
+    r.file_id = index < job.ids.size() ? job.ids[index] : 0;
+    r.status = status;
+    byteback::api::copyTruncated(r.path, sizeof(r.path), path);
+    byteback::api::copyTruncated(r.error, sizeof(r.error), error);
+    try {
+        job.resultCb(&r, job.user);
+    } catch (...) {
+        // Same discipline as every facade callback.
+    }
+}
+
+// RecoveryEngine collapses read-dead and write-failed into success=false;
+// the error string is the only signal. Write failures carry write/dest in
+// their messages — heuristic mapping, documented: statuses exist so the
+// consumer can distinguish retryable-write from dead-source, not so the
+// facade re-engineers the engine error taxonomy.
+bb_recover_status statusOfFailure(const byteback::RecoveryResult& r) {
+    std::string low;
+    low.reserve(r.error.size());
+    for (char c : r.error) low.push_back(byteback::api::asciiLower(c));
+    if (low.find("write") != std::string::npos || low.find("dest") != std::string::npos) {
+        return BB_RECOVER_WRITE_FAILED;
+    }
+    return BB_RECOVER_SOURCE_GONE;
 }
 
 // Writability preflight: create and remove a uniquely-named empty probe in
@@ -373,11 +401,12 @@ bool probeWritable(const std::string& canonicalDest) {
 }
 
 void recoverWorker(RecoverJob job) {
+    size_t index = 0;
     try {
         byteback::RecoveryEngine engine;
         const uint32_t total = static_cast<uint32_t>(job.records.size());
-        uint32_t done = 0;
-        for (const auto& rec : job.records) {
+        for (; index < job.records.size(); ++index) {
+            const auto& rec = job.records[index];
             byteback::RecoveryResult one;
             try {
                 // Per-record binding mirrors BatchRecoverWorker: resident
@@ -407,58 +436,58 @@ void recoverWorker(RecoverJob job) {
             if (byteback::countsAsRecovered(one) && job.scanId > 0) {
                 job.session->store.incrementRecovered(job.scanId);
             }
-            ++done;
-            fireProgress(job, done, total);
+            // I5-lite: recovery audit parity with BatchRecoverWorker — only
+            // successful recoveries with a real output path are chained.
+            if (one.success && !one.destPath.empty()) {
+                forensic::AuditLogger::GetInstance().LogEvent(
+                    "RECOVER | scan=" + std::to_string(job.scanId) +
+                    " file=" + std::to_string(index < job.ids.size() ? job.ids[index] : 0) +
+                    " dest=" + one.destPath +
+                    " bytes=" + std::to_string(one.bytesRecovered) +
+                    (one.md5Hash.empty() ? "" : " md5=" + one.md5Hash));
+            }
+            // Per-file outcome: a dead source or failed write is visible in
+            // the ABI now instead of hiding inside the progress count.
+            if (byteback::countsAsRecovered(one)) {
+                fireResult(job, index, BB_RECOVER_OK, one.destPath, "");
+            } else if (one.success) {
+                // Written but zero-filled: the extents no longer carry data.
+                fireResult(job, index, BB_RECOVER_SOURCE_GONE, "",
+                           one.error.empty()
+                               ? "source extents no longer carry data; zero-filled stub"
+                               : one.error);
+            } else {
+                fireResult(job, index, statusOfFailure(one), "", one.error);
+            }
+            fireProgress(job, static_cast<uint32_t>(index + 1), total);
         }
     } catch (...) {
         // Allocation failure and worse: the batch dies, but the re-entry
         // flag below must still clear or the session can never recover
-        // again.
+        // again. Files never attempted still owe the consumer a result —
+        // the ABI promises one per requested file.
+    }
+    for (; index < job.records.size(); ++index) {
+        fireResult(job, index, BB_RECOVER_ABORTED, "", "recovery batch aborted");
     }
     job.session->recoverActive.store(false, std::memory_order_release);
 }
 
-// Resolve one batch of caller paths against the scan rows in a single paged
-// walk. Exact-match on FileRecord.path — the caller feeds back the verbatim
-// bb_file_entry.path strings it received. First row wins when several rows
-// share a path (deleted twins, carve/metadata overlap); ranking duplicates
-// is renderer policy, not facade recovery policy.
-//
-// The walk only identifies rows: getFiles deliberately omits resident_blob
-// (list paging would haul every small file's payload through the renderer's
-// page queries), so every matched id is reloaded through getFileById — the
-// exact row loader the bridge recovery path uses (loadRecoverRecord) — and
-// NTFS resident payloads reach RecoveryEngine intact. A row that vanishes
-// between walk and reload (resume restarts the metadata phase and clears
-// scan records) counts as not found.
-bool resolvePaths(bb_scan_session* s, const std::vector<std::string>& wanted,
-                  std::vector<byteback::FileRecord>& out, std::string& missing) {
-    out.resize(wanted.size());
-    std::vector<bool> found(wanted.size(), false);
-    size_t remaining = wanted.size();
-    constexpr int kPage = 1000;
-    for (int off = 0; remaining > 0; off += kPage) {
-        const auto batch = s->store.getFiles(s->scanId, off, kPage);
-        if (batch.empty()) break;
-        for (const auto& rec : batch) {
-            for (size_t i = 0; i < wanted.size(); ++i) {
-                if (!found[i] && rec.path == wanted[i]) {
-                    out[i] = rec;
-                    found[i] = true;
-                    --remaining;
-                }
-            }
-        }
-        if (static_cast<int>(batch.size()) < kPage) break;
-    }
-    for (size_t i = 0; i < wanted.size(); ++i) {
-        if (!found[i]) {
-            missing = wanted[i];
-            return false;
-        }
-        const byteback::FileRecord full = s->store.getFileById(out[i].id, s->scanId);
+// Resolve caller file ids straight against the scan rows: getFileById is
+// scan-scoped, so an id from another scan — or a dead id from before a
+// RESET (resume row-clearing deletes the rows, and AUTOINCREMENT never
+// reissues them) — simply fails to load. That makes generation scoping
+// free: no generation counter is needed because the rows ARE the
+// generation. getFileById returns the full row including resident_blob, so
+// NTFS resident payloads reach RecoveryEngine intact.
+bool resolveIds(bb_scan_session* s, const uint64_t* fileIds, uint32_t count,
+                std::vector<byteback::FileRecord>& out, uint64_t& missing) {
+    out.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const byteback::FileRecord full =
+            s->store.getFileById(static_cast<int64_t>(fileIds[i]), s->scanId);
         if (full.id <= 0) {
-            missing = wanted[i];
+            missing = fileIds[i];
             return false;
         }
         out[i] = full;
@@ -468,14 +497,15 @@ bool resolvePaths(bb_scan_session* s, const std::vector<std::string>& wanted,
 
 } // namespace
 
-int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
-                     const char* dest_dir, bb_recover_progress_cb cb, void* user) {
+int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t count,
+                     const char* dest_dir, bb_recover_progress_cb cb,
+                     bb_recover_result_cb result_cb, void* user) {
     if (!s) {
         setError("bb_recover_files: session is null");
         return -1;
     }
-    if (!paths || count == 0) {
-        setError("bb_recover_files: no paths to recover");
+    if (!file_ids || count == 0) {
+        setError("bb_recover_files: no files to recover");
         return -1;
     }
     if (!dest_dir || dest_dir[0] == '\0') {
@@ -573,27 +603,18 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
         return -1;
     }
 
-    // Copy every path before validation deepens — caller-owned memory is
-    // only read inside this call.
-    std::vector<std::string> wanted(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!paths[i] || paths[i][0] == '\0') {
-            setError("bb_recover_files: path " + std::to_string(i) + " is empty");
-            return -1;
-        }
-        wanted[i] = paths[i];
-    }
-
     RecoverJob job;
     job.session = s;
     job.scanId = s->scanId;
     job.destDir = canonicalDest;
     job.cb = cb;
+    job.resultCb = result_cb;
     job.user = user;
+    job.ids.assign(file_ids, file_ids + count);
 
-    std::string missing;
-    if (!resolvePaths(s, wanted, job.records, missing)) {
-        setError("bb_recover_files: path not in scan results: " + missing);
+    uint64_t missing = 0;
+    if (!resolveIds(s, file_ids, count, job.records, missing)) {
+        setError("bb_recover_files: file id not in scan results: " + std::to_string(missing));
         return -1;
     }
 

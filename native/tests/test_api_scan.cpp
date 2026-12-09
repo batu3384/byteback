@@ -57,6 +57,9 @@ struct ScanProbe {
     std::atomic<bool> sawTestTxt{false};
     std::atomic<bool> sawPng{false};
     std::atomic<bool> unterminatedString{false};
+    std::atomic<bool> zeroFileId{false};
+    std::atomic<int> terminalEvent{0};   // bb_scan_event_kind of first terminal event
+    std::atomic<bool> resultsPendingAtTerminal{false};
 
     void note() {
         if (!alive.load(std::memory_order_acquire))
@@ -87,11 +90,26 @@ void probeResults(const bb_file_entry* batch, uint32_t count, void* user) {
         if (std::memchr(batch[i].path, '\0', sizeof(batch[i].path)) == nullptr ||
             std::memchr(batch[i].name, '\0', sizeof(batch[i].name)) == nullptr)
             s->unterminatedString.store(true, std::memory_order_release);
+        if (batch[i].file_id == 0)
+            s->zeroFileId.store(true, std::memory_order_release);
         if (std::strstr(batch[i].name, "TEST") != nullptr)
             s->sawTestTxt.store(true, std::memory_order_release);
         if (std::strstr(batch[i].name, ".png") != nullptr ||
             std::strstr(batch[i].path, ".png") != nullptr)
             s->sawPng.store(true, std::memory_order_release);
+    }
+}
+
+void probeEvents(bb_scan_event_kind kind, const char* /*error*/, void* user) {
+    auto* s = static_cast<ScanProbe*>(user);
+    s->note();
+    if (kind == BB_SCAN_EVENT_COMPLETED || kind == BB_SCAN_EVENT_STOPPED ||
+        kind == BB_SCAN_EVENT_FAILED) {
+        // I3: the terminal event is the scan-end signal, and every result
+        // batch must already have landed when it fires.
+        s->terminalEvent.store(static_cast<int>(kind), std::memory_order_release);
+        if (!s->sawTestTxt.load(std::memory_order_acquire))
+            s->resultsPendingAtTerminal.store(true, std::memory_order_release);
     }
 }
 
@@ -131,7 +149,7 @@ TEST(ApiScan, CreateStartProgressDestroy) {
 
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
-    ASSERT_EQ(bb_scan_start(session, probeProgress, probeResults, &probe), 0) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, probeProgress, probeResults, probeEvents, &probe), 0) << bb_last_error();
 
     EXPECT_TRUE(waitFor(probe.completed, 15000)) << "quick scan of small fixture never completed";
 
@@ -148,11 +166,69 @@ TEST(ApiScan, CreateStartProgressDestroy) {
     EXPECT_TRUE(probe.sawTestTxt.load()) << "TEST.TXT not surfaced through bb_result_cb";
     EXPECT_GT(probe.lastTotal.load(), 0u);
     EXPECT_FALSE(probe.unterminatedString.load());
+    // C2-id: every streamed entry carries its stable scan-row id.
+    EXPECT_FALSE(probe.zeroFileId.load()) << "entry streamed with file_id 0";
+    // I1/I3: the terminal event arrived, after the final result batch.
+    EXPECT_EQ(probe.terminalEvent.load(), static_cast<int>(BB_SCAN_EVENT_COMPLETED))
+        << "terminal scan event never fired";
+    EXPECT_FALSE(probe.resultsPendingAtTerminal.load())
+        << "terminal event fired before the final result batch";
 
     probe.alive.store(false, std::memory_order_release);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_FALSE(probe.callbackAfterDestroy.load())
         << "callback fired after bb_scan_destroy returned";
+}
+
+TEST(ApiScan, DestroyJoinsActiveScanCallbacks) {
+    // I7/minor-2: the callback-after-destroy invariant, proven against an
+    // ACTIVE scan. The scan thread is latched inside its own progress
+    // callback when destroy is entered, so destroy must block until that
+    // callback returns — the join is deterministic, not a race the test
+    // hopes to win. The releaser guarantees the latch opens even under a
+    // broken implementation, so a regression deadlocks the test instead of
+    // passing silently.
+    ApiScanTemp tmp("byteback_api_scan_join");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_scan_join");
+
+    struct JoinProbe {
+        ScanProbe probe;
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+    } jp;
+    const auto latchProgress = [](const bb_scan_progress* p, void* user) {
+        auto* x = static_cast<JoinProbe*>(user);
+        probeProgress(p, &x->probe);
+        x->entered.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!x->release.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, latchProgress, probeResults, nullptr, &jp), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(jp.entered, 15000)) << "scan never entered its progress callback";
+
+    std::thread releaser([&jp] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        jp.release.store(true, std::memory_order_release);
+    });
+    bb_scan_destroy(session); // must block until the latched callback returns
+    releaser.join();
+
+    jp.probe.alive.store(false, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(jp.probe.callbackAfterDestroy.load())
+        << "callback fired after bb_scan_destroy returned on an active scan";
 }
 
 TEST(ApiScan, PauseResumeDeepScanCompletes) {
@@ -202,7 +278,7 @@ TEST(ApiScan, PauseResumeDeepScanCompletes) {
 
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
-    ASSERT_EQ(bb_scan_start(session, latchProgress, resultsCb, &pp), 0) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, latchProgress, resultsCb, nullptr, &pp), 0) << bb_last_error();
 
     ASSERT_TRUE(waitFor(pp.latchEntered, 15000))
         << "scan never reached its first progress tick";
@@ -323,7 +399,7 @@ TEST(ApiScan, SecondConcurrentStartRejected) {
     optsA.db_path = tmpA.dbPath.c_str();
     bb_scan_session* sessionA = bb_scan_create(&optsA);
     ASSERT_NE(sessionA, nullptr) << bb_last_error();
-    ASSERT_EQ(bb_scan_start(sessionA, latchProgress, nullptr, &latch), 0) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(sessionA, latchProgress, nullptr, nullptr, &latch), 0) << bb_last_error();
     ASSERT_TRUE(waitFor(latch.entered, 15000)) << "scan A never reached its progress callback";
 
     bb_scan_options optsB{};
@@ -334,7 +410,7 @@ TEST(ApiScan, SecondConcurrentStartRejected) {
     ASSERT_NE(sessionB, nullptr) << bb_last_error();
 
     // Single-active-scan: the second start fails while scan A is in flight.
-    EXPECT_LT(bb_scan_start(sessionB, nullptr, nullptr, nullptr), 0);
+    EXPECT_LT(bb_scan_start(sessionB, nullptr, nullptr, nullptr, nullptr), 0);
     const char* err = bb_last_error();
     ASSERT_NE(err, nullptr);
     EXPECT_NE(std::string(err).find("already running"), std::string::npos) << err;
@@ -354,7 +430,7 @@ TEST(ApiScan, SecondConcurrentStartRejected) {
     optsC.db_path = tmpB.dbPath.c_str();
     bb_scan_session* sessionC = bb_scan_create(&optsC);
     ASSERT_NE(sessionC, nullptr) << bb_last_error();
-    EXPECT_EQ(bb_scan_start(sessionC, probeProgress, probeResults, &probe), 0)
+    EXPECT_EQ(bb_scan_start(sessionC, probeProgress, probeResults, nullptr, &probe), 0)
         << "scan slot not released with scan A teardown: " << bb_last_error();
 
     EXPECT_TRUE(waitFor(probe.completed, 15000));

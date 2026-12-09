@@ -17,6 +17,7 @@
 #include "byteback_db.h"
 #include "byteback_io.h"
 #include "scan/dedup_index.h"
+#include "forensic/audit_logger.h"
 
 #include <atomic>
 #include <chrono>
@@ -122,15 +123,46 @@ void fireProgress(bb_scan_session* s, const bb_scan_progress& p) {
     }
 }
 
+void fireEvent(bb_scan_session* s, bb_scan_event_kind kind, const char* error) {
+    if (!s->eventCb) return;
+    try {
+        s->eventCb(kind, error ? error : "", s->user);
+    } catch (...) {
+    }
+}
+
 // ---- scan db batching (mirror of bridge_scan.cpp flush helpers) ----
+
+void flushResultBatch(bb_scan_session* s);
 
 bool flushFiles(bb_scan_session* s) {
     if (s->fileBuffer.empty()) return true;
+    const size_t count = s->fileBuffer.size();
     if (!s->store.insertFilesBatch(s->scanId, s->fileBuffer)) {
         s->dbFlushFailed.store(true);
         return false;
     }
     s->fileBuffer.clear();
+    if (s->pendingEntries.empty()) return true;
+
+    // The rows exist now, so their ids can zip onto the staged entries:
+    // bb_file_entry.file_id is the scan-db row id, the recovery identity.
+    // id order is insertion order (AUTOINCREMENT), so the positional zip is
+    // exact. A count mismatch means the db contract broke — fail the scan
+    // rather than stream entries whose ids recover the wrong file.
+    const std::vector<int64_t> ids = s->store.getFileIdsAfter(s->scanId, s->lastFileRowId);
+    if (ids.size() != count) {
+        s->dbFlushFailed.store(true);
+        return false;
+    }
+    s->lastFileRowId = ids.back();
+    for (size_t i = 0; i < count; ++i) {
+        bb_file_entry entry = s->pendingEntries[i];
+        entry.file_id = static_cast<uint64_t>(ids[i]);
+        s->resultBatch.push_back(entry);
+        if (s->resultBatch.size() >= 64) flushResultBatch(s);
+    }
+    s->pendingEntries.clear();
     return true;
 }
 
@@ -169,11 +201,18 @@ void writeCheckpoint(bb_scan_session* s, bool force) {
 // ---- engine callback wiring (all run on the scan thread) ----
 
 void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
-    if (s->clearRecordsOnFirstFile.exchange(false) &&
-        !s->store.clearScanRecords(s->scanId)) {
-        s->dbFlushFailed.store(true);
-        s->coordinator.requestStop();
-        return;
+    if (s->clearRecordsOnFirstFile.exchange(false)) {
+        // Metadata-incomplete resume re-walks the tables: the old generation's
+        // rows are cleared here and everything re-streams with new rowids.
+        // RESET tells the consumer to drop every entry streamed so far —
+        // the re-stream is a replacement, so nothing is ever duplicated in
+        // consumer state (I2), and the old ids die with their rows.
+        fireEvent(s, BB_SCAN_EVENT_RESET, "");
+        if (!s->store.clearScanRecords(s->scanId)) {
+            s->dbFlushFailed.store(true);
+            s->coordinator.requestStop();
+            return;
+        }
     }
     // USN journal records are timeline events, not files; logfile hints are
     // discovery noise. Routing mirrors the bridge exactly.
@@ -219,10 +258,12 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
     s->filesFound.fetch_add(1, std::memory_order_relaxed);
 
     if (s->resCb) {
+        // Stage, don't stream: the entry's file_id is its scan-db rowid,
+        // which does not exist until the rows flush. The zip happens in
+        // flushFiles.
         bb_file_entry entry{};
         marshalEntry(entry, out);
-        s->resultBatch.push_back(entry);
-        if (s->resultBatch.size() >= 64) flushResultBatch(s);
+        s->pendingEntries.push_back(entry);
     }
 }
 
@@ -294,6 +335,29 @@ void scanFinished(bb_scan_session* s, int status) {
         }
     }
     s->store.completeScan(s->scanId, dbStatus);
+    // I5-lite: lifecycle audit parity with the bridge — the scan's terminal
+    // transition is a forensic event.
+    forensic::AuditLogger::GetInstance().LogEvent(
+        "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=" + std::to_string(dbStatus));
+
+    // The terminal/PAUSED event fires only now: every result batch has been
+    // delivered (flushResultBatch above), so a consumer reacting to the
+    // terminal state — including by destroying the session inside the
+    // callback — can never strand undelivered results (I3). The scan thread
+    // is inside scanFinished, so this is the worker-thread emission the
+    // header documents; the one exception is bb_scan_cancel on an
+    // already-paused scan.
+    switch (dbStatus) {
+    case 1: fireEvent(s, BB_SCAN_EVENT_COMPLETED, ""); break;
+    case 2: fireEvent(s, BB_SCAN_EVENT_STOPPED, ""); break;
+    case 4: fireEvent(s, BB_SCAN_EVENT_PAUSED, ""); break;
+    default:
+        fireEvent(s, BB_SCAN_EVENT_FAILED,
+                  s->dbFlushFailed.load(std::memory_order_relaxed)
+                      ? "scan database write failed" : "scan failed");
+        break;
+    }
+
     s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
                    std::memory_order_release);
     // The scan thread of this leg is done — paused or terminal alike — so
@@ -415,10 +479,16 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
         delete s;
         return nullptr;
     }
+    // Audit chain parity with the bridge: one hash-chained log per scan db.
+    // Initialize is append-safe across re-opens, so repeated sessions of the
+    // same process extend one continuous chain per database file.
+    forensic::AuditLogger::GetInstance().Initialize(s->dbPath + ".audit.log");
+    forensic::AuditLogger::GetInstance().LogEvent("SESSION_START | facade=1");
     return s;
 }
 
-int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, void* user) {
+int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
+                  bb_scan_event_cb events, void* user) {
     if (!s) {
         setError("bb_scan_start: session is null");
         return -1;
@@ -473,8 +543,23 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
         return -1;
     }
 
+    // I4: durable scan-volume binding, mirroring bridge_scan.cpp — a later
+    // resume (in any process) can prove it re-opens the media the scan row
+    // describes. The facade has no volumePath source form, so the binding is
+    // the image path for evidence images and the evidence disk set for
+    // physical drives.
+    {
+        const std::string bindPath = target.imagePath;
+        const std::vector<int> evidenceDisks =
+            (driveIndex >= 0) ? std::vector<int>{driveIndex} : std::vector<int>{};
+        if (!bindPath.empty() || !evidenceDisks.empty()) {
+            s->store.setScanVolumeBinding(s->scanId, bindPath, evidenceDisks);
+        }
+    }
+
     s->progCb = prog;
     s->resCb = res;
+    s->eventCb = events;
     s->user = user;
     s->filesFound.store(0);
     s->lastScanned.store(0);
@@ -486,6 +571,8 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
     s->pauseRequested.store(false);
     s->cancelRequested.store(false);
     s->totalSectorsSet = false;
+    s->lastFileRowId = 0;
+    s->pendingEntries.clear();
     s->lastDbProgress = {};
     s->lastCheckpointWrite = {};
     s->lastProgCb = {};
@@ -508,6 +595,9 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res, voi
         setError("bb_scan_start: cannot start scan thread");
         return -1;
     }
+    forensic::AuditLogger::GetInstance().LogEvent(
+        "SCAN_START | drive=" + drivePath + " | type=" + scanType +
+        " | scanId=" + std::to_string(s->scanId));
     return 0;
 }
 
@@ -526,6 +616,11 @@ int bb_scan_cancel(bb_scan_session* s) {
         s->cancelRequested.store(true);
         s->store.completeScan(s->scanId, 2);
         s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+        // No scan worker exists in StatePaused, so STOPPED fires
+        // synchronously here — the one non-worker-thread emission the header
+        // documents. Results cannot be stranded: the paused leg flushed its
+        // last batch before firing PAUSED.
+        fireEvent(s, BB_SCAN_EVENT_STOPPED, "");
         return 0;
     }
     s->cancelRequested.store(true);

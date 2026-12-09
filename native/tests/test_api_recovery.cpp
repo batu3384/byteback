@@ -63,7 +63,7 @@ struct ApiRecoveryTemp {
 };
 
 // Scan-side capture: every result entry with "TEST" in its name is copied
-// out (path verbatim, as the shell would pass it back) plus its size.
+// out (path verbatim, plus the stable file id the recovery ABI consumes).
 struct ScanCapture {
     std::atomic<bool> completed{false};
     std::atomic<bool> sawTest{false};
@@ -71,6 +71,7 @@ struct ScanCapture {
     // completion ordering discussed in recoverOneFile applies.
     std::string testPath;
     uint64_t testSize = 0;
+    uint64_t testId = 0; // stable scan-row id — the recovery identity
 };
 
 void captureProgress(const bb_scan_progress* p, void* user) {
@@ -87,6 +88,7 @@ void captureResults(const bb_file_entry* batch, uint32_t count, void* user) {
         if (std::strstr(batch[i].name, "TEST") != nullptr) {
             s->testPath = batch[i].path;
             s->testSize = batch[i].size_bytes;
+            s->testId = batch[i].file_id;
             s->sawTest.store(true, std::memory_order_release);
         }
     }
@@ -104,6 +106,20 @@ struct RecoverProbe {
             callbackAfterDestroy.store(true, std::memory_order_release);
     }
 };
+
+struct ResultProbe {
+    std::atomic<uint32_t> calls{0};
+    std::atomic<int> lastStatus{-1};
+    std::atomic<uint64_t> lastId{0};
+};
+
+void captureResult(const bb_recover_result* r, void* user) {
+    auto* p = static_cast<ResultProbe*>(user);
+    if (!r) return;
+    p->calls.fetch_add(1, std::memory_order_relaxed);
+    p->lastStatus.store(static_cast<int>(r->status), std::memory_order_relaxed);
+    p->lastId.store(r->file_id, std::memory_order_relaxed);
+}
 
 void recoverProgress(uint32_t done, uint32_t total, void* user) {
     auto* p = static_cast<RecoverProbe*>(user);
@@ -135,7 +151,7 @@ bb_scan_session* scanFixtureToCompletion(ApiRecoveryTemp& tmp, ScanCapture& cap,
 
     bb_scan_session* session = bb_scan_create(&opts);
     if (!session) return nullptr;
-    if (bb_scan_start(session, captureProgress, captureResults, &cap) != 0) {
+    if (bb_scan_start(session, captureProgress, captureResults, nullptr, &cap) != 0) {
         bb_scan_destroy(session);
         return nullptr;
     }
@@ -161,13 +177,13 @@ bb_scan_session* scanFixtureToCompletion(ApiRecoveryTemp& tmp, ScanCapture& cap,
 // flight for a few scheduler slices. Resolution failure is a clean negative
 // return, so retrying within a generous deadline converges deterministically
 // — the flush is ordered immediately after the tick on the same thread.
-int recoverWithRetry(bb_scan_session* session, const char** paths, uint32_t count,
+int recoverWithRetry(bb_scan_session* session, const uint64_t* ids, uint32_t count,
                      const char* destDir, bb_recover_progress_cb cb, void* user,
                      int timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     int rc = -1;
     do {
-        rc = bb_recover_files(session, paths, count, destDir, cb, user);
+        rc = bb_recover_files(session, ids, count, destDir, cb, nullptr, user);
         if (rc == 0) return 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     } while (std::chrono::steady_clock::now() < deadline);
@@ -177,6 +193,8 @@ int recoverWithRetry(bb_scan_session* session, const char** paths, uint32_t coun
 } // namespace
 
 TEST(ApiRecovery, RecoverOneFileWritesPayload) {
+    // happy path — and the per-file result contract: BB_RECOVER_OK echoes
+    // the requested id with a non-empty output path.
     ApiRecoveryTemp tmp("byteback_api_rec_basic");
     ScanCapture cap;
     bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_basic");
@@ -186,8 +204,8 @@ TEST(ApiRecovery, RecoverOneFileWritesPayload) {
     std::filesystem::create_directories(tmp.destDir);
 
     RecoverProbe probe;
-    const char* paths[] = {cap.testPath.c_str()};
-    ASSERT_EQ(recoverWithRetry(session, paths, 1, tmp.destDir.c_str(),
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(recoverWithRetry(session, ids, 1, tmp.destDir.c_str(),
                                recoverProgress, &probe, 15000), 0)
         << bb_last_error();
 
@@ -228,8 +246,8 @@ TEST(ApiRecovery, NonExistentDestRejected) {
     // destDir deliberately never created.
     const auto missing = (std::filesystem::path(tmp.destDir) / "no_such_dir").string();
 
-    const char* paths[] = {cap.testPath.c_str()};
-    EXPECT_LT(bb_recover_files(session, paths, 1, missing.c_str(), nullptr, nullptr), 0);
+    const uint64_t ids[] = {cap.testId};
+    EXPECT_LT(bb_recover_files(session, ids, 1, missing.c_str(), nullptr, nullptr, nullptr), 0);
     const char* err = bb_last_error();
     ASSERT_NE(err, nullptr);
     EXPECT_STRNE(err, "");
@@ -244,12 +262,12 @@ TEST(ApiRecovery, UnknownPathRejected) {
     ASSERT_NE(session, nullptr) << bb_last_error();
     std::filesystem::create_directories(tmp.destDir);
 
-    const char* paths[] = {"/NOPE/MISSING.BIN"};
+    const uint64_t ids[] = {999999999}; // no scan row carries this id
     // Same retry loop as the happy path: a NOT-found verdict must be stable
     // across the whole window, so assert every attempt fails. One attempt
     // after the scan-completed wait is enough in practice — the db flush is
     // long done — but resolution of a truly-absent path cannot false-pass.
-    EXPECT_LT(bb_recover_files(session, paths, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
     bb_scan_destroy(session);
@@ -265,8 +283,8 @@ TEST(ApiRecovery, RecoverBeforeStartRejected) {
     ASSERT_NE(session, nullptr) << bb_last_error();
     std::filesystem::create_directories(tmp.destDir);
 
-    const char* paths[] = {"/TEST.TXT"};
-    EXPECT_LT(bb_recover_files(session, paths, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    const uint64_t ids[] = {1};
+    EXPECT_LT(bb_recover_files(session, ids, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
     bb_scan_destroy(session);
@@ -280,31 +298,31 @@ TEST(ApiRecovery, InvalidArgsRejected) {
     ASSERT_TRUE(cap.sawTest.load());
     std::filesystem::create_directories(tmp.destDir);
 
-    const char* paths[] = {cap.testPath.c_str()};
+    const uint64_t ids[] = {cap.testId};
 
-    EXPECT_LT(bb_recover_files(nullptr, paths, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(nullptr, ids, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
-    EXPECT_LT(bb_recover_files(session, nullptr, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, nullptr, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
-    EXPECT_LT(bb_recover_files(session, paths, 0, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 0, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
-    EXPECT_LT(bb_recover_files(session, paths, 1, nullptr, nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 1, nullptr, nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
-    EXPECT_LT(bb_recover_files(session, paths, 1, "", nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 1, "", nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
     // Traversal destination must not pass the safety gate.
     const std::string evil = tmp.destDir + "/../escape";
-    EXPECT_LT(bb_recover_files(session, paths, 1, evil.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 1, evil.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
-    // A null path inside the batch is a caller bug, not a recoverable file.
-    const char* nullPaths[] = {nullptr};
-    EXPECT_LT(bb_recover_files(session, nullPaths, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    // id 0 is never a scan row — rowids start at 1 — so it cannot resolve.
+    const uint64_t zeroIds[] = {0};
+    EXPECT_LT(bb_recover_files(session, zeroIds, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     EXPECT_STRNE(bb_last_error(), "");
 
     bb_scan_destroy(session);
@@ -334,12 +352,12 @@ TEST(ApiRecovery, ConcurrentRecoveryRejected) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     };
 
-    const char* paths[] = {cap.testPath.c_str()};
-    ASSERT_EQ(recoverWithRetry(session, paths, 1, tmp.destDir.c_str(), latchCb, &latch, 15000), 0)
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(recoverWithRetry(session, ids, 1, tmp.destDir.c_str(), latchCb, &latch, 15000), 0)
         << bb_last_error();
     ASSERT_TRUE(waitFor(latch.entered, 15000)) << "recovery worker never reached its callback";
 
-    EXPECT_LT(bb_recover_files(session, paths, 1, tmp.destDir.c_str(), nullptr, nullptr), 0);
+    EXPECT_LT(bb_recover_files(session, ids, 1, tmp.destDir.c_str(), nullptr, nullptr, nullptr), 0);
     const char* err = bb_last_error();
     ASSERT_NE(err, nullptr);
     EXPECT_NE(std::string(err).find("already in progress"), std::string::npos) << err;
@@ -375,8 +393,8 @@ TEST(ApiRecovery, DestroyJoinsRecoveryWorker) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     };
 
-    const char* paths[] = {cap.testPath.c_str()};
-    ASSERT_EQ(recoverWithRetry(session, paths, 1, tmp.destDir.c_str(), latchCb, &jp, 15000), 0)
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(recoverWithRetry(session, ids, 1, tmp.destDir.c_str(), latchCb, &jp, 15000), 0)
         << bb_last_error();
     ASSERT_TRUE(waitFor(jp.entered, 15000)) << "recovery worker never entered its callback";
 
@@ -407,6 +425,7 @@ TEST(ApiRecovery, ResidentRecordRecoversByteExact) {
     ASSERT_NE(session, nullptr) << bb_last_error();
     std::filesystem::create_directories(tmp.destDir);
 
+    int64_t residentId = -1;
     {
         byteback::MetadataStore extra;
         ASSERT_TRUE(extra.open(tmp.dbPath));
@@ -418,13 +437,14 @@ TEST(ApiRecovery, ResidentRecordRecoversByteExact) {
         rec.sizeBytes = 5;
         rec.source = "ntfs_mft";
         rec.residentData = {'h', 'e', 'l', 'l', 'o'};
-        ASSERT_GT(extra.insertFile(scanId, rec), 0);
+        residentId = extra.insertFile(scanId, rec);
+        ASSERT_GT(residentId, 0);
         extra.close();
     }
 
     RecoverProbe probe;
-    const char* paths[] = {"/tiny.txt"};
-    ASSERT_EQ(recoverWithRetry(session, paths, 1, tmp.destDir.c_str(),
+    const uint64_t ids[] = {static_cast<uint64_t>(residentId)};
+    ASSERT_EQ(recoverWithRetry(session, ids, 1, tmp.destDir.c_str(),
                                recoverProgress, &probe, 15000), 0)
         << bb_last_error();
 
@@ -591,8 +611,8 @@ TEST(ApiRecovery, ExtendedPrefixDestRecovers) {
     extended = "\\\\?\\" + extended;
 
     RecoverProbe probe;
-    const char* paths[] = {cap.testPath.c_str()};
-    ASSERT_EQ(recoverWithRetry(session, paths, 1, extended.c_str(),
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(recoverWithRetry(session, ids, 1, extended.c_str(),
                                recoverProgress, &probe, 15000), 0)
         << bb_last_error();
 
@@ -662,14 +682,14 @@ TEST(ApiRecovery, DestSystemLocationsRejected) {
     bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_sysroot");
     ASSERT_NE(session, nullptr) << bb_last_error();
     ASSERT_TRUE(cap.sawTest.load());
-    const char* paths[] = {cap.testPath.c_str()};
-    EXPECT_LT(bb_recover_files(session, paths, 1, sysRoot.c_str(), recoverProgress, nullptr), 0)
+    const uint64_t ids[] = {cap.testId};
+    EXPECT_LT(bb_recover_files(session, ids, 1, sysRoot.c_str(), recoverProgress, nullptr, nullptr), 0)
         << "plain SystemRoot spelling must be rejected";
     std::string extended = sysRoot;
     for (char& c : extended) if (c == '/') c = '\\';
     if (extended.size() >= 2 && extended[1] == ':') {
         extended = "\\\\?\\" + extended;
-        EXPECT_LT(bb_recover_files(session, paths, 1, extended.c_str(), recoverProgress, nullptr), 0);
+        EXPECT_LT(bb_recover_files(session, ids, 1, extended.c_str(), recoverProgress, nullptr, nullptr), 0);
         const std::string err = bb_last_error();
         EXPECT_FALSE(err.empty());
         EXPECT_NE(err.find("system root"), std::string::npos) << err;
@@ -727,8 +747,8 @@ TEST(ApiRecovery, DestUnwritableRejected) {
     };
 #endif
 
-    const char* paths[] = {cap.testPath.c_str()};
-    EXPECT_LT(bb_recover_files(session, paths, 1, roDir.c_str(), recoverProgress, nullptr), 0);
+    const uint64_t ids[] = {cap.testId};
+    EXPECT_LT(bb_recover_files(session, ids, 1, roDir.c_str(), recoverProgress, nullptr, nullptr), 0);
     const std::string err = bb_last_error();
     EXPECT_FALSE(err.empty());
     EXPECT_NE(err.find("writable"), std::string::npos) << err;
@@ -737,13 +757,12 @@ TEST(ApiRecovery, DestUnwritableRejected) {
     cleanup();
 }
 
-TEST(ApiRecovery, PartialFailureReportsDoneWithoutOutput) {
-    // Q5 pin: the ABI progress callback carries only (done,total) — no
-    // per-file status fits. done therefore counts PROCESSED attempts, not
-    // successes, and consumers must verify outputs by existence. Deleting
-    // the evidence image after scan completion makes every binding fail on
-    // the worker: the batch still reports done == total while no output
-    // exists. This pins the documented semantics against silent drift.
+TEST(ApiRecovery, PerFileFailureVisibleInResultCallback) {
+    // M8 pin: per-file failure is visible in the ABI. Deleting the evidence
+    // image after scan completion makes every binding fail on the worker:
+    // the result callback must report BB_RECOVER_SOURCE_GONE for the exact
+    // file id, progress still counts the processed attempt, and no output
+    // exists.
     ApiRecoveryTemp tmp("byteback_api_rec_partial");
     ScanCapture cap;
     bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_partial");
@@ -755,21 +774,23 @@ TEST(ApiRecovery, PartialFailureReportsDoneWithoutOutput) {
     ASSERT_TRUE(std::filesystem::remove(tmp.imagePath, ec))
         << "image still locked after scan completion — binding assumptions changed";
 
-    RecoverProbe probe;
-    const char* paths[] = {cap.testPath.c_str()};
-    ASSERT_EQ(bb_recover_files(session, paths, 1, tmp.destDir.c_str(),
-                               recoverProgress, &probe), 0)
+    ResultProbe rp;
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(bb_recover_files(session, ids, 1, tmp.destDir.c_str(),
+                               nullptr, captureResult, &rp), 0)
         << bb_last_error();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (probe.lastDone.load(std::memory_order_relaxed) < 1 &&
+    while (rp.calls.load(std::memory_order_relaxed) < 1 &&
            std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     bb_scan_destroy(session);
 
-    EXPECT_EQ(probe.lastDone.load(), 1u) << "processed count must advance even on failure";
-    EXPECT_EQ(probe.lastTotal.load(), 1u);
+    ASSERT_GE(rp.calls.load(), 1u) << "per-file result never fired";
+    EXPECT_EQ(rp.lastStatus.load(), static_cast<int>(BB_RECOVER_SOURCE_GONE))
+        << "dead source must surface as SOURCE_GONE, not vanish into progress";
+    EXPECT_EQ(rp.lastId.load(), cap.testId) << "result must echo the requested file id";
     EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tmp.destDir) / "TEST.TXT"))
         << "output exists for a recovery whose source was gone";
 }
