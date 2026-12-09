@@ -113,13 +113,18 @@ set_tests_properties(shell_scan_lifecycle_fixture PROPERTIES
   TIMEOUT 10
   FIXTURES_SETUP shell_scan_lifecycle_image
 )
-foreach(scan_lifecycle_case IN ITEMS pause-cancel pause-resume-reset teardown)
+foreach(scan_lifecycle_case IN ITEMS event-ordering pause-cancel pause-resume-reset teardown)
   string(REPLACE "-" "_" scan_lifecycle_name "${scan_lifecycle_case}")
   add_test(NAME shell_scan_${scan_lifecycle_name}
     COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env}
       $<TARGET_FILE:shell-scan-controller-lifecycle> ${scan_lifecycle_case} ${shell_scan_lifecycle_image}
   )
 endforeach()
+set_tests_properties(shell_scan_event_ordering PROPERTIES
+  TIMEOUT 10
+  PASS_REGULAR_EXPRESSION "EVENT_ORDERING_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
 set_tests_properties(shell_scan_pause_cancel PROPERTIES
   TIMEOUT 25
   PASS_REGULAR_EXPRESSION "PAUSE_CANCEL_OK"

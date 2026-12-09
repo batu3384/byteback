@@ -52,6 +52,11 @@ signals:
     void progressChanged();
     void filesFoundChanged();
 
+protected:
+    // Protected rather than private so lifecycle tests can drive the state
+    // reducer directly; production callers still only see the slots above.
+    void handleScanEvent(bb_scan_event_kind kind, const QString& error);
+
 private:
     struct FacadeMessage {
         enum class Type {
@@ -73,7 +78,6 @@ private:
 
     void postFacadeMessage(FacadeMessage message);
     void deliverFacadeMessage(FacadeMessage message);
-    void handleScanEvent(bb_scan_event_kind kind, const QString& error);
     void destroySession();
     void setState(State state);
     void setProgress(double progress);
@@ -83,6 +87,7 @@ private:
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;
+    bool terminalEventSeen_ = false;
     double progress_ = 0.0;
     int filesFound_ = 0;
 };

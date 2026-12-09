@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -327,6 +328,10 @@ TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
         std::atomic<bool> pausedEventRelease{false};
         std::atomic<bool> pausedEventUsed{false};
         std::atomic<int> stoppedCount{0};
+        std::mutex eventMu;
+        std::vector<bb_scan_event_kind> eventOrder;
+        std::atomic<int> activeEvents{0};
+        std::atomic<int> maxActiveEvents{0};
     } probe;
 
     const auto progressCb = [](const bb_scan_progress*, void* user) {
@@ -341,6 +346,16 @@ TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
     };
     const auto eventCb = [](bb_scan_event_kind kind, const char*, void* user) {
         auto* x = static_cast<RaceProbe*>(user);
+        const int active = x->activeEvents.fetch_add(1, std::memory_order_acq_rel) + 1;
+        int observed = x->maxActiveEvents.load(std::memory_order_acquire);
+        while (observed < active &&
+               !x->maxActiveEvents.compare_exchange_weak(observed, active,
+                                                         std::memory_order_acq_rel)) {
+        }
+        {
+            std::lock_guard<std::mutex> lock(x->eventMu);
+            x->eventOrder.push_back(kind);
+        }
         if (kind == BB_SCAN_EVENT_PAUSED &&
             !x->pausedEventUsed.exchange(true, std::memory_order_acq_rel)) {
             x->pausedEventEntered.store(true, std::memory_order_release);
@@ -351,6 +366,7 @@ TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
         }
         if (kind == BB_SCAN_EVENT_STOPPED)
             x->stoppedCount.fetch_add(1, std::memory_order_relaxed);
+        x->activeEvents.fetch_sub(1, std::memory_order_acq_rel);
     };
 
     bb_scan_options opts{};
@@ -376,6 +392,11 @@ TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
     ASSERT_TRUE(pausedEventArrived) << "checkpoint stop never emitted PAUSED";
     EXPECT_EQ(probe.stoppedCount.load(), 1)
         << "cancel racing PAUSED delivery was treated as a running-scan stop and lost";
+    ASSERT_EQ(probe.eventOrder.size(), 2u);
+    EXPECT_EQ(probe.eventOrder[0], BB_SCAN_EVENT_PAUSED);
+    EXPECT_EQ(probe.eventOrder[1], BB_SCAN_EVENT_STOPPED);
+    EXPECT_EQ(probe.maxActiveEvents.load(), 1)
+        << "PAUSED and terminal STOPPED callback executions overlapped";
 }
 
 TEST(ApiScan, TruncationNeverSplitsUtf8) {

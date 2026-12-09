@@ -86,6 +86,7 @@ void ScanController::startScan(const QString& driveId)
         return;
     }
 
+    terminalEventSeen_ = false;
     if (bb_scan_start(session_, &ScanController::progressCallback,
                       &ScanController::resultsCallback,
                       &ScanController::eventCallback, this) != 0) {
@@ -208,6 +209,14 @@ void ScanController::deliverFacadeMessage(FacadeMessage message)
 
 void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& error)
 {
+    // Terminal lifecycle events are absorbing. Facade/control interleavings
+    // can realistically put a stale PAUSED behind STOPPED on the wire during
+    // a race; once completion, cancellation, or failure has won, no later
+    // non-terminal event may reopen the state machine.
+    if (terminalEventSeen_) {
+        return;
+    }
+
     switch (kind) {
     case BB_SCAN_EVENT_RESET:
         // RESET is the generation boundary. Because every callback travels
@@ -221,13 +230,16 @@ void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& err
         break;
     case BB_SCAN_EVENT_COMPLETED:
         // Completion is authoritative here — never progress reaching 1.0.
+        terminalEventSeen_ = true;
         setProgress(1.0);
         setState(Completed);
         break;
     case BB_SCAN_EVENT_STOPPED:
+        terminalEventSeen_ = true;
         setState(Idle);
         break;
     case BB_SCAN_EVENT_FAILED:
+        terminalEventSeen_ = true;
         if (!error.isEmpty()) {
             qWarning().noquote() << "Scan failed:" << error;
         }

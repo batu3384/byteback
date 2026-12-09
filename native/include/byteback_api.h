@@ -81,9 +81,11 @@ typedef void (*bb_result_cb)(const bb_file_entry* batch, uint32_t count, void* u
 /*
  * Scan lifecycle events. All fire on the scan worker thread, EXCEPT the one
  * documented exception: BB_SCAN_EVENT_STOPPED may fire synchronously inside
- * bb_scan_cancel when cancelling an already-paused scan (no scan worker
- * exists at that point). The error string is engine-owned for the duration
- * of the callback and is empty unless kind is BB_SCAN_EVENT_FAILED.
+ * bb_scan_cancel when cancelling an already-paused scan. That exception is
+ * serialized after the PAUSED emission; lifecycle events for one scan leg do
+ * not overlap, and no non-terminal event is emitted after a terminal event.
+ * The error string is engine-owned for the duration of the callback and is
+ * empty unless kind is BB_SCAN_EVENT_FAILED.
  */
 typedef enum {
   BB_SCAN_EVENT_COMPLETED = 1, // terminal: scan finished all phases; every

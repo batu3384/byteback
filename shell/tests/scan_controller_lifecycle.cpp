@@ -13,6 +13,45 @@ namespace {
 
 constexpr int kExpectedFiles = 2500;
 
+class EventProbeController : public ScanController
+{
+public:
+    using ScanController::handleScanEvent;
+};
+
+int runEventOrdering()
+{
+    EventProbeController ordered;
+    ordered.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+    ordered.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+    if (ordered.state() != ScanController::Idle) {
+        std::fprintf(stderr, "EVENT_ORDERING_FAIL paused-then-stopped state=%d\n",
+                     static_cast<int>(ordered.state()));
+        return 1;
+    }
+
+    EventProbeController inverted;
+    inverted.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+    inverted.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+    if (inverted.state() != ScanController::Idle) {
+        std::fprintf(stderr, "EVENT_ORDERING_FAIL stopped-then-paused state=%d\n",
+                     static_cast<int>(inverted.state()));
+        return 1;
+    }
+
+    EventProbeController completed;
+    completed.handleScanEvent(BB_SCAN_EVENT_COMPLETED, QString());
+    completed.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+    if (completed.state() != ScanController::Completed) {
+        std::fprintf(stderr, "EVENT_ORDERING_FAIL completed-then-paused state=%d\n",
+                     static_cast<int>(completed.state()));
+        return 1;
+    }
+
+    std::printf("EVENT_ORDERING_OK\n");
+    return 0;
+}
+
 bool pumpUntil(const std::function<bool()>& predicate, int timeoutMs)
 {
     if (predicate()) {
@@ -172,12 +211,15 @@ int main(int argc, char* argv[])
 {
     QCoreApplication app(argc, argv);
     if (argc != 3) {
-        std::fprintf(stderr, "usage: scan_controller_lifecycle <pause-cancel|pause-resume-reset|teardown> <image>\n");
+        std::fprintf(stderr, "usage: scan_controller_lifecycle <event-ordering|pause-cancel|pause-resume-reset|teardown> <image>\n");
         return 2;
     }
 
     const std::string mode = argv[1];
     const QString imagePath = QString::fromUtf8(argv[2]);
+    if (mode == "event-ordering") {
+        return runEventOrdering();
+    }
     if (mode == "pause-cancel") {
         return runPauseCancel(imagePath);
     }

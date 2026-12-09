@@ -514,30 +514,40 @@ void scanFinished(bb_scan_session* s, int status) {
     s->auditLogger->LogEvent(
         "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=" + std::to_string(dbStatus));
 
-    // Publish the facade state before emitting the event. In particular a
-    // consumer reacting to PAUSED on another thread must already see
-    // StatePaused; otherwise bb_scan_cancel takes the running-scan path,
-    // only requests a stop in a scan that is already finishing, and the
-    // cancellation is silently lost.
-    s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
-                   std::memory_order_release);
-
-    // The terminal/PAUSED event fires only now: every result batch has been
-    // delivered (flushResultBatch above), so a consumer reacting to the
-    // terminal state — including by destroying the session inside the
-    // callback — can never strand undelivered results (I3). The scan thread
-    // is inside scanFinished, so this is the worker-thread emission the
-    // header documents; the one exception is bb_scan_cancel on an
-    // already-paused scan.
-    switch (dbStatus) {
-    case 1: fireEvent(s, BB_SCAN_EVENT_COMPLETED, ""); break;
-    case 2: fireEvent(s, BB_SCAN_EVENT_STOPPED, ""); break;
-    case 4: fireEvent(s, BB_SCAN_EVENT_PAUSED, ""); break;
-    default:
-        fireEvent(s, BB_SCAN_EVENT_FAILED,
-                  s->dbFlushFailed.load(std::memory_order_relaxed)
-                      ? "scan database write failed" : "scan failed");
-        break;
+    // PAUSED is special: publishing StatePaused before the event would let
+    // bb_scan_cancel emit STOPPED concurrently with — or even before — the
+    // PAUSED callback. Emit PAUSED while the session is still running, then
+    // linearize the final state against cancel. A cancel that landed during
+    // pause finalization is converted here and emitted by this same worker
+    // after PAUSED, preserving one serialized lifecycle order.
+    if (dbStatus == 4) {
+        fireEvent(s, BB_SCAN_EVENT_PAUSED, "");
+        bool cancelAfterPause = false;
+        {
+            std::lock_guard<std::mutex> lock(s->lifecycleMu);
+            cancelAfterPause = s->cancelRequested.load(std::memory_order_acquire);
+            s->state.store(cancelAfterPause ? bb_scan_session::StateFinished
+                                            : bb_scan_session::StatePaused,
+                           std::memory_order_release);
+        }
+        if (cancelAfterPause) {
+            s->store.completeScan(s->scanId, 2);
+            fireEvent(s, BB_SCAN_EVENT_STOPPED, "");
+        }
+    } else {
+        // Terminal states are safe to publish before their event: no later
+        // non-terminal lifecycle event exists for these outcomes, and every
+        // result batch has already been delivered above.
+        s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+        switch (dbStatus) {
+        case 1: fireEvent(s, BB_SCAN_EVENT_COMPLETED, ""); break;
+        case 2: fireEvent(s, BB_SCAN_EVENT_STOPPED, ""); break;
+        default:
+            fireEvent(s, BB_SCAN_EVENT_FAILED,
+                      s->dbFlushFailed.load(std::memory_order_relaxed)
+                          ? "scan database write failed" : "scan failed");
+            break;
+        }
     }
 
     // The scan thread of this leg is done — paused or terminal alike — so
@@ -830,26 +840,35 @@ int bb_scan_cancel(bb_scan_session* s) {
         setError("bb_scan_cancel: session is null");
         return -1;
     }
-    const int st = s->state.load();
-    if (st == bb_scan_session::StateCreated || st == bb_scan_session::StateFinished) {
-        return 0; // nothing running: the cancelled end state already holds
+    bool fireStopped = false;
+    bool requestStop = false;
+    {
+        std::lock_guard<std::mutex> lock(s->lifecycleMu);
+        const int st = s->state.load();
+        if (st == bb_scan_session::StateCreated || st == bb_scan_session::StateFinished) {
+            return 0; // nothing running: the cancelled end state already holds
+        }
+        s->cancelRequested.store(true, std::memory_order_release);
+        if (st == bb_scan_session::StatePaused) {
+            // The scan already checkpoint-stopped and its row is paused(4);
+            // cancellation is final, so the row closes as stopped(2).
+            s->store.completeScan(s->scanId, 2);
+            s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+            fireStopped = true;
+        } else {
+            requestStop = true;
+        }
     }
-    if (st == bb_scan_session::StatePaused) {
-        // The scan already checkpoint-stopped and its row is paused(4);
-        // cancellation is final, so the row closes as stopped(2).
-        s->cancelRequested.store(true);
-        s->store.completeScan(s->scanId, 2);
-        s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
-        // StatePaused means no runnable scan remains, though the finished
-        // worker may still be returning from its PAUSED emission. STOPPED
-        // therefore fires synchronously here — the one non-worker-thread
-        // emission the header documents. Results cannot be stranded: the
-        // paused leg flushed its last batch before firing PAUSED.
+
+    if (fireStopped) {
+        // StatePaused is published only after the worker's PAUSED emission
+        // returns, so this synchronous STOPPED cannot overlap or precede it.
+        // Results cannot be stranded: the paused leg flushed its last batch
+        // before firing PAUSED.
         fireEvent(s, BB_SCAN_EVENT_STOPPED, "");
-        return 0;
+    } else if (requestStop) {
+        s->coordinator.requestStop();
     }
-    s->cancelRequested.store(true);
-    s->coordinator.requestStop();
     return 0;
 }
 

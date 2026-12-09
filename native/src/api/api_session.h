@@ -44,6 +44,11 @@ struct bb_scan_session {
         StateFinished = 3 // terminal: complete, cancelled, or failed
     };
     std::atomic<int> state{StateCreated};
+    // Serializes the running/paused decision against bb_scan_cancel. In
+    // particular a cancel that lands while PAUSED is being emitted is
+    // recorded before the worker publishes Paused, so the worker can turn it
+    // into the serialized STOPPED emission instead of losing it.
+    std::mutex lifecycleMu;
     std::atomic<bool> pauseRequested{false};
     std::atomic<bool> cancelRequested{false};
 
