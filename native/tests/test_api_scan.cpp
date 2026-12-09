@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -795,4 +796,166 @@ TEST(ApiScanAudit, AliasedDbSpellingsShareOneChain) {
         pos += 10;
     }
     EXPECT_EQ(count, 3u) << log;
+}
+
+// M4 alias coverage: every spelling the filesystem resolves to the same db
+// file must key to the same logger. The pin is structural and deterministic
+// — logger object identity at create time, no scan timing involved. Case
+// folding is genuinely volume-dependent on Windows (per-directory case
+// sensitivity is a supported NTFS configuration), so the case-variant row
+// probes the volume first and is skipped where spellings are distinct files.
+TEST(ApiScanAudit, SlashCaseAndRelativeAliasesShareOneLogger) {
+    ApiScanTemp tmp("byteback_api_audit_alias2");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_audit_alias2");
+
+    bb_scan_options baseOpts{};
+    baseOpts.source_id = tmp.imagePath.c_str();
+    baseOpts.deep = 0;
+    baseOpts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* primary = bb_scan_create(&baseOpts);
+    ASSERT_NE(primary, nullptr) << bb_last_error();
+    forensic::AuditLogger* const shared = primary->auditLogger.get();
+    ASSERT_NE(shared, nullptr);
+
+    struct AliasRow {
+        std::string label;
+        std::string spelling;
+    };
+    std::vector<AliasRow> aliases;
+    const std::filesystem::path dbFs(tmp.dbPath);
+
+    // Portable: "/./" component — every supported platform resolves it.
+    aliases.push_back({"dotdot", (dbFs.parent_path() / "." / dbFs.filename()).string()});
+
+    // Portable: relative spelling of the same absolute file, when the
+    // process cwd can express one (same volume on Windows — otherwise the
+    // error code is set and the row is dropped).
+    {
+        std::error_code ec;
+        const auto rel = std::filesystem::relative(dbFs, ec);
+        if (!ec && !rel.empty() && rel != dbFs)
+            aliases.push_back({"relative", rel.string()});
+    }
+
+#ifdef _WIN32
+    // Windows volumes are slash-agnostic: flip every separator.
+    {
+        std::string slashy = tmp.dbPath;
+        for (char& c : slashy) {
+            if (c == '\\') c = '/';
+        }
+        if (slashy != tmp.dbPath) aliases.push_back({"slashes", slashy});
+    }
+
+    // Case-variant of the file name — but only where the volume actually
+    // treats the spellings as one file. NTFS per-directory case sensitivity
+    // is user-enableable without elevation, so probe rather than assume.
+    {
+        const auto probePath = bytebackTestTemp("byteback_api_caseprobe", ".bin");
+        {
+            std::ofstream probe(probePath, std::ios::binary | std::ios::trunc);
+            probe << "x";
+        }
+        std::string upperProbe = probePath.string();
+        for (char& c : upperProbe) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const bool caseInsensitive =
+            upperProbe != probePath.string() && std::filesystem::exists(upperProbe);
+        std::filesystem::remove(probePath);
+        if (caseInsensitive) {
+            std::string upper = tmp.dbPath;
+            const auto slash = upper.find_last_of("\\/");
+            for (size_t i = (slash == std::string::npos) ? 0 : slash + 1; i < upper.size(); ++i)
+                upper[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(upper[i])));
+            if (upper != tmp.dbPath) aliases.push_back({"case", upper});
+        }
+    }
+#endif
+
+    ASSERT_FALSE(aliases.empty()) << "no alias spelling constructible on this host";
+    for (const AliasRow& row : aliases) {
+        bb_scan_options opts = baseOpts;
+        opts.db_path = row.spelling.c_str();
+        bb_scan_session* aliased = bb_scan_create(&opts);
+        ASSERT_NE(aliased, nullptr) << row.label << ": " << bb_last_error();
+        EXPECT_EQ(aliased->auditLogger.get(), shared)
+            << row.label << " alias opened an independent audit logger";
+        bb_scan_destroy(aliased);
+    }
+    bb_scan_destroy(primary);
+}
+
+// M1/M4 concurrency pin: teardown of the last session on a db and creation
+// of the next session for the same db race by nature. The replacement
+// logger must never Initialize (read the chain tail, start writing) while
+// the dying logger is still draining — that interleaving forks the hash
+// chain. This hammer cannot force the exact window black-box, but it
+// exercises the machinery heavily across overlapping destroy/create pairs;
+// the structural guarantee is the registry wait-loop, and a forked chain
+// here is a hard failure regardless of which interleaving produced it.
+TEST(ApiScanAudit, ConcurrentTeardownReincarnationKeepsChainIntact) {
+    ApiScanTemp tmp("byteback_api_audit_conc");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_audit_conc");
+
+    const auto makeOpts = [&] {
+        bb_scan_options opts{};
+        opts.source_id = tmp.imagePath.c_str();
+        opts.deep = 0;
+        opts.db_path = tmp.dbPath.c_str();
+        return opts;
+    };
+
+    // Warm the store once single-threaded: concurrent FIRST-open of one db
+    // races schema DDL across connections (a pre-existing MetadataStore
+    // write-transaction contention this audit fix does not scope), and the
+    // hammer targets audit destroy/create overlap, not schema creation.
+    {
+        bb_scan_options warm = makeOpts();
+        bb_scan_session* w = bb_scan_create(&warm);
+        ASSERT_NE(w, nullptr) << bb_last_error();
+        bb_scan_destroy(w);
+    }
+
+    constexpr int kIterations = 40;
+    std::atomic<int> completedCycles{0};
+    const auto worker = [&] {
+        for (int i = 0; i < kIterations; ++i) {
+            bb_scan_options opts = makeOpts();
+            bb_scan_session* s = bb_scan_create(&opts);
+            if (!s) {
+                // Store-level write-transaction contention: every open()
+                // writes pragmas/no-op DDL without a busy timeout, so
+                // overlapping opens of one db can lose the write lock.
+                // Pre-existing MetadataStore limitation, orthogonal to the
+                // audit lifecycle under test — skip the cycle, keep the
+                // density up.
+                continue;
+            }
+            // Deepen the dying logger's drain queue: a long drain keeps the
+            // registry mutex busy, which is exactly what delays a pending
+            // deleter past a concurrent creator's Initialize in the unsafe
+            // ordering — the race window this hammer needs to be wide.
+            for (int k = 0; k < 150; ++k)
+                s->auditLogger->LogEvent("HAMMER_FILL | noise");
+            bb_scan_destroy(s);
+            completedCycles.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::thread t1(worker);
+    std::thread t2(worker);
+    t1.join();
+    t2.join();
+    // The hammer only pins anything if a meaningful number of create/destroy
+    // cycles actually overlapped; with warm schema the large majority of
+    // opens succeed.
+    EXPECT_GE(completedCycles.load(), kIterations)
+        << "too few overlapping create/destroy cycles for the race to be exercised";
+
+    const auto verify =
+        forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
+    EXPECT_TRUE(verify.ok) << "chain forked under concurrent teardown/reincarnation"
+                           << " at line " << verify.brokenAt << ": " << verify.detail;
 }

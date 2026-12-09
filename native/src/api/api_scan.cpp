@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -79,7 +80,15 @@ bool tryAcquireScanSlot() {
 // first interleaving. The db file always exists by the time the logger is
 // requested (MetadataStore::open ran first), so std::filesystem::canonical
 // resolves it.
+// Slot states per key: the weak is LIVE (shareable), EXPIRED/non-empty or
+// EMPTY (a deleter or an in-flight construction owns resolution — creators
+// must wait), or the entry is ABSENT (no logger, safe to claim). Erasure is
+// the "safe to reincarnate" signal and only ever happens after the dying
+// logger's destructor has completed inside the registry mutex, so a
+// creator that waits for absence can never Initialize while the previous
+// logger is still draining. Every state transition notifies the CV.
 std::mutex g_auditRegistryMu;
+std::condition_variable g_auditRegistryCv;
 std::unordered_map<std::string, std::weak_ptr<forensic::AuditLogger>> g_auditRegistry;
 
 std::string auditKeyForDb(const std::string& dbPath) {
@@ -90,19 +99,21 @@ std::string auditKeyForDb(const std::string& dbPath) {
         key = byteback::pathToUtf8(canon);
     } else {
         // Abnormal (the store opened this db moments ago): fall back to a
-        // normalized absolute spelling — weaker aliasing resistance, never
-        // a wrong-database key.
+        // normalized absolute spelling — weaker aliasing resistance, but
+        // never a key for the wrong database before the case fold below.
         const auto abs = std::filesystem::absolute(byteback::utf8Path(dbPath), ec);
         key = ec ? dbPath : byteback::pathToUtf8(abs.lexically_normal());
     }
 #ifdef _WIN32
     // Default Windows volumes are case-insensitive and slash-agnostic, and
     // canonical() does not fold case: fold both so case/slash variants of
-    // one file share the logger. NTFS per-directory case sensitivity could
-    // theoretically make a folded pair two distinct files, but that opt-in
-    // configuration is vanishingly rare, and its failure direction here —
-    // two dbs sharing one writer — is orders of magnitude safer than the
-    // chain fork the folding prevents.
+    // one file share the logger. shortcut: NTFS per-directory case
+    // sensitivity (fsutil setCaseSensitiveInfo) can make a case-folded pair
+    // two genuinely distinct files, which this fold would incorrectly merge
+    // into one chain — accepted limitation, upgrade to an OS file identity
+    // (volume serial + file index) if that configuration matters in
+    // practice. The fold direction was chosen because the chain fork it
+    // prevents on ordinary volumes is the far worse failure.
     for (char& c : key) {
         if (c == '/') c = '\\';
         c = byteback::api::asciiLower(c);
@@ -111,34 +122,73 @@ std::string auditKeyForDb(const std::string& dbPath) {
     return key;
 }
 
+// Deleter for registry-managed loggers. Destruction ordering is the whole
+// point: the destructor (Shutdown — drain, join, close) runs to completion
+// INSIDE the registry mutex and BEFORE the entry is erased, so entry
+// absence is a guarantee that no writer of the previous generation still
+// exists. The erase is conditioned on the entry being expired: a live
+// entry would belong to a logger whose strong refs have not run out, which
+// cannot be this one. Erase-on-death also bounds registry memory to live
+// sessions. The notify wakes creators waiting for reincarnation safety.
+void auditLoggerDelete(const std::string& key, forensic::AuditLogger* dying) {
+    {
+        std::lock_guard<std::mutex> registryLock(g_auditRegistryMu);
+        delete dying;
+        const auto it = g_auditRegistry.find(key);
+        if (it != g_auditRegistry.end() && it->second.expired())
+            g_auditRegistry.erase(it);
+    }
+    g_auditRegistryCv.notify_all();
+}
+
 std::shared_ptr<forensic::AuditLogger> auditLoggerForDb(const std::string& dbPath) {
     const std::string key = auditKeyForDb(dbPath) + ".audit.log";
-    std::lock_guard<std::mutex> lock(g_auditRegistryMu);
-    std::shared_ptr<forensic::AuditLogger> logger = g_auditRegistry[key].lock();
-    if (!logger) {
-        // The custom deleter serializes logger destruction against
-        // reincarnation through the registry mutex: erasing the dead entry
-        // and running the destructor (Shutdown — drain, join, close) inside
-        // the lock means a concurrent create for the same key cannot
-        // Initialize a replacement while the dying logger is still writing
-        // its final entries, which would fork the chain on a stale tail.
-        // Erase only when the entry is expired: a live entry belongs to a
-        // NEWER reincarnation that won the mutex first and must not be
-        // removed. Erasure on death also bounds registry memory to live
-        // sessions — expired entries never accumulate.
-        logger = std::shared_ptr<forensic::AuditLogger>(
-            new forensic::AuditLogger(),
-            [key](forensic::AuditLogger* dying) {
-                std::lock_guard<std::mutex> registryLock(g_auditRegistryMu);
-                const auto it = g_auditRegistry.find(key);
-                if (it != g_auditRegistry.end() && it->second.expired())
-                    g_auditRegistry.erase(it);
-                delete dying;
-            });
-        logger->Initialize(dbPath + ".audit.log");
-        g_auditRegistry[key] = logger;
+    std::unique_lock<std::mutex> lock(g_auditRegistryMu);
+    for (;;) {
+        const auto it = g_auditRegistry.find(key);
+        if (it == g_auditRegistry.end()) break;
+        if (std::shared_ptr<forensic::AuditLogger> live = it->second.lock())
+            return live;
+        // The entry is expired or empty: either the last reference already
+        // dropped and its deleter is in flight (it will erase + notify when
+        // destruction is complete), or another creator is mid-construction
+        // (it will publish or erase + notify). Constructing now would read
+        // the chain tail before the dying logger's final entries drain —
+        // the stale-tail fork — so wait for the resolution instead.
+        g_auditRegistryCv.wait(lock);
     }
-    return logger;
+    // Claim the key with an empty weak: other creators read it as
+    // resolution-in-progress and wait. Construction and Initialize run
+    // OUTSIDE the registry mutex — if anything throws here the custom
+    // deleter can fire (shared_ptr control-block failure) or not fire, but
+    // it never re-enters a mutex this thread still holds.
+    g_auditRegistry[key] = {};
+    lock.unlock();
+
+    forensic::AuditLogger* raw = nullptr;
+    try {
+        raw = new forensic::AuditLogger();
+        raw->Initialize(dbPath + ".audit.log");
+    } catch (...) {
+        delete raw;
+        lock.lock();
+        g_auditRegistry.erase(key);
+        lock.unlock();
+        g_auditRegistryCv.notify_all();
+        throw;
+    }
+    // Ownership transfers here: if the shared_ptr constructor itself
+    // throws, it invokes the custom deleter — which erases the (empty,
+    // expired) slot, deletes the object, and notifies — so no further
+    // cleanup is needed on that path.
+    std::shared_ptr<forensic::AuditLogger> fresh(
+        raw, [key](forensic::AuditLogger* dying) { auditLoggerDelete(key, dying); });
+
+    lock.lock();
+    g_auditRegistry[key] = fresh;
+    lock.unlock();
+    g_auditRegistryCv.notify_all();
+    return fresh;
 }
 
 } // namespace
@@ -614,8 +664,11 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
     }
     // Audit chain parity with the bridge: one hash-chained log per scan db.
     // Keyed per-db binding (N1) — see auditLoggerForDb. Logger creation
-    // spawns the writer thread; failure here fails the session rather than
-    // scan without forensic evidence.
+    // spawns the writer thread; an exception here fails the session rather
+    // than scan without forensic evidence. Note AuditLogger::Initialize
+    // itself reports a file-open failure only on stderr (void return — a
+    // pre-existing shared-code contract), so a session can exist whose
+    // chain file never opens.
     try {
         s->auditLogger = auditLoggerForDb(s->dbPath);
     } catch (...) {
