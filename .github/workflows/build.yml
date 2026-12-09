@@ -40,6 +40,36 @@ jobs:
           bash native/scripts/posix-syntax-check.verify.sh
           bash native/scripts/posix-syntax-check.sh
 
+  build-qt-shell:
+    name: Build (Qt shell)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Enable MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure Qt shell
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DBYTEBACK_STANDALONE=ON
+        shell: pwsh
+
+      - name: Build Qt shell
+        run: cmake --build shell/build --config Release --parallel
+        shell: pwsh
+
+      - name: Qt shell smoke test
+        run: ctest --test-dir shell/build -C Release --output-on-failure
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+
   build-windows:
     name: Build (Windows, native + Electron)
     runs-on: windows-latest
