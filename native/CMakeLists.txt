@@ -16,10 +16,10 @@ if(NOT BYTEBACK_STANDALONE)
   include_directories(${CMAKE_JS_INC})
 
   # node-addon-api headers
-  set(NODE_ADDON_API_DIR "${CMAKE_SOURCE_DIR}/../node_modules/node-addon-api")
+  set(NODE_ADDON_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../node_modules/node-addon-api")
   execute_process(
     COMMAND node -p "require('node-addon-api').include"
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/..
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..
     OUTPUT_VARIABLE NODE_ADDON_API_DIR_RESOLVED
     OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE NODE_ADDON_API_RESULT
@@ -60,7 +60,7 @@ set(ZLIB_SOURCES
 foreach(zsrc ${ZLIB_SOURCES})
   set_source_files_properties(${zsrc} PROPERTIES LANGUAGE C)
 endforeach()
-include_directories(${CMAKE_SOURCE_DIR}/third_party/zlib)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib)
 
 # Source files
 set(SQLITE_SOURCES third_party/sqlite3.c)
@@ -162,8 +162,8 @@ else()
 endif()
 
 # Include directories
-include_directories(${CMAKE_SOURCE_DIR}/include)
-include_directories(${CMAKE_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 # Build the core static library and the thin N-API addon
 add_library(byteback-core STATIC ${CORE_SOURCES})
@@ -289,9 +289,9 @@ if(BYTEBACK_BUILD_TESTS)
       GTest::gtest_main
   )
   target_include_directories(byteback_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/third_party
-    ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests
   )
   if(WIN32)
     target_sources(byteback_tests PRIVATE tests/test_volume_mapper.cpp)
