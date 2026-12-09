@@ -5,6 +5,7 @@ out/
 dist/
 .vite/
 native/build/
+native/build-standalone-test/
 # Vendored amalgamation (required for native build — do not ignore)
 *.node
 *.obj
