@@ -1,5 +1,6 @@
 #include <QEventLoop>
 #include <QGuiApplication>
+#include <QMetaType>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 #include <QTimer>
@@ -7,34 +8,55 @@
 
 #include <cstdio>
 
-#include "byteback_api.h"
 #include "drives_model.h"
 
 namespace {
 
+bool firstRowPayloadRoundTripped(const DrivesModel& model)
+{
+    const QModelIndex first = model.index(0, 0);
+    const QVariant driveId = model.data(first, DrivesModel::DriveIdRole);
+    const QVariant label = model.data(first, DrivesModel::LabelRole);
+    const QVariant sizeBytes = model.data(first, DrivesModel::SizeBytesRole);
+    const QVariant isRemovable = model.data(first, DrivesModel::IsRemovableRole);
+    const QVariant isSystem = model.data(first, DrivesModel::IsSystemRole);
+
+    return driveId.metaType().id() == QMetaType::QString
+        && !driveId.toString().isEmpty()
+        && label.metaType().id() == QMetaType::QString
+        && !label.toString().isEmpty()
+        && sizeBytes.metaType().id() == QMetaType::ULongLong
+        && isRemovable.metaType().id() == QMetaType::Bool
+        && isSystem.metaType().id() == QMetaType::Bool;
+}
+
 int runSmoke()
 {
-    const int count = bb_list_drives([](const bb_drive_info*, void*) {}, nullptr);
+    DrivesModel model;
+    QEventLoop loop;
+    QObject::connect(&model, &DrivesModel::enumerationCompleteChanged, &loop, &QEventLoop::quit);
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    if (!model.enumerationComplete()) {
+        loop.exec();
+    }
 
-    if (count < 0) {
-        const char* error = bb_last_error();
-        std::fprintf(stderr, "SMOKE_FAIL %s\n", error && *error ? error : "drive enumeration failed");
+    if (!model.enumerationComplete()) {
+        std::fprintf(stderr, "SMOKE_FAIL drive enumeration timed out\n");
+        return 1;
+    }
+    if (!model.errorString().isEmpty()) {
+        std::fprintf(stderr, "SMOKE_FAIL %s\n", qPrintable(model.errorString()));
         return 1;
     }
 
-    DrivesModel model;
-    bool modelReset = false;
-    QEventLoop loop;
-    QObject::connect(&model, &QAbstractListModel::modelReset, &loop, [&] {
-        modelReset = true;
-        loop.quit();
-    });
-    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-    loop.exec();
-
-    if (!modelReset || model.rowCount() != count) {
-        std::fprintf(stderr, "SMOKE_FAIL model rows=%d expected=%d reset=%d\n",
-                     model.rowCount(), count, modelReset ? 1 : 0);
+    const int count = model.rowCount();
+    const bool requireDrives = qgetenv("BYTEBACK_SMOKE_REQUIRE_DRIVES") == "1";
+    if (requireDrives && count == 0) {
+        std::fprintf(stderr, "SMOKE_FAIL no drives enumerated in required-drive mode\n");
+        return 1;
+    }
+    if (count > 0 && !firstRowPayloadRoundTripped(model)) {
+        std::fprintf(stderr, "SMOKE_FAIL first row payload did not round-trip through the model\n");
         return 1;
     }
 

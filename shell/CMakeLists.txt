@@ -10,7 +10,7 @@ project(byteback_shell LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Quick QuickControls2)
+find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Concurrent Quick QuickControls2)
 qt_standard_project_setup()
 qt_policy(SET QTP0001 NEW)
 qt_policy(SET QTP0004 NEW)
@@ -38,6 +38,7 @@ target_include_directories(byteback-shell PRIVATE
 )
 target_link_libraries(byteback-shell PRIVATE
   byteback-core
+  Qt6::Concurrent
   Qt6::Quick
   Qt6::QuickControls2
 )
@@ -52,3 +53,4 @@ endif()
 add_test(NAME shell_smoke
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke
 )
+set_tests_properties(shell_smoke PROPERTIES TIMEOUT 15 PASS_REGULAR_EXPRESSION "SMOKE_OK")

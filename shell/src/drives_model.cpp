@@ -1,20 +1,30 @@
 #include "drives_model.h"
 
 #include <QDebug>
-#include <QMetaObject>
+#include <QtConcurrent/QtConcurrent>
 
 #include "byteback_api.h"
 
 DrivesModel::DrivesModel(QObject* parent)
     : QAbstractListModel(parent)
 {
-    // std::thread is sufficient for this one bounded enumeration and avoids a
-    // QtConcurrent dependency.
-    worker_ = std::thread([this] {
-        QVector<DriveRow> rows;
-        QString error;
+    connect(&watcher_, &QFutureWatcher<EnumerationResult>::finished, this, [this] {
+        applyEnumerationResult(watcher_.result());
+    });
 
-        const int result = bb_list_drives([](const bb_drive_info* drive, void* user) {
+    // QtConcurrent + QFutureWatcher is deliberate: the worker captures no model
+    // pointer and writes only future-owned state. If the model is destroyed,
+    // watcher destruction disconnects delivery; there is no worker-side posting
+    // into a dying object.
+    watcher_.setFuture(QtConcurrent::run(&DrivesModel::enumerateDrives));
+}
+
+DrivesModel::EnumerationResult DrivesModel::enumerateDrives()
+{
+    EnumerationResult result;
+
+    try {
+        const int count = bb_list_drives([](const bb_drive_info* drive, void* user) {
             auto* out = static_cast<QVector<DriveRow>*>(user);
             out->push_back({
                 QString::fromUtf8(drive->id),
@@ -23,29 +33,49 @@ DrivesModel::DrivesModel(QObject* parent)
                 drive->is_removable != 0,
                 drive->is_system != 0
             });
-        }, &rows);
+        }, &result.rows);
 
-        if (result < 0) {
+        if (count < 0) {
             const char* lastError = bb_last_error();
-            error = QString::fromUtf8(lastError && *lastError ? lastError : "drive enumeration failed");
+            result.error = QString::fromUtf8(lastError && *lastError ? lastError : "drive enumeration failed");
+            result.rows.clear();
+        } else if (count != static_cast<int>(result.rows.size())) {
+            result.error = QStringLiteral("drive enumeration count mismatch");
+            result.rows.clear();
         }
+    } catch (...) {
+        result.error = QStringLiteral("drive enumeration failed unexpectedly");
+        result.rows.clear();
+    }
 
-        // The model is the context object: if it is destroyed before delivery,
-        // Qt cancels this queued invocation instead of calling dangling memory.
-        QMetaObject::invokeMethod(this, [this, rows, error] {
-            if (!error.isEmpty()) {
-                qWarning().noquote() << "Drive enumeration failed:" << error;
-            }
-            setRows(rows);
-        }, Qt::QueuedConnection);
-    });
+    return result;
 }
 
-DrivesModel::~DrivesModel()
+void DrivesModel::applyEnumerationResult(const EnumerationResult& result)
 {
-    if (worker_.joinable()) {
-        worker_.join();
+    errorString_ = result.error;
+    enumerationComplete_ = true;
+
+    beginResetModel();
+    rows_ = result.rows;
+    endResetModel();
+
+    int nonSystemCount = 0;
+    for (const DriveRow& row : rows_) {
+        if (!row.isSystem) {
+            ++nonSystemCount;
+        }
     }
+
+    if (nonSystemDriveCount_ != nonSystemCount) {
+        nonSystemDriveCount_ = nonSystemCount;
+        emit nonSystemDriveCountChanged();
+    }
+    if (!errorString_.isEmpty()) {
+        qWarning().noquote() << "Drive enumeration failed:" << errorString_;
+    }
+    emit errorStringChanged();
+    emit enumerationCompleteChanged();
 }
 
 int DrivesModel::rowCount(const QModelIndex& parent) const
@@ -87,9 +117,17 @@ QHash<int, QByteArray> DrivesModel::roleNames() const
     };
 }
 
-void DrivesModel::setRows(const QVector<DriveRow>& rows)
+bool DrivesModel::enumerationComplete() const
 {
-    beginResetModel();
-    rows_ = rows;
-    endResetModel();
+    return enumerationComplete_;
+}
+
+QString DrivesModel::errorString() const
+{
+    return errorString_;
+}
+
+int DrivesModel::nonSystemDriveCount() const
+{
+    return nonSystemDriveCount_;
 }

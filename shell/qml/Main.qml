@@ -66,7 +66,28 @@ ApplicationWindow {
         width: parent.width - 32
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
-        visible: drivesView.count === 0
+        visible: !drivesModel.enumerationComplete
+        text: "Listing drives…"
+        color: "#666666"
+    }
+
+    Text {
+        anchors.centerIn: parent
+        width: parent.width - 32
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        visible: drivesModel.enumerationComplete && drivesModel.errorString.length > 0
+        text: "Drives could not be listed"
+        color: "#a4262c"
+    }
+
+    Text {
+        anchors.centerIn: parent
+        width: parent.width - 32
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        visible: drivesModel.enumerationComplete && drivesModel.errorString.length === 0 &&
+                 drivesModel.nonSystemDriveCount === 0
         text: "No external drives found — connect a USB drive"
         color: "#666666"
     }

@@ -2,18 +2,21 @@
 #define BYTEBACK_DRIVES_MODEL_H
 
 #include <QAbstractListModel>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QString>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
 #include <cstdint>
-#include <thread>
 
 class DrivesModel : public QAbstractListModel
 {
     Q_OBJECT
     QML_ELEMENT
+    Q_PROPERTY(bool enumerationComplete READ enumerationComplete NOTIFY enumerationCompleteChanged)
+    Q_PROPERTY(QString errorString READ errorString NOTIFY errorStringChanged)
+    Q_PROPERTY(int nonSystemDriveCount READ nonSystemDriveCount NOTIFY nonSystemDriveCountChanged)
 
 public:
     enum Roles {
@@ -25,11 +28,19 @@ public:
     };
 
     explicit DrivesModel(QObject* parent = nullptr);
-    ~DrivesModel() override;
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
+
+    bool enumerationComplete() const;
+    QString errorString() const;
+    int nonSystemDriveCount() const;
+
+signals:
+    void enumerationCompleteChanged();
+    void errorStringChanged();
+    void nonSystemDriveCountChanged();
 
 private:
     struct DriveRow {
@@ -40,10 +51,19 @@ private:
         bool isSystem = false;
     };
 
-    void setRows(const QVector<DriveRow>& rows);
+    struct EnumerationResult {
+        QVector<DriveRow> rows;
+        QString error;
+    };
+
+    static EnumerationResult enumerateDrives();
+    void applyEnumerationResult(const EnumerationResult& result);
 
     QVector<DriveRow> rows_;
-    std::thread worker_;
+    QString errorString_;
+    QFutureWatcher<EnumerationResult> watcher_;
+    int nonSystemDriveCount_ = 0;
+    bool enumerationComplete_ = false;
 };
 
 #endif // BYTEBACK_DRIVES_MODEL_H

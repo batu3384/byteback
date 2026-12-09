@@ -69,6 +69,7 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          BYTEBACK_SMOKE_REQUIRE_DRIVES: '1'
 
   build-windows:
     name: Build (Windows, native + Electron)
