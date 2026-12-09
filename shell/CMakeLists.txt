@@ -30,6 +30,10 @@ qt_add_qml_module(byteback-shell
   SOURCES
     src/drives_model.h
     src/drives_model.cpp
+    src/results_model.h
+    src/results_model.cpp
+    src/scan_controller.h
+    src/scan_controller.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -43,6 +47,14 @@ target_link_libraries(byteback-shell PRIVATE
   Qt6::QuickControls2
 )
 
+add_executable(shell-scan-fixture-writer
+  tests/write_scan_fixture.cpp
+)
+target_include_directories(shell-scan-fixture-writer PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/tests
+)
+
 enable_testing()
 set(shell_smoke_env "QT_QPA_PLATFORM=offscreen")
 if(WIN32)
@@ -54,3 +66,26 @@ add_test(NAME shell_smoke
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke
 )
 set_tests_properties(shell_smoke PROPERTIES TIMEOUT 15 PASS_REGULAR_EXPRESSION "SMOKE_OK")
+
+set(shell_scan_fixture_image "${CMAKE_BINARY_DIR}/shell_scan_fixture.img")
+add_test(NAME shell_scan_fixture
+  COMMAND $<TARGET_FILE:shell-scan-fixture-writer> ${shell_scan_fixture_image}
+)
+set_tests_properties(shell_scan_fixture PROPERTIES
+  TIMEOUT 10
+  FIXTURES_SETUP shell_scan_image
+)
+add_test(NAME shell_scan_smoke
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke ${shell_scan_fixture_image}
+)
+set_tests_properties(shell_scan_smoke PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "SMOKE_OK files=[1-9][0-9]*"
+  FIXTURES_REQUIRED shell_scan_image
+)
+add_test(NAME shell_scan_fixture_cleanup
+  COMMAND ${CMAKE_COMMAND} -E rm -f ${shell_scan_fixture_image}
+)
+set_tests_properties(shell_scan_fixture_cleanup PROPERTIES
+  FIXTURES_CLEANUP shell_scan_image
+)

@@ -64,12 +64,18 @@ jobs:
         run: cmake --build shell/build --config Release --parallel
         shell: pwsh
 
-      - name: Qt shell smoke test
-        run: ctest --test-dir shell/build -C Release --output-on-failure
+      - name: Qt shell drive smoke test
+        run: ctest --test-dir shell/build -C Release -R "^shell_smoke$" --output-on-failure
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
           BYTEBACK_SMOKE_REQUIRE_DRIVES: '1'
+
+      - name: Qt shell scan smoke test
+        run: ctest --test-dir shell/build -C Release -R "^shell_scan_smoke$" --output-on-failure
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
 
   build-windows:
     name: Build (Windows, native + Electron)

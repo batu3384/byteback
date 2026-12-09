@@ -3,10 +3,15 @@ import QtQuick.Controls
 
 ApplicationWindow {
     id: window
-    width: 720
-    height: 480
+    width: 760
+    height: 520
     visible: true
     title: "Byteback"
+    color: "#f3f3f3"
+
+    property bool scanViewVisible: false
+    readonly property bool scanOperationActive: scanController.state === ScanController.Scanning ||
+                                                scanController.state === ScanController.Paused
 
     function formatSize(bytes) {
         var units = ["B", "KB", "MB", "GB", "TB"]
@@ -19,14 +24,31 @@ ApplicationWindow {
         return (unit === 0 ? value : value.toFixed(1)) + " " + units[unit]
     }
 
+    function scanStatusText() {
+        if (scanController.state === ScanController.Scanning)
+            return "Scanning…"
+        if (scanController.state === ScanController.Paused)
+            return "Scan paused"
+        if (scanController.state === ScanController.Completed)
+            return "Scan complete"
+        if (scanController.state === ScanController.Failed)
+            return "Scan failed"
+        return "Scan stopped"
+    }
+
     DrivesModel {
         id: drivesModel
+    }
+
+    ScanController {
+        id: scanController
     }
 
     ListView {
         id: drivesView
         anchors.fill: parent
         anchors.margins: 16
+        visible: !window.scanViewVisible
         clip: true
         model: drivesModel
         spacing: 8
@@ -35,12 +57,15 @@ ApplicationWindow {
             width: drivesView.width
             height: 64
             radius: 6
-            color: "#f5f5f5"
+            color: "#ffffff"
             opacity: isSystem ? 0.45 : 1.0
 
             Column {
-                anchors.fill: parent
-                anchors.margins: 12
+                anchors.left: parent.left
+                anchors.right: scanButton.left
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
                 spacing: 4
 
                 Text {
@@ -58,6 +83,19 @@ ApplicationWindow {
                           (isSystem ? " • System drive" : isRemovable ? " • USB" : "")
                 }
             }
+
+            Button {
+                id: scanButton
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Scan"
+                enabled: !window.scanOperationActive
+                onClicked: {
+                    scanController.startScan(driveId)
+                    window.scanViewVisible = true
+                }
+            }
         }
     }
 
@@ -66,7 +104,7 @@ ApplicationWindow {
         width: parent.width - 32
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
-        visible: !drivesModel.enumerationComplete
+        visible: !window.scanViewVisible && !drivesModel.enumerationComplete
         text: "Listing drives…"
         color: "#666666"
     }
@@ -76,7 +114,8 @@ ApplicationWindow {
         width: parent.width - 32
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
-        visible: drivesModel.enumerationComplete && drivesModel.errorString.length > 0
+        visible: !window.scanViewVisible && drivesModel.enumerationComplete &&
+                 drivesModel.errorString.length > 0
         text: "Drives could not be listed"
         color: "#a4262c"
     }
@@ -86,9 +125,119 @@ ApplicationWindow {
         width: parent.width - 32
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
-        visible: drivesModel.enumerationComplete && drivesModel.errorString.length === 0 &&
-                 drivesModel.nonSystemDriveCount === 0
+        visible: !window.scanViewVisible && drivesModel.enumerationComplete &&
+                 drivesModel.errorString.length === 0 && drivesModel.nonSystemDriveCount === 0
         text: "No external drives found — connect a USB drive"
         color: "#666666"
+    }
+
+    Rectangle {
+        id: scanView
+        anchors.fill: parent
+        visible: window.scanViewVisible
+        color: "#f3f3f3"
+
+        Text {
+            id: scanTitle
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 16
+            font.bold: true
+            font.pixelSize: 22
+            text: window.scanStatusText()
+        }
+
+        ProgressBar {
+            id: scanProgress
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: scanTitle.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.topMargin: 12
+            from: 0
+            to: 1
+            value: scanController.progress
+        }
+
+        Text {
+            id: scanCount
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: scanProgress.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.topMargin: 10
+            color: "#555555"
+            text: scanController.filesFound + " files found"
+        }
+
+        ListView {
+            id: resultsView
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: scanCount.bottom
+            anchors.bottom: scanAction.top
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.topMargin: 10
+            anchors.bottomMargin: 12
+            clip: true
+            model: scanController.resultsModel
+            spacing: 6
+
+            delegate: Rectangle {
+                width: resultsView.width
+                height: 54
+                radius: 5
+                color: "#ffffff"
+
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 3
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        font.bold: true
+                        text: name
+                    }
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideMiddle
+                        color: "#555555"
+                        text: path + " • " + window.formatSize(sizeBytes)
+                    }
+                }
+            }
+        }
+
+        Text {
+            anchors.centerIn: resultsView
+            width: resultsView.width - 32
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            visible: scanController.filesFound === 0
+            color: "#666666"
+            text: scanController.state === ScanController.Completed ?
+                      "No files found" : "Files will appear here as they are found"
+        }
+
+        Button {
+            id: scanAction
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.rightMargin: 16
+            anchors.bottomMargin: 16
+            text: window.scanOperationActive ? "Cancel" : "Back"
+            onClicked: {
+                if (window.scanOperationActive)
+                    scanController.cancel()
+                window.scanViewVisible = false
+            }
+        }
     }
 }
