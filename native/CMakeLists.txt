@@ -144,6 +144,7 @@ set(CORE_SOURCES
   src/api/api_drives.cpp
   src/api/api_scan.cpp
   src/api/api_recovery.cpp
+  src/api/api_layout_pins.cpp
   ${SQLITE_SOURCES}
   ${ZLIB_SOURCES}
 )

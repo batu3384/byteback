@@ -39,6 +39,7 @@ void removeDb(const std::string& dbPath) {
     std::filesystem::remove(dbPath);
     std::filesystem::remove(dbPath + "-wal");
     std::filesystem::remove(dbPath + "-shm");
+    std::filesystem::remove(dbPath + ".audit.log");
 }
 
 // Shared callback state. alive flips false only after bb_scan_destroy has
@@ -560,4 +561,134 @@ TEST(ApiScan, DeviceSpellingsNeverImageClassify) {
               std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
     EXPECT_EQ(classify("/tmp/case.dd"),
               std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+}
+
+TEST(ApiScanClassifier, ForwardSlashDeviceSpellingNeverImageClassifies) {
+    // C1 residual: Windows resolves forward-slash device namespace spellings
+    // to the same device objects as the backslash forms (probed read-only in
+    // review: //?/PhysicalDrive0, //./PhysicalDrive0 and
+    // //?/GLOBALROOT/Device/Harddisk0/DR0 all open the real devices). The
+    // classifier must normalize slashes before the device-spelling check —
+    // never let a device scan pose as an evidence image.
+    using byteback::api::resolveSource;
+    byteback::ScanTarget target{};
+    std::string drivePath;
+    int driveIndex = -999;
+    auto classify = [&](const std::string& id) {
+        target = byteback::ScanTarget{};
+        drivePath.clear();
+        driveIndex = -999;
+        const bool ok = resolveSource(id, drivePath, target, driveIndex);
+        return std::make_pair(ok, driveIndex);
+    };
+
+    // The forward-slash PhysicalDrive aliases are the same device objects as
+    // their backslash forms, so they scan-classify as the drive — the scan
+    // row then records a physical-drive scan and the evidence guard applies.
+    EXPECT_EQ(classify("//?/PhysicalDrive3"), std::make_pair(true, 3));
+    EXPECT_TRUE(target.imagePath.empty()) << "device spelling image-classified";
+    EXPECT_EQ(classify("//./PhysicalDrive2"), std::make_pair(true, 2));
+    EXPECT_TRUE(target.imagePath.empty());
+    EXPECT_EQ(classify("//?/physicaldrive4"), std::make_pair(true, 4)) << "case variant";
+    // Mixed separators normalize identically.
+    EXPECT_EQ(classify("\\/?/PhysicalDrive5"), std::make_pair(true, 5));
+    EXPECT_TRUE(target.imagePath.empty());
+
+    // Rejected outright: forward-slash NT device namespace forms. Each of
+    // these would scan the device while the scan row claims an image.
+    for (const std::string bad : {
+        "//?/GLOBALROOT/Device/Harddisk0/DR0",
+        "/Device/Harddisk0/Partition1",
+        "//?/Volume{26a3d8f6-1111-4222-8333-100000000000}",
+        "//./Volume{26a3d8f6-1111-4222-8333-100000000000}",
+        "//./C:",                  // volume device, not a file
+        "//?/PhysicalDrive",       // missing index
+        "//?/PhysicalDrive12x",    // junk suffix
+    }) {
+        const auto [ok, idx] = classify(bad);
+        EXPECT_FALSE(ok) << bad << " accepted";
+        EXPECT_TRUE(target.imagePath.empty()) << bad << " image-classified";
+    }
+
+    // Ordinary forward-slash FILE spellings still image-classify, with the
+    // caller's original spelling passed through untouched.
+    EXPECT_EQ(classify("/tmp/case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+    EXPECT_EQ(target.imagePath, "/tmp/case.dd");
+    EXPECT_EQ(classify("//?/C:/evidence/case.dd"),
+              std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
+    EXPECT_EQ(target.imagePath, "//?/C:/evidence/case.dd");
+}
+
+TEST(ApiScanAudit, EventsLandInScanDbLogAndStartPrecedesEnd) {
+    // N1: audit binding is per-scan-db. Two sessions with different db paths
+    // created back-to-back must never cross-write lifecycle events into each
+    // other's chain, and SCAN_START must precede SCAN_END inside each chain —
+    // a tiny scan can otherwise finish before the start event is enqueued.
+    // Contamination pre-fix is deterministic here: creating session B before
+    // scan A starts rebinds the process-wide singleton to B, so every scan-A
+    // event lands in B's file.
+    ApiScanTemp tmpA("byteback_api_audit_a");
+    ApiScanTemp tmpB("byteback_api_audit_b");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmpA.imagePath = writeImage(disk, "byteback_api_audit_a");
+    tmpB.imagePath = writeImage(disk, "byteback_api_audit_b");
+
+    bb_scan_options optsA{};
+    optsA.source_id = tmpA.imagePath.c_str();
+    optsA.deep = 0;
+    optsA.db_path = tmpA.dbPath.c_str();
+    bb_scan_session* sessionA = bb_scan_create(&optsA);
+    ASSERT_NE(sessionA, nullptr) << bb_last_error();
+
+    bb_scan_options optsB{};
+    optsB.source_id = tmpB.imagePath.c_str();
+    optsB.deep = 0;
+    optsB.db_path = tmpB.dbPath.c_str();
+    bb_scan_session* sessionB = bb_scan_create(&optsB);
+    ASSERT_NE(sessionB, nullptr) << bb_last_error();
+
+    ScanProbe probeA;
+    ASSERT_EQ(bb_scan_start(sessionA, probeProgress, probeResults, probeEvents, &probeA), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probeA.completed, 15000)) << "scan A never completed";
+    // Destroying A joins its scan thread, so scan B cannot hit the
+    // single-active-scan slot when it starts next.
+    bb_scan_destroy(sessionA);
+
+    ScanProbe probeB;
+    ASSERT_EQ(bb_scan_start(sessionB, probeProgress, probeResults, probeEvents, &probeB), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probeB.completed, 15000)) << "scan B never completed";
+    bb_scan_destroy(sessionB);
+
+    // Both loggers are shut down with their sessions, so the chain files are
+    // complete on disk here — no drain timing involved.
+    auto readLog = [](const std::string& dbPath) {
+        std::ifstream in(dbPath + ".audit.log", std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    };
+    auto countOf = [](const std::string& haystack, const char* needle) {
+        size_t count = 0, pos = 0;
+        const size_t n = std::strlen(needle);
+        while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += n;
+        }
+        return count;
+    };
+    const std::string logA = readLog(tmpA.dbPath);
+    const std::string logB = readLog(tmpB.dbPath);
+
+    for (const auto* log : {&logA, &logB}) {
+        EXPECT_EQ(countOf(*log, "SCAN_START"), 1u) << *log;
+        EXPECT_EQ(countOf(*log, "SCAN_END"), 1u) << *log;
+        const size_t start = log->find("SCAN_START");
+        const size_t end = log->find("SCAN_END");
+        ASSERT_NE(start, std::string::npos) << *log;
+        ASSERT_NE(end, std::string::npos) << *log;
+        EXPECT_LT(start, end) << "SCAN_END precedes SCAN_START in the chain";
+    }
 }

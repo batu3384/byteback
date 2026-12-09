@@ -130,3 +130,56 @@ TEST(ApiHeader, CompileTimeContractIsAvailableAtRuntime) {
     EXPECT_TRUE(std::is_trivially_copyable<bb_drive_info>::value);
     EXPECT_TRUE(std::is_trivially_copyable<bb_file_entry>::value);
 }
+
+TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
+    // Runtime mirror of the compile-time pins in
+    // native/src/api/api_layout_pins.cpp: if any of these drifts, the C ABI
+    // the Qt shell binds against has changed and the static_asserts there
+    // must be revisited deliberately — never adjusted casually.
+    EXPECT_EQ(sizeof(bb_drive_info), 528u);
+    EXPECT_EQ(offsetof(bb_drive_info, id), 0u);
+    EXPECT_EQ(offsetof(bb_drive_info, label), 256u);
+    EXPECT_EQ(offsetof(bb_drive_info, size_bytes), 512u);
+    EXPECT_EQ(offsetof(bb_drive_info, is_removable), 520u);
+    EXPECT_EQ(offsetof(bb_drive_info, is_system), 524u);
+
+    EXPECT_EQ(sizeof(bb_scan_options), 24u);
+    EXPECT_EQ(offsetof(bb_scan_options, source_id), 0u);
+    EXPECT_EQ(offsetof(bb_scan_options, deep), 8u);
+    EXPECT_EQ(offsetof(bb_scan_options, db_path), 16u);
+
+    EXPECT_EQ(sizeof(bb_scan_progress), 24u);
+    EXPECT_EQ(offsetof(bb_scan_progress, bytes_scanned), 0u);
+    EXPECT_EQ(offsetof(bb_scan_progress, bytes_total), 8u);
+    EXPECT_EQ(offsetof(bb_scan_progress, files_found), 16u);
+
+    EXPECT_EQ(sizeof(bb_file_entry), 1304u);
+    EXPECT_EQ(offsetof(bb_file_entry, file_id), 0u);
+    EXPECT_EQ(offsetof(bb_file_entry, path), 8u);
+    EXPECT_EQ(offsetof(bb_file_entry, name), 1032u);
+    EXPECT_EQ(offsetof(bb_file_entry, size_bytes), 1288u);
+    EXPECT_EQ(offsetof(bb_file_entry, confidence_tier), 1296u);
+    EXPECT_EQ(offsetof(bb_file_entry, type_tag), 1300u);
+
+    EXPECT_EQ(sizeof(bb_recover_result), 1296u);
+    EXPECT_EQ(offsetof(bb_recover_result, file_id), 0u);
+    EXPECT_EQ(offsetof(bb_recover_result, status), 8u);
+    EXPECT_EQ(offsetof(bb_recover_result, path), 12u);
+    EXPECT_EQ(offsetof(bb_recover_result, error), 1036u);
+
+    EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_COMPLETED), 1);
+    EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_STOPPED), 2);
+    EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_FAILED), 3);
+    EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_PAUSED), 4);
+    EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_RESET), 5);
+
+    EXPECT_EQ(static_cast<int>(BB_RECOVER_OK), 0);
+    EXPECT_EQ(static_cast<int>(BB_RECOVER_SOURCE_GONE), 1);
+    EXPECT_EQ(static_cast<int>(BB_RECOVER_WRITE_FAILED), 2);
+    EXPECT_EQ(static_cast<int>(BB_RECOVER_ABORTED), 3);
+
+    // The enums cross the ABI inside bb_recover_result and the event
+    // callback; their representation must stay int-sized.
+    EXPECT_EQ(sizeof(bb_scan_event_kind), sizeof(int));
+    EXPECT_EQ(sizeof(bb_recover_status), sizeof(int));
+}

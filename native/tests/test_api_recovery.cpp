@@ -43,6 +43,7 @@ void removeDb(const std::string& dbPath) {
     std::filesystem::remove(dbPath);
     std::filesystem::remove(dbPath + "-wal");
     std::filesystem::remove(dbPath + "-shm");
+    std::filesystem::remove(dbPath + ".audit.log");
 }
 
 struct ApiRecoveryTemp {
@@ -793,4 +794,136 @@ TEST(ApiRecovery, PerFileFailureVisibleInResultCallback) {
     EXPECT_EQ(rp.lastId.load(), cap.testId) << "result must echo the requested file id";
     EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tmp.destDir) / "TEST.TXT"))
         << "output exists for a recovery whose source was gone";
+}
+
+TEST(ApiScanReset, RecoveryCannotResolvePreResetIds) {
+    // N2: a metadata-incomplete resume re-walks the tables and replaces the
+    // results generation — BB_SCAN_EVENT_RESET invalidates every id streamed
+    // before it, and the invalidation must be enforced, not just documented:
+    // the generation boundary (row clear + watermark inside the resolution
+    // lock) must already be in place when RESET fires, so no recovery call
+    // racing the reset can resolve pre-reset rows. The white-box half pins
+    // exactly that ordering: at the moment the RESET callback runs, the old
+    // generation's rows must already be gone from the scan db. Pre-fix the
+    // event fires BEFORE the rows are cleared, so this test fails there.
+    ApiRecoveryTemp tmp("byteback_api_reset");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_reset");
+
+    struct ResetProbe {
+        std::atomic<bool> latchEntered{false};
+        std::atomic<bool> latchRelease{false};
+        std::atomic<bool> latchUsed{false};
+        std::atomic<bool> paused{false};
+        std::atomic<bool> resetSeen{false};
+        std::atomic<bool> rowsGoneAtReset{false};
+        std::atomic<bool> rowsPresentAtReset{false};
+        std::atomic<bool> completed{false};
+        // Scan-thread-only writes; the scan thread is the sole writer of all
+        // of these and the test reads them after the events that order them.
+        uint64_t preResetId = 0;
+        uint64_t postResetId = 0;
+        // Written before the scan starts, read-only afterwards — the events
+        // callback is a plain function pointer and cannot capture.
+        std::string dbPath;
+    } rp;
+    rp.dbPath = tmp.dbPath;
+
+    // Latch the scan inside the first progress tick that reports a found
+    // file: the scan is then provably mid-metadata (the metadata-complete
+    // checkpoint only fires after the whole quick-scan leg returns, which a
+    // checkpoint-stop prevents), and generation 1 provably contains at least
+    // one streamed file id.
+    const auto progressCb = [](const bb_scan_progress* p, void* user) {
+        auto* x = static_cast<ResetProbe*>(user);
+        if (p && p->files_found > 0 &&
+            !x->latchUsed.exchange(true, std::memory_order_acq_rel)) {
+            x->latchEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (!x->latchRelease.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto resultsCb = [](const bb_file_entry* batch, uint32_t count, void* user) {
+        auto* x = static_cast<ResetProbe*>(user);
+        if (!batch) return;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!x->resetSeen.load(std::memory_order_acquire)) {
+                if (x->preResetId == 0) x->preResetId = batch[i].file_id;
+            } else {
+                if (x->postResetId == 0) x->postResetId = batch[i].file_id;
+            }
+        }
+    };
+    const auto eventsCb = [](bb_scan_event_kind kind, const char*, void* user) {
+        auto* x = static_cast<ResetProbe*>(user);
+        if (kind == BB_SCAN_EVENT_PAUSED) {
+            x->paused.store(true, std::memory_order_release);
+        } else if (kind == BB_SCAN_EVENT_RESET) {
+            // White-box ordering pin: RESET must fire only after the
+            // generation boundary is in place — the old rows are already
+            // cleared, so a resolution starting now cannot load them even by
+            // racing. Read through an independent connection exactly like
+            // ResidentRecordRecoversByteExact writes through one.
+            byteback::MetadataStore extra;
+            if (extra.open(x->dbPath)) {
+                const int64_t scanId = extra.getLatestScanId();
+                const auto rows = extra.getFiles(scanId, 0, 8);
+                if (rows.empty()) x->rowsGoneAtReset.store(true, std::memory_order_release);
+                else x->rowsPresentAtReset.store(true, std::memory_order_release);
+                extra.close();
+            }
+            x->resetSeen.store(true, std::memory_order_release);
+        } else if (kind == BB_SCAN_EVENT_COMPLETED) {
+            x->completed.store(true, std::memory_order_release);
+        }
+    };
+
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1; // only deep scans resume
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, progressCb, resultsCb, eventsCb, &rp), 0) << bb_last_error();
+
+    ASSERT_TRUE(waitFor(rp.latchEntered, 15000))
+        << "scan never reported a found file in its progress feed";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    rp.latchRelease.store(true, std::memory_order_release);
+
+    ASSERT_TRUE(waitFor(rp.paused, 15000)) << "scan never reached the paused state";
+    ASSERT_NE(rp.preResetId, 0u) << "no pre-reset file id was streamed before the pause";
+
+    ASSERT_EQ(bb_scan_resume(session), 0) << bb_last_error();
+    ASSERT_TRUE(waitFor(rp.completed, 30000)) << "resumed scan never completed";
+    ASSERT_TRUE(rp.resetSeen.load()) << "metadata-incomplete resume never fired RESET";
+    ASSERT_NE(rp.postResetId, 0u) << "no replacement-generation file id was streamed";
+
+    // The ordering half of the fix: at RESET fire time the old rows must be
+    // gone already. Pre-fix the event precedes the clear, so rowsPresentAtReset
+    // is set instead and this assertion fails.
+    EXPECT_TRUE(rp.rowsGoneAtReset.load())
+        << "generation boundary not in place when RESET fired";
+    EXPECT_FALSE(rp.rowsPresentAtReset.load())
+        << "pre-reset rows still in the scan db when RESET fired";
+
+    // The contract half: an id from the dead generation fails resolution,
+    // while a replacement-generation id still resolves.
+    std::filesystem::create_directories(tmp.destDir);
+    const uint64_t deadIds[] = {rp.preResetId};
+    EXPECT_LT(bb_recover_files(session, deadIds, 1, tmp.destDir.c_str(),
+                               nullptr, nullptr, nullptr), 0)
+        << "pre-reset id resolved after the generation reset";
+    const std::string err = bb_last_error();
+    EXPECT_NE(err.find("not in scan results"), std::string::npos) << err;
+
+    const uint64_t liveIds[] = {rp.postResetId};
+    EXPECT_EQ(bb_recover_files(session, liveIds, 1, tmp.destDir.c_str(),
+                               nullptr, nullptr, nullptr), 0)
+        << "post-reset id must still resolve: " << bb_last_error();
+
+    bb_scan_destroy(session);
 }

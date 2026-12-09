@@ -1,0 +1,91 @@
+// api_layout_pins.cpp — compile-time ABI pins for the public C facade.
+// byteback_api.h is pre-freeze, but every consumer (the Qt shell first)
+// binds against exactly this layout, so drift must fail the build — loudly
+// and here — rather than silently corrupt cross-boundary structs. The pins
+// assume the supported 64-bit ABI (LP64/LLP64 alike: pointer size 8,
+// uint64_t alignment 8, int 4); enum representation is int on MSVC/GCC/clang.
+// Nothing in this file emits code: it exists so the static_asserts are
+// compiled in every build that ships the facade, not only in test builds.
+// The runtime mirror assertions live in test_api_header.cpp
+// (ApiLayoutPins.PublicStructsAndEnumsMatchPinnedLayout).
+#include "byteback_api.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+static_assert(std::is_trivially_copyable<bb_drive_info>::value,
+              "bb_drive_info must be trivially copyable for C ABI safety");
+static_assert(std::is_standard_layout<bb_drive_info>::value,
+              "bb_drive_info must be standard-layout for C ABI safety");
+static_assert(std::is_trivially_copyable<bb_scan_options>::value,
+              "bb_scan_options must be trivially copyable for C ABI safety");
+static_assert(std::is_standard_layout<bb_scan_options>::value,
+              "bb_scan_options must be standard-layout for C ABI safety");
+static_assert(std::is_trivially_copyable<bb_scan_progress>::value,
+              "bb_scan_progress must be trivially copyable for C ABI safety");
+static_assert(std::is_standard_layout<bb_scan_progress>::value,
+              "bb_scan_progress must be standard-layout for C ABI safety");
+static_assert(std::is_trivially_copyable<bb_file_entry>::value,
+              "bb_file_entry must be trivially copyable for C ABI safety");
+static_assert(std::is_standard_layout<bb_file_entry>::value,
+              "bb_file_entry must be standard-layout for C ABI safety");
+static_assert(std::is_trivially_copyable<bb_recover_result>::value,
+              "bb_recover_result must be trivially copyable for C ABI safety");
+static_assert(std::is_standard_layout<bb_recover_result>::value,
+              "bb_recover_result must be standard-layout for C ABI safety");
+
+static_assert(sizeof(void*) == 8, "ABI pins assume 64-bit pointers");
+
+// bb_drive_info
+static_assert(offsetof(bb_drive_info, id) == 0, "bb_drive_info.id offset changed");
+static_assert(offsetof(bb_drive_info, label) == 256, "bb_drive_info.label offset changed");
+static_assert(offsetof(bb_drive_info, size_bytes) == 512, "bb_drive_info.size_bytes offset changed");
+static_assert(offsetof(bb_drive_info, is_removable) == 520, "bb_drive_info.is_removable offset changed");
+static_assert(offsetof(bb_drive_info, is_system) == 524, "bb_drive_info.is_system offset changed");
+static_assert(sizeof(bb_drive_info) == 528, "bb_drive_info size changed");
+
+// bb_scan_options
+static_assert(offsetof(bb_scan_options, source_id) == 0, "bb_scan_options.source_id offset changed");
+static_assert(offsetof(bb_scan_options, deep) == 8, "bb_scan_options.deep offset changed");
+static_assert(offsetof(bb_scan_options, db_path) == 16, "bb_scan_options.db_path offset changed");
+static_assert(sizeof(bb_scan_options) == 24, "bb_scan_options size changed");
+
+// bb_scan_progress
+static_assert(offsetof(bb_scan_progress, bytes_scanned) == 0, "bb_scan_progress.bytes_scanned offset changed");
+static_assert(offsetof(bb_scan_progress, bytes_total) == 8, "bb_scan_progress.bytes_total offset changed");
+static_assert(offsetof(bb_scan_progress, files_found) == 16, "bb_scan_progress.files_found offset changed");
+static_assert(sizeof(bb_scan_progress) == 24, "bb_scan_progress size changed");
+
+// bb_file_entry
+static_assert(offsetof(bb_file_entry, file_id) == 0, "bb_file_entry.file_id offset changed");
+static_assert(offsetof(bb_file_entry, path) == 8, "bb_file_entry.path offset changed");
+static_assert(offsetof(bb_file_entry, name) == 1032, "bb_file_entry.name offset changed");
+static_assert(offsetof(bb_file_entry, size_bytes) == 1288, "bb_file_entry.size_bytes offset changed");
+static_assert(offsetof(bb_file_entry, confidence_tier) == 1296, "bb_file_entry.confidence_tier offset changed");
+static_assert(offsetof(bb_file_entry, type_tag) == 1300, "bb_file_entry.type_tag offset changed");
+static_assert(sizeof(bb_file_entry) == 1304, "bb_file_entry size changed");
+
+// bb_recover_result
+static_assert(offsetof(bb_recover_result, file_id) == 0, "bb_recover_result.file_id offset changed");
+static_assert(offsetof(bb_recover_result, status) == 8, "bb_recover_result.status offset changed");
+static_assert(offsetof(bb_recover_result, path) == 12, "bb_recover_result.path offset changed");
+static_assert(offsetof(bb_recover_result, error) == 1036, "bb_recover_result.error offset changed");
+static_assert(sizeof(bb_recover_result) == 1296, "bb_recover_result size changed");
+
+// Enum representation: both enums cross the ABI (inside bb_recover_result
+// and as the bb_scan_event_cb parameter), so their underlying size is part
+// of the layout, not just their values.
+static_assert(sizeof(bb_scan_event_kind) == sizeof(int), "bb_scan_event_kind representation changed");
+static_assert(sizeof(bb_recover_status) == sizeof(int), "bb_recover_status representation changed");
+
+static_assert(BB_SCAN_EVENT_COMPLETED == 1, "BB_SCAN_EVENT_COMPLETED value changed");
+static_assert(BB_SCAN_EVENT_STOPPED == 2, "BB_SCAN_EVENT_STOPPED value changed");
+static_assert(BB_SCAN_EVENT_FAILED == 3, "BB_SCAN_EVENT_FAILED value changed");
+static_assert(BB_SCAN_EVENT_PAUSED == 4, "BB_SCAN_EVENT_PAUSED value changed");
+static_assert(BB_SCAN_EVENT_RESET == 5, "BB_SCAN_EVENT_RESET value changed");
+
+static_assert(BB_RECOVER_OK == 0, "BB_RECOVER_OK value changed");
+static_assert(BB_RECOVER_SOURCE_GONE == 1, "BB_RECOVER_SOURCE_GONE value changed");
+static_assert(BB_RECOVER_WRITE_FAILED == 2, "BB_RECOVER_WRITE_FAILED value changed");
+static_assert(BB_RECOVER_ABORTED == 3, "BB_RECOVER_ABORTED value changed");

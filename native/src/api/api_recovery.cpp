@@ -438,8 +438,11 @@ void recoverWorker(RecoverJob job) {
             }
             // I5-lite: recovery audit parity with BatchRecoverWorker — only
             // successful recoveries with a real output path are chained.
+            // Per-db binding (N1): the session's own keyed logger — a recovery
+            // worker outliving its scan can overlap a later session, and the
+            // event must still land in THIS scan db's chain.
             if (one.success && !one.destPath.empty()) {
-                forensic::AuditLogger::GetInstance().LogEvent(
+                job.session->auditLogger->LogEvent(
                     "RECOVER | scan=" + std::to_string(job.scanId) +
                     " file=" + std::to_string(index < job.ids.size() ? job.ids[index] : 0) +
                     " dest=" + one.destPath +
@@ -476,14 +479,25 @@ void recoverWorker(RecoverJob job) {
 // Resolve caller file ids straight against the scan rows: getFileById is
 // scan-scoped, so an id from another scan — or a dead id from before a
 // RESET (resume row-clearing deletes the rows, and AUTOINCREMENT never
-// reissues them) — simply fails to load. That makes generation scoping
-// free: no generation counter is needed because the rows ARE the
-// generation. getFileById returns the full row including resident_blob, so
-// NTFS resident payloads reach RecoveryEngine intact.
+// reissues them) — simply fails to load. The rows ARE the generation, and
+// resolveMu makes the check atomic against the reset itself (N2): the
+// generation boundary — watermark plus row clear — lands inside the same
+// lock before BB_SCAN_EVENT_RESET fires, so a resolution either completed
+// before the consumer could know the ids were dead, or it runs here after
+// the boundary and fails. The watermark check rejects the dead generation
+// even before the db roundtrip: every id the dying generation exposed is at
+// or below it, every replacement id above it. getFileById returns the full
+// row including resident_blob, so NTFS resident payloads reach
+// RecoveryEngine intact.
 bool resolveIds(bb_scan_session* s, const uint64_t* fileIds, uint32_t count,
                 std::vector<byteback::FileRecord>& out, uint64_t& missing) {
+    std::lock_guard<std::mutex> lock(s->resolveMu);
     out.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
+        if (fileIds[i] <= s->resetWatermark) {
+            missing = fileIds[i];
+            return false;
+        }
         const byteback::FileRecord full =
             s->store.getFileById(static_cast<int64_t>(fileIds[i]), s->scanId);
         if (full.id <= 0) {

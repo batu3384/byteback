@@ -10,10 +10,12 @@
 #include "byteback_db.h"
 #include "scan_coordinator.h"
 #include "scan/dedup_index.h"
+#include "forensic/audit_logger.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -84,6 +86,29 @@ struct bb_scan_session {
     std::mutex recoverMu;
     std::thread recoverThread;
     std::atomic<bool> recoverActive{false};
+
+    // Audit binding (N1): one hash-chained log per scan db. Sessions on the
+    // same db path share one logger through the keyed registry in
+    // api_scan.cpp (the chain is single-writer by construction); sessions on
+    // different db paths can never cross-write — the process-wide singleton
+    // re-initialized per scan db could, because queued events drain into
+    // whichever file is current at write time. Owned shared: the last
+    // session using a db path shuts the logger down inside bb_scan_destroy.
+    std::shared_ptr<forensic::AuditLogger> auditLogger;
+
+    // RESET generation guard (N2): resolveMu serializes recovery id
+    // resolution (api_recovery.cpp resolveIds) against the results-generation
+    // reset in scanFileFound. The row clear happens inside this lock and
+    // BB_SCAN_EVENT_RESET fires only after it, so a resolution either
+    // completes before the clear (the rows were still valid — RESET had not
+    // fired, the consumer could not know) or after it (the rows are gone and
+    // resolution fails). resetWatermark is the highest scan-row id of the
+    // dying generation, captured inside the same critical section; because
+    // files.id is AUTOINCREMENT the replacement generation's ids are all
+    // strictly greater, so any id at or below the watermark belongs to a
+    // dead generation and resolution rejects it before touching the db.
+    std::mutex resolveMu;
+    uint64_t resetWatermark = 0;
 };
 
 namespace byteback::api {

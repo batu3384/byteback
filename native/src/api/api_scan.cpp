@@ -22,8 +22,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,6 +54,32 @@ std::atomic<bool> g_facadeScanActive{false};
 bool tryAcquireScanSlot() {
     bool expected = false;
     return g_facadeScanActive.compare_exchange_strong(expected, true);
+}
+
+// Audit logger registry, keyed by the audit log path (N1): one hash-chained
+// log per scan db. Sessions on the same db path share one logger, so the
+// chain stays single-writer even when sessions overlap in time; sessions on
+// different db paths can never cross-write, which the process-wide
+// AuditLogger singleton could not guarantee — re-initializing it per scan
+// db rebinds the file while older sessions' queued events are still
+// draining, and synchronous critical writers land in whichever file is
+// current. The registry holds weak refs only: the last session using a db
+// path shuts the logger down inside bb_scan_destroy. The key is the verbatim
+// db_path string — differing spellings of the same file do not share a
+// logger, same caveat as the scan db itself.
+std::mutex g_auditRegistryMu;
+std::unordered_map<std::string, std::weak_ptr<forensic::AuditLogger>> g_auditRegistry;
+
+std::shared_ptr<forensic::AuditLogger> auditLoggerForDb(const std::string& dbPath) {
+    const std::string key = dbPath + ".audit.log";
+    std::lock_guard<std::mutex> lock(g_auditRegistryMu);
+    std::shared_ptr<forensic::AuditLogger> logger = g_auditRegistry[key].lock();
+    if (!logger) {
+        logger = std::make_shared<forensic::AuditLogger>();
+        logger->Initialize(key);
+        g_auditRegistry[key] = logger;
+    }
+    return logger;
 }
 
 } // namespace
@@ -207,8 +235,24 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
         // RESET tells the consumer to drop every entry streamed so far —
         // the re-stream is a replacement, so nothing is ever duplicated in
         // consumer state (I2), and the old ids die with their rows.
+        //
+        // Generation guard (N2): the watermark and the row clear are atomic
+        // against recovery resolution through resolveMu, and RESET fires only
+        // after the boundary is in place — so no recovery call that races the
+        // reset can resolve pre-reset rows: resolution either completed before
+        // the clear (the consumer could not yet know the ids were dead) or it
+        // starts after and fails the generation check. The watermark is the
+        // zipped-id high-watermark: every scan-row id this generation exposed
+        // is at or below it, and AUTOINCREMENT guarantees every replacement id
+        // is above it.
+        bool cleared = false;
+        {
+            std::lock_guard<std::mutex> lock(s->resolveMu);
+            s->resetWatermark = static_cast<uint64_t>(s->lastFileRowId);
+            cleared = s->store.clearScanRecords(s->scanId);
+        }
         fireEvent(s, BB_SCAN_EVENT_RESET, "");
-        if (!s->store.clearScanRecords(s->scanId)) {
+        if (!cleared) {
             s->dbFlushFailed.store(true);
             s->coordinator.requestStop();
             return;
@@ -336,8 +380,10 @@ void scanFinished(bb_scan_session* s, int status) {
     }
     s->store.completeScan(s->scanId, dbStatus);
     // I5-lite: lifecycle audit parity with the bridge — the scan's terminal
-    // transition is a forensic event.
-    forensic::AuditLogger::GetInstance().LogEvent(
+    // transition is a forensic event. Per-db binding: the session's own
+    // keyed logger, so the event lands in this scan db's chain regardless of
+    // what other sessions do (N1).
+    s->auditLogger->LogEvent(
         "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=" + std::to_string(dbStatus));
 
     // The terminal/PAUSED event fires only now: every result batch has been
@@ -406,21 +452,35 @@ bool startsWithNoCase(const std::string& s, const char* prefix) {
 // image scan makes overwriting evidence legal. Only regular-file spellings
 // (plain paths, "\\?\X:\..." and "\\?\UNC\..." file forms) reach the image
 // class; anything else carrying a device-namespace prefix fails closed.
+//
+// Slash normalization (C1 residual): Windows accepts forward slashes in
+// these device namespace spellings — "//?/PhysicalDrive0", "//./PhysicalDrive0"
+// and "//?/GLOBALROOT/Device/Harddisk0/DR0" resolve to the same device objects
+// as their backslash forms (verified with read-only CreateFileW probes). The
+// classification therefore runs on a slash-normalized copy. Normalization
+// only ever ADDS device likeness, never removes it — every backslash form
+// is already spelled with backslashes — so the compare can never turn a
+// device spelling into a non-device one. The evidence-image path handed to
+// the engine stays the caller's original spelling.
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
+    std::string norm = sourceId;
+    for (char& c : norm) {
+        if (c == '/') c = '\\';
+    }
     static const char kDosPrefix[] = "\\\\.\\PhysicalDrive";
     static const char kExtPrefix[] = "\\\\?\\PhysicalDrive";
     std::string digits;
     bool driveSpelling = false;
     for (const char* prefix : {kDosPrefix, kExtPrefix}) {
         const size_t n = std::strlen(prefix);
-        if (sourceId.size() > n && startsWithNoCase(sourceId, prefix)) {
-            digits = sourceId.substr(n);
+        if (norm.size() > n && startsWithNoCase(norm, prefix)) {
+            digits = norm.substr(n);
             driveSpelling = true;
             break;
         }
     }
-    if (!driveSpelling) digits = sourceId; // bare-number convenience form
+    if (!driveSpelling) digits = norm; // bare-number convenience form
     if (const auto idx = byteback::parseDriveIndex(digits)) {
         drivePath = std::to_string(*idx);
         driveIndex = *idx;
@@ -429,20 +489,20 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
     if (driveSpelling) return false; // PhysicalDrive spelling with junk suffix
 
     // Device namespace forms that are not regular files — fail closed.
-    if (startsWithNoCase(sourceId, "\\\\?\\GLOBALROOT\\") ||
-        startsWithNoCase(sourceId, "\\Device\\") ||
-        startsWithNoCase(sourceId, "\\??\\") ||
-        startsWithNoCase(sourceId, "\\\\?\\Volume{") ||
-        startsWithNoCase(sourceId, "\\\\.\\Volume{") ||
-        startsWithNoCase(sourceId, "\\\\.\\") ||
-        startsWithNoCase(sourceId, "\\\\?\\")) {
+    if (startsWithNoCase(norm, "\\\\?\\GLOBALROOT\\") ||
+        startsWithNoCase(norm, "\\Device\\") ||
+        startsWithNoCase(norm, "\\??\\") ||
+        startsWithNoCase(norm, "\\\\?\\Volume{") ||
+        startsWithNoCase(norm, "\\\\.\\Volume{") ||
+        startsWithNoCase(norm, "\\\\.\\") ||
+        startsWithNoCase(norm, "\\\\?\\")) {
         // The surviving "\\?\" cases after the drive-letter/UNC file forms
         // below are unknown namespace shapes — fail closed rather than guess.
         const bool fileForm =
-            (sourceId.size() > 6 && startsWithNoCase(sourceId, "\\\\?\\") &&
-             ((sourceId[4] >= 'A' && sourceId[4] <= 'Z') || (sourceId[4] >= 'a' && sourceId[4] <= 'z')) &&
-             sourceId[5] == ':') ||
-            startsWithNoCase(sourceId, "\\\\?\\UNC\\");
+            (norm.size() > 6 && startsWithNoCase(norm, "\\\\?\\") &&
+             ((norm[4] >= 'A' && norm[4] <= 'Z') || (norm[4] >= 'a' && norm[4] <= 'z')) &&
+             norm[5] == ':') ||
+            startsWithNoCase(norm, "\\\\?\\UNC\\");
         if (!fileForm) return false;
     }
     target.imagePath = sourceId;
@@ -480,10 +540,17 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
         return nullptr;
     }
     // Audit chain parity with the bridge: one hash-chained log per scan db.
-    // Initialize is append-safe across re-opens, so repeated sessions of the
-    // same process extend one continuous chain per database file.
-    forensic::AuditLogger::GetInstance().Initialize(s->dbPath + ".audit.log");
-    forensic::AuditLogger::GetInstance().LogEvent("SESSION_START | facade=1");
+    // Keyed per-db binding (N1) — see auditLoggerForDb. Logger creation
+    // spawns the writer thread; failure here fails the session rather than
+    // scan without forensic evidence.
+    try {
+        s->auditLogger = auditLoggerForDb(s->dbPath);
+    } catch (...) {
+        setError("bb_scan_create: cannot initialize audit log");
+        delete s;
+        return nullptr;
+    }
+    s->auditLogger->LogEvent("SESSION_START | facade=1");
     return s;
 }
 
@@ -578,26 +645,37 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
     s->lastProgCb = {};
     s->dedup.clear();
     s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
+    // SCAN_START is chained BEFORE the worker spawns (N1): a tiny scan can
+    // otherwise reach scanFinished and chain SCAN_END before this thread
+    // enqueued SCAN_START — end-before-start even within one session. Both
+    // events are non-critical, so they travel the same FIFO queue, and
+    // enqueue order is the chain order.
+    s->auditLogger->LogEvent(
+        "SCAN_START | drive=" + drivePath + " | type=" + scanType +
+        " | scanId=" + std::to_string(s->scanId));
     try {
         startLeg(s, drivePath, std::move(target));
     } catch (const std::exception& e) {
         // Thread spawn failed: no scan worker means scanFinished never runs,
         // so the slot, the state machine and the scan row all unwind here.
+        // The audit chain still closes the lifecycle it opened: the scan row
+        // is failed(3) and the chain records the same terminal transition.
         s->state.store(bb_scan_session::StateCreated, std::memory_order_release);
         s->store.completeScan(s->scanId, 3);
+        s->auditLogger->LogEvent(
+            "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=3");
         releaseScanSlot(s);
         setError(std::string("bb_scan_start: cannot start scan thread: ") + e.what());
         return -1;
     } catch (...) {
         s->state.store(bb_scan_session::StateCreated, std::memory_order_release);
         s->store.completeScan(s->scanId, 3);
+        s->auditLogger->LogEvent(
+            "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=3");
         releaseScanSlot(s);
         setError("bb_scan_start: cannot start scan thread");
         return -1;
     }
-    forensic::AuditLogger::GetInstance().LogEvent(
-        "SCAN_START | drive=" + drivePath + " | type=" + scanType +
-        " | scanId=" + std::to_string(s->scanId));
     return 0;
 }
 
