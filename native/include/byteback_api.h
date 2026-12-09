@@ -122,6 +122,27 @@ typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user
  * The engine copies paths and dest_dir as needed; user is caller-owned. cb
  * fires on an engine worker thread, and bb_scan_destroy blocks until no
  * callbacks are in flight.
+ *
+ * Destination policy, validated synchronously before this call returns:
+ * dest_dir must already exist as a directory (recovery never silently
+ * creates a directory tree), must be writable, must not resolve into a
+ * system or persistence location (system root, Program Files, startup
+ * folders — evaluated after full canonicalization, so junctions, symlinks,
+ * 8.3 aliases and "\\?\" wrapping cannot disguise the target), must not be
+ * a network share, and must not sit on the physical disk being scanned.
+ * The canonical destination — not the caller's spelling — is what the
+ * worker writes into. One recovery batch at a time per session.
+ *
+ * Progress semantics: done counts PROCESSED files, not successes. The ABI
+ * carries no per-file status, so a file whose data can no longer be read
+ * still advances done. Consumers must verify recovery outcomes by checking
+ * that each expected output file exists in dest_dir. Output files are
+ * written flat into dest_dir under sanitized unique names.
+ *
+ * Round-trip limit: bb_file_entry.path is fixed-capacity and scan entries
+ * with longer paths are truncated in the entry. A truncated path cannot
+ * resolve back to its scan row, so such files are listable but not
+ * recoverable through this ABI (the call fails with "not in scan results").
  */
 int  bb_recover_files(bb_scan_session*, const char** paths, uint32_t count,
                       const char* dest_dir, bb_recover_progress_cb cb, void* user);

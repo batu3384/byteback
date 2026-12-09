@@ -4,18 +4,29 @@
 // result callback exactly as a shell consumer would receive it, and that
 // path is fed back into bb_recover_files.
 #include "byteback_api.h"
+#include "byteback_db.h"
 #include "fixtures/volume_fixtures.h"
 #include "test_temp_path.h"
+
+// White-box access to the facade's destination guard: canonicalization and
+// the evidence-disk comparison are exercised directly against the real
+// temp volume — a physical-drive scan cannot be fixture-generated without
+// admin rights and real hardware (same pattern as api_common.h coverage in
+// test_api_scan.cpp).
+#include "../src/api/api_common.h"
 
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 
 namespace {
 
@@ -380,4 +391,357 @@ TEST(ApiRecovery, DestroyJoinsRecoveryWorker) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_FALSE(jp.probe.callbackAfterDestroy.load())
         << "recovery callback fired after bb_scan_destroy returned";
+}
+
+TEST(ApiRecovery, ResidentRecordRecoversByteExact) {
+    // H1: NTFS resident payloads live in resident_blob, which getFiles omits
+    // from list rows — the resolution path must reload the full row or the
+    // recovered file is empty garbage. A scan-generated fixture cannot carry
+    // a resident row without a full NTFS image, so the row enters the scan db
+    // through a second MetadataStore connection exactly the way the scan
+    // pipeline writes it (insertFile persists resident_blob; proven by
+    // MetadataStoreTest.ResidentBlobRoundTrip).
+    ApiRecoveryTemp tmp("byteback_api_rec_resident");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_resident");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    std::filesystem::create_directories(tmp.destDir);
+
+    {
+        byteback::MetadataStore extra;
+        ASSERT_TRUE(extra.open(tmp.dbPath));
+        const int64_t scanId = extra.getLatestScanId();
+        ASSERT_GT(scanId, 0);
+        byteback::FileRecord rec;
+        rec.name = "tiny.txt";
+        rec.path = "/tiny.txt";
+        rec.sizeBytes = 5;
+        rec.source = "ntfs_mft";
+        rec.residentData = {'h', 'e', 'l', 'l', 'o'};
+        ASSERT_GT(extra.insertFile(scanId, rec), 0);
+        extra.close();
+    }
+
+    RecoverProbe probe;
+    const char* paths[] = {"/tiny.txt"};
+    ASSERT_EQ(recoverWithRetry(session, paths, 1, tmp.destDir.c_str(),
+                               recoverProgress, &probe, 15000), 0)
+        << bb_last_error();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (probe.lastDone.load(std::memory_order_relaxed) < 1 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    bb_scan_destroy(session);
+
+    EXPECT_GE(probe.calls.load(), 1u) << "progress callback never fired";
+    const auto outPath = std::filesystem::path(tmp.destDir) / "tiny.txt";
+    ASSERT_TRUE(std::filesystem::exists(outPath)) << "resident output file missing";
+    // Byte-exact: exactly the 5 resident bytes, no more, no less.
+    EXPECT_EQ(std::filesystem::file_size(outPath), 5u);
+    std::ifstream in(outPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    std::string content((std::istreambuf_iterator<char>(in)), {});
+    EXPECT_EQ(content, "hello");
+}
+
+TEST(ApiRecovery, DestOnEvidenceDiskRejected) {
+    // H2 white-box: the guard must reject exactly the physical disk backing
+    // the destination volume and nothing else. A physical-drive scan cannot
+    // be fixture-generated (needs admin + real hardware), so the comparison
+    // runs against the REAL temp volume's extents with fabricated source
+    // indices — the resolution machinery is the live one, only the scan
+    // source is simulated.
+    const auto dir = bytebackTestTemp("byteback_api_rec_guard");
+    std::filesystem::create_directories(dir);
+    const std::string canon = byteback::api::canonicalizeExistingDir(dir.string());
+    ASSERT_FALSE(canon.empty()) << "canonicalize failed for a real temp dir";
+
+#ifdef _WIN32
+    const auto disks = byteback::api::destDiskNumbers(canon);
+    ASSERT_FALSE(disks.empty()) << "volume disk extents unresolvable for the temp volume";
+    for (const int d : disks) {
+        EXPECT_GE(d, 0);
+        EXPECT_LT(d, 64) << "implausible disk number " << d;
+    }
+    // Every disk backing the temp volume counts as evidence when scanned.
+    for (const int d : disks) {
+        EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canon, d))
+            << "dest on scanned disk " << d << " not rejected";
+    }
+    // A disk number that cannot exist on this machine is not evidence.
+    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, 9999));
+    // Evidence-image scans (kScanImageDriveIndex == -2) never trigger the
+    // guard — the image is a static file, mirroring the bridge.
+    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, -2));
+#else
+    // POSIX has no physical-drive scans in this engine generation: the guard
+    // degrades to a no-op and never blocks.
+    EXPECT_TRUE(byteback::api::destDiskNumbers(canon).empty());
+    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, 0));
+#endif
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ApiRecovery, CanonicalizationBypassRejected) {
+    // H3 white-box: lexical volume identification is bypassable, canonical
+    // volume identification is not. Both the extended-prefix disguise and a
+    // junction must collapse onto the same canonical target — and the
+    // evidence guard composed with canonicalization sees through them.
+    const auto targetFs = bytebackTestTemp("byteback_api_rec_canon_target");
+    std::filesystem::create_directories(targetFs);
+    const std::string target = targetFs.string();
+    const std::string canonTarget = byteback::api::canonicalizeExistingDir(target);
+    ASSERT_FALSE(canonTarget.empty());
+
+#ifdef _WIN32
+    // Bypass attempt 1: \\?\ extended-length prefix. The lexical letter
+    // regexes of a naive guard see a different string; canonicalization must
+    // produce byte-identical output for both spellings.
+    std::string extended = target;
+    if (extended.size() >= 2 && extended[1] == ':') {
+        for (char& c : extended) if (c == '/') c = '\\';
+        extended = "\\\\?\\" + extended;
+        const std::string canonExtended = byteback::api::canonicalizeExistingDir(extended);
+        ASSERT_FALSE(canonExtended.empty()) << "extended-prefix form did not resolve";
+        EXPECT_EQ(canonExtended, canonTarget) << "extended-prefix disguise survived canonicalization";
+    } else {
+        ADD_FAILURE() << "temp path shape unexpected, cannot build extended form: " << target;
+    }
+
+    // Bypass attempt 2: junction. A junction on volume X can point into
+    // volume Y; only reparse resolution reveals the real volume. Junctions
+    // need no admin rights (unlike symlinks).
+    const auto linkFs = bytebackTestTemp("byteback_api_rec_canon_jlink");
+    const std::string link = linkFs.string();
+    std::filesystem::remove(linkFs); // mklink must create the entry itself
+    std::string linkNative = link;
+    std::string targetNative = target;
+    for (char& c : linkNative) if (c == '/') c = '\\';
+    for (char& c : targetNative) if (c == '/') c = '\\';
+    const std::string cmd = "mklink /J \"" + linkNative + "\" \"" + targetNative + "\" >nul 2>&1";
+    const int rc = std::system(cmd.c_str());
+    ASSERT_EQ(rc, 0) << "junction creation failed (cmd mklink /J): " << link << " -> " << target;
+    const std::string canonLink = byteback::api::canonicalizeExistingDir(link);
+    ASSERT_FALSE(canonLink.empty()) << "canonicalize through junction failed";
+    EXPECT_EQ(canonLink, canonTarget)
+        << "junction disguise survived canonicalization: " << canonLink << " vs " << canonTarget;
+    std::error_code ec;
+    std::filesystem::remove(linkFs, ec); // removes the junction, not the target
+
+    // Composition, end to end: the guard fed either spelling's canonical
+    // form rejects the same evidence disk identically — no spelling escapes.
+    const auto disks = byteback::api::destDiskNumbers(canonTarget);
+    ASSERT_FALSE(disks.empty());
+    EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canonTarget, disks.front()));
+    EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canonLink, disks.front()));
+#else
+    // POSIX canonicalization: realpath collapses symlinked components. The
+    // bypass coverage is the canonicalize primitive itself — a nonexistent
+    // path cannot canonicalize.
+    EXPECT_TRUE(byteback::api::canonicalizeExistingDir("/nonexistent-bb-path").empty());
+#endif
+    std::filesystem::remove_all(targetFs);
+}
+
+TEST(ApiRecovery, ExtendedPrefixDestRecovers) {
+#ifdef _WIN32
+    // M1 pin: the write target is the validated canonical location even when
+    // the caller spells the destination through a \\?\ extended prefix —
+    // recovery must succeed and land exactly there.
+    ApiRecoveryTemp tmp("byteback_api_rec_extprefix");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_extprefix");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_TRUE(cap.sawTest.load());
+    std::filesystem::create_directories(tmp.destDir);
+
+    std::string extended = tmp.destDir;
+    for (char& c : extended) if (c == '/') c = '\\';
+    ASSERT_TRUE(extended.size() >= 2 && extended[1] == ':') << extended;
+    extended = "\\\\?\\" + extended;
+
+    RecoverProbe probe;
+    const char* paths[] = {cap.testPath.c_str()};
+    ASSERT_EQ(recoverWithRetry(session, paths, 1, extended.c_str(),
+                               recoverProgress, &probe, 15000), 0)
+        << bb_last_error();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (probe.lastDone.load(std::memory_order_relaxed) < 1 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    bb_scan_destroy(session);
+
+    EXPECT_GE(probe.calls.load(), 1u);
+    const auto outPath = std::filesystem::path(tmp.destDir) / "TEST.TXT";
+    ASSERT_TRUE(std::filesystem::exists(outPath))
+        << "output missing at the real location after extended-prefix recovery";
+    std::ifstream in(outPath, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), {});
+    EXPECT_EQ(content, "Hello FAT16");
+#else
+    GTEST_SKIP() << "extended-length prefixes are a Windows path form";
+#endif
+}
+
+TEST(ApiRecovery, DestSystemLocationsRejected) {
+    // Q2/Q3: the shell's system+persistence blocklist, enforced at the facade
+    // boundary. White-box table first — destPolicyViolation is a pure string
+    // function over the canonical form, so the comparison matrix needs no
+    // filesystem fixtures.
+#ifdef _WIN32
+    const std::string sysRoot = [] {
+        const char* v = std::getenv("SystemRoot");
+        return v && v[0] ? std::string(v) : std::string("C:\\Windows");
+    }();
+    const std::string programFiles = [] {
+        const char* v = std::getenv("ProgramFiles");
+        return v && v[0] ? std::string(v) : std::string("C:\\Program Files");
+    }();
+    using byteback::api::destPolicyViolation;
+    // Exact root, subdirectory and case-variant all blocked.
+    EXPECT_NE(destPolicyViolation("\\\\?\\" + sysRoot), nullptr);
+    EXPECT_NE(destPolicyViolation("\\\\?\\" + sysRoot + "\\System32"), nullptr);
+    std::string mixed = "\\\\?\\" + sysRoot;
+    for (char& c : mixed) c = static_cast<char>(::toupper(c));
+    EXPECT_NE(destPolicyViolation(mixed), nullptr) << "case variant escaped";
+    EXPECT_NE(destPolicyViolation("\\\\?\\" + programFiles), nullptr);
+    // Startup folders are persistence locations: blocked without exception.
+    if (const char* appData = std::getenv("APPDATA")) {
+        EXPECT_NE(destPolicyViolation("\\\\?\\" + std::string(appData) +
+                                      "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"), nullptr);
+    }
+    if (const char* programData = std::getenv("ProgramData")) {
+        EXPECT_NE(destPolicyViolation("\\\\?\\" + std::string(programData) +
+                                      "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp"), nullptr);
+    }
+    // Network shares are not writable recovery destinations.
+    EXPECT_NE(destPolicyViolation("\\\\?\\UNC\\server\\share\\out"), nullptr);
+    // Drive roots and ordinary user dirs stay allowed.
+    EXPECT_EQ(destPolicyViolation("\\\\?\\C:\\"), nullptr);
+    EXPECT_EQ(destPolicyViolation("\\\\?\\D:\\Recovered"), nullptr);
+
+    // End to end. The plain spelling is already caught by the engine's
+    // lexical destDirIsSafe; the proof that the CANONICAL blocklist fires is
+    // the "\\?\"-wrapped spelling, which defeats the lexical prefix check
+    // but not canonicalization. Nothing is ever written — the policy check
+    // precedes the writability probe.
+    ApiRecoveryTemp tmp("byteback_api_rec_sysroot");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_sysroot");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_TRUE(cap.sawTest.load());
+    const char* paths[] = {cap.testPath.c_str()};
+    EXPECT_LT(bb_recover_files(session, paths, 1, sysRoot.c_str(), recoverProgress, nullptr), 0)
+        << "plain SystemRoot spelling must be rejected";
+    std::string extended = sysRoot;
+    for (char& c : extended) if (c == '/') c = '\\';
+    if (extended.size() >= 2 && extended[1] == ':') {
+        extended = "\\\\?\\" + extended;
+        EXPECT_LT(bb_recover_files(session, paths, 1, extended.c_str(), recoverProgress, nullptr), 0);
+        const std::string err = bb_last_error();
+        EXPECT_FALSE(err.empty());
+        EXPECT_NE(err.find("system root"), std::string::npos) << err;
+    }
+    bb_scan_destroy(session);
+#else
+    using byteback::api::destPolicyViolation;
+    EXPECT_EQ(destPolicyViolation("/tmp/out"), nullptr);
+    EXPECT_EQ(destPolicyViolation("\\\\?\\C:\\Windows"), nullptr)
+        << "Windows path forms mean nothing on POSIX";
+#endif
+}
+
+TEST(ApiRecovery, DestUnwritableRejected) {
+    // Q-spec note: existence is not write access. An existing but unwritable
+    // destination must fail synchronously with a thread-local error rather
+    // than surface as unattributable per-file worker failures.
+    ApiRecoveryTemp tmp("byteback_api_rec_unwritable");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_unwritable");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_TRUE(cap.sawTest.load());
+
+    const auto roDirFs = bytebackTestTemp("byteback_api_rec_ro_dir");
+    std::filesystem::create_directories(roDirFs);
+    const std::string roDir = roDirFs.string();
+#ifdef _WIN32
+    // Deny write-data to Everyone — explicit denies bind administrators too,
+    // so the test is stable under elevation. WD is deliberately narrow: the
+    // blanket (W) deny also blocks opening the directory itself (verified
+    // empirically), which would reject at canonicalization instead of
+    // exercising the writability probe. The dir stays deletable: deletion
+    // needs write on the PARENT, not the child.
+    std::string nativeDir = roDir;
+    for (char& c : nativeDir) if (c == '/') c = '\\';
+    const std::string cmd = "icacls \"" + nativeDir + "\" /deny *S-1-1-0:(OI)(CI)(WD) >nul 2>&1";
+    const int rc = std::system(cmd.c_str());
+    ASSERT_EQ(rc, 0) << "icacls deny failed";
+    bool aclReset = false;
+    auto cleanup = [&] {
+        if (!aclReset) {
+            const std::string undo = "icacls \"" + nativeDir + "\" /reset >nul 2>&1";
+            std::system(undo.c_str());
+            aclReset = true;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(roDirFs, ec);
+    };
+#else
+    ASSERT_EQ(::chmod(roDir.c_str(), 0500), 0) << "chmod failed";
+    auto cleanup = [&] {
+        ::chmod(roDir.c_str(), 0700);
+        std::error_code ec;
+        std::filesystem::remove_all(roDirFs, ec);
+    };
+#endif
+
+    const char* paths[] = {cap.testPath.c_str()};
+    EXPECT_LT(bb_recover_files(session, paths, 1, roDir.c_str(), recoverProgress, nullptr), 0);
+    const std::string err = bb_last_error();
+    EXPECT_FALSE(err.empty());
+    EXPECT_NE(err.find("writable"), std::string::npos) << err;
+
+    bb_scan_destroy(session);
+    cleanup();
+}
+
+TEST(ApiRecovery, PartialFailureReportsDoneWithoutOutput) {
+    // Q5 pin: the ABI progress callback carries only (done,total) — no
+    // per-file status fits. done therefore counts PROCESSED attempts, not
+    // successes, and consumers must verify outputs by existence. Deleting
+    // the evidence image after scan completion makes every binding fail on
+    // the worker: the batch still reports done == total while no output
+    // exists. This pins the documented semantics against silent drift.
+    ApiRecoveryTemp tmp("byteback_api_rec_partial");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_partial");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_TRUE(cap.sawTest.load());
+    std::filesystem::create_directories(tmp.destDir);
+
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::remove(tmp.imagePath, ec))
+        << "image still locked after scan completion — binding assumptions changed";
+
+    RecoverProbe probe;
+    const char* paths[] = {cap.testPath.c_str()};
+    ASSERT_EQ(bb_recover_files(session, paths, 1, tmp.destDir.c_str(),
+                               recoverProgress, &probe), 0)
+        << bb_last_error();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (probe.lastDone.load(std::memory_order_relaxed) < 1 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    bb_scan_destroy(session);
+
+    EXPECT_EQ(probe.lastDone.load(), 1u) << "processed count must advance even on failure";
+    EXPECT_EQ(probe.lastTotal.load(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tmp.destDir) / "TEST.TXT"))
+        << "output exists for a recovery whose source was gone";
 }

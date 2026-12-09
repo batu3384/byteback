@@ -26,6 +26,29 @@
 // behind the 500-row db batch, so an immediate recovery request for it can
 // fail with "not in scan results" — the row appears within moments and the
 // call can be retried. After scan completion every row is flushed.
+//
+// Evidence protection (the cardinal rule of recovery software): a physical
+// drive scan must never write recovery output back onto the scanned disk —
+// every write can destroy unrecovered data. The Electron shell enforces this
+// in its main process (recover-dest-guard via resolveVolume); the facade has
+// no shell above it, so the guard lives here at the facade boundary. The
+// destination is canonicalized FIRST (GetFinalPathNameByHandleW on Windows,
+// std::filesystem::canonical on POSIX) so junctions, symlinks, 8.3 aliases
+// and "\\?\" wrapping cannot disguise the volume, then the backing physical
+// disks of that volume are compared with the scanned drive index. The
+// canonical path — not the caller's spelling — is what the worker writes
+// into, so the validated location is also the written location (single
+// validation point; the residual validate/write race is documented below).
+// Image scans are exempt exactly like the bridge: the evidence is a static
+// file, writes to its host volume cannot destroy it.
+//
+// Residual TOCTOU (documented, inherent): the guard runs synchronously at
+// call time while the writes happen later on the worker thread. Re-validated
+// input is frozen to the canonical target, but an attacker (or a careless
+// script) with write access can still swap a path component for a reparse
+// point after validation, or delete and recreate the destination; no
+// user-mode API closes that window without re-validating every write, which
+// still races. This mirrors the shell's own validate-then-write model.
 #include "byteback_api.h"
 #include "api_common.h"
 #include "api_session.h"
@@ -33,12 +56,240 @@
 #include "byteback_io.h"
 #include "recovery/path_util.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#define NOMINMAX // windows.h min/max macros break std::min/std::max
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+namespace byteback::api {
+
+std::string canonicalizeExistingDir(const std::string& dir) {
+    if (dir.empty()) return {};
+#ifdef _WIN32
+    // Open the directory itself; FILE_FLAG_BACKUP_SEMANTICS is the only way
+    // to open a directory handle. Access 0 — metadata query only, no read.
+    // The open resolves junctions/symlinks/8.3 aliases, so the final-path
+    // query below reports the real target, never the disguise.
+    const std::wstring wide = byteback::utf8Path(dir).wstring();
+    HANDLE h = CreateFileW(wide.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    wchar_t buf[32768];
+    const DWORD n = GetFinalPathNameByHandleW(
+        h, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])) - 1,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return {};
+    buf[n] = L'\0';
+    return byteback::pathToUtf8(std::filesystem::path(std::wstring(buf, n)));
+#else
+    // realpath semantics: the destination must exist (the facade requires an
+    // existing directory anyway), so std::filesystem::canonical never needs
+    // the walk-up fallback the Electron shell's JS validator carries.
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(byteback::utf8Path(dir), ec);
+    if (ec) return {};
+    return byteback::pathToUtf8(canon);
+#endif
+}
+
+namespace {
+
+#ifdef _WIN32
+// ASCII case-insensitive prefix match — locale-independent, same discipline
+// as asciiLower elsewhere in the facade.
+bool startsWithNoCase(const std::string& s, const char* prefix) {
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (i >= s.size()) return false;
+        if (asciiLower(s[i]) != asciiLower(prefix[i])) return false;
+    }
+    return true;
+}
+
+// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS on an open volume device, growing the
+// buffer for multi-extent (spanned) volumes — the same loop shape as
+// resolveDriveLetter in volume_mapper_win.cpp. The ioctl does NOT work on
+// plain directory handles (ERROR_INVALID_PARAMETER, verified empirically);
+// it must target the volume device itself.
+std::vector<int> diskExtentsOfVolumeHandle(HANDLE hVol) {
+    std::vector<int> out;
+    std::vector<uint8_t> buf(sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT));
+    DWORD br = 0;
+    auto* ext = reinterpret_cast<VOLUME_DISK_EXTENTS*>(buf.data());
+    for (;;) {
+        if (DeviceIoControl(hVol, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                            nullptr, 0, ext, static_cast<DWORD>(buf.size()), &br, nullptr)
+            && ext->NumberOfDiskExtents > 0) {
+            break;
+        }
+        if (GetLastError() != ERROR_MORE_DATA) return {};
+        if (buf.size() > sizeof(VOLUME_DISK_EXTENTS) + 256 * sizeof(DISK_EXTENT)) return {};
+        buf.resize(buf.size() + 16 * sizeof(DISK_EXTENT));
+        ext = reinterpret_cast<VOLUME_DISK_EXTENTS*>(buf.data());
+    }
+    for (DWORD i = 0; i < ext->NumberOfDiskExtents; ++i) {
+        const int disk = static_cast<int>(ext->Extents[i].DiskNumber);
+        if (std::find(out.begin(), out.end(), disk) == out.end()) out.push_back(disk);
+    }
+    return out;
+}
+
+// Environment root as UTF-8, empty when unset. Wide read so non-ASCII
+// profile paths survive (Turkish user profiles are a real case here).
+std::string envVarUtf8(const wchar_t* name) {
+    wchar_t buf[32768];
+    const DWORD n = GetEnvironmentVariableW(name, buf,
+        static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return {};
+    return byteback::pathToUtf8(std::filesystem::path(std::wstring(buf, n)));
+}
+
+// Backslash-normalized ASCII-lowercase — the comparison form for every
+// destination policy check, same discipline as the shell validator's
+// canon().
+std::string canonicalCompareForm(std::string s) {
+    for (char& c : s) {
+        if (c == '/') c = '\\';
+        c = asciiLower(c);
+    }
+    return s;
+}
+
+// dest == root or dest underneath root. Root already compare-formed.
+bool underRootNoCase(const std::string& destCompare, const std::string& rootCompare) {
+    if (rootCompare.empty()) return false;
+    if (destCompare == rootCompare) return true;
+    return destCompare.size() > rootCompare.size() &&
+           destCompare.compare(0, rootCompare.size(), rootCompare) == 0 &&
+           destCompare[rootCompare.size()] == '\\';
+}
+#endif // _WIN32
+
+} // namespace
+
+const char* destPolicyViolation(const std::string& canonicalDest) {
+#ifdef _WIN32
+    // The structural+location policy of the shell's recover-dest-validator,
+    // ported to operate on the already-canonical destination. What does NOT
+    // need porting: the "\\?\"-strip, 8.3 and junction collapse (already
+    // done by canonicalizeExistingDir — the canonical form IS the truth),
+    // the absolute-shape test (the canonical form is absolute by
+    // construction) and the trailing dot/space test (writes go through the
+    // "\\?\"-prefixed canonical path, where Win32 name normalization — the
+    // collapse that made dotted names dangerous — is off).
+    if (startsWithNoCase(canonicalDest, "\\\\?\\UNC\\")) {
+        return "network shares are not valid recovery destinations";
+    }
+    std::string body = canonicalDest;
+    if (startsWithNoCase(body, "\\\\?\\")) body = body.substr(4);
+    const std::string dest = canonicalCompareForm(body);
+
+    const std::string systemRoot = envVarUtf8(L"SystemRoot");
+    const std::string programFiles = envVarUtf8(L"ProgramFiles");
+    const std::string programFilesX86 = envVarUtf8(L"ProgramFiles(x86)");
+    const std::string appData = envVarUtf8(L"APPDATA");
+    const std::string programData = envVarUtf8(L"ProgramData");
+
+    struct Root { std::string path; const char* reason; };
+    std::vector<Root> roots = {
+        { systemRoot.empty() ? "C:\\Windows" : systemRoot, "inside the system root" },
+        { programFiles.empty() ? "C:\\Program Files" : programFiles, "inside Program Files" },
+        { programFilesX86.empty() ? "C:\\Program Files (x86)" : programFilesX86, "inside Program Files" },
+    };
+    // Persistence locations: any file written here is auto-executed at
+    // logon/boot — recovery output must never land in one. No fallback when
+    // the variable is unset, same as the shell validator.
+    if (!appData.empty()) {
+        roots.push_back({ appData + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                          "inside a startup folder" });
+    }
+    if (!programData.empty()) {
+        roots.push_back({ programData + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+                          "inside a startup folder" });
+    }
+    for (const auto& root : roots) {
+        if (underRootNoCase(dest, canonicalCompareForm(root.path))) return root.reason;
+    }
+    return nullptr;
+#else
+    // POSIX has neither the Windows persistence locations nor the UNC/device
+    // path forms; the evidence guard still applies there unchanged.
+    (void)canonicalDest;
+    return nullptr;
+#endif
+}
+
+std::vector<int> destDiskNumbers(const std::string& canonicalDest) {
+    std::vector<int> out;
+#ifdef _WIN32
+    // Input is the canonicalizeExistingDir output form: "\\?\X:\...",
+    // "\\?\Volume{guid}\..." or "\\?\UNC\server\share\...".
+    std::string rest = canonicalDest;
+    if (startsWithNoCase(rest, "\\\\?\\UNC\\")) {
+        return {}; // network share — cannot be local evidence media
+    }
+    if (startsWithNoCase(rest, "\\\\?\\")) rest = rest.substr(4);
+    if (rest.size() >= 2 && rest[1] == ':' &&
+        ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z'))) {
+        // Drive-letter volume: open the volume device \\.\X: directly and
+        // query its disk extents. resolveDriveLetter is NOT reusable here —
+        // it finishes by opening the physical disk for sector probing, which
+        // needs admin, while a recovery destination check must work
+        // unprivileged (verified empirically: volume-device open + extents
+        // ioctl succeed without elevation).
+        const std::string device = std::string("\\\\.\\") + rest[0] + ":";
+        const std::wstring wide = byteback::utf8Path(device).wstring();
+        HANDLE hVol = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hVol == INVALID_HANDLE_VALUE) return {};
+        out = diskExtentsOfVolumeHandle(hVol);
+        CloseHandle(hVol);
+        return out;
+    }
+    if (startsWithNoCase(rest, "Volume{")) {
+        // Letterless mount: no drive letter exists to resolve, so query the
+        // volume device directly. The bridge cannot even see this case (its
+        // guard is letter-keyed) — a destination inside a letterless-mounted
+        // evidence volume would bypass it entirely.
+        const size_t close = rest.find('}');
+        if (close == std::string::npos) return {};
+        // "\\?\Volume{guid}" -> "\\.\Volume{guid}" (no trailing backslash:
+        // the volume device object, not its root directory).
+        const std::string device = "\\\\.\\" + rest.substr(0, close + 1);
+        const std::wstring wide = byteback::utf8Path(device).wstring();
+        HANDLE hVol = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hVol == INVALID_HANDLE_VALUE) return {};
+        out = diskExtentsOfVolumeHandle(hVol);
+        CloseHandle(hVol);
+        return out;
+    }
+    return {}; // unrecognized shape — fail open, documented in the report
+#else
+    (void)canonicalDest;
+    return out;
+#endif
+}
+
+bool destOnEvidenceDisk(const std::string& canonicalDest, int scannedDriveIndex) {
+    if (scannedDriveIndex < 0) return false;
+    const std::vector<int> disks = destDiskNumbers(canonicalDest);
+    return std::find(disks.begin(), disks.end(), scannedDriveIndex) != disks.end();
+}
+
+} // namespace byteback::api
 
 namespace {
 
@@ -66,6 +317,29 @@ void fireProgress(const RecoverJob& job, uint32_t done, uint32_t total) {
         // A throwing user callback must not corrupt recovery state — same
         // discipline as the scan callbacks in api_scan.cpp.
     }
+}
+
+// Writability preflight: create and remove a uniquely-named empty probe in
+// the canonical destination. Existence plus directory-ness says nothing
+// about write access — without this probe an unwritable destination is
+// accepted at call time and the failure surfaces only as per-file worker
+// failures the caller cannot attribute (the ABI carries no per-file
+// status). Runs through the canonical path, so the probed location is the
+// written location.
+bool probeWritable(const std::string& canonicalDest) {
+    static std::atomic<unsigned long long> ctr{0};
+    const unsigned long long tick = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string name = ".bb-wprobe-" + std::to_string(tick) + "-" +
+                             std::to_string(ctr.fetch_add(1)) + ".tmp";
+    const auto probe = byteback::utf8Path(canonicalDest) / name;
+    {
+        std::ofstream os(probe, std::ios::binary | std::ios::trunc);
+        if (!os.good()) return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove(probe, ec);
+    return true;
 }
 
 void recoverWorker(RecoverJob job) {
@@ -119,6 +393,14 @@ void recoverWorker(RecoverJob job) {
 // bb_file_entry.path strings it received. First row wins when several rows
 // share a path (deleted twins, carve/metadata overlap); ranking duplicates
 // is renderer policy, not facade recovery policy.
+//
+// The walk only identifies rows: getFiles deliberately omits resident_blob
+// (list paging would haul every small file's payload through the renderer's
+// page queries), so every matched id is reloaded through getFileById — the
+// exact row loader the bridge recovery path uses (loadRecoverRecord) — and
+// NTFS resident payloads reach RecoveryEngine intact. A row that vanishes
+// between walk and reload (resume restarts the metadata phase and clears
+// scan records) counts as not found.
 bool resolvePaths(bb_scan_session* s, const std::vector<std::string>& wanted,
                   std::vector<byteback::FileRecord>& out, std::string& missing) {
     out.resize(wanted.size());
@@ -144,6 +426,12 @@ bool resolvePaths(bb_scan_session* s, const std::vector<std::string>& wanted,
             missing = wanted[i];
             return false;
         }
+        const byteback::FileRecord full = s->store.getFileById(out[i].id, s->scanId);
+        if (full.id <= 0) {
+            missing = wanted[i];
+            return false;
+        }
+        out[i] = full;
     }
     return true;
 }
@@ -169,6 +457,19 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
         return -1;
     }
 
+    // Reader binding parameters, derived exactly like the scan legs derive
+    // them (see file header). target carries the image path for evidence
+    // sources; physical drives bind through driveIndex alone. Resolved
+    // before the destination gate because the evidence guard needs the
+    // scanned disk index.
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_recover_files: invalid source id: " + s->sourceId);
+        return -1;
+    }
+
     // Destination gate, synchronous per the facade error contract: the
     // directory must exist, be a directory, and not traverse upwards. The
     // engine re-checks safety per file (destDirIsSafe inside recoverFile);
@@ -189,6 +490,49 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
         }
     }
 
+    // Canonicalize BEFORE the evidence comparison and keep the canonical
+    // form for writing: junctions/symlinks/8.3/\\?\ disguises collapse onto
+    // the real target, and the validated location is the written location.
+    // See the file header for the guard model and the residual TOCTOU.
+    const std::string canonicalDest = byteback::api::canonicalizeExistingDir(destDir);
+    if (canonicalDest.empty()) {
+        setError("bb_recover_files: cannot resolve destination directory: " + destDir);
+        return -1;
+    }
+    {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(byteback::utf8Path(canonicalDest), ec)) {
+            setError("bb_recover_files: destination is not a directory: " + destDir);
+            return -1;
+        }
+    }
+
+    // System/persistence location policy: the shell's recover-dest-validator
+    // blocklist, enforced here at the facade boundary because facade
+    // consumers have no shell above them. Operates on the canonical form, so
+    // no spelling disguise reaches the comparison.
+    if (const char* violation = byteback::api::destPolicyViolation(canonicalDest)) {
+        setError(std::string("bb_recover_files: destination rejected: ") + violation);
+        return -1;
+    }
+
+    // Evidence guard: a physical-drive scan must never write onto the
+    // scanned disk. driveIndex < 0 means an evidence image — the image is a
+    // static file and host-volume writes cannot destroy it, matching the
+    // bridge exactly (isDestOnEvidence only fires for scannedDriveIndex >= 0).
+    if (byteback::api::destOnEvidenceDisk(canonicalDest, driveIndex)) {
+        setError("bb_recover_files: destination is on the scanned source disk; "
+                 "writing would destroy unrecovered data");
+        return -1;
+    }
+
+    // Writability preflight: existence is not write access, and a failure
+    // discovered only on the worker cannot be attributed through the ABI.
+    if (!probeWritable(canonicalDest)) {
+        setError("bb_recover_files: destination directory is not writable: " + destDir);
+        return -1;
+    }
+
     // Copy every path before validation deepens — caller-owned memory is
     // only read inside this call.
     std::vector<std::string> wanted(count);
@@ -203,7 +547,7 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
     RecoverJob job;
     job.session = s;
     job.scanId = s->scanId;
-    job.destDir = destDir;
+    job.destDir = canonicalDest;
     job.cb = cb;
     job.user = user;
 
@@ -213,16 +557,6 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
         return -1;
     }
 
-    // Reader binding parameters, derived exactly like the scan legs derive
-    // them (see file header). target carries the image path for evidence
-    // sources; physical drives bind through driveIndex alone.
-    byteback::ScanTarget target;
-    std::string drivePath;
-    int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
-        setError("bb_recover_files: invalid source id: " + s->sourceId);
-        return -1;
-    }
     job.driveIndex = driveIndex;
     job.volumePath = target.imagePath;
 
