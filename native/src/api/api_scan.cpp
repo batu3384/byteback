@@ -17,14 +17,18 @@
 #include "byteback_db.h"
 #include "byteback_io.h"
 #include "scan/dedup_index.h"
+#include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -56,27 +60,82 @@ bool tryAcquireScanSlot() {
     return g_facadeScanActive.compare_exchange_strong(expected, true);
 }
 
-// Audit logger registry, keyed by the audit log path (N1): one hash-chained
-// log per scan db. Sessions on the same db path share one logger, so the
-// chain stays single-writer even when sessions overlap in time; sessions on
-// different db paths can never cross-write, which the process-wide
-// AuditLogger singleton could not guarantee — re-initializing it per scan
-// db rebinds the file while older sessions' queued events are still
-// draining, and synchronous critical writers land in whichever file is
-// current. The registry holds weak refs only: the last session using a db
-// path shuts the logger down inside bb_scan_destroy. The key is the verbatim
-// db_path string — differing spellings of the same file do not share a
-// logger, same caveat as the scan db itself.
+// Audit logger registry, keyed by the canonical database file identity
+// (N1): one hash-chained log per scan db. Sessions on the same db share one
+// logger, so the chain stays single-writer even when sessions overlap in
+// time; sessions on different dbs can never cross-write, which the
+// process-wide AuditLogger singleton could not guarantee — re-initializing
+// it per scan db rebinds the file while older sessions' queued events are
+// still draining, and synchronous critical writers land in whichever file
+// is current. The registry holds weak refs only: the last session using a
+// db shuts the logger down inside bb_scan_destroy.
+//
+// The key is NOT the verbatim db_path string: the filesystem resolves
+// aliases (slash variants, case variants on case-insensitive volumes,
+// relative-vs-absolute spellings, junctions/symlinks, "/./" components) that
+// verbatim keying would treat as distinct databases. Two logger objects
+// writing one physical .audit.log each read the same tail hash in
+// Initialize and then compute sibling next-hashes — the chain forks at the
+// first interleaving. The db file always exists by the time the logger is
+// requested (MetadataStore::open ran first), so std::filesystem::canonical
+// resolves it.
 std::mutex g_auditRegistryMu;
 std::unordered_map<std::string, std::weak_ptr<forensic::AuditLogger>> g_auditRegistry;
 
+std::string auditKeyForDb(const std::string& dbPath) {
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(byteback::utf8Path(dbPath), ec);
+    std::string key;
+    if (!ec) {
+        key = byteback::pathToUtf8(canon);
+    } else {
+        // Abnormal (the store opened this db moments ago): fall back to a
+        // normalized absolute spelling — weaker aliasing resistance, never
+        // a wrong-database key.
+        const auto abs = std::filesystem::absolute(byteback::utf8Path(dbPath), ec);
+        key = ec ? dbPath : byteback::pathToUtf8(abs.lexically_normal());
+    }
+#ifdef _WIN32
+    // Default Windows volumes are case-insensitive and slash-agnostic, and
+    // canonical() does not fold case: fold both so case/slash variants of
+    // one file share the logger. NTFS per-directory case sensitivity could
+    // theoretically make a folded pair two distinct files, but that opt-in
+    // configuration is vanishingly rare, and its failure direction here —
+    // two dbs sharing one writer — is orders of magnitude safer than the
+    // chain fork the folding prevents.
+    for (char& c : key) {
+        if (c == '/') c = '\\';
+        c = byteback::api::asciiLower(c);
+    }
+#endif
+    return key;
+}
+
 std::shared_ptr<forensic::AuditLogger> auditLoggerForDb(const std::string& dbPath) {
-    const std::string key = dbPath + ".audit.log";
+    const std::string key = auditKeyForDb(dbPath) + ".audit.log";
     std::lock_guard<std::mutex> lock(g_auditRegistryMu);
     std::shared_ptr<forensic::AuditLogger> logger = g_auditRegistry[key].lock();
     if (!logger) {
-        logger = std::make_shared<forensic::AuditLogger>();
-        logger->Initialize(key);
+        // The custom deleter serializes logger destruction against
+        // reincarnation through the registry mutex: erasing the dead entry
+        // and running the destructor (Shutdown — drain, join, close) inside
+        // the lock means a concurrent create for the same key cannot
+        // Initialize a replacement while the dying logger is still writing
+        // its final entries, which would fork the chain on a stale tail.
+        // Erase only when the entry is expired: a live entry belongs to a
+        // NEWER reincarnation that won the mutex first and must not be
+        // removed. Erasure on death also bounds registry memory to live
+        // sessions — expired entries never accumulate.
+        logger = std::shared_ptr<forensic::AuditLogger>(
+            new forensic::AuditLogger(),
+            [key](forensic::AuditLogger* dying) {
+                std::lock_guard<std::mutex> registryLock(g_auditRegistryMu);
+                const auto it = g_auditRegistry.find(key);
+                if (it != g_auditRegistry.end() && it->second.expired())
+                    g_auditRegistry.erase(it);
+                delete dying;
+            });
+        logger->Initialize(dbPath + ".audit.log");
         g_auditRegistry[key] = logger;
     }
     return logger;
@@ -295,10 +354,6 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
     s->dedup.markDuplicate(out);
 
     s->fileBuffer.push_back(out);
-    if (s->fileBuffer.size() >= 500 && !flushFiles(s)) {
-        s->coordinator.requestStop();
-        return;
-    }
     s->filesFound.fetch_add(1, std::memory_order_relaxed);
 
     if (s->resCb) {
@@ -308,6 +363,15 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
         bb_file_entry entry{};
         marshalEntry(entry, out);
         s->pendingEntries.push_back(entry);
+    }
+
+    // The flush must follow entry staging: flushFiles zips one pending entry
+    // per buffered file, so a flush firing before this file's entry is
+    // staged (exactly the 500th-file boundary) would index past the end of
+    // pendingEntries.
+    if (s->fileBuffer.size() >= 500 && !flushFiles(s)) {
+        s->coordinator.requestStop();
+        return;
     }
 }
 
@@ -462,12 +526,21 @@ bool startsWithNoCase(const std::string& s, const char* prefix) {
 // is already spelled with backslashes — so the compare can never turn a
 // device spelling into a non-device one. The evidence-image path handed to
 // the engine stays the caller's original spelling.
+//
+// The folding is Windows-only: slash folding is a Windows path-parser
+// behavior, while on POSIX forward slashes are ordinary pathname bytes —
+// "/Device/case.dd" or "//?/tmp/case.dd" are legitimate image files there
+// and must not be rejected for merely LOOKING like a Windows device
+// namespace. POSIX device evidence (/dev/...) is rejected separately in
+// attachEvidenceImage, so nothing here weakens the POSIX boundary.
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
     std::string norm = sourceId;
+#ifdef _WIN32
     for (char& c : norm) {
         if (c == '/') c = '\\';
     }
+#endif
     static const char kDosPrefix[] = "\\\\.\\PhysicalDrive";
     static const char kExtPrefix[] = "\\\\?\\PhysicalDrive";
     std::string digits;

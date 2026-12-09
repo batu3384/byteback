@@ -13,6 +13,9 @@
 // White-box access to source classification: a physical-drive scan cannot
 // be fixture-generated unprivileged, so the classifier is probed directly.
 #include "../src/api/api_session.h"
+// Chain verification pin: two writers on one physical log fork the hash
+// chain, which is only machine-checkable through VerifyAuditChainFile.
+#include "forensic/audit_logger.h"
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -582,6 +585,7 @@ TEST(ApiScanClassifier, ForwardSlashDeviceSpellingNeverImageClassifies) {
         return std::make_pair(ok, driveIndex);
     };
 
+#ifdef _WIN32
     // The forward-slash PhysicalDrive aliases are the same device objects as
     // their backslash forms, so they scan-classify as the drive — the scan
     // row then records a physical-drive scan and the evidence guard applies.
@@ -618,6 +622,26 @@ TEST(ApiScanClassifier, ForwardSlashDeviceSpellingNeverImageClassifies) {
     EXPECT_EQ(classify("//?/C:/evidence/case.dd"),
               std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
     EXPECT_EQ(target.imagePath, "//?/C:/evidence/case.dd");
+#else
+    // POSIX: slash folding is a Windows path-parser behavior. Forward slashes
+    // are ordinary pathname bytes here, so spellings that merely LOOK like
+    // Windows device namespaces are legitimate image paths and must not be
+    // rejected. POSIX device evidence (/dev/...) is rejected separately in
+    // attachEvidenceImage, not by the source classifier.
+    for (const std::string posixPath : {
+        "/Device/case.dd",
+        "/Device/Harddisk0/Partition1",
+        "/??/case.dd",
+        "//?/case.dd",
+        "//?/tmp/case.dd",
+        "//?/PhysicalDrive3",
+    }) {
+        const auto [ok, idx] = classify(posixPath);
+        EXPECT_TRUE(ok) << posixPath << " rejected on POSIX";
+        EXPECT_EQ(idx, static_cast<int>(byteback::kScanImageDriveIndex)) << posixPath;
+        EXPECT_EQ(target.imagePath, posixPath) << posixPath << " spelling rewritten";
+    }
+#endif
 }
 
 TEST(ApiScanAudit, EventsLandInScanDbLogAndStartPrecedesEnd) {
@@ -691,4 +715,84 @@ TEST(ApiScanAudit, EventsLandInScanDbLogAndStartPrecedesEnd) {
         ASSERT_NE(end, std::string::npos) << *log;
         EXPECT_LT(start, end) << "SCAN_END precedes SCAN_START in the chain";
     }
+    for (const std::string* db : {&tmpA.dbPath, &tmpB.dbPath}) {
+        const auto verify = forensic::VerifyAuditChainFile(*db + ".audit.log");
+        EXPECT_TRUE(verify.ok) << *db << " chain broken at line " << verify.brokenAt
+                               << ": " << verify.detail;
+    }
+}
+
+// H1/M1 audit lifecycle pin: the registry key must be the canonical database
+// file identity, not the verbatim db_path spelling. Two spellings of the
+// same file — here a "/./" component, which every supported platform
+// resolves — must share ONE logger even while both sessions are alive,
+// because two logger objects writing one physical .audit.log fork the hash
+// chain (each Initialize reads the same tail and both compute sibling
+// next-hashes). A reincarnated logger after full teardown must continue the
+// same chain instead of restarting it.
+TEST(ApiScanAudit, AliasedDbSpellingsShareOneChain) {
+    ApiScanTemp tmp("byteback_api_audit_alias");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_audit_alias");
+
+    const std::filesystem::path dbFs(tmp.dbPath);
+    const std::string aliased =
+        (dbFs.parent_path() / "." / dbFs.filename()).string();
+    ASSERT_NE(aliased, tmp.dbPath) << "alias construction produced no alias";
+
+    bb_scan_options optsA{};
+    optsA.source_id = tmp.imagePath.c_str();
+    optsA.deep = 0;
+    optsA.db_path = tmp.dbPath.c_str();
+    bb_scan_session* sessionA = bb_scan_create(&optsA);
+    ASSERT_NE(sessionA, nullptr) << bb_last_error();
+
+    bb_scan_options optsB{};
+    optsB.source_id = tmp.imagePath.c_str();
+    optsB.deep = 0;
+    optsB.db_path = aliased.c_str();
+    bb_scan_session* sessionB = bb_scan_create(&optsB);
+    ASSERT_NE(sessionB, nullptr) << bb_last_error();
+
+    // Structural pin, deterministic: one physical db file means one writer
+    // object. Two logger objects here fork the chain regardless of timing.
+    EXPECT_EQ(sessionA->auditLogger.get(), sessionB->auditLogger.get())
+        << "aliased db spellings opened independent audit loggers";
+
+    ScanProbe probeA;
+    ASSERT_EQ(bb_scan_start(sessionA, probeProgress, probeResults, probeEvents, &probeA), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probeA.completed, 15000)) << "scan A never completed";
+    bb_scan_destroy(sessionA);
+
+    ScanProbe probeB;
+    ASSERT_EQ(bb_scan_start(sessionB, probeProgress, probeResults, probeEvents, &probeB), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probeB.completed, 15000)) << "scan B never completed";
+    bb_scan_destroy(sessionB);
+
+    // M1 continuity: a fresh session after full teardown reincarnates the
+    // logger; its Initialize must chain onto the dead logger's final tail.
+    bb_scan_session* sessionC = bb_scan_create(&optsA);
+    ASSERT_NE(sessionC, nullptr) << bb_last_error();
+    ScanProbe probeC;
+    ASSERT_EQ(bb_scan_start(sessionC, probeProgress, probeResults, probeEvents, &probeC), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probeC.completed, 15000)) << "scan C never completed";
+    bb_scan_destroy(sessionC);
+
+    const auto verify =
+        forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
+    EXPECT_TRUE(verify.ok) << "chain broken at line " << verify.brokenAt
+                           << ": " << verify.detail;
+    std::ifstream in(tmp.dbPath + ".audit.log", std::ios::binary);
+    const std::string log((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+    size_t count = 0, pos = 0;
+    while ((pos = log.find("SCAN_START", pos)) != std::string::npos) {
+        ++count;
+        pos += 10;
+    }
+    EXPECT_EQ(count, 3u) << log;
 }

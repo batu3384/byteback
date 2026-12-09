@@ -14,6 +14,10 @@
 // admin rights and real hardware (same pattern as api_common.h coverage in
 // test_api_scan.cpp).
 #include "../src/api/api_common.h"
+// White-box access to the generation boundary itself: the end-to-end reset
+// test cannot distinguish watermark+lock enforcement from plain row
+// deletion, so the mutation pin below pokes both mechanisms directly.
+#include "../src/api/api_session.h"
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -924,6 +928,62 @@ TEST(ApiScanReset, RecoveryCannotResolvePreResetIds) {
     EXPECT_EQ(bb_recover_files(session, liveIds, 1, tmp.destDir.c_str(),
                                nullptr, nullptr, nullptr), 0)
         << "post-reset id must still resolve: " << bb_last_error();
+
+    bb_scan_destroy(session);
+}
+
+TEST(ApiScanReset, GenerationCheckAndLockAreLoadBearing) {
+    // M3 mutation harness: the end-to-end reset test passes even with the
+    // watermark and the resolution lock deleted, because post-reset
+    // resolution fails on plain row deletion alone. This white-box pin
+    // kills both mutations directly:
+    //  1. generation check — with the watermark covering a LIVE row, the
+    //     resolution must fail even though the row still exists in the db;
+    //     deleting the watermark comparison makes this resolution pass.
+    //  2. serialization — a resolution issued while the reset critical
+    //     section is held must block behind it; deleting resolveMu lets it
+    //     sail through inside the observation window.
+    ApiRecoveryTemp tmp("byteback_api_resetwb");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_resetwb");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_NE(cap.testId, 0u);
+    std::filesystem::create_directories(tmp.destDir);
+
+    const uint64_t ids[] = {cap.testId};
+
+    // (1) The scan is complete and quiescent, so plain writes to the
+    // generation state race nothing. Watermark exactly covering the live
+    // row must reject it even though the row is still in the scan db.
+    session->resetWatermark = cap.testId;
+    EXPECT_LT(bb_recover_files(session, ids, 1, tmp.destDir.c_str(),
+                               nullptr, nullptr, nullptr), 0)
+        << "watermark-covered live id resolved — generation check missing";
+    const std::string err = bb_last_error();
+    EXPECT_NE(err.find("not in scan results"), std::string::npos) << err;
+    session->resetWatermark = 0;
+
+    // (2) Hold the reset critical section: a concurrent resolution must
+    // queue behind it, not interleave with a generation reset. 300 ms is
+    // far beyond validation+resolution time on any CI host, and the
+    // failure mode without the lock is completion in single milliseconds.
+    session->resolveMu.lock();
+    std::atomic<bool> done{false};
+    std::atomic<int> rc{-1};
+    std::thread resThread([&] {
+        rc.store(bb_recover_files(session, ids, 1, tmp.destDir.c_str(),
+                                  nullptr, nullptr, nullptr),
+                 std::memory_order_release);
+        done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_FALSE(done.load(std::memory_order_acquire))
+        << "resolution not serialized behind the generation-reset lock";
+    session->resolveMu.unlock();
+    resThread.join();
+    EXPECT_TRUE(done.load(std::memory_order_acquire));
+    EXPECT_EQ(rc.load(std::memory_order_acquire), 0)
+        << "resolution must proceed once the reset lock releases: " << bb_last_error();
 
     bb_scan_destroy(session);
 }
