@@ -307,6 +307,77 @@ TEST(ApiScan, PauseResumeDeepScanCompletes) {
     EXPECT_FALSE(pp.probe.callbackAfterDestroy.load());
 }
 
+TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
+    ApiScanTemp tmp("byteback_api_scan_pause_cancel_race");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_scan_pause_cancel_race");
+
+    // Same deterministic mid-scan pause shape as PauseResumeDeepScanCompletes:
+    // the first progress callback is latched while pause lands. The PAUSED
+    // event callback is then latched too, so cancel provably enters the facade
+    // while the paused event is still in flight. Cancel does not run inside
+    // the callback; it runs on this independent test thread, as a UI thread
+    // reacting to the queued PAUSED state would.
+    struct RaceProbe {
+        std::atomic<bool> progressLatchEntered{false};
+        std::atomic<bool> progressLatchRelease{false};
+        std::atomic<bool> progressLatchUsed{false};
+        std::atomic<bool> pausedEventEntered{false};
+        std::atomic<bool> pausedEventRelease{false};
+        std::atomic<bool> pausedEventUsed{false};
+        std::atomic<int> stoppedCount{0};
+    } probe;
+
+    const auto progressCb = [](const bb_scan_progress*, void* user) {
+        auto* x = static_cast<RaceProbe*>(user);
+        if (!x->progressLatchUsed.exchange(true, std::memory_order_acq_rel)) {
+            x->progressLatchEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!x->progressLatchRelease.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto eventCb = [](bb_scan_event_kind kind, const char*, void* user) {
+        auto* x = static_cast<RaceProbe*>(user);
+        if (kind == BB_SCAN_EVENT_PAUSED &&
+            !x->pausedEventUsed.exchange(true, std::memory_order_acq_rel)) {
+            x->pausedEventEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!x->pausedEventRelease.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (kind == BB_SCAN_EVENT_STOPPED)
+            x->stoppedCount.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, progressCb, nullptr, eventCb, &probe), 0) << bb_last_error();
+
+    ASSERT_TRUE(waitFor(probe.progressLatchEntered, 15000))
+        << "scan never reached its first progress tick";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    probe.progressLatchRelease.store(true, std::memory_order_release);
+
+    const bool pausedEventArrived = waitFor(probe.pausedEventEntered, 15000);
+    if (pausedEventArrived) {
+        EXPECT_EQ(bb_scan_cancel(session), 0) << bb_last_error();
+    }
+    probe.pausedEventRelease.store(true, std::memory_order_release);
+    bb_scan_destroy(session);
+
+    ASSERT_TRUE(pausedEventArrived) << "checkpoint stop never emitted PAUSED";
+    EXPECT_EQ(probe.stoppedCount.load(), 1)
+        << "cancel racing PAUSED delivery was treated as a running-scan stop and lost";
+}
+
 TEST(ApiScan, TruncationNeverSplitsUtf8) {
     using byteback::api::copyTruncated;
     char buf[16];

@@ -514,6 +514,14 @@ void scanFinished(bb_scan_session* s, int status) {
     s->auditLogger->LogEvent(
         "SCAN_END | scanId=" + std::to_string(s->scanId) + " | status=" + std::to_string(dbStatus));
 
+    // Publish the facade state before emitting the event. In particular a
+    // consumer reacting to PAUSED on another thread must already see
+    // StatePaused; otherwise bb_scan_cancel takes the running-scan path,
+    // only requests a stop in a scan that is already finishing, and the
+    // cancellation is silently lost.
+    s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
+                   std::memory_order_release);
+
     // The terminal/PAUSED event fires only now: every result batch has been
     // delivered (flushResultBatch above), so a consumer reacting to the
     // terminal state — including by destroying the session inside the
@@ -532,8 +540,6 @@ void scanFinished(bb_scan_session* s, int status) {
         break;
     }
 
-    s->state.store(dbStatus == 4 ? bb_scan_session::StatePaused : bb_scan_session::StateFinished,
-                   std::memory_order_release);
     // The scan thread of this leg is done — paused or terminal alike — so
     // the global scan slot frees here, mirroring the bridge releasing its
     // heavy op when a stopped scan tears down. bb_scan_resume re-acquires.
@@ -834,10 +840,11 @@ int bb_scan_cancel(bb_scan_session* s) {
         s->cancelRequested.store(true);
         s->store.completeScan(s->scanId, 2);
         s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
-        // No scan worker exists in StatePaused, so STOPPED fires
-        // synchronously here — the one non-worker-thread emission the header
-        // documents. Results cannot be stranded: the paused leg flushed its
-        // last batch before firing PAUSED.
+        // StatePaused means no runnable scan remains, though the finished
+        // worker may still be returning from its PAUSED emission. STOPPED
+        // therefore fires synchronously here — the one non-worker-thread
+        // emission the header documents. Results cannot be stranded: the
+        // paused leg flushed its last batch before firing PAUSED.
         fireEvent(s, BB_SCAN_EVENT_STOPPED, "");
         return 0;
     }

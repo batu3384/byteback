@@ -55,6 +55,21 @@ target_include_directories(shell-scan-fixture-writer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../native/tests
 )
 
+add_executable(shell-scan-controller-lifecycle
+  tests/scan_controller_lifecycle.cpp
+  src/results_model.cpp
+  src/scan_controller.cpp
+)
+target_include_directories(shell-scan-controller-lifecycle PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+)
+target_link_libraries(shell-scan-controller-lifecycle PRIVATE
+  byteback-core
+  Qt6::Core
+  Qt6::Qml
+)
+
 enable_testing()
 set(shell_smoke_env "QT_QPA_PLATFORM=offscreen")
 if(WIN32)
@@ -80,7 +95,7 @@ add_test(NAME shell_scan_smoke
 )
 set_tests_properties(shell_scan_smoke PROPERTIES
   TIMEOUT 30
-  PASS_REGULAR_EXPRESSION "SMOKE_OK files=[1-9][0-9]*"
+  PASS_REGULAR_EXPRESSION "SMOKE_OK files=1([^0-9]|$)"
   FIXTURES_REQUIRED shell_scan_image
 )
 add_test(NAME shell_scan_fixture_cleanup
@@ -88,4 +103,41 @@ add_test(NAME shell_scan_fixture_cleanup
 )
 set_tests_properties(shell_scan_fixture_cleanup PROPERTIES
   FIXTURES_CLEANUP shell_scan_image
+)
+
+set(shell_scan_lifecycle_image "${CMAKE_BINARY_DIR}/shell_scan_lifecycle.img")
+add_test(NAME shell_scan_lifecycle_fixture
+  COMMAND $<TARGET_FILE:shell-scan-fixture-writer> ${shell_scan_lifecycle_image} --lifecycle
+)
+set_tests_properties(shell_scan_lifecycle_fixture PROPERTIES
+  TIMEOUT 10
+  FIXTURES_SETUP shell_scan_lifecycle_image
+)
+foreach(scan_lifecycle_case IN ITEMS pause-cancel pause-resume-reset teardown)
+  string(REPLACE "-" "_" scan_lifecycle_name "${scan_lifecycle_case}")
+  add_test(NAME shell_scan_${scan_lifecycle_name}
+    COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env}
+      $<TARGET_FILE:shell-scan-controller-lifecycle> ${scan_lifecycle_case} ${shell_scan_lifecycle_image}
+  )
+endforeach()
+set_tests_properties(shell_scan_pause_cancel PROPERTIES
+  TIMEOUT 25
+  PASS_REGULAR_EXPRESSION "PAUSE_CANCEL_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
+set_tests_properties(shell_scan_pause_resume_reset PROPERTIES
+  TIMEOUT 40
+  PASS_REGULAR_EXPRESSION "PAUSE_RESUME_RESET_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
+set_tests_properties(shell_scan_teardown PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "TEARDOWN_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
+add_test(NAME shell_scan_lifecycle_fixture_cleanup
+  COMMAND ${CMAKE_COMMAND} -E rm -f ${shell_scan_lifecycle_image}
+)
+set_tests_properties(shell_scan_lifecycle_fixture_cleanup PROPERTIES
+  FIXTURES_CLEANUP shell_scan_lifecycle_image
 )

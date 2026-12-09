@@ -47,8 +47,9 @@ bool firstResultPayloadRoundTripped(const ResultsModel& model)
         && path.metaType().id() == QMetaType::QString
         && !path.toString().isEmpty()
         && name.metaType().id() == QMetaType::QString
-        && !name.toString().isEmpty()
+        && name.toString().compare(QStringLiteral("TEST.TXT"), Qt::CaseInsensitive) == 0
         && sizeBytes.metaType().id() == QMetaType::ULongLong
+        && sizeBytes.toULongLong() == 11
         && confidenceTier.metaType().id() == QMetaType::Int
         && typeTag.metaType().id() == QMetaType::UInt;
 }
@@ -123,8 +124,8 @@ int runScanSmoke(const QString& imagePath)
     }
 
     const int files = controller.filesFound();
-    if (files <= 0) {
-        std::fprintf(stderr, "SMOKE_FAIL scan completed with no files\n");
+    if (files != 1) {
+        std::fprintf(stderr, "SMOKE_FAIL fixture scan produced %d files, expected 1\n", files);
         return 1;
     }
     if (files != controller.resultsModel()->rowCount()) {

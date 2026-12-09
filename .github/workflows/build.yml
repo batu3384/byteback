@@ -77,6 +77,12 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
 
+      - name: Qt shell scan lifecycle tests
+        run: ctest --test-dir shell/build -C Release -R "^shell_scan_(pause_cancel|pause_resume_reset|teardown)$" --output-on-failure
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+
   build-windows:
     name: Build (Windows, native + Electron)
     runs-on: windows-latest
