@@ -130,6 +130,12 @@ typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user
  * folders — evaluated after full canonicalization, so junctions, symlinks,
  * 8.3 aliases and "\\?\" wrapping cannot disguise the target), must not be
  * a network share, and must not sit on the physical disk being scanned.
+ * The evidence-disk comparison resolves volume identity through the volume
+ * GUID path, so folder-mounted letterless volumes cannot evade it, and it
+ * FAILS CLOSED: when the destination volume cannot be classified at all,
+ * the recovery is rejected rather than risk overwriting evidence. The only
+ * exemption is evidence-image scans — the image is a static file, writes to
+ * its host volume cannot destroy it.
  * The canonical destination — not the caller's spelling — is what the
  * worker writes into. One recovery batch at a time per session.
  *

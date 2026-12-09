@@ -35,12 +35,18 @@
 // destination is canonicalized FIRST (GetFinalPathNameByHandleW on Windows,
 // std::filesystem::canonical on POSIX) so junctions, symlinks, 8.3 aliases
 // and "\\?\" wrapping cannot disguise the volume, then the backing physical
-// disks of that volume are compared with the scanned drive index. The
-// canonical path — not the caller's spelling — is what the worker writes
-// into, so the validated location is also the written location (single
-// validation point; the residual validate/write race is documented below).
-// Image scans are exempt exactly like the bridge: the evidence is a static
-// file, writes to its host volume cannot destroy it.
+// disks of that volume are compared with the scanned drive index. Volume
+// identity is resolved through the volume GUID path (GetVolumePathName +
+// GetVolumeNameForVolumeMountPoint composition), never the DOS letter — a
+// letterless volume folder-mounted inside another volume would otherwise
+// extent the host disk and evade the guard. The guard FAILS CLOSED: when
+// the destination volume cannot be classified, recovery is rejected rather
+// than risk overwriting evidence. The canonical path — not the caller's
+// spelling — is what the worker writes into, so the validated location is
+// also the written location (single validation point; the residual
+// validate/write race is documented below). Image scans are exempt exactly
+// like the bridge: the evidence is a static file, writes to its host
+// volume cannot destroy it.
 //
 // Residual TOCTOU (documented, inherent): the guard runs synchronously at
 // call time while the writes happen later on the worker thread. Re-validated
@@ -61,6 +67,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -231,62 +238,85 @@ const char* destPolicyViolation(const std::string& canonicalDest) {
 #endif
 }
 
-std::vector<int> destDiskNumbers(const std::string& canonicalDest) {
-    std::vector<int> out;
+std::optional<std::vector<int>> destDiskNumbers(const std::string& canonicalDest) {
 #ifdef _WIN32
     // Input is the canonicalizeExistingDir output form: "\\?\X:\...",
     // "\\?\Volume{guid}\..." or "\\?\UNC\server\share\...".
+    //
+    // Volume identity is resolved through the volume GUID path, never the
+    // DOS drive letter. A letterless volume can be folder-mounted inside
+    // another volume (C:\mnt\disk2): the canonical DOS path of a destination
+    // inside it carries the HOST volume's letter, so letter-keyed resolution
+    // extents the wrong disk and the evidence guard is evadable.
+    // GetVolumePathName finds the mount point actually hosting the path (a
+    // folder mount point when one shadows the path), and
+    // GetVolumeNameForVolumeMountPoint maps that mount point to the volume's
+    // own GUID name regardless of letters. Composition verified empirically:
+    // on a lettered volume both the GUID path and the direct \\.\X: device
+    // open yield the same extents; nonexistent volumes and UNC shapes fail
+    // the first step. The volume device open + extents ioctl need no admin
+    // (verified), unlike resolveDriveLetter, which finishes by opening the
+    // physical disk for sector probing.
     std::string rest = canonicalDest;
-    if (startsWithNoCase(rest, "\\\\?\\UNC\\")) {
-        return {}; // network share — cannot be local evidence media
-    }
+    if (startsWithNoCase(rest, "\\\\?\\UNC\\")) return std::nullopt;
     if (startsWithNoCase(rest, "\\\\?\\")) rest = rest.substr(4);
-    if (rest.size() >= 2 && rest[1] == ':' &&
-        ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z'))) {
-        // Drive-letter volume: open the volume device \\.\X: directly and
-        // query its disk extents. resolveDriveLetter is NOT reusable here —
-        // it finishes by opening the physical disk for sector probing, which
-        // needs admin, while a recovery destination check must work
-        // unprivileged (verified empirically: volume-device open + extents
-        // ioctl succeed without elevation).
-        const std::string device = std::string("\\\\.\\") + rest[0] + ":";
-        const std::wstring wide = byteback::utf8Path(device).wstring();
-        HANDLE hVol = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hVol == INVALID_HANDLE_VALUE) return {};
-        out = diskExtentsOfVolumeHandle(hVol);
-        CloseHandle(hVol);
-        return out;
-    }
+    if (rest.size() >= 2 && rest[0] == '\\' && rest[1] == '\\') return std::nullopt;
+
+    std::wstring deviceWide;
     if (startsWithNoCase(rest, "Volume{")) {
-        // Letterless mount: no drive letter exists to resolve, so query the
-        // volume device directly. The bridge cannot even see this case (its
-        // guard is letter-keyed) — a destination inside a letterless-mounted
-        // evidence volume would bypass it entirely.
+        // Input already in volume-GUID form (a letterless volume spelled
+        // directly): the volume device path is the guid prefix itself, no
+        // mount-point lookup needed.
         const size_t close = rest.find('}');
-        if (close == std::string::npos) return {};
-        // "\\?\Volume{guid}" -> "\\.\Volume{guid}" (no trailing backslash:
-        // the volume device object, not its root directory).
-        const std::string device = "\\\\.\\" + rest.substr(0, close + 1);
-        const std::wstring wide = byteback::utf8Path(device).wstring();
-        HANDLE hVol = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hVol == INVALID_HANDLE_VALUE) return {};
-        out = diskExtentsOfVolumeHandle(hVol);
-        CloseHandle(hVol);
-        return out;
+        if (close == std::string::npos) return std::nullopt;
+        deviceWide = byteback::utf8Path("\\\\?\\" + rest.substr(0, close + 1)).wstring();
+    } else {
+        // Anything that is not an absolute drive-letter path is
+        // unclassifiable here — critically, GetVolumePathName silently
+        // resolves RELATIVE input against the process CWD, which would
+        // classify the wrong volume entirely.
+        if (!(rest.size() >= 2 && rest[1] == ':' &&
+              ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z'))))
+            return std::nullopt;
+        const std::wstring wide = byteback::utf8Path(rest).wstring();
+        wchar_t mountRoot[4096];
+        if (!GetVolumePathNameW(wide.c_str(), mountRoot,
+                                static_cast<DWORD>(sizeof(mountRoot) / sizeof(mountRoot[0]))))
+            return std::nullopt;
+        wchar_t guidName[512];
+        if (!GetVolumeNameForVolumeMountPointW(mountRoot, guidName,
+                                               static_cast<DWORD>(sizeof(guidName) / sizeof(guidName[0]))))
+            return std::nullopt;
+        // "\\?\Volume{guid}\" minus the trailing backslash is the volume
+        // device object; with the backslash it is the root directory.
+        deviceWide = guidName;
+        if (!deviceWide.empty() && deviceWide.back() == L'\\') deviceWide.pop_back();
     }
-    return {}; // unrecognized shape — fail open, documented in the report
-#else
-    (void)canonicalDest;
+    HANDLE hVol = CreateFileW(deviceWide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) return std::nullopt;
+    std::vector<int> out = diskExtentsOfVolumeHandle(hVol);
+    CloseHandle(hVol);
+    if (out.empty()) return std::nullopt;
     return out;
+#else
+    // POSIX has no physical-drive scans in this engine generation and no
+    // disk-extents machinery — always unclassifiable, so any future
+    // physical-drive scan fails closed rather than unguarded.
+    (void)canonicalDest;
+    return std::nullopt;
 #endif
 }
 
-bool destOnEvidenceDisk(const std::string& canonicalDest, int scannedDriveIndex) {
-    if (scannedDriveIndex < 0) return false;
-    const std::vector<int> disks = destDiskNumbers(canonicalDest);
-    return std::find(disks.begin(), disks.end(), scannedDriveIndex) != disks.end();
+DestEvidenceVerdict destEvidenceVerdict(const std::string& canonicalDest, int scannedDriveIndex) {
+    // Evidence-image scans are exempt exactly like the bridge: the image is
+    // a static file, host-volume writes cannot destroy it.
+    if (scannedDriveIndex < 0) return DestEvidenceVerdict::clean;
+    const std::optional<std::vector<int>> disks = destDiskNumbers(canonicalDest);
+    if (!disks) return DestEvidenceVerdict::unclassifiable;
+    if (std::find(disks->begin(), disks->end(), scannedDriveIndex) != disks->end())
+        return DestEvidenceVerdict::evidence;
+    return DestEvidenceVerdict::clean;
 }
 
 } // namespace byteback::api
@@ -520,9 +550,19 @@ int bb_recover_files(bb_scan_session* s, const char** paths, uint32_t count,
     // scanned disk. driveIndex < 0 means an evidence image — the image is a
     // static file and host-volume writes cannot destroy it, matching the
     // bridge exactly (isDestOnEvidence only fires for scannedDriveIndex >= 0).
-    if (byteback::api::destOnEvidenceDisk(canonicalDest, driveIndex)) {
+    // FAIL CLOSED otherwise: a destination volume that cannot be classified
+    // rejects the recovery — an unverifiable destination is indistinguishable
+    // from evidence media.
+    const byteback::api::DestEvidenceVerdict evidenceVerdict =
+        byteback::api::destEvidenceVerdict(canonicalDest, driveIndex);
+    if (evidenceVerdict == byteback::api::DestEvidenceVerdict::evidence) {
         setError("bb_recover_files: destination is on the scanned source disk; "
                  "writing would destroy unrecovered data");
+        return -1;
+    }
+    if (evidenceVerdict == byteback::api::DestEvidenceVerdict::unclassifiable) {
+        setError("bb_recover_files: cannot verify the destination volume's physical "
+                 "disk; refusing recovery rather than risk overwriting evidence");
         return -1;
     }
 

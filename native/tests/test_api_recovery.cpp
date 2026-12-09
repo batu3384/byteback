@@ -449,37 +449,61 @@ TEST(ApiRecovery, ResidentRecordRecoversByteExact) {
 TEST(ApiRecovery, DestOnEvidenceDiskRejected) {
     // H2 white-box: the guard must reject exactly the physical disk backing
     // the destination volume and nothing else. A physical-drive scan cannot
-    // be fixture-generated (needs admin + real hardware), so the comparison
-    // runs against the REAL temp volume's extents with fabricated source
-    // indices — the resolution machinery is the live one, only the scan
-    // source is simulated.
+    // be fixture-generated (needs admin + real hardware — bb_scan_start
+    // probe-opens the source synchronously and never reaches scanId creation
+    // unprivileged), so the comparison runs against the REAL temp volume's
+    // extents with fabricated source indices — the resolution machinery is
+    // the live one, only the scan source is simulated.
+    using byteback::api::DestEvidenceVerdict;
     const auto dir = bytebackTestTemp("byteback_api_rec_guard");
     std::filesystem::create_directories(dir);
     const std::string canon = byteback::api::canonicalizeExistingDir(dir.string());
     ASSERT_FALSE(canon.empty()) << "canonicalize failed for a real temp dir";
 
 #ifdef _WIN32
+    // GUID-path resolution probe: the temp volume must classify through the
+    // GetVolumePathName + GetVolumeNameForVolumeMountPoint composition and
+    // yield plausible disk numbers.
     const auto disks = byteback::api::destDiskNumbers(canon);
-    ASSERT_FALSE(disks.empty()) << "volume disk extents unresolvable for the temp volume";
-    for (const int d : disks) {
+    ASSERT_TRUE(disks.has_value()) << "volume disk extents unresolvable for the temp volume";
+    ASSERT_FALSE(disks->empty());
+    for (const int d : *disks) {
         EXPECT_GE(d, 0);
         EXPECT_LT(d, 64) << "implausible disk number " << d;
     }
     // Every disk backing the temp volume counts as evidence when scanned.
-    for (const int d : disks) {
-        EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canon, d))
+    for (const int d : *disks) {
+        EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, d), DestEvidenceVerdict::evidence)
             << "dest on scanned disk " << d << " not rejected";
     }
     // A disk number that cannot exist on this machine is not evidence.
-    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, 9999));
-    // Evidence-image scans (kScanImageDriveIndex == -2) never trigger the
-    // guard — the image is a static file, mirroring the bridge.
-    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, -2));
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, 9999), DestEvidenceVerdict::clean);
+    // Evidence-image scans (kScanImageDriveIndex == -2) are the documented
+    // N/A exemption — the image is a static file, mirroring the bridge.
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, -2), DestEvidenceVerdict::clean);
+
+    // Fail-closed posture: inputs whose volume cannot be classified yield
+    // unclassifiable for any physical-drive scan — a nonexistent drive
+    // letter, a UNC shape, and a plain malformed string. (UNC never reaches
+    // the guard in production — the policy blocklist rejects it first — this
+    // pins the resolution behavior itself.)
+    EXPECT_EQ(byteback::api::destEvidenceVerdict("\\\\?\\Z:\\nonexistent-bb", 0),
+              DestEvidenceVerdict::unclassifiable);
+    EXPECT_EQ(byteback::api::destEvidenceVerdict("\\\\?\\UNC\\server\\share\\out", 0),
+              DestEvidenceVerdict::unclassifiable);
+    EXPECT_EQ(byteback::api::destEvidenceVerdict("not-a-path-at-all", 0),
+              DestEvidenceVerdict::unclassifiable);
+    // The N/A exemption still applies even when unclassifiable — image scans
+    // never trigger the guard at all.
+    EXPECT_EQ(byteback::api::destEvidenceVerdict("\\\\?\\Z:\\nonexistent-bb", -2),
+              DestEvidenceVerdict::clean);
 #else
-    // POSIX has no physical-drive scans in this engine generation: the guard
-    // degrades to a no-op and never blocks.
-    EXPECT_TRUE(byteback::api::destDiskNumbers(canon).empty());
-    EXPECT_FALSE(byteback::api::destOnEvidenceDisk(canon, 0));
+    // POSIX has no disk-extents machinery: always unclassifiable, so any
+    // future physical-drive scan fails closed rather than unguarded — while
+    // image scans stay exempt.
+    EXPECT_FALSE(byteback::api::destDiskNumbers(canon).has_value());
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, 0), DestEvidenceVerdict::unclassifiable);
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, -2), DestEvidenceVerdict::clean);
 #endif
     std::filesystem::remove_all(dir);
 }
@@ -533,9 +557,13 @@ TEST(ApiRecovery, CanonicalizationBypassRejected) {
     // Composition, end to end: the guard fed either spelling's canonical
     // form rejects the same evidence disk identically — no spelling escapes.
     const auto disks = byteback::api::destDiskNumbers(canonTarget);
-    ASSERT_FALSE(disks.empty());
-    EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canonTarget, disks.front()));
-    EXPECT_TRUE(byteback::api::destOnEvidenceDisk(canonLink, disks.front()));
+    ASSERT_TRUE(disks.has_value());
+    ASSERT_FALSE(disks->empty());
+    using byteback::api::DestEvidenceVerdict;
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canonTarget, disks->front()),
+              DestEvidenceVerdict::evidence);
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canonLink, disks->front()),
+              DestEvidenceVerdict::evidence);
 #else
     // POSIX canonicalization: realpath collapses symlinked components. The
     // bypass coverage is the canonicalize primitive itself — a nonexistent

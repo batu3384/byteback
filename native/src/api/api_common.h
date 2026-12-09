@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,25 +29,37 @@ const char* errorSlot();
 std::string canonicalizeExistingDir(const std::string& dir);
 
 // Physical disk numbers backing the volume of an already-canonicalized
-// destination path. Windows: opens the volume device directly and queries
-// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS (the same ioctl family the bridge
-// evidence machinery uses) — both drive-letter volumes and letterless
-// "Volume{guid}" mounts. resolveDriveLetter is deliberately not reused: it
-// finishes by opening the physical disk for sector probing, which needs
-// admin, while a destination check must work unprivileged. Empty when not
-// classifiable (UNC/network, unopenable volume, non-Windows — POSIX has no
-// physical-drive scans in this engine generation, so the guard degrades to
-// a no-op there). Defined in api_recovery.cpp.
-std::vector<int> destDiskNumbers(const std::string& canonicalDest);
+// destination path, std::nullopt when the volume cannot be classified.
+// Windows: resolves volume identity through the volume GUID path — never
+// the DOS drive letter, because a letterless volume folder-mounted inside
+// another volume would otherwise extent the HOST disk and evade the guard
+// (GetVolumePathName + GetVolumeNameForVolumeMountPoint composition, then
+// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS on the volume device — the same
+// ioctl family the bridge evidence machinery uses, verified to need no
+// admin). resolveDriveLetter is deliberately not reused: it finishes by
+// opening the physical disk for sector probing, which needs admin. POSIX
+// has no disk-extents machinery and is always unclassifiable — see
+// destEvidenceVerdict for what that means. Defined in api_recovery.cpp.
+std::optional<std::vector<int>> destDiskNumbers(const std::string& canonicalDest);
+
+// Tri-state outcome of the evidence comparison for one canonicalized
+// destination against the scanned drive.
+enum class DestEvidenceVerdict {
+    clean,          // not on evidence media — or N/A (see below)
+    evidence,       // on a physical disk backing the scanned source
+    unclassifiable, // the destination volume could not be classified
+};
 
 // The evidence guard itself, single comparison point used by
-// bb_recover_files: true when a canonicalized destination sits on a physical
-// disk backing the scanned source. scannedDriveIndex < 0 (evidence image,
-// RAID sentinel) is never evidence-on-disk — the image is a static file,
-// mirroring the bridge guard's scannedDriveIndex >= 0 condition.
-// Unclassifiable destinations fail OPEN (empty disk list), matching the
-// bridge's resolveVolume == null behavior.
-bool destOnEvidenceDisk(const std::string& canonicalDest, int scannedDriveIndex);
+// bb_recover_files. scannedDriveIndex < 0 (evidence image, RAID sentinel)
+// is the documented N/A exemption — the image is a static file, mirroring
+// the bridge guard's scannedDriveIndex >= 0 condition — and yields clean.
+// Everything else FAILS CLOSED: a physical-drive scan whose destination
+// volume cannot be classified yields unclassifiable, and bb_recover_files
+// rejects the recovery rather than risk overwriting evidence. This is
+// deliberately stricter than the bridge's resolveVolume == null pass-through:
+// the facade is the reusable core API and has no shell above it.
+DestEvidenceVerdict destEvidenceVerdict(const std::string& canonicalDest, int scannedDriveIndex);
 
 // System/persistence location policy for an already-canonicalized
 // destination — the shell's recover-dest-validator blocklist ported to the
