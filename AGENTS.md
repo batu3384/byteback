@@ -14,7 +14,7 @@
 | Qt shell smoke | `ctest --test-dir shell/build -C Release` | seconds |
 | Pin e2e window geometry | `BYTEBACK_E2E_HEIGHT=420 npx playwright test ...` | reproduces small-screen clipping |
 
-Qt shell rows become runnable when Task 4 creates `shell/`; they are forward references until then.
+Qt shell rows require Qt 6.8.3 at `C:/Qt/6.8.3/msvc2022_64` (see README requirements).
 
 **Full gate (typecheck + vitest + ctest + e2e + build) is CI's job.** Locally run it
 once before pushing a finished chunk, not after every edit.

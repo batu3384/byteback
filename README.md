@@ -10,9 +10,11 @@ is right here, so you never have to take a recovery tool on faith.
 Windows first; macOS follows once the Windows release is complete.
 
 > **Status — architectural transition.** Byteback's recovery engine is mature
-> (979 native tests, 8 filesystem families, ~230 carving signatures). The shell
+> (1015 native tests, 8 filesystem families, ~230 carving signatures). The shell
 > is being rebuilt from Electron to a native **Qt6/QML** application for fast
-> startup, low memory, and a small installer. Design:
+> startup, low memory, and a small installer. The Qt shell skeleton now
+> enumerates drives and scans end-to-end through the engine facade; Electron
+> remains the transition-era shell. Design:
 > [docs/superpowers/specs/2026-12-04-consumer-recovery-qt-design.md](docs/superpowers/specs/2026-12-04-consumer-recovery-qt-design.md).
 
 ## Why Byteback
@@ -56,7 +58,8 @@ byteback/
 ├── .github/workflows/     # CI
 ├── docs/                  # architecture, specs, plans, field-test protocol
 ├── native/                # C++17 recovery engine + GoogleTest suite
-├── src/                   # shell (Electron during transition, Qt6 target)
+├── shell/                 # Qt6/QML shell (in progress)
+├── src/                   # transition-era Electron shell
 ├── e2e/                   # shell smoke tests
 ├── resources/             # icon, signature JSON
 └── README.md

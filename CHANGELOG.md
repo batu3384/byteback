@@ -5,6 +5,19 @@ pre-1.0 during the consumer/Qt transition.
 
 ## [Unreleased]
 
+### Added (phase 2 Qt shell, 2026-12-09)
+
+- Qt6/QML shell skeleton (`shell/`): Fluent-style window, live drive
+  enumeration, scan progress, streamed results, and cancellation.
+- End-to-end image scans through the `byteback_api` facade, with offscreen
+  smoke coverage for completion, RESET absorption, lifecycle ordering, and
+  teardown.
+- Standalone `byteback-core` CMake build (`BYTEBACK_STANDALONE=ON`) without
+  Node.js/node-addon-api, so the Qt shell links the engine directly.
+- Facade concurrency hardening: lifecycle entry points are serialized
+  end-to-end; pause/resume/cancel races cannot resurrect stopped scans or
+  reorder terminal lifecycle callbacks.
+
 ### Added (parity round, 2026-11-26)
 
 - Btrfs parser: superblock with backup fallback, chunk-map logical→physical
