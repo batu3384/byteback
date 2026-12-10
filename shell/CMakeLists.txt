@@ -153,3 +153,23 @@ add_test(NAME shell_scan_lifecycle_fixture_cleanup
 set_tests_properties(shell_scan_lifecycle_fixture_cleanup PROPERTIES
   FIXTURES_CLEANUP shell_scan_lifecycle_image
 )
+
+add_executable(shell-results-paging
+  tests/results_paging.cpp
+  src/results_model.cpp
+)
+target_include_directories(shell-results-paging PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+)
+target_link_libraries(shell-results-paging PRIVATE
+  Qt6::Core
+  Qt6::Qml
+)
+add_test(NAME shell_results_paging
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-results-paging>
+)
+set_tests_properties(shell_results_paging PROPERTIES
+  TIMEOUT 10
+  PASS_REGULAR_EXPRESSION "RESULTS_PAGING_OK"
+)

@@ -1,5 +1,24 @@
 #include "results_model.h"
 
+#include <utility>
+#include <vector>
+
+namespace {
+
+ResultsModel::Row rowFromEntry(const bb_file_entry& entry)
+{
+    ResultsModel::Row row;
+    row.fileId = entry.file_id;
+    row.path = QString::fromUtf8(entry.path);
+    row.name = QString::fromUtf8(entry.name);
+    row.sizeBytes = entry.size_bytes;
+    row.confidenceTier = entry.confidence_tier;
+    row.typeTag = entry.type_tag;
+    return row;
+}
+
+} // namespace
+
 ResultsModel::ResultsModel(QObject* parent)
     : QAbstractListModel(parent)
 {
@@ -47,30 +66,70 @@ QHash<int, QByteArray> ResultsModel::roleNames() const
     };
 }
 
-void ResultsModel::appendBatch(const QVector<Row>& batch)
+bool ResultsModel::canFetchMore(const QModelIndex& parent) const
 {
-    if (batch.isEmpty()) {
+    return !parent.isValid() && pageReader_ && !loadFailed_ && rows_.size() < totalCount_;
+}
+
+void ResultsModel::fetchMore(const QModelIndex& parent)
+{
+    if (!canFetchMore(parent)) {
         return;
     }
 
-    const int accepted = qMax(0, qMin(batch.size(), kMaxRows - rows_.size()));
-    if (accepted > 0) {
-        const int first = rows_.size();
-        beginInsertRows(QModelIndex(), first, first + accepted - 1);
-        for (int i = 0; i < accepted; ++i) {
-            rows_.push_back(batch.at(i));
+    uint64_t cursor = rows_.isEmpty() ? 0 : rows_.last().fileId;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::vector<bb_file_entry> page(kPageSize);
+        uint32_t count = 0;
+        uint32_t generation = 0;
+        // A count past the buffer breaks the reader contract; treat it as a failed read.
+        if (pageReader_(cursor, kPageSize, page.data(), &count, &generation) != 0 ||
+            count > kPageSize) {
+            continue;
         }
-        endInsertRows();
+
+        if (generation != generation_) {
+            // Rows of another generation carry ids that are invalid here.
+            // Drop what is loaded and walk again from the first row.
+            beginResetModel();
+            rows_.clear();
+            endResetModel();
+            generation_ = generation;
+            emit generationChanged();
+            cursor = 0;
+            continue;
+        }
+
+        // An empty page is not an error: a RESET that invalidates this
+        // generation may still be queued behind this read.
+        if (count > 0) {
+            const int first = rows_.size();
+            beginInsertRows(QModelIndex(), first, first + static_cast<int>(count) - 1);
+            for (uint32_t i = 0; i < count; ++i) {
+                rows_.push_back(rowFromEntry(page[i]));
+            }
+            endInsertRows();
+        }
+        return;
     }
 
-    // totalCount is the facade-streamed generation count, including rows the
-    // display cap drops. rows_.size() alone would lie about scan progress.
-    totalCount_ += batch.size();
-    emit totalCountChanged();
+    loadFailed_ = true;
+    emit loadFailedChanged();
+}
 
-    if (accepted < batch.size() && !truncated_) {
-        truncated_ = true;
-        emit truncatedChanged();
+void ResultsModel::setPageReader(PageReader reader)
+{
+    pageReader_ = std::move(reader);
+}
+
+void ResultsModel::noteStreamed(int count)
+{
+    totalCount_ += count;
+    emit totalCountChanged();
+    // A failed read is retried on the next batch, not held for the whole scan.
+    if (loadFailed_) {
+        loadFailed_ = false;
+        emit loadFailedChanged();
     }
 }
 
@@ -79,21 +138,24 @@ void ResultsModel::clearResults()
     beginResetModel();
     rows_.clear();
     endResetModel();
-    ++generation_;
     if (totalCount_ != 0) {
         totalCount_ = 0;
         emit totalCountChanged();
     }
-    if (truncated_) {
-        truncated_ = false;
-        emit truncatedChanged();
+    if (loadFailed_) {
+        loadFailed_ = false;
+        emit loadFailedChanged();
     }
-    emit generationChanged();
+}
+
+void ResultsModel::loadNextPage()
+{
+    fetchMore(QModelIndex());
 }
 
 int ResultsModel::generation() const
 {
-    return generation_;
+    return static_cast<int>(generation_);
 }
 
 int ResultsModel::totalCount() const
@@ -101,12 +163,7 @@ int ResultsModel::totalCount() const
     return totalCount_;
 }
 
-bool ResultsModel::truncated() const
+bool ResultsModel::loadFailed() const
 {
-    return truncated_;
-}
-
-int ResultsModel::maxRows() const
-{
-    return kMaxRows;
+    return loadFailed_;
 }

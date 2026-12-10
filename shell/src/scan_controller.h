@@ -74,7 +74,7 @@ protected:
 
         Type type = Type::Progress;
         bb_scan_progress progress{};
-        QVector<ResultsModel::Row> rows;
+        uint32_t streamedCount = 0;
         bb_scan_event_kind eventKind = BB_SCAN_EVENT_FAILED;
         QString error;
     };

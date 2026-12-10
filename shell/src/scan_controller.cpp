@@ -233,6 +233,11 @@ void ScanController::startScan(const QString& driveId)
     }
 
     terminalEventSeen_ = false;
+    resultsModel_.setPageReader([session = session_](uint64_t afterFileId, uint32_t limit,
+                                                    bb_file_entry* out, uint32_t* count,
+                                                    uint32_t* generation) {
+        return bb_query_files(session, afterFileId, limit, out, count, generation);
+    });
     if (bb_scan_start(session_, &ScanController::progressCallback,
                       &ScanController::resultsCallback,
                       &ScanController::eventCallback, this) != 0) {
@@ -290,19 +295,11 @@ void ScanController::resultsCallback(const bb_file_entry* batch, uint32_t count,
         return;
     }
 
+    // Rows stay in the scan db. The model reads them by page, so a batch
+    // carries only its count.
     FacadeMessage message;
     message.type = FacadeMessage::Type::Results;
-    message.rows.reserve(static_cast<int>(count));
-    for (uint32_t i = 0; i < count; ++i) {
-        ResultsModel::Row row;
-        row.fileId = batch[i].file_id;
-        row.path = QString::fromUtf8(batch[i].path);
-        row.name = QString::fromUtf8(batch[i].name);
-        row.sizeBytes = batch[i].size_bytes;
-        row.confidenceTier = batch[i].confidence_tier;
-        row.typeTag = batch[i].type_tag;
-        message.rows.push_back(row);
-    }
+    message.streamedCount = count;
     static_cast<ScanController*>(user)->postFacadeMessage(std::move(message));
 }
 
@@ -365,11 +362,9 @@ void ScanController::deliverFacadeMessage(FacadeMessage message)
         }
         break;
     case FacadeMessage::Type::Results:
-        resultsModel_.appendBatch(message.rows);
+        resultsModel_.noteStreamed(static_cast<int>(message.streamedCount));
         // The visible count is the current model generation, not the facade's
         // cumulative progress counter: RESET replaces the result generation.
-        // totalCount includes rows honestly dropped by the UI display cap;
-        // the complete rows remain in the scan database either way.
         setFilesFound(resultsModel_.totalCount());
         break;
     case FacadeMessage::Type::Event:
@@ -453,6 +448,8 @@ void ScanController::destroySession()
     if (session_ == nullptr) {
         return;
     }
+    // Unbind first: a page read after destroy would use a dangling session.
+    resultsModel_.setPageReader(nullptr);
     bb_scan_destroy(session_);
     session_ = nullptr;
     scanDir_.reset();

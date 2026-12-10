@@ -20,18 +20,11 @@ public:
     using ScanController::deliverFacadeMessage;
     using ScanController::FacadeMessage;
 
-    void deliverRows(int count, uint64_t firstId)
+    void deliverBatch(uint32_t count)
     {
         FacadeMessage message;
         message.type = FacadeMessage::Type::Results;
-        for (int i = 0; i < count; ++i) {
-            ResultsModel::Row row;
-            row.fileId = firstId + static_cast<uint64_t>(i);
-            row.path = QStringLiteral("/img");
-            row.name = QStringLiteral("F%1").arg(row.fileId);
-            row.sizeBytes = 1;
-            message.rows.push_back(row);
-        }
+        message.streamedCount = count;
         deliverFacadeMessage(std::move(message));
     }
 
@@ -118,27 +111,25 @@ int runEventOrdering()
     // model even though a PAUSED event was consumed earlier.
     {
         EventProbeController resumed;
-        resumed.deliverRows(3, 1);
+        resumed.deliverBatch(3);
         resumed.deliverEvent(BB_SCAN_EVENT_PAUSED);
         resumed.deliverEvent(BB_SCAN_EVENT_RESET);
-        check(resumed.resultsModel()->rowCount() == 0,
-              "reset-after-paused rows", resumed.resultsModel()->rowCount());
+        check(resumed.resultsModel()->totalCount() == 0,
+              "reset-after-paused total", resumed.resultsModel()->totalCount());
         check(resumed.filesFound() == 0, "reset-after-paused count", resumed.filesFound());
     }
 
-    // RESET before the terminal event is the generation boundary: rows and
-    // the visible count drop, the generation advances.
+    // RESET before the terminal event is the generation boundary: the count
+    // drops to zero. The generation itself moves when a page is read, which
+    // GenerationMismatchDiscardsAndRefetches pins.
     {
         EventProbeController preReset;
-        const int generationBefore = preReset.resultsModel()->generation();
-        preReset.deliverRows(4, 1);
+        preReset.deliverBatch(4);
         preReset.deliverEvent(BB_SCAN_EVENT_RESET);
-        check(preReset.resultsModel()->rowCount() == 0,
-              "preterminal-reset rows", preReset.resultsModel()->rowCount());
+        check(preReset.resultsModel()->totalCount() == 0,
+              "preterminal-reset total", preReset.resultsModel()->totalCount());
         check(preReset.filesFound() == 0,
               "preterminal-reset count", preReset.filesFound());
-        check(preReset.resultsModel()->generation() > generationBefore,
-              "preterminal-reset generation", preReset.resultsModel()->generation());
     }
 
     // Post-terminal uniformity: once a terminal event is consumed the scan
@@ -148,19 +139,19 @@ int runEventOrdering()
     // generations of file ids in one model.
     {
         EventProbeController postTerminal;
-        postTerminal.deliverRows(3, 1);
-        const int rowsAtTerminal = postTerminal.resultsModel()->rowCount();
+        postTerminal.deliverBatch(3);
+        const int countAtTerminal = postTerminal.resultsModel()->totalCount();
         const int generationAtTerminal = postTerminal.resultsModel()->generation();
         postTerminal.deliverEvent(BB_SCAN_EVENT_STOPPED);
         postTerminal.deliverEvent(BB_SCAN_EVENT_RESET);
-        check(postTerminal.resultsModel()->rowCount() == rowsAtTerminal,
-              "postterminal-reset rows", postTerminal.resultsModel()->rowCount());
+        check(postTerminal.resultsModel()->totalCount() == countAtTerminal,
+              "postterminal-reset total", postTerminal.resultsModel()->totalCount());
         check(postTerminal.resultsModel()->generation() == generationAtTerminal,
               "postterminal-reset generation", postTerminal.resultsModel()->generation());
-        postTerminal.deliverRows(5, 100);
-        check(postTerminal.resultsModel()->rowCount() == rowsAtTerminal,
-              "postterminal-results rows", postTerminal.resultsModel()->rowCount());
-        check(postTerminal.filesFound() == rowsAtTerminal,
+        postTerminal.deliverBatch(5);
+        check(postTerminal.resultsModel()->totalCount() == countAtTerminal,
+              "postterminal-results total", postTerminal.resultsModel()->totalCount());
+        check(postTerminal.filesFound() == countAtTerminal,
               "postterminal-results count", postTerminal.filesFound());
         const double progressAtTerminal = postTerminal.progress();
         postTerminal.deliverProgress(5, 10);
@@ -168,41 +159,37 @@ int runEventOrdering()
               "postterminal-progress", static_cast<int>(postTerminal.progress() * 100));
     }
 
-    // Pre-terminal rows survive; the terminal event is the cut-off, not the
-    // first drop: a batch delivered before STOPPED stays in the model.
+    // Pre-terminal batches survive; the terminal event is the cut-off, not the
+    // first drop: a batch delivered before COMPLETED stays counted.
     {
         EventProbeController cutoff;
         cutoff.deliverProgress(4, 10);
-        cutoff.deliverRows(2, 1);
+        cutoff.deliverBatch(2);
         cutoff.deliverEvent(BB_SCAN_EVENT_COMPLETED);
-        check(cutoff.resultsModel()->rowCount() == 2,
-              "preterminal-batch rows", cutoff.resultsModel()->rowCount());
+        check(cutoff.resultsModel()->totalCount() == 2,
+              "preterminal-batch total", cutoff.resultsModel()->totalCount());
         check(cutoff.state() == ScanController::Completed,
               "preterminal-batch state", static_cast<int>(cutoff.state()));
         check(cutoff.progress() == 1.0,
               "completion-progress", static_cast<int>(cutoff.progress() * 100));
     }
 
-    // The skeleton display is deliberately bounded. Rows beyond the cap stay
-    // complete in the scan database, but they must not accumulate in the UI
-    // model; the visible count still reports every row the facade streamed.
+    // No display cap: a batch past the old 10000-row limit still counts in
+    // full, and no rows are held until a page is read.
     {
-        constexpr int kExpectedResultsCap = 10000;
-        EventProbeController capped;
-        capped.deliverRows(kExpectedResultsCap + 7, 1);
-        check(capped.resultsModel()->rowCount() == kExpectedResultsCap,
-              "results-cap rows", capped.resultsModel()->rowCount());
-        check(capped.filesFound() == kExpectedResultsCap + 7,
-              "results-cap total count", capped.filesFound());
-        check(capped.resultsModel()->totalCount() == kExpectedResultsCap + 7,
-              "results-cap model total", capped.resultsModel()->totalCount());
-        check(capped.resultsModel()->truncated(), "results-cap truncation flag", 0);
-        capped.deliverEvent(BB_SCAN_EVENT_RESET);
-        check(capped.resultsModel()->rowCount() == 0,
-              "results-cap reset rows", capped.resultsModel()->rowCount());
-        check(capped.resultsModel()->totalCount() == 0,
-              "results-cap reset total", capped.resultsModel()->totalCount());
-        check(!capped.resultsModel()->truncated(), "results-cap reset truncation", 1);
+        constexpr uint32_t kLargeBatch = 10007;
+        EventProbeController large;
+        large.deliverBatch(kLargeBatch);
+        check(large.filesFound() == static_cast<int>(kLargeBatch),
+              "large-batch count", large.filesFound());
+        check(large.resultsModel()->totalCount() == static_cast<int>(kLargeBatch),
+              "large-batch model total", large.resultsModel()->totalCount());
+        check(large.resultsModel()->rowCount() == 0,
+              "large-batch rows held", large.resultsModel()->rowCount());
+        large.deliverEvent(BB_SCAN_EVENT_RESET);
+        check(large.resultsModel()->totalCount() == 0,
+              "large-batch reset total", large.resultsModel()->totalCount());
+        check(large.filesFound() == 0, "large-batch reset count", large.filesFound());
     }
 
     if (failures != 0) {
@@ -234,15 +221,24 @@ bool pumpUntil(const std::function<bool()>& predicate, int timeoutMs)
     return predicate();
 }
 
+// Batches no longer insert rows, so the first batch shows up as the count moving.
 void armPauseAtFirstBatch(ScanController& controller, bool& pauseRequested)
 {
-    QObject::connect(controller.resultsModel(), &QAbstractItemModel::rowsInserted,
-                     &controller, [&controller, &pauseRequested](const QModelIndex&, int, int) {
+    QObject::connect(&controller, &ScanController::filesFoundChanged,
+                     &controller, [&controller, &pauseRequested] {
         if (!pauseRequested) {
             pauseRequested = true;
             controller.pause();
         }
     });
+}
+
+// The model reads a page only when asked, and nothing in these tests asks.
+void loadAllPages(ResultsModel& model)
+{
+    for (int i = 0; i < 100 && model.canFetchMore(QModelIndex()); ++i) {
+        model.fetchMore(QModelIndex());
+    }
 }
 
 bool started(const ScanController& controller)
@@ -326,12 +322,7 @@ int runPauseResumeReset(const QString& imagePath)
     ScanController controller;
     bool pauseRequested = false;
     bool resumeRequested = false;
-    int generationChanges = 0;
 
-    QObject::connect(controller.resultsModel(), &ResultsModel::generationChanged,
-                     &controller, [&] {
-        ++generationChanges;
-    });
     armPauseAtFirstBatch(controller, pauseRequested);
     QObject::connect(&controller, &ScanController::stateChanged, &controller, [&] {
         if (controller.state() == ScanController::Paused && !resumeRequested) {
@@ -349,17 +340,19 @@ int runPauseResumeReset(const QString& imagePath)
     const bool completed = pumpUntil([&] {
         return resumeRequested && controller.state() == ScanController::Completed;
     }, 30000);
+    loadAllPages(*controller.resultsModel());
     const int rows = controller.resultsModel()->rowCount();
+    const int generation = controller.resultsModel()->generation();
     if (!pauseRequested || !resumeRequested || !completed ||
-        generationChanges < 2 || rows != kExpectedFiles) {
+        generation < 1 || rows != kExpectedFiles) {
         std::fprintf(stderr,
-                     "PAUSE_RESUME_RESET_FAIL pause=%d resume=%d completed=%d generations=%d rows=%d state=%d\n",
+                     "PAUSE_RESUME_RESET_FAIL pause=%d resume=%d completed=%d generation=%d rows=%d state=%d\n",
                      pauseRequested ? 1 : 0, resumeRequested ? 1 : 0, completed ? 1 : 0,
-                     generationChanges, rows, static_cast<int>(controller.state()));
+                     generation, rows, static_cast<int>(controller.state()));
         return 1;
     }
 
-    std::printf("PAUSE_RESUME_RESET_OK rows=%d generations=%d\n", rows, generationChanges);
+    std::printf("PAUSE_RESUME_RESET_OK rows=%d generation=%d\n", rows, generation);
     return 0;
 }
 
@@ -372,8 +365,8 @@ int runMidScanTeardown(const QString& imagePath)
     QObject::connect(controller, &QObject::destroyed, qApp, [&] {
         destroyed = true;
     });
-    QObject::connect(controller->resultsModel(), &QAbstractItemModel::rowsInserted,
-                     controller, [controller, &teardownRequested](const QModelIndex&, int, int) {
+    QObject::connect(controller, &ScanController::filesFoundChanged,
+                     controller, [controller, &teardownRequested] {
         if (!teardownRequested) {
             teardownRequested = true;
             controller->deleteLater();

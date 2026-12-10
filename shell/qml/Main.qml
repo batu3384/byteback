@@ -216,7 +216,7 @@ ApplicationWindow {
         }
 
         Text {
-            id: truncationNotice
+            id: loadErrorNotice
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: evidenceNotice.bottom
@@ -224,19 +224,18 @@ ApplicationWindow {
             anchors.rightMargin: 16
             anchors.topMargin: 4
             height: visible ? implicitHeight : 0
-            visible: scanController.resultsModel.truncated
+            visible: scanController.resultsModel.loadFailed
             wrapMode: Text.WordWrap
-            color: "#8a5a00"
+            color: "#a4262c"
             textFormat: Text.PlainText
-            text: "Showing the first " + scanController.resultsModel.maxRows +
-                  " files. Scan data is complete in the scan database."
+            text: "Could not load the file list. Try the scan again."
         }
 
         ListView {
             id: resultsView
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.top: truncationNotice.bottom
+            anchors.top: loadErrorNotice.bottom
             anchors.bottom: scanAction.top
             anchors.leftMargin: 16
             anchors.rightMargin: 16
@@ -245,6 +244,18 @@ ApplicationWindow {
             clip: true
             model: scanController.resultsModel
             spacing: 6
+
+            // ListView never calls canFetchMore or fetchMore, so the view asks
+            // for the next page: when empty, when it reaches its end, and as
+            // new batches arrive while it sits at the end.
+            onAtYEndChanged: if (atYEnd) scanController.resultsModel.loadNextPage()
+            Connections {
+                target: scanController
+                function onFilesFoundChanged() {
+                    if (resultsView.count === 0 || resultsView.atYEnd)
+                        scanController.resultsModel.loadNextPage()
+                }
+            }
 
             delegate: Rectangle {
                 width: resultsView.width

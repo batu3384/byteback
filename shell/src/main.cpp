@@ -385,12 +385,9 @@ int runScanSmoke(const QString& imagePath)
         std::fprintf(stderr, "SMOKE_FAIL fixture scan produced %d files, expected 1\n", files);
         return 1;
     }
+    controller.resultsModel()->fetchMore(QModelIndex());
     if (files != controller.resultsModel()->rowCount()) {
         std::fprintf(stderr, "SMOKE_FAIL result count mismatch\n");
-        return 1;
-    }
-    if (controller.resultsModel()->generation() < 1) {
-        std::fprintf(stderr, "SMOKE_FAIL result generation did not advance\n");
         return 1;
     }
     if (!firstResultPayloadRoundTripped(*controller.resultsModel())) {
