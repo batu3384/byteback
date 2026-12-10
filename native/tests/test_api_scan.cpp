@@ -18,6 +18,7 @@
 #include "forensic/audit_logger.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -1575,4 +1576,263 @@ TEST(ApiScanAudit, ConcurrentTeardownReincarnationKeepsChainIntact) {
         forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
     EXPECT_TRUE(verify.ok) << "chain forked under concurrent teardown/reincarnation"
                            << " at line " << verify.brokenAt << ": " << verify.detail;
+}
+
+// ---- paged query (bb_query_files) ----
+
+namespace {
+
+struct QueryProbe {
+    std::mutex mu;
+    std::vector<bb_file_entry> streamed; // every entry streamed since start
+    std::atomic<int> resets{0};
+    std::atomic<int> terminal{0};
+    std::atomic<bool> paused{false};
+    // Reset fixture only: latch the first progress tick that reports a file.
+    std::atomic<bool> latchUsed{false};
+    std::atomic<bool> latchEntered{false};
+    std::atomic<bool> latchRelease{false};
+};
+
+void queryResults(const bb_file_entry* batch, uint32_t count, void* user) {
+    auto* x = static_cast<QueryProbe*>(user);
+    std::lock_guard<std::mutex> lock(x->mu);
+    x->streamed.insert(x->streamed.end(), batch, batch + count);
+}
+
+void queryEvents(bb_scan_event_kind kind, const char*, void* user) {
+    auto* x = static_cast<QueryProbe*>(user);
+    switch (kind) {
+    case BB_SCAN_EVENT_RESET: x->resets.fetch_add(1); break;
+    case BB_SCAN_EVENT_PAUSED: x->paused.store(true); break;
+    case BB_SCAN_EVENT_COMPLETED:
+    case BB_SCAN_EVENT_STOPPED:
+    case BB_SCAN_EVENT_FAILED: x->terminal.fetch_add(1); break;
+    default: break;
+    }
+}
+
+void queryLatchProgress(const bb_scan_progress* p, void* user) {
+    auto* x = static_cast<QueryProbe*>(user);
+    if (!p || p->files_found == 0 || x->latchUsed.exchange(true)) return;
+    x->latchEntered.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!x->latchRelease.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// Deep-scan fixture: TEST.TXT plus two carved PNGs in unallocated space.
+std::string writeQueryFixture(const std::string& stem) {
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    for (const size_t sector : {size_t{3000}, size_t{3500}})
+        std::memcpy(disk.data() + (2048 + sector) * size_t{512}, png.data(), png.size());
+    return writeImage(disk, stem);
+}
+
+void expectSameEntry(const bb_file_entry& a, const bb_file_entry& b) {
+    EXPECT_EQ(a.file_id, b.file_id);
+    EXPECT_STREQ(a.path, b.path);
+    EXPECT_STREQ(a.name, b.name);
+    EXPECT_EQ(a.size_bytes, b.size_bytes);
+    EXPECT_EQ(a.confidence_tier, b.confidence_tier);
+    EXPECT_EQ(a.type_tag, b.type_tag);
+}
+
+// Walks every keyset page of the given size. Every page must succeed and
+// report one generation; rows come back in read order.
+void walkPages(bb_scan_session* session, uint32_t limit, std::vector<bb_file_entry>& rows,
+               uint32_t& generation) {
+    std::vector<bb_file_entry> page(limit);
+    uint64_t cursor = 0;
+    rows.clear();
+    for (;;) {
+        uint32_t n = 0;
+        uint32_t gen = 0;
+        ASSERT_EQ(bb_query_files(session, cursor, limit, page.data(), &n, &gen), 0)
+            << bb_last_error();
+        if (cursor == 0) generation = gen;
+        else EXPECT_EQ(gen, generation) << "generation changed mid-walk";
+        if (n == 0) break;
+        rows.insert(rows.end(), page.begin(), page.begin() + n);
+        cursor = page[n - 1].file_id;
+    }
+}
+
+} // namespace
+
+TEST(ApiQuery, PagesAreKeysetOrderedAndExhaustive) {
+    ApiScanTemp tmp("byteback_api_query_pages");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_pages");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, nullptr, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
+        << "scan never reached a terminal event";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 99;
+    walkPages(session, 2, rows, generation);
+
+    std::vector<bb_file_entry> streamed;
+    {
+        std::lock_guard<std::mutex> lock(probe.mu);
+        streamed = probe.streamed;
+    }
+    std::sort(streamed.begin(), streamed.end(),
+              [](const bb_file_entry& a, const bb_file_entry& b) { return a.file_id < b.file_id; });
+    ASSERT_GE(streamed.size(), 3u) << "deep fixture should stream TEST.TXT and both PNGs";
+    EXPECT_EQ(generation, 0u) << "no RESET fired, so the first generation is 0";
+    ASSERT_EQ(rows.size(), streamed.size()) << "paged walk lost or invented rows";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) EXPECT_LT(rows[i - 1].file_id, rows[i].file_id) << "keyset order broken at " << i;
+        expectSameEntry(rows[i], streamed[i]);
+    }
+    bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, RowsInsertedBetweenPagesAreNeitherSkippedNorDuplicated) {
+    ApiScanTemp tmp("byteback_api_query_insert");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_insert");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, nullptr, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
+        << "scan never reached a terminal event";
+
+    std::vector<bb_file_entry> page(2);
+    uint32_t n = 0;
+    uint32_t gen = 0;
+    ASSERT_EQ(bb_query_files(session, 0, 2, page.data(), &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 2u) << "fixture should need more than one page";
+    std::vector<uint64_t> walked;
+    for (uint32_t i = 0; i < n; ++i) walked.push_back(page[i].file_id);
+
+    // Rows arrive mid-walk through the same store call the scan path uses to
+    // flush its file buffer. They must land after the cursor, exactly once.
+    int64_t watermark = 0;
+    std::vector<uint64_t> expected;
+    {
+        std::lock_guard<std::mutex> lock(probe.mu);
+        for (const auto& e : probe.streamed) {
+            expected.push_back(e.file_id);
+            watermark = std::max(watermark, static_cast<int64_t>(e.file_id));
+        }
+    }
+    byteback::FileRecord late;
+    late.name = "LATE.BIN";
+    late.extension = ".bin";
+    late.path = "LATE.BIN";
+    late.sizeBytes = 7;
+    late.confidence = 60;
+    late.category = "Other";
+    late.source = "carve";
+    ASSERT_TRUE(session->store.insertFilesBatch(session->scanId, {late, late}));
+    const std::vector<int64_t> lateIds =
+        session->store.getFileIdsAfter(session->scanId, watermark);
+    ASSERT_EQ(lateIds.size(), 2u);
+    for (const int64_t id : lateIds) expected.push_back(static_cast<uint64_t>(id));
+
+    uint64_t cursor = walked.back();
+    for (;;) {
+        ASSERT_EQ(bb_query_files(session, cursor, 2, page.data(), &n, &gen), 0)
+            << bb_last_error();
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) walked.push_back(page[i].file_id);
+        cursor = page[n - 1].file_id;
+    }
+    for (size_t i = 1; i < walked.size(); ++i)
+        EXPECT_LT(walked[i - 1], walked[i]) << "duplicate or out-of-order id at " << i;
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(walked, expected) << "rows skipped or duplicated across pages";
+    bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, GenerationIncrementsOnReset) {
+    ApiScanTemp tmp("byteback_api_query_reset");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_reset");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    // Same metadata-incomplete pause→resume shape as ApiScanReset: the resume
+    // re-walks the tables and RESET replaces the generation.
+    ASSERT_EQ(bb_scan_start(session, queryLatchProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probe.latchEntered, 15000)) << "scan never reported a found file";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    probe.latchRelease.store(true);
+    ASSERT_TRUE(waitFor(probe.paused, 15000)) << "scan never paused";
+
+    std::vector<bb_file_entry> before;
+    uint32_t genBefore = 99;
+    walkPages(session, 2, before, genBefore);
+    ASSERT_FALSE(before.empty()) << "paused scan shows no rows";
+
+    ASSERT_EQ(bb_scan_resume(session), 0) << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "resumed scan never completed";
+    ASSERT_EQ(probe.resets.load(), 1) << "metadata-incomplete resume did not reset the generation";
+
+    std::vector<bb_file_entry> after;
+    uint32_t genAfter = 99;
+    walkPages(session, 2, after, genAfter);
+    EXPECT_EQ(genBefore, 0u) << "a fresh session starts at generation 0";
+    EXPECT_EQ(genAfter, genBefore + 1) << "RESET must advance the generation by one";
+    ASSERT_FALSE(after.empty()) << "replacement generation has no rows";
+    for (const auto& old : before)
+        for (const auto& now : after)
+            EXPECT_NE(old.file_id, now.file_id)
+                << "pre-reset id " << old.file_id << " returned after reset";
+    bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, NoScanDbReturnsErrorWithoutCreatingFile) {
+    ApiScanTemp tmp("byteback_api_query_nodb");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_nodb");
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+
+    // Before bb_scan_start the session has no scan bound to query.
+    std::vector<bb_file_entry> page(2);
+    uint32_t n = 0;
+    uint32_t gen = 0;
+    EXPECT_LT(bb_query_files(session, 0, 2, page.data(), &n, &gen), 0);
+    EXPECT_NE(std::string(bb_last_error()).find("no scan"), std::string::npos)
+        << bb_last_error();
+
+    // A scan that ran and then lost its database file: the query must fail
+    // and must not recreate an empty database at that path.
+    QueryProbe probe;
+    ASSERT_EQ(bb_scan_start(session, nullptr, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
+        << "scan never reached a terminal event";
+    session->store.close();
+    std::error_code ec;
+    for (const char* suffix : {"", "-wal", "-shm"})
+        std::filesystem::remove(tmp.dbPath + suffix, ec);
+    ASSERT_FALSE(std::filesystem::exists(tmp.dbPath)) << "test could not remove the scan db";
+    EXPECT_LT(bb_query_files(session, 0, 2, page.data(), &n, &gen), 0);
+    EXPECT_FALSE(std::filesystem::exists(tmp.dbPath)) << "query recreated the scan database";
+    bb_scan_destroy(session);
 }

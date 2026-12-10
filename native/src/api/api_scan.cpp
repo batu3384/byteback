@@ -19,6 +19,7 @@
 #include "scan/dedup_index.h"
 #include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
+#include "../../third_party/sqlite3.h"
 
 #include <atomic>
 #include <chrono>
@@ -257,6 +258,51 @@ void marshalEntry(bb_file_entry& out, const byteback::FileRecord& fr) {
     out.type_tag = typeTagOf(fr);
 }
 
+std::string columnText(sqlite3_stmt* stmt, int col) {
+    const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
+    return text ? std::string(text, static_cast<size_t>(sqlite3_column_bytes(stmt, col)))
+                : std::string();
+}
+
+// One keyset page of a scan's rows, marshalled through marshalEntry — the same
+// conversion the streaming path uses. Returns false with the error slot set.
+bool queryFilePage(sqlite3* db, int64_t scanId, uint64_t afterFileId, uint32_t limit,
+                   bb_file_entry* out, uint32_t& n) {
+    n = 0;
+    // No row id exceeds int64: a larger cursor cannot have a successor.
+    if (afterFileId > static_cast<uint64_t>(INT64_MAX)) return true;
+    static const char kSql[] =
+        "SELECT id, name, path, size_bytes, confidence, extension, category "
+        "FROM files WHERE scan_id = ? AND id > ? ORDER BY id LIMIT ?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        setError(std::string("bb_query_files: ") + sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, scanId);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(afterFileId));
+    sqlite3_bind_int64(stmt, 3, limit);
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        byteback::FileRecord rec;
+        rec.id = sqlite3_column_int64(stmt, 0);
+        rec.name = columnText(stmt, 1);
+        rec.path = columnText(stmt, 2);
+        rec.sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
+        rec.confidence = sqlite3_column_int(stmt, 4);
+        rec.extension = columnText(stmt, 5);
+        rec.category = columnText(stmt, 6);
+        out[n] = bb_file_entry{};
+        marshalEntry(out[n], rec);
+        out[n].file_id = static_cast<uint64_t>(rec.id);
+        ++n;
+    }
+    if (rc != SQLITE_DONE) setError(std::string("bb_query_files: ") + sqlite3_errmsg(db));
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
 void fireResults(bb_scan_session* s, const bb_file_entry* batch, uint32_t count) {
     if (!s->resCb) return;
     try {
@@ -375,6 +421,9 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
             s->resetWatermark = static_cast<uint64_t>(s->lastFileRowId);
             cleared = s->store.clearScanRecords(s->scanId);
         }
+        // Bumped after the clear commits and before RESET fires: a query that
+        // reads the new generation can only see the cleared rows.
+        s->resultsGeneration.fetch_add(1);
         fireEvent(s, BB_SCAN_EVENT_RESET, "");
         if (!cleared) {
             s->dbFlushFailed.store(true);
@@ -1226,8 +1275,50 @@ void bb_scan_destroy(bb_scan_session* s) {
         std::lock_guard<std::mutex> lock(s->recoverMu);
         if (s->recoverThread.joinable()) s->recoverThread.join();
     }
+    sqlite3_close(s->queryDb); // NULL-safe: no-op when no query ran
     s->store.close();
     delete s;
+}
+
+// Takes no lifecycle lock: a read must never wait behind start/pause/resume/cancel.
+int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
+                   bb_file_entry* out, uint32_t* count, uint32_t* generation) {
+    if (!s || !out || !count || !generation) {
+        setError("bb_query_files: null argument");
+        return -1;
+    }
+    // Acquire pairs with start's publication, which orders scanId before this read.
+    if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
+        setError("bb_query_files: no scan has started on this session");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(s->queryMu);
+    if (!s->queryDb) {
+        // READONLY: a missing scan db is an error, never a fresh empty file.
+        if (sqlite3_open_v2(s->dbPath.c_str(), &s->queryDb,
+                            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+            sqlite3_close(s->queryDb);
+            s->queryDb = nullptr;
+            setError("bb_query_files: cannot open scan database: " + s->dbPath);
+            return -1;
+        }
+        sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
+    }
+    // The generation is read before and after the page. RESET clears rows
+    // before it bumps, so a page whose generation holds across the read
+    // contains only that generation's rows. Otherwise the read is retried.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const uint32_t before = s->resultsGeneration.load();
+        uint32_t n = 0;
+        if (!queryFilePage(s->queryDb, s->scanId, afterFileId, limit, out, n)) return -1;
+        if (s->resultsGeneration.load() == before) {
+            *count = n;
+            *generation = before;
+            return 0;
+        }
+    }
+    setError("bb_query_files: results generation changed during read; retry");
+    return -1;
 }
 
 const char* bb_last_error(void) {

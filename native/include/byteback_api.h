@@ -237,6 +237,24 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
                       const char* dest_dir, bb_recover_progress_cb cb,
                       bb_recover_result_cb result_cb, void* user);
 
+/*
+ * Keyset page of scan rows in ascending file_id order, strictly after
+ * after_file_id (pass 0 for the first page). Fills out[0..*count) with at
+ * most limit rows; out must have room for limit entries. *generation is the
+ * results generation the rows belong to: file_id values are valid only
+ * within it (see bb_file_entry). Every BB_SCAN_EVENT_RESET starts a new
+ * generation, so a walk must discard pages whose generation differs and
+ * restart from 0. Returns 0 on success, negative on error with bb_last_error
+ * set. Fails before bb_scan_start (no scan database yet) and never creates
+ * a database file. A RESET racing the read is retried internally; the call
+ * fails only if the generation keeps changing, so retry it.
+ *
+ * Read-only, on its own connection, and never waits on the scan lifecycle:
+ * it may run while a scan is active, paused or finished.
+ */
+int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
+                    bb_file_entry* out, uint32_t* count, uint32_t* generation);
+
 // error strings
 /*
  * Return the most recent error string for the calling thread.

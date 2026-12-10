@@ -167,6 +167,15 @@ struct bb_scan_session {
     // dead generation and resolution rejects it before touching the db.
     std::mutex resolveMu;
     uint64_t resetWatermark = 0;
+
+    // Results generation for bb_query_files: bumped on every RESET, after the
+    // dying generation's rows are cleared (see scanFileFound).
+    std::atomic<uint32_t> resultsGeneration{0};
+    // Read-only scan-db connection for bb_query_files. Opened on first use,
+    // closed by bb_scan_destroy. queryMu guards only this handle; the query
+    // path takes no lifecycle lock.
+    std::mutex queryMu;
+    sqlite3* queryDb = nullptr;
 };
 
 namespace byteback::api {

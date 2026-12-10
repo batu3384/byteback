@@ -141,6 +141,10 @@ struct FileListFilter {
     int64_t cursorId = 0;
 };
 
+// Busy timeout for every scan-database connection: MetadataStore::open and the
+// facade's read-only query connection share it so same-db overlap waits.
+inline constexpr int kScanDbBusyTimeoutMs = 5000;
+
 class MetadataStore {
 public:
     MetadataStore();
