@@ -37,6 +37,8 @@ public:
     QString errorString() const;
     int nonSystemDriveCount() const;
 
+    Q_INVOKABLE void refresh();
+
 signals:
     void enumerationCompleteChanged();
     void errorStringChanged();

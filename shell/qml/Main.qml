@@ -10,6 +10,7 @@ ApplicationWindow {
     color: "#f3f3f3"
 
     property bool scanViewVisible: false
+    property bool cancelRequested: false
     readonly property bool scanOperationActive: scanController.state === ScanController.Scanning ||
                                                 scanController.state === ScanController.Paused
 
@@ -25,6 +26,8 @@ ApplicationWindow {
     }
 
     function scanStatusText() {
+        if (window.cancelRequested && window.scanOperationActive)
+            return "Stopping…"
         if (scanController.state === ScanController.Scanning)
             return "Scanning…"
         if (scanController.state === ScanController.Paused)
@@ -48,6 +51,7 @@ ApplicationWindow {
         id: drivesView
         anchors.fill: parent
         anchors.margins: 16
+        anchors.bottomMargin: 64
         visible: !window.scanViewVisible
         clip: true
         model: drivesModel
@@ -94,11 +98,23 @@ ApplicationWindow {
                 text: "Scan"
                 enabled: !window.scanOperationActive
                 onClicked: {
+                    window.cancelRequested = false
                     scanController.startScan(driveId)
                     window.scanViewVisible = true
                 }
             }
         }
+    }
+
+    Button {
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: 16
+        anchors.bottomMargin: 16
+        visible: !window.scanViewVisible
+        enabled: drivesModel.enumerationComplete
+        text: "Refresh"
+        onClicked: drivesModel.refresh()
     }
 
     Text {
@@ -107,6 +123,7 @@ ApplicationWindow {
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
         visible: !window.scanViewVisible && !drivesModel.enumerationComplete
+        textFormat: Text.PlainText
         text: "Listing drives…"
         color: "#666666"
     }
@@ -277,11 +294,15 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 16
             anchors.bottomMargin: 16
-            text: window.scanOperationActive ? "Cancel" : "Back"
+            text: window.scanOperationActive ? (window.cancelRequested ? "Stopping…" : "Cancel") : "Back"
+            enabled: !window.cancelRequested || !window.scanOperationActive
             onClicked: {
-                if (window.scanOperationActive)
+                if (window.scanOperationActive) {
+                    window.cancelRequested = true
                     scanController.cancel()
-                window.scanViewVisible = false
+                } else {
+                    window.scanViewVisible = false
+                }
             }
         }
     }

@@ -16,6 +16,22 @@ DrivesModel::DrivesModel(QObject* parent)
     // pointer and writes only future-owned state. If the model is destroyed,
     // watcher destruction disconnects delivery; there is no worker-side posting
     // into a dying object.
+    refresh();
+}
+
+void DrivesModel::refresh()
+{
+    if (watcher_.isRunning()) {
+        return;
+    }
+    if (enumerationComplete_) {
+        enumerationComplete_ = false;
+        emit enumerationCompleteChanged();
+    }
+    if (!errorString_.isEmpty()) {
+        errorString_.clear();
+        emit errorStringChanged();
+    }
     watcher_.setFuture(QtConcurrent::run(&DrivesModel::enumerateDrives));
 }
 
