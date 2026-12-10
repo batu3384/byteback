@@ -144,13 +144,15 @@ int  bb_scan_pause(bb_scan_session*);   // checkpoint-stop semantics per spec
  * caller-owned. bb_scan_destroy blocks until no callbacks are in flight.
  *
  * Resume is valid only from a genuinely paused scan. Lifecycle control
- * calls (pause/cancel/resume) are internally serialized against the scan
- * worker's state transitions, so a cancel racing a resume linearizes either
- * before the resume commit — the resume then fails and the cancelled scan
- * stays terminated — or after it, in which case the cancel applies to the
- * resumed leg. A scan closed by cancellation is never resurrected, and no
- * non-terminal lifecycle event ever follows the terminal one even under
- * concurrent control calls from independent threads.
+ * calls (start/pause/cancel/resume) are internally serialized end-to-end
+ * against one another and validated against the scan worker's state
+ * transitions. A cancel racing a resume therefore linearizes either before
+ * the resume operation — the resume then fails and the cancelled scan stays
+ * terminated — or after it, in which case the cancel applies to the resumed
+ * leg. Concurrent resumes linearize to at most one winner; a losing resume
+ * cannot join or stop the winner's leg. A scan closed by cancellation is
+ * never resurrected, and no non-terminal lifecycle event ever follows the
+ * terminal one even under concurrent control calls from independent threads.
  */
 int  bb_scan_resume(bb_scan_session*);
 

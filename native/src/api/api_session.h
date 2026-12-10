@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,8 +45,20 @@ struct bb_scan_session {
         StateFinished = 3 // terminal: complete, cancelled, or failed
     };
     std::atomic<int> state{StateCreated};
-    // Serializes the complete pause/resume/cancel state machine against the
-    // scan worker's transitions:
+    // Serializes complete public lifecycle operations (start/pause/cancel/
+    // resume) against one another. Held for the whole facade call: resume's
+    // old-leg join, preparation and commit are one serialized operation, so
+    // a concurrent caller can neither join the same std::thread nor stop a
+    // leg committed by another caller. This mutex is needed in addition to
+    // lifecycleMu because lifecycleMu can never be held across that join —
+    // the scan worker takes lifecycleMu during pause finalization, so doing
+    // so would self-deadlock. Lock order is lifecycleOpMu -> lifecycleMu;
+    // the worker never touches lifecycleOpMu, so resume can wait for it in
+    // the join while the worker still reaches its lifecycleMu critical
+    // section.
+    std::mutex lifecycleOpMu;
+    // Validates the individual state-machine transitions at their
+    // linearization points:
     // - the worker's pause finalization decides running-vs-paused under it,
     //   so a cancel landing while PAUSED is emitted is recorded before the
     //   worker publishes Paused and becomes the serialized worker-emitted
@@ -54,11 +67,12 @@ struct bb_scan_session {
     //   and bb_scan_start/bb_scan_resume hold it across their StateRunning
     //   publication + leg spawn, so a stop request can never be overwritten
     //   by ScanCoordinator::startScan's stop-flag reset inside leg startup;
-    // - bb_scan_resume re-validates the paused state under it at the commit
-    //   point, so a cancel that linearized first (terminal STOPPED already
-    //   emitted) rejects the resume instead of being resurrected.
-    // Never held across a scan-thread join: the worker takes it during pause
-    // finalization, so that ordering would self-deadlock.
+    // - bb_scan_resume validates the resumable shape under it before the
+    //   join attempt, then validates StatePaused continuously through
+    //   preparation + commit, so a cancel that linearized first rejects the
+    //   resume instead of being resurrected.
+    // Never held across a scan-thread join; lifecycleOpMu supplies caller
+    // serialization around that wait instead.
     std::mutex lifecycleMu;
     std::atomic<bool> pauseRequested{false};
     std::atomic<bool> cancelRequested{false};
@@ -68,6 +82,11 @@ struct bb_scan_session {
     // 3 release. Never set outside tests; internal headers are required to
     // reach it.
     std::atomic<int> testResumeCommitGate{0};
+    // Test-only resume interleaving hook. Phase 1 fires after the entry state
+    // checks and before the prior leg is joined; phase 2 fires after a new
+    // leg successfully spawns. Empty in production. Tests install it before
+    // starting concurrent callers and never mutate it while calls are live.
+    std::function<void(int)> testResumeHook;
 
     int64_t scanId = -1;
     uint64_t sectorSize = 512;

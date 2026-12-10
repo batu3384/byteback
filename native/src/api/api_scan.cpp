@@ -524,12 +524,25 @@ void scanFinished(bb_scan_session* s, int status) {
     if (dbStatus == 4) {
         fireEvent(s, BB_SCAN_EVENT_PAUSED, "");
         bool cancelAfterPause = false;
+        bool validTransition = false;
         {
             std::lock_guard<std::mutex> lock(s->lifecycleMu);
-            cancelAfterPause = s->cancelRequested.load(std::memory_order_acquire);
-            s->state.store(cancelAfterPause ? bb_scan_session::StateFinished
-                                            : bb_scan_session::StatePaused,
-                           std::memory_order_release);
+            // A live scan leg can finish only from Running. Paused ->
+            // Finished belongs to the synchronous paused-cancel path, never
+            // to this worker; validating that inside lifecycleMu keeps the
+            // worker transition single-owner even if a future control path
+            // is added.
+            if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateRunning) {
+                cancelAfterPause = s->cancelRequested.load(std::memory_order_acquire);
+                s->state.store(cancelAfterPause ? bb_scan_session::StateFinished
+                                                : bb_scan_session::StatePaused,
+                               std::memory_order_release);
+                validTransition = true;
+            }
+        }
+        if (!validTransition) {
+            releaseScanSlot(s);
+            return;
         }
         if (cancelAfterPause) {
             s->store.completeScan(s->scanId, 2);
@@ -544,7 +557,18 @@ void scanFinished(bb_scan_session* s, int status) {
         // Terminal states are safe to publish before their event: no later
         // non-terminal lifecycle event exists for these outcomes, and every
         // result batch has already been delivered above.
-        s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+        bool validTransition = false;
+        {
+            std::lock_guard<std::mutex> lock(s->lifecycleMu);
+            if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateRunning) {
+                s->state.store(bb_scan_session::StateFinished, std::memory_order_release);
+                validTransition = true;
+            }
+        }
+        if (!validTransition) {
+            releaseScanSlot(s);
+            return;
+        }
         switch (dbStatus) {
         case 1: fireEvent(s, BB_SCAN_EVENT_COMPLETED, ""); break;
         case 2: fireEvent(s, BB_SCAN_EVENT_STOPPED, ""); break;
@@ -716,12 +740,50 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
     return s;
 }
 
+// ---- facade lifecycle serialization design ----
+//
+// lifecycleOpMu is the end-to-end operation serializer for the public scan
+// lifecycle entry points below (start/pause/cancel/resume). It makes each
+// control call one linearizable operation: no concurrent caller can enter
+// the join/prep/commit pipeline while another caller is inside it.
+// lifecycleMu is the shorter state-machine validation mutex. Every facade or
+// worker state transition is validated and published inside lifecycleMu, and
+// every coordinator stop request or leg spawn that depends on that state is
+// issued inside the same critical section.
+//
+// lifecycleMu deliberately is NOT held across the old-leg join in resume:
+// the worker being joined acquires lifecycleMu to finalize pause state, so
+// that ordering would self-deadlock. The operation lock closes the resulting
+// window instead — while one lifecycle operation waits for the worker, every
+// other public lifecycle operation is still serialized behind it. Lock order
+// is lifecycleOpMu -> lifecycleMu. Scan workers acquire lifecycleMu but never
+// lifecycleOpMu, so there is no join cycle.
+//
+// Linearization points:
+// - start: StateCreated validation inside lifecycleMu, then the
+//   Created -> Running publication and leg spawn inside that same lock;
+// - pause/cancel: state validation plus pauseRequested/cancelRequested and
+//   the coordinator stop request inside lifecycleMu;
+// - resume: entry validation inside lifecycleMu, the prior-leg join outside
+//   lifecycleMu but inside lifecycleOpMu, then StatePaused
+//   revalidation and all preparation/commit mutation inside lifecycleMu;
+// - worker finish: Paused/Finished publication inside lifecycleMu. PAUSED is
+//   emitted just before that publication so a synchronous STOPPED can never
+//   overlap or precede it; a cancel recorded in the window is converted by
+//   the same worker after the mutex-protected state decision.
+//
+// bb_scan_destroy is the lifetime boundary rather than a control operation:
+// the public contract makes overlapping use of the handle invalid once
+// destroy is entered. It still joins the worker before deleting the session.
+
 int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
                   bb_scan_event_cb events, void* user) {
     if (!s) {
         setError("bb_scan_start: session is null");
         return -1;
     }
+    std::lock_guard<std::mutex> opLock(s->lifecycleOpMu);
+    std::lock_guard<std::mutex> lifecycleLock(s->lifecycleMu);
     if (s->state.load() != bb_scan_session::StateCreated) {
         setError("bb_scan_start: scan already started");
         return -1;
@@ -824,7 +886,6 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
     bool legStarted = false;
     std::string legSpawnError;
     {
-        std::lock_guard<std::mutex> lock(s->lifecycleMu);
         s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
         try {
             startLeg(s, drivePath, std::move(target));
@@ -860,6 +921,7 @@ int bb_scan_cancel(bb_scan_session* s) {
         setError("bb_scan_cancel: session is null");
         return -1;
     }
+    std::lock_guard<std::mutex> opLock(s->lifecycleOpMu);
     bool fireStopped = false;
     {
         std::lock_guard<std::mutex> lock(s->lifecycleMu);
@@ -904,6 +966,7 @@ int bb_scan_pause(bb_scan_session* s) {
         setError("bb_scan_pause: session is null");
         return -1;
     }
+    std::lock_guard<std::mutex> opLock(s->lifecycleOpMu);
     // Pause participates in the same lifecycleMu serialization as cancel and
     // the resume/start commit: the stop request must never land inside a
     // leg-startup window, because ScanCoordinator::startScan resets the
@@ -930,26 +993,60 @@ int bb_scan_resume(bb_scan_session* s) {
         setError("bb_scan_resume: session is null");
         return -1;
     }
-    const int st = s->state.load();
-    if (st == bb_scan_session::StateCreated) {
-        setError("bb_scan_resume: scan never started");
-        return -1;
+    // The whole resume — entry validation, old-leg join, preparation and
+    // commit — is one serialized lifecycle operation. lifecycleOpMu remains
+    // held across the join, where lifecycleMu cannot be held; therefore no
+    // concurrent resume can join the same std::thread, mutate dedup state,
+    // or stop the leg this operation later commits.
+    std::lock_guard<std::mutex> opLock(s->lifecycleOpMu);
+    {
+        std::lock_guard<std::mutex> entryLock(s->lifecycleMu);
+        const int st = s->state.load();
+        if (st == bb_scan_session::StateCreated) {
+            setError("bb_scan_resume: scan never started");
+            return -1;
+        }
+        if (st == bb_scan_session::StateFinished) {
+            setError("bb_scan_resume: scan already finished; nothing to resume");
+            return -1;
+        }
+        if (st == bb_scan_session::StateRunning && !s->pauseRequested.load()) {
+            setError("bb_scan_resume: scan is running; pause it first");
+            return -1;
+        }
     }
-    if (st == bb_scan_session::StateFinished) {
-        setError("bb_scan_resume: scan already finished; nothing to resume");
-        return -1;
-    }
-    if (st == bb_scan_session::StateRunning && !s->pauseRequested.load()) {
-        setError("bb_scan_resume: scan is running; pause it first");
-        return -1;
-    }
+
     // The checkpoint-stop may still be in flight: join the scan thread so
     // the resume cursor, dedup state and db row are final before continuing.
     // scanFinished runs inside that join — by the time stopScan returns the
     // session is either Paused or terminally Finished. The join must stay
     // OUTSIDE lifecycleMu: the worker's pause finalization takes that mutex,
-    // so joining while holding it would deadlock.
+    // so joining while holding it would deadlock. lifecycleOpMu is still held,
+    // so only the worker can change the lifecycle state during this wait.
+    if (s->testResumeHook) s->testResumeHook(1);
     s->coordinator.stopScan();
+
+    // From here through the spawn, every preparation mutation and lifecycle
+    // transition is inside the state-machine lock. Holding the lock across
+    // preparation is deliberate: dedup hydration, RESET arming, the scan-slot
+    // acquisition, the row update and StateRunning publication all belong to
+    // one validated Paused -> Running transition, with no stale-prep window
+    // for a later lifecycle operation to race.
+    std::lock_guard<std::mutex> lifecycleLock(s->lifecycleMu);
+    // Resume is valid ONLY from a genuinely-paused session. Observing
+    // StatePaused under lifecycleMu proves no cancel has linearized: a
+    // cancel that landed before pause finalization was converted into the
+    // worker-emitted terminal STOPPED, and a cancel landing after it
+    // converts the paused session synchronously — both publish StateFinished.
+    // A cancel racing this operation blocks on lifecycleOpMu until the whole
+    // commit is done and then linearizes against the running new leg instead.
+    // cancelRequested is therefore guaranteed false here and is deliberately
+    // NOT cleared: clearing a recorded cancel is exactly the resurrection
+    // this serialization exists to prevent.
+    if (s->state.load() != bb_scan_session::StatePaused) {
+        setError("bb_scan_resume: scan finished during stop; nothing to resume");
+        return -1;
+    }
     if (!s->deep) {
         // Reachable now that any mid-scan pause stores paused(4): quick
         // scans have no carve checkpoint, so the bridge rejects their resume
@@ -992,9 +1089,9 @@ int bb_scan_resume(bb_scan_session* s) {
     }
 
     // Test-only interleaving gate (bb_scan_session::testResumeCommitGate):
-    // a deterministic pause inside the resume commit window, after the old
-    // leg is joined and before the lifecycle mutation begins. Inert when
-    // unarmed.
+    // a deterministic pause inside the serialized commit window, after the
+    // old leg is joined and before the lifecycle mutation completes. Inert
+    // when unarmed.
     if (s->testResumeCommitGate.load(std::memory_order_acquire) == 1) {
         s->testResumeCommitGate.store(2, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -1005,25 +1102,6 @@ int bb_scan_resume(bb_scan_session* s) {
         s->testResumeCommitGate.store(0, std::memory_order_release);
     }
 
-    // ---- lifecycle commit point ----
-    // Everything above is preparation that mutates no lifecycle state. The
-    // commit serializes against bb_scan_pause/bb_scan_cancel — and any
-    // concurrent resume — through lifecycleMu.
-    std::lock_guard<std::mutex> lock(s->lifecycleMu);
-    // Resume is valid ONLY from a genuinely-paused session. Observing
-    // StatePaused under lifecycleMu proves no cancel has linearized: a
-    // cancel that landed before pause finalization was converted into the
-    // worker-emitted terminal STOPPED, and a cancel landing after it
-    // converts the paused session synchronously — both publish StateFinished.
-    // A cancel racing this commit blocks on the mutex until the commit is
-    // done and then linearizes against the running new leg instead.
-    // cancelRequested is therefore guaranteed false here and is deliberately
-    // NOT cleared: clearing a recorded cancel is exactly the resurrection
-    // this serialization exists to prevent.
-    if (s->state.load() != bb_scan_session::StatePaused) {
-        setError("bb_scan_resume: scan finished during stop; nothing to resume");
-        return -1;
-    }
     if (!tryAcquireScanSlot()) {
         // Another session took the slot while this one was paused — the
         // pause itself stays valid (row still paused(4)); resume can be
@@ -1056,6 +1134,7 @@ int bb_scan_resume(bb_scan_session* s) {
         setError("bb_scan_resume: cannot start scan thread");
         return -1;
     }
+    if (s->testResumeHook) s->testResumeHook(2);
     return 0;
 }
 
