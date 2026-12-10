@@ -1050,15 +1050,22 @@ TEST(ApiScan, ListDrivesReturnsWithoutCrash) {
 }
 
 TEST(ApiDrives, IsSsdIsUnknownNotHddWhenUndetermined) {
-    // A failed query leaves the descriptor zeroed, and zero reads as "no
-    // seek penalty" (SSD). The failure must still map to unknown.
-    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 0), -1);
-    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 1), -1);
+    // Failure: a failed query leaves the descriptor zeroed, and zero reads as
+    // "no seek penalty" (SSD). Failure must map to unknown for every drive.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 0, false), -1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 1, false), -1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 0, true), -1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 1, true), -1);
     // A well-formed reply with a non-boolean value is unknown too.
-    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 2), -1);
-    // Clean answers: FALSE = no seek penalty = SSD, TRUE = seek penalty = HDD.
-    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 0), 1);
-    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 1), 0);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 2, false), -1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 2, true), -1);
+    // Non-removable: FALSE = no seek penalty = SSD, TRUE = seek penalty = HDD.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 0, false), 1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 1, false), 0);
+    // Removable: FALSE stays SSD; TRUE is not trusted (USB bridges can hide
+    // an SSD behind a seek-penalty answer), so it is unknown, never HDD.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 0, true), 1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 1, true), -1);
 }
 
 TEST(ApiScan, DoubleDestroySafe) {

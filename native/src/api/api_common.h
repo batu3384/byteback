@@ -118,8 +118,9 @@ inline void copyTruncated(char* dst, std::size_t cap, const std::string& s) {
 // bb_drive_info.is_ssd from one StorageDeviceSeekPenaltyProperty query.
 // wellFormed is false when the query failed or the reply was short or of an
 // unknown version. FALSE (no seek penalty) is SSD, TRUE is HDD. Anything else
-// is -1: an undetermined drive is never reported as HDD. Defined in
-// api_drives.cpp; declared here for the facade tests.
-int seekPenaltyToIsSsd(bool wellFormed, uint8_t incursSeekPenalty);
+// is -1: an undetermined drive is never reported as HDD. removable is the
+// same isRemovable the drive info reports. Defined in api_drives.cpp;
+// declared here for the facade tests.
+int seekPenaltyToIsSsd(bool wellFormed, uint8_t incursSeekPenalty, bool removable);
 
 } // namespace byteback::api

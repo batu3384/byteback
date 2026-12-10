@@ -73,7 +73,7 @@
 
 **Interfaces:**
 - Consumes: the existing drive enumeration in `api_drives.cpp`.
-- Produces: `bb_drive_info.is_ssd` in `{-1, 0, 1}`. Windows: classify via `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceSeekPenaltyProperty` (no admin needed); `IncursSeekPenalty == FALSE` → `0`, `TRUE` → `1`, query failure → `-1`. POSIX: `-1` (this phase does not port drive classification).
+- Produces: `bb_drive_info.is_ssd` in `{-1, 0, 1}`. Windows: classify via `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceSeekPenaltyProperty` (no admin needed); `IncursSeekPenalty` FALSE → `1` (SSD), TRUE → `0` (HDD), query failure → `-1`. Removable drives (`is_removable == 1`): TRUE → `-1` (untrusted, USB bridges can misreport SSDs), FALSE → `1`. POSIX: `-1` (this phase does not port drive classification).
 
 - [ ] **Step 1: Write failing pin + behavior tests** — layout test expects the new size; a behavior test asserts a failed property query yields `-1`, never `0`.
 - [ ] **Step 2: Run, verify red.**
