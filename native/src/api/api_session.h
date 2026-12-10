@@ -44,13 +44,30 @@ struct bb_scan_session {
         StateFinished = 3 // terminal: complete, cancelled, or failed
     };
     std::atomic<int> state{StateCreated};
-    // Serializes the running/paused decision against bb_scan_cancel. In
-    // particular a cancel that lands while PAUSED is being emitted is
-    // recorded before the worker publishes Paused, so the worker can turn it
-    // into the serialized STOPPED emission instead of losing it.
+    // Serializes the complete pause/resume/cancel state machine against the
+    // scan worker's transitions:
+    // - the worker's pause finalization decides running-vs-paused under it,
+    //   so a cancel landing while PAUSED is emitted is recorded before the
+    //   worker publishes Paused and becomes the serialized worker-emitted
+    //   STOPPED instead of being lost;
+    // - bb_scan_cancel and bb_scan_pause issue their stop requests under it,
+    //   and bb_scan_start/bb_scan_resume hold it across their StateRunning
+    //   publication + leg spawn, so a stop request can never be overwritten
+    //   by ScanCoordinator::startScan's stop-flag reset inside leg startup;
+    // - bb_scan_resume re-validates the paused state under it at the commit
+    //   point, so a cancel that linearized first (terminal STOPPED already
+    //   emitted) rejects the resume instead of being resurrected.
+    // Never held across a scan-thread join: the worker takes it during pause
+    // finalization, so that ordering would self-deadlock.
     std::mutex lifecycleMu;
     std::atomic<bool> pauseRequested{false};
     std::atomic<bool> cancelRequested{false};
+    // Test-only interleaving gate for bb_scan_resume, patterned on the
+    // ScanCoordinator setParallelCarveWorkers hook: 0 inert (production
+    // value — costs one atomic load in a cold path), 1 armed, 2 entered,
+    // 3 release. Never set outside tests; internal headers are required to
+    // reach it.
+    std::atomic<int> testResumeCommitGate{0};
 
     int64_t scanId = -1;
     uint64_t sectorSize = 512;

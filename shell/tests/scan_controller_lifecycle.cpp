@@ -17,37 +17,175 @@ class EventProbeController : public ScanController
 {
 public:
     using ScanController::handleScanEvent;
+    using ScanController::deliverFacadeMessage;
+    using ScanController::FacadeMessage;
+
+    void deliverRows(int count, uint64_t firstId)
+    {
+        FacadeMessage message;
+        message.type = FacadeMessage::Type::Results;
+        for (int i = 0; i < count; ++i) {
+            ResultsModel::Row row;
+            row.fileId = firstId + static_cast<uint64_t>(i);
+            row.path = QStringLiteral("/img");
+            row.name = QStringLiteral("F%1").arg(row.fileId);
+            row.sizeBytes = 1;
+            message.rows.push_back(row);
+        }
+        deliverFacadeMessage(std::move(message));
+    }
+
+    void deliverProgress(uint64_t scanned, uint64_t total)
+    {
+        FacadeMessage message;
+        message.type = FacadeMessage::Type::Progress;
+        message.progress.bytes_scanned = scanned;
+        message.progress.bytes_total = total;
+        deliverFacadeMessage(std::move(message));
+    }
+
+    void deliverEvent(bb_scan_event_kind kind)
+    {
+        FacadeMessage message;
+        message.type = FacadeMessage::Type::Event;
+        message.eventKind = kind;
+        deliverFacadeMessage(std::move(message));
+    }
 };
 
+// Every pin below is one reachable or one unreachable transition of the
+// controller state machine documented in scan_controller.cpp. The reducer is
+// driven directly so the pins are deterministic; the live-scan tests cover
+// the facade-produced orderings end to end.
 int runEventOrdering()
 {
-    EventProbeController ordered;
-    ordered.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
-    ordered.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
-    if (ordered.state() != ScanController::Idle) {
-        std::fprintf(stderr, "EVENT_ORDERING_FAIL paused-then-stopped state=%d\n",
-                     static_cast<int>(ordered.state()));
-        return 1;
+    int failures = 0;
+    const auto check = [&failures](bool ok, const char* name, int detail) {
+        if (!ok) {
+            std::fprintf(stderr, "EVENT_ORDERING_FAIL %s detail=%d\n", name, detail);
+            ++failures;
+        }
+    };
+
+    // Lifecycle-state absorption, driven at the reducer level.
+    {
+        EventProbeController ordered;
+        ordered.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+        ordered.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+        check(ordered.state() == ScanController::Idle,
+              "paused-then-stopped state", static_cast<int>(ordered.state()));
+    }
+    {
+        EventProbeController inverted;
+        inverted.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+        inverted.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+        check(inverted.state() == ScanController::Idle,
+              "stopped-then-paused state", static_cast<int>(inverted.state()));
+    }
+    {
+        EventProbeController completed;
+        completed.handleScanEvent(BB_SCAN_EVENT_COMPLETED, QString());
+        completed.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+        check(completed.state() == ScanController::Completed,
+              "completed-then-paused state", static_cast<int>(completed.state()));
+    }
+    {
+        EventProbeController failed;
+        failed.handleScanEvent(BB_SCAN_EVENT_FAILED, QString());
+        failed.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
+        check(failed.state() == ScanController::Failed,
+              "failed-then-paused state", static_cast<int>(failed.state()));
+    }
+    // The first terminal event wins; a second terminal event never moves the
+    // state machine again.
+    {
+        EventProbeController doubled;
+        doubled.handleScanEvent(BB_SCAN_EVENT_COMPLETED, QString());
+        doubled.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+        check(doubled.state() == ScanController::Completed,
+              "completed-then-stopped state", static_cast<int>(doubled.state()));
+    }
+    {
+        EventProbeController doubled;
+        doubled.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
+        doubled.handleScanEvent(BB_SCAN_EVENT_COMPLETED, QString());
+        check(doubled.state() == ScanController::Idle,
+              "stopped-then-completed state", static_cast<int>(doubled.state()));
     }
 
-    EventProbeController inverted;
-    inverted.handleScanEvent(BB_SCAN_EVENT_STOPPED, QString());
-    inverted.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
-    if (inverted.state() != ScanController::Idle) {
-        std::fprintf(stderr, "EVENT_ORDERING_FAIL stopped-then-paused state=%d\n",
-                     static_cast<int>(inverted.state()));
-        return 1;
+    // RESET in the legitimate pause/resume flow still applies: PAUSED is not
+    // terminal, so the generation boundary of a resumed scan must clear the
+    // model even though a PAUSED event was consumed earlier.
+    {
+        EventProbeController resumed;
+        resumed.deliverRows(3, 1);
+        resumed.deliverEvent(BB_SCAN_EVENT_PAUSED);
+        resumed.deliverEvent(BB_SCAN_EVENT_RESET);
+        check(resumed.resultsModel()->rowCount() == 0,
+              "reset-after-paused rows", resumed.resultsModel()->rowCount());
+        check(resumed.filesFound() == 0, "reset-after-paused count", resumed.filesFound());
     }
 
-    EventProbeController completed;
-    completed.handleScanEvent(BB_SCAN_EVENT_COMPLETED, QString());
-    completed.handleScanEvent(BB_SCAN_EVENT_PAUSED, QString());
-    if (completed.state() != ScanController::Completed) {
-        std::fprintf(stderr, "EVENT_ORDERING_FAIL completed-then-paused state=%d\n",
-                     static_cast<int>(completed.state()));
-        return 1;
+    // RESET before the terminal event is the generation boundary: rows and
+    // the visible count drop, the generation advances.
+    {
+        EventProbeController preReset;
+        const int generationBefore = preReset.resultsModel()->generation();
+        preReset.deliverRows(4, 1);
+        preReset.deliverEvent(BB_SCAN_EVENT_RESET);
+        check(preReset.resultsModel()->rowCount() == 0,
+              "preterminal-reset rows", preReset.resultsModel()->rowCount());
+        check(preReset.filesFound() == 0,
+              "preterminal-reset count", preReset.filesFound());
+        check(preReset.resultsModel()->generation() > generationBefore,
+              "preterminal-reset generation", preReset.resultsModel()->generation());
     }
 
+    // Post-terminal uniformity: once a terminal event is consumed the scan
+    // is over, so every later message — results, RESET, progress, events —
+    // is absorbed. Half-absorption is the generation corruption this pins
+    // against: dropping RESET while appending post-reset rows would mix two
+    // generations of file ids in one model.
+    {
+        EventProbeController postTerminal;
+        postTerminal.deliverRows(3, 1);
+        const int rowsAtTerminal = postTerminal.resultsModel()->rowCount();
+        const int generationAtTerminal = postTerminal.resultsModel()->generation();
+        postTerminal.deliverEvent(BB_SCAN_EVENT_STOPPED);
+        postTerminal.deliverEvent(BB_SCAN_EVENT_RESET);
+        check(postTerminal.resultsModel()->rowCount() == rowsAtTerminal,
+              "postterminal-reset rows", postTerminal.resultsModel()->rowCount());
+        check(postTerminal.resultsModel()->generation() == generationAtTerminal,
+              "postterminal-reset generation", postTerminal.resultsModel()->generation());
+        postTerminal.deliverRows(5, 100);
+        check(postTerminal.resultsModel()->rowCount() == rowsAtTerminal,
+              "postterminal-results rows", postTerminal.resultsModel()->rowCount());
+        check(postTerminal.filesFound() == rowsAtTerminal,
+              "postterminal-results count", postTerminal.filesFound());
+        const double progressAtTerminal = postTerminal.progress();
+        postTerminal.deliverProgress(5, 10);
+        check(postTerminal.progress() == progressAtTerminal,
+              "postterminal-progress", static_cast<int>(postTerminal.progress() * 100));
+    }
+
+    // Pre-terminal rows survive; the terminal event is the cut-off, not the
+    // first drop: a batch delivered before STOPPED stays in the model.
+    {
+        EventProbeController cutoff;
+        cutoff.deliverProgress(4, 10);
+        cutoff.deliverRows(2, 1);
+        cutoff.deliverEvent(BB_SCAN_EVENT_COMPLETED);
+        check(cutoff.resultsModel()->rowCount() == 2,
+              "preterminal-batch rows", cutoff.resultsModel()->rowCount());
+        check(cutoff.state() == ScanController::Completed,
+              "preterminal-batch state", static_cast<int>(cutoff.state()));
+        check(cutoff.progress() == 1.0,
+              "completion-progress", static_cast<int>(cutoff.progress() * 100));
+    }
+
+    if (failures != 0) {
+        return 1;
+    }
     std::printf("EVENT_ORDERING_OK\n");
     return 0;
 }

@@ -57,7 +57,6 @@ protected:
     // reducer directly; production callers still only see the slots above.
     void handleScanEvent(bb_scan_event_kind kind, const QString& error);
 
-private:
     struct FacadeMessage {
         enum class Type {
             Progress,
@@ -72,12 +71,16 @@ private:
         QString error;
     };
 
+    // Same protection rationale as handleScanEvent: the generation-absorption
+    // pins drive the delivery path directly instead of racing a live scan.
+    void deliverFacadeMessage(FacadeMessage message);
+
+private:
     static void progressCallback(const bb_scan_progress* progress, void* user);
     static void resultsCallback(const bb_file_entry* batch, uint32_t count, void* user);
     static void eventCallback(bb_scan_event_kind kind, const char* error, void* user);
 
     void postFacadeMessage(FacadeMessage message);
-    void deliverFacadeMessage(FacadeMessage message);
     void destroySession();
     void setState(State state);
     void setProgress(double progress);

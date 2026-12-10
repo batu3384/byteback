@@ -187,6 +187,26 @@ void ScanController::postFacadeMessage(FacadeMessage message)
 
 void ScanController::deliverFacadeMessage(FacadeMessage message)
 {
+    // Once the terminal lifecycle event is consumed the scan is over. The
+    // facade serializes its lifecycle state machine (pause/resume/cancel
+    // against the worker transitions), so no legitimate traffic of any kind
+    // follows the terminal event: results flush before it within one leg,
+    // RESET belongs to a resumed leg that can only start from a genuinely
+    // paused — never terminated — scan, and resurrection of a cancelled
+    // scan is rejected engine-side. Anything arriving here after the
+    // terminal event is therefore a contract violation or a queue-reordering
+    // artifact, and it is absorbed UNIFORMLY — progress, result batches,
+    // RESET, and lifecycle events alike. Half-absorption is the corruption
+    // this guards against: dropping RESET while still appending post-reset
+    // rows would mix two generations of file ids in one model, and stale
+    // pre-reset rows would survive next to their replacement generation.
+    // Freezing instead keeps exactly the generation that was current at the
+    // terminal event — the last state the facade contract vouches for, with
+    // file ids still backed by the retained scan database.
+    if (terminalEventSeen_) {
+        return;
+    }
+
     switch (message.type) {
     case FacadeMessage::Type::Progress:
         if (message.progress.bytes_total > 0) {
@@ -209,10 +229,38 @@ void ScanController::deliverFacadeMessage(FacadeMessage message)
 
 void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& error)
 {
-    // Terminal lifecycle events are absorbing. Facade/control interleavings
-    // can realistically put a stale PAUSED behind STOPPED on the wire during
-    // a race; once completion, cancellation, or failure has won, no later
-    // non-terminal event may reopen the state machine.
+    // Controller state machine — every reachable transition, pinned by the
+    // event-ordering lifecycle test:
+    //
+    //   Idle      → Scanning    startScan() success
+    //   Idle      → Failed      startScan() synchronous failure (no scan
+    //                           exists, so no terminal event can exist)
+    //   Scanning  → Scanning    BB_SCAN_EVENT_RESET — the generation boundary
+    //                           of a legitimately resumed scan re-walking
+    //                           metadata; data reset, no state change
+    //   Scanning  → Paused      BB_SCAN_EVENT_PAUSED
+    //   Scanning  → Completed   BB_SCAN_EVENT_COMPLETED
+    //   Scanning  → Idle        BB_SCAN_EVENT_STOPPED (cancel of a running
+    //                           scan; no separate stopped state exists)
+    //   Scanning  → Failed      BB_SCAN_EVENT_FAILED
+    //   Paused    → Scanning    resume() slot success
+    //   Paused    → Idle        BB_SCAN_EVENT_STOPPED (cancel of the paused
+    //                           scan)
+    //   Completed/Failed/stopped-Idle → Scanning   startScan() replacement
+    //
+    // Paused can never reach Completed/Failed directly: no scan worker
+    // exists while paused, so a terminal event requires a resume first.
+    // RESET can never follow a terminal event in legitimate traffic: within
+    // one leg it precedes the leg's terminal event, and a new leg starts
+    // only from a genuinely paused — never terminated — scan.
+    //
+    // Terminal lifecycle events are absorbing at the state-machine level:
+    // once completion, cancellation, or failure has won, no later event may
+    // reopen the state machine. deliverFacadeMessage additionally absorbs
+    // the entire post-terminal stream uniformly — the state-machine
+    // absorption here is defense in depth for direct reducer drives, while
+    // the delivery-path absorption is what keeps the results generation
+    // consistent.
     if (terminalEventSeen_) {
         return;
     }

@@ -397,6 +397,139 @@ TEST(ApiScan, CancelDuringPausedEventUsesPausedState) {
     EXPECT_EQ(probe.eventOrder[1], BB_SCAN_EVENT_STOPPED);
     EXPECT_EQ(probe.maxActiveEvents.load(), 1)
         << "PAUSED and terminal STOPPED callback executions overlapped";
+
+    // The worker conversion path (cancel observed during pause finalization)
+    // closes the scan row as stopped(2) after paused(4) was already chained:
+    // the terminal transition must be represented in the forensic chain.
+    std::ifstream logIn(tmp.dbPath + ".audit.log", std::ios::binary);
+    const std::string log((std::istreambuf_iterator<char>(logIn)),
+                          std::istreambuf_iterator<char>());
+    EXPECT_NE(log.find("SCAN_CANCEL | scanId="), std::string::npos) << log;
+    EXPECT_NE(log.find("status=2"), std::string::npos) << log;
+    const auto verify = forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
+    EXPECT_TRUE(verify.ok) << "chain broken at line " << verify.brokenAt << ": " << verify.detail;
+}
+
+TEST(ApiScan, CancelDuringResumeCommitCannotResurrect) {
+    ApiScanTemp tmp("byteback_api_scan_resume_cancel_race");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    tmp.imagePath = writeImage(disk, "byteback_api_scan_resume_cancel_race");
+
+    // Same deterministic mid-scan pause shape as PauseResumeDeepScanCompletes:
+    // the first progress callback is latched while pause lands, so the scan
+    // provably checkpoint-stops mid-scan and reaches a genuine paused state.
+    // The resume commit gate (bb_scan_session::testResumeCommitGate) then
+    // freezes the resume thread inside its commit window while cancel fully
+    // linearizes: the scan row closes stopped(2), StateFinished publishes,
+    // and terminal STOPPED is emitted — all BEFORE resume is released to
+    // finish its commit. A correct facade rejects that resume: the cancelled
+    // scan must stay dead, no RESET may follow the terminal STOPPED, and no
+    // new leg may start.
+    struct ResumeProbe {
+        std::atomic<bool> progressLatchEntered{false};
+        std::atomic<bool> progressLatchRelease{false};
+        std::atomic<bool> progressLatchUsed{false};
+        std::mutex eventMu;
+        std::vector<bb_scan_event_kind> eventOrder;
+        std::atomic<int> activeEvents{0};
+        std::atomic<int> maxActiveEvents{0};
+    } probe;
+
+    const auto progressCb = [](const bb_scan_progress*, void* user) {
+        auto* x = static_cast<ResumeProbe*>(user);
+        if (!x->progressLatchUsed.exchange(true, std::memory_order_acq_rel)) {
+            x->progressLatchEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!x->progressLatchRelease.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto eventCb = [](bb_scan_event_kind kind, const char*, void* user) {
+        auto* x = static_cast<ResumeProbe*>(user);
+        const int active = x->activeEvents.fetch_add(1, std::memory_order_acq_rel) + 1;
+        int observed = x->maxActiveEvents.load(std::memory_order_acquire);
+        while (observed < active &&
+               !x->maxActiveEvents.compare_exchange_weak(observed, active,
+                                                         std::memory_order_acq_rel)) {
+        }
+        {
+            std::lock_guard<std::mutex> lock(x->eventMu);
+            x->eventOrder.push_back(kind);
+        }
+        x->activeEvents.fetch_sub(1, std::memory_order_acq_rel);
+    };
+
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, progressCb, nullptr, eventCb, &probe), 0) << bb_last_error();
+
+    ASSERT_TRUE(waitFor(probe.progressLatchEntered, 15000))
+        << "scan never reached its first progress tick";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    probe.progressLatchRelease.store(true, std::memory_order_release);
+
+    // Wait for the fully finalized paused state: StatePaused publishes only
+    // after the PAUSED emission returns, so observing it proves the scan is
+    // genuinely paused and its worker is done.
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (session->state.load() != bb_scan_session::StatePaused &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_EQ(session->state.load(), static_cast<int>(bb_scan_session::StatePaused))
+            << "checkpoint stop never finalized into StatePaused";
+    }
+
+    // Arm the commit gate, then resume on its own thread. The gate holds the
+    // resume inside its commit window while cancel linearizes completely.
+    session->testResumeCommitGate.store(1, std::memory_order_release);
+    std::atomic<int> resumeResult{-99};
+    std::thread resumer([&] {
+        resumeResult.store(bb_scan_resume(session), std::memory_order_release);
+    });
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (session->testResumeCommitGate.load(std::memory_order_acquire) != 2 &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(session->testResumeCommitGate.load(std::memory_order_acquire), 2)
+            << "resume never entered its commit window";
+    }
+
+    // Cancel the genuinely-paused scan while resume is frozen in its commit
+    // window: the row closes stopped(2), the session publishes StateFinished,
+    // and terminal STOPPED fires synchronously on this thread.
+    EXPECT_EQ(bb_scan_cancel(session), 0) << bb_last_error();
+
+    session->testResumeCommitGate.store(3, std::memory_order_release);
+    resumer.join();
+    bb_scan_destroy(session);
+
+    EXPECT_EQ(resumeResult.load(), -1)
+        << "resume committed after cancellation linearized — the dead scan was resurrected";
+    ASSERT_EQ(probe.eventOrder.size(), 2u) << "lifecycle traffic followed the terminal STOPPED";
+    EXPECT_EQ(probe.eventOrder[0], BB_SCAN_EVENT_PAUSED);
+    EXPECT_EQ(probe.eventOrder[1], BB_SCAN_EVENT_STOPPED)
+        << "a non-terminal event followed STOPPED or a second terminal event fired";
+    EXPECT_EQ(probe.maxActiveEvents.load(), 1)
+        << "lifecycle callback executions overlapped";
+
+    // The paused-cancel conversion path closes the scan row stopped(2) after
+    // paused(4) was already chained: the terminal transition must be
+    // represented in the forensic chain.
+    std::ifstream logIn(tmp.dbPath + ".audit.log", std::ios::binary);
+    const std::string log((std::istreambuf_iterator<char>(logIn)),
+                          std::istreambuf_iterator<char>());
+    EXPECT_NE(log.find("SCAN_CANCEL | scanId="), std::string::npos) << log;
+    EXPECT_NE(log.find("status=2"), std::string::npos) << log;
+    const auto verify = forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
+    EXPECT_TRUE(verify.ok) << "chain broken at line " << verify.brokenAt << ": " << verify.detail;
 }
 
 TEST(ApiScan, TruncationNeverSplitsUtf8) {
