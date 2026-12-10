@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "byteback_api.h"
 #include "results_model.h"
@@ -22,6 +24,8 @@ class ScanController : public QObject
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(int filesFound READ filesFound NOTIFY filesFoundChanged)
     Q_PROPERTY(ResultsModel* resultsModel READ resultsModel CONSTANT)
+    Q_PROPERTY(bool scanDbOnEvidence READ scanDbOnEvidence NOTIFY scanDbOnEvidenceChanged)
+    Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
 
 public:
     enum State {
@@ -40,6 +44,8 @@ public:
     double progress() const;
     int filesFound() const;
     ResultsModel* resultsModel();
+    bool scanDbOnEvidence() const;
+    QString errorMessage() const;
 
 public slots:
     void startScan(const QString& driveId);
@@ -51,6 +57,8 @@ signals:
     void stateChanged();
     void progressChanged();
     void filesFoundChanged();
+    void scanDbOnEvidenceChanged();
+    void errorMessageChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -85,14 +93,34 @@ private:
     void setState(State state);
     void setProgress(double progress);
     void setFilesFound(int filesFound);
+    void setScanDbOnEvidence(bool onEvidence);
+    void setErrorMessage(const QString& errorMessage);
 
     ResultsModel resultsModel_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;
     bool terminalEventSeen_ = false;
+    bool scanDbOnEvidence_ = false;
     double progress_ = 0.0;
     int filesFound_ = 0;
+    QString errorMessage_;
 };
+
+namespace byteback::shell {
+
+// Test-visible pure part of scan-db placement. rootPath is a volume root;
+// diskNumbers is the physical-extent classification for that volume. Only
+// classified roots disjoint from the scanned physical disk are returned.
+struct ScanDbVolumeCandidate {
+    QString rootPath;
+    std::optional<std::vector<int>> diskNumbers;
+};
+
+bool diskNumberSetsOverlap(const std::vector<int>& a, const std::vector<int>& b);
+QVector<QString> nonEvidenceRoots(int scannedDriveIndex,
+                                  const QVector<ScanDbVolumeCandidate>& candidates);
+
+} // namespace byteback::shell
 
 #endif // BYTEBACK_SCAN_CONTROLLER_H

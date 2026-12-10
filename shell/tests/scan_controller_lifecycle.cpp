@@ -183,6 +183,28 @@ int runEventOrdering()
               "completion-progress", static_cast<int>(cutoff.progress() * 100));
     }
 
+    // The skeleton display is deliberately bounded. Rows beyond the cap stay
+    // complete in the scan database, but they must not accumulate in the UI
+    // model; the visible count still reports every row the facade streamed.
+    {
+        constexpr int kExpectedResultsCap = 10000;
+        EventProbeController capped;
+        capped.deliverRows(kExpectedResultsCap + 7, 1);
+        check(capped.resultsModel()->rowCount() == kExpectedResultsCap,
+              "results-cap rows", capped.resultsModel()->rowCount());
+        check(capped.filesFound() == kExpectedResultsCap + 7,
+              "results-cap total count", capped.filesFound());
+        check(capped.resultsModel()->totalCount() == kExpectedResultsCap + 7,
+              "results-cap model total", capped.resultsModel()->totalCount());
+        check(capped.resultsModel()->truncated(), "results-cap truncation flag", 0);
+        capped.deliverEvent(BB_SCAN_EVENT_RESET);
+        check(capped.resultsModel()->rowCount() == 0,
+              "results-cap reset rows", capped.resultsModel()->rowCount());
+        check(capped.resultsModel()->totalCount() == 0,
+              "results-cap reset total", capped.resultsModel()->totalCount());
+        check(!capped.resultsModel()->truncated(), "results-cap reset truncation", 1);
+    }
+
     if (failures != 0) {
         return 1;
     }
@@ -226,6 +248,43 @@ void armPauseAtFirstBatch(ScanController& controller, bool& pauseRequested)
 bool started(const ScanController& controller)
 {
     return controller.state() == ScanController::Scanning;
+}
+
+int runDbPlacement()
+{
+    using byteback::shell::ScanDbVolumeCandidate;
+
+    int failures = 0;
+    const auto check = [&failures](bool ok, const char* name, int detail) {
+        if (!ok) {
+            std::fprintf(stderr, "DB_PLACEMENT_FAIL %s detail=%d\n", name, detail);
+            ++failures;
+        }
+    };
+
+    check(byteback::shell::diskNumberSetsOverlap({1, 3}, {3, 4}),
+          "overlap positive", 0);
+    check(!byteback::shell::diskNumberSetsOverlap({1, 3}, {4, 5}),
+          "overlap negative", 1);
+
+    const QVector<ScanDbVolumeCandidate> candidates{
+        {QStringLiteral("E:/"), std::vector<int>{2}},
+        {QStringLiteral("F:/"), std::nullopt},
+        {QStringLiteral("G:/"), std::vector<int>{1, 3}},
+        {QStringLiteral("H:/"), std::vector<int>{0}},
+    };
+    const QVector<QString> roots = byteback::shell::nonEvidenceRoots(1, candidates);
+    check(roots.size() == 2, "candidate count", roots.size());
+    if (roots.size() == 2) {
+        check(roots.at(0) == QStringLiteral("E:/"), "first candidate", 0);
+        check(roots.at(1) == QStringLiteral("H:/"), "second candidate", 1);
+    }
+
+    if (failures != 0) {
+        return 1;
+    }
+    std::printf("DB_PLACEMENT_OK\n");
+    return 0;
 }
 
 int runPauseCancel(const QString& imagePath)
@@ -349,7 +408,7 @@ int main(int argc, char* argv[])
 {
     QCoreApplication app(argc, argv);
     if (argc != 3) {
-        std::fprintf(stderr, "usage: scan_controller_lifecycle <event-ordering|pause-cancel|pause-resume-reset|teardown> <image>\n");
+        std::fprintf(stderr, "usage: scan_controller_lifecycle <event-ordering|db-placement|pause-cancel|pause-resume-reset|teardown> <image>\n");
         return 2;
     }
 
@@ -357,6 +416,9 @@ int main(int argc, char* argv[])
     const QString imagePath = QString::fromUtf8(argv[2]);
     if (mode == "event-ordering") {
         return runEventOrdering();
+    }
+    if (mode == "db-placement") {
+        return runDbPlacement();
     }
     if (mode == "pause-cancel") {
         return runPauseCancel(imagePath);

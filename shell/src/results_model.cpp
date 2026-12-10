@@ -52,10 +52,26 @@ void ResultsModel::appendBatch(const QVector<Row>& batch)
     if (batch.isEmpty()) {
         return;
     }
-    const int first = rows_.size();
-    beginInsertRows(QModelIndex(), first, first + batch.size() - 1);
-    rows_.append(batch);
-    endInsertRows();
+
+    const int accepted = qMax(0, qMin(batch.size(), kMaxRows - rows_.size()));
+    if (accepted > 0) {
+        const int first = rows_.size();
+        beginInsertRows(QModelIndex(), first, first + accepted - 1);
+        for (int i = 0; i < accepted; ++i) {
+            rows_.push_back(batch.at(i));
+        }
+        endInsertRows();
+    }
+
+    // totalCount is the facade-streamed generation count, including rows the
+    // display cap drops. rows_.size() alone would lie about scan progress.
+    totalCount_ += batch.size();
+    emit totalCountChanged();
+
+    if (accepted < batch.size() && !truncated_) {
+        truncated_ = true;
+        emit truncatedChanged();
+    }
 }
 
 void ResultsModel::clearResults()
@@ -64,10 +80,33 @@ void ResultsModel::clearResults()
     rows_.clear();
     endResetModel();
     ++generation_;
+    if (totalCount_ != 0) {
+        totalCount_ = 0;
+        emit totalCountChanged();
+    }
+    if (truncated_) {
+        truncated_ = false;
+        emit truncatedChanged();
+    }
     emit generationChanged();
 }
 
 int ResultsModel::generation() const
 {
     return generation_;
+}
+
+int ResultsModel::totalCount() const
+{
+    return totalCount_;
+}
+
+bool ResultsModel::truncated() const
+{
+    return truncated_;
+}
+
+int ResultsModel::maxRows() const
+{
+    return kMaxRows;
 }

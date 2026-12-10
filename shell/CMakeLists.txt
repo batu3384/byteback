@@ -39,6 +39,7 @@ qt_add_qml_module(byteback-shell
 target_include_directories(byteback-shell PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/src
 )
 target_link_libraries(byteback-shell PRIVATE
   byteback-core
@@ -63,6 +64,7 @@ add_executable(shell-scan-controller-lifecycle
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/src
 )
 target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   byteback-core
@@ -113,7 +115,7 @@ set_tests_properties(shell_scan_lifecycle_fixture PROPERTIES
   TIMEOUT 10
   FIXTURES_SETUP shell_scan_lifecycle_image
 )
-foreach(scan_lifecycle_case IN ITEMS event-ordering pause-cancel pause-resume-reset teardown)
+foreach(scan_lifecycle_case IN ITEMS event-ordering db-placement pause-cancel pause-resume-reset teardown)
   string(REPLACE "-" "_" scan_lifecycle_name "${scan_lifecycle_case}")
   add_test(NAME shell_scan_${scan_lifecycle_name}
     COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env}
@@ -123,6 +125,11 @@ endforeach()
 set_tests_properties(shell_scan_event_ordering PROPERTIES
   TIMEOUT 10
   PASS_REGULAR_EXPRESSION "EVENT_ORDERING_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
+set_tests_properties(shell_scan_db_placement PROPERTIES
+  TIMEOUT 10
+  PASS_REGULAR_EXPRESSION "DB_PLACEMENT_OK"
   FIXTURES_REQUIRED shell_scan_lifecycle_image
 )
 set_tests_properties(shell_scan_pause_cancel PROPERTIES

@@ -1,8 +1,90 @@
 #include "scan_controller.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QMetaObject>
+#include <QStorageInfo>
 #include <QTemporaryDir>
+
+#include <algorithm>
+
+// The shell is built in-tree against byteback-core. Reuse the facade's exact
+// canonical volume-GUID/physical-extents helpers rather than duplicating
+// evidence-disk classification in Qt code.
+#include "api/api_common.h"
+#include "api/api_session.h"
+
+namespace byteback::shell {
+
+bool diskNumberSetsOverlap(const std::vector<int>& a, const std::vector<int>& b)
+{
+    for (int disk : a) {
+        if (std::find(b.begin(), b.end(), disk) != b.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QVector<QString> nonEvidenceRoots(int scannedDriveIndex,
+                                  const QVector<ScanDbVolumeCandidate>& candidates)
+{
+    QVector<QString> roots;
+    for (const ScanDbVolumeCandidate& candidate : candidates) {
+        if (!candidate.diskNumbers.has_value()) {
+            continue;
+        }
+        const std::vector<int> scannedDisk{scannedDriveIndex};
+        if (!diskNumberSetsOverlap(*candidate.diskNumbers, scannedDisk)) {
+            roots.push_back(candidate.rootPath);
+        }
+    }
+    return roots;
+}
+
+} // namespace byteback::shell
+
+namespace {
+
+std::optional<std::vector<int>> diskNumbersForDirectory(const QString& dir)
+{
+    const QByteArray utf8 = dir.toUtf8();
+    const std::string canonical = byteback::api::canonicalizeExistingDir(
+        std::string(utf8.constData(), static_cast<size_t>(utf8.size())));
+    if (canonical.empty()) {
+        return std::nullopt;
+    }
+    return byteback::api::destDiskNumbers(canonical);
+}
+
+QVector<byteback::shell::ScanDbVolumeCandidate> mountedVolumeCandidates()
+{
+    QVector<byteback::shell::ScanDbVolumeCandidate> candidates;
+    const QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
+    for (const QStorageInfo& volume : volumes) {
+        if (!volume.isValid() || !volume.isReady() || volume.isReadOnly()) {
+            continue;
+        }
+        const QString rootPath = volume.rootPath();
+        if (rootPath.isEmpty()) {
+            continue;
+        }
+        candidates.push_back({rootPath, diskNumbersForDirectory(rootPath)});
+    }
+    return candidates;
+}
+
+std::unique_ptr<QTemporaryDir> makeScanDirIn(const QString& rootPath)
+{
+    auto dir = std::make_unique<QTemporaryDir>(
+        QDir(rootPath).filePath(QStringLiteral("byteback-scan-XXXXXX")));
+    if (!dir->isValid()) {
+        return nullptr;
+    }
+    return dir;
+}
+
+} // namespace
 
 ScanController::ScanController(QObject* parent)
     : QObject(parent)
@@ -42,6 +124,16 @@ ResultsModel* ScanController::resultsModel()
     return &resultsModel_;
 }
 
+bool ScanController::scanDbOnEvidence() const
+{
+    return scanDbOnEvidence_;
+}
+
+QString ScanController::errorMessage() const
+{
+    return errorMessage_;
+}
+
 void ScanController::startScan(const QString& driveId)
 {
     if (state_ == Scanning || state_ == Paused) {
@@ -56,20 +148,72 @@ void ScanController::startScan(const QString& driveId)
     resultsModel_.clearResults();
     setFilesFound(0);
     setProgress(0.0);
+    setScanDbOnEvidence(false);
+    setErrorMessage(QString());
 
     if (driveId.trimmed().isEmpty()) {
-        setState(Failed);
-        return;
-    }
-
-    scanDir_ = std::make_unique<QTemporaryDir>();
-    if (!scanDir_->isValid()) {
-        scanDir_.reset();
+        setErrorMessage(QStringLiteral("No drive selected"));
         setState(Failed);
         return;
     }
 
     const QByteArray sourceId = driveId.toUtf8();
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = byteback::kScanImageDriveIndex;
+    const bool sourceResolved = byteback::api::resolveSource(
+        std::string(sourceId.constData(), static_cast<size_t>(sourceId.size())),
+        drivePath, target, driveIndex);
+
+    std::unique_ptr<QTemporaryDir> scanDir;
+    bool scanDbOnEvidence = false;
+    if (!sourceResolved || driveIndex < 0) {
+        // Evidence images are static files; host-volume metadata writes do
+        // not overwrite sectors inside the image. Invalid sources fail in
+        // bb_scan_create below with the facade's own error.
+        scanDir = std::make_unique<QTemporaryDir>();
+    } else {
+        const QString defaultRoot = QDir::tempPath();
+        const std::optional<std::vector<int>> defaultDisks = diskNumbersForDirectory(defaultRoot);
+        if (!defaultDisks.has_value()) {
+            setErrorMessage(QStringLiteral("Cannot verify where scan metadata would be written"));
+            setState(Failed);
+            return;
+        }
+
+        const std::vector<int> scannedDisk{driveIndex};
+        if (!byteback::shell::diskNumberSetsOverlap(*defaultDisks, scannedDisk)) {
+            scanDir = std::make_unique<QTemporaryDir>();
+        } else {
+            // The temp volume is backed by the scanned physical disk. Prefer
+            // the first writable classified volume backed by other media.
+            const QVector<QString> roots = byteback::shell::nonEvidenceRoots(
+                driveIndex, mountedVolumeCandidates());
+            for (const QString& root : roots) {
+                scanDir = makeScanDirIn(root);
+                if (scanDir) {
+                    break;
+                }
+            }
+            if (!scanDir) {
+                // Accepted single-disk/no-writable-alternative tradeoff: a
+                // scan db is small metadata, but the UI must say when it is
+                // being written onto evidence media. Do not silently pretend
+                // the placement is safe.
+                scanDir = std::make_unique<QTemporaryDir>();
+                scanDbOnEvidence = true;
+            }
+        }
+    }
+
+    if (!scanDir || !scanDir->isValid()) {
+        setErrorMessage(QStringLiteral("Cannot create temporary scan metadata directory"));
+        setState(Failed);
+        return;
+    }
+
+    scanDir_ = std::move(scanDir);
+    setScanDbOnEvidence(scanDbOnEvidence);
     const QByteArray dbPath = scanDir_->filePath(QStringLiteral("scan.db")).toUtf8();
     bb_scan_options options{};
     options.source_id = sourceId.constData();
@@ -82,6 +226,8 @@ void ScanController::startScan(const QString& driveId)
     session_ = bb_scan_create(&options);
     if (session_ == nullptr) {
         scanDir_.reset();
+        setScanDbOnEvidence(false);
+        setErrorMessage(QString::fromUtf8(bb_last_error()));
         setState(Failed);
         return;
     }
@@ -90,7 +236,10 @@ void ScanController::startScan(const QString& driveId)
     if (bb_scan_start(session_, &ScanController::progressCallback,
                       &ScanController::resultsCallback,
                       &ScanController::eventCallback, this) != 0) {
+        const QString startError = QString::fromUtf8(bb_last_error());
         destroySession();
+        setScanDbOnEvidence(false);
+        setErrorMessage(startError);
         setState(Failed);
         return;
     }
@@ -219,7 +368,9 @@ void ScanController::deliverFacadeMessage(FacadeMessage message)
         resultsModel_.appendBatch(message.rows);
         // The visible count is the current model generation, not the facade's
         // cumulative progress counter: RESET replaces the result generation.
-        setFilesFound(resultsModel_.rowCount());
+        // totalCount includes rows honestly dropped by the UI display cap;
+        // the complete rows remain in the scan database either way.
+        setFilesFound(resultsModel_.totalCount());
         break;
     case FacadeMessage::Type::Event:
         handleScanEvent(message.eventKind, message.error);
@@ -291,6 +442,7 @@ void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& err
         if (!error.isEmpty()) {
             qWarning().noquote() << "Scan failed:" << error;
         }
+        setErrorMessage(error.isEmpty() ? QStringLiteral("Scan failed") : error);
         setState(Failed);
         break;
     }
@@ -331,4 +483,22 @@ void ScanController::setFilesFound(int filesFound)
     }
     filesFound_ = filesFound;
     emit filesFoundChanged();
+}
+
+void ScanController::setScanDbOnEvidence(bool onEvidence)
+{
+    if (scanDbOnEvidence_ == onEvidence) {
+        return;
+    }
+    scanDbOnEvidence_ = onEvidence;
+    emit scanDbOnEvidenceChanged();
+}
+
+void ScanController::setErrorMessage(const QString& errorMessage)
+{
+    if (errorMessage_ == errorMessage) {
+        return;
+    }
+    errorMessage_ = errorMessage;
+    emit errorMessageChanged();
 }

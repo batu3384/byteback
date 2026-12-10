@@ -145,7 +145,11 @@ ApplicationWindow {
             anchors.margins: 16
             font.bold: true
             font.pixelSize: 22
-            text: window.scanStatusText()
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: window.scanStatusText() +
+                  (scanController.state === ScanController.Failed && scanController.errorMessage.length > 0 ?
+                       ": " + scanController.errorMessage : "")
         }
 
         ProgressBar {
@@ -170,14 +174,48 @@ ApplicationWindow {
             anchors.rightMargin: 16
             anchors.topMargin: 10
             color: "#555555"
+            textFormat: Text.PlainText
             text: scanController.filesFound + " files found"
+        }
+
+        Text {
+            id: evidenceNotice
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: scanCount.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.topMargin: 4
+            height: visible ? implicitHeight : 0
+            visible: scanController.scanDbOnEvidence
+            wrapMode: Text.WordWrap
+            color: "#a4262c"
+            textFormat: Text.PlainText
+            text: "No safer writable volume is available, so scan metadata is being written to the disk being scanned. This can overwrite deleted data."
+        }
+
+        Text {
+            id: truncationNotice
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: evidenceNotice.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.topMargin: 4
+            height: visible ? implicitHeight : 0
+            visible: scanController.resultsModel.truncated
+            wrapMode: Text.WordWrap
+            color: "#8a5a00"
+            textFormat: Text.PlainText
+            text: "Showing the first " + scanController.resultsModel.maxRows +
+                  " files. Scan data is complete in the scan database."
         }
 
         ListView {
             id: resultsView
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.top: scanCount.bottom
+            anchors.top: truncationNotice.bottom
             anchors.bottom: scanAction.top
             anchors.leftMargin: 16
             anchors.rightMargin: 16
