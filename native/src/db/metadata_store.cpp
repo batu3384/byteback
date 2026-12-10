@@ -321,6 +321,12 @@ bool MetadataStore::open(const std::string& dbPath) {
         db_ = nullptr;
         return false;
     }
+    // Overlapping sessions may open the same scan database. Every open writes
+    // pragmas/DDL, so the zero-timeout default turned ordinary same-db overlap
+    // into timing-dependent SQLITE_BUSY session creation failures. Five seconds
+    // is long enough for checkpoint/DDL handoff, but short enough that a
+    // wedged writer cannot make session creation look unbounded.
+    sqlite3_busy_timeout(db_, 5000);
     // Enable WAL mode for concurrent reads
     sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     // ponytail: audit 2026-10-28 chose FULL over NORMAL for case DB durability; WalSyncFullVsNormalBulkInsertEvaluation records insert cost ratio

@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 
@@ -144,6 +145,44 @@ TEST_F(MetadataStoreTest, CaseDbUsesWalFullSync) {
     EXPECT_STRCASEEQ(reinterpret_cast<const char*>(mode), "wal");
     sqlite3_finalize(stmt);
     sqlite3_close(db);
+
+    // Concurrent opens of one scan db must wait for a writer instead of
+    // failing their pragma/DDL writes immediately. Hold an IMMEDIATE write
+    // transaction on an independent connection, release it shortly after the
+    // open starts, and require the open both to succeed and to have waited.
+    store_.close();
+    std::filesystem::remove(path_);
+    std::filesystem::remove(path_ + "-wal");
+    std::filesystem::remove(path_ + "-shm");
+
+    sqlite3* blocker = nullptr;
+    ASSERT_EQ(sqlite3_open(path_.c_str(), &blocker), SQLITE_OK);
+    // Match production overlap shape: the database already exists in WAL mode
+    // and the contender holds a real write transaction. BEGIN IMMEDIATE alone
+    // against a zero-byte rollback-mode database is a different locking edge.
+    ASSERT_EQ(sqlite3_exec(blocker, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(blocker, "CREATE TABLE lock_probe(x);", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(blocker, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(blocker, "INSERT INTO lock_probe VALUES (1);", nullptr, nullptr, nullptr), SQLITE_OK);
+
+    std::atomic<bool> committed{false};
+    std::atomic<int> commitRc{SQLITE_ERROR};
+    std::thread committer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        commitRc.store(sqlite3_exec(blocker, "COMMIT;", nullptr, nullptr, nullptr));
+        committed.store(true);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    const bool opened = store_.open(path_);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    committer.join();
+    sqlite3_close(blocker);
+
+    EXPECT_TRUE(committed);
+    EXPECT_EQ(commitRc.load(), SQLITE_OK);
+    EXPECT_TRUE(opened) << "open lost the write lock instead of waiting for the contending writer";
+    EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count(), 200)
+        << "open did not wait for the contending writer";
 }
 
 // Audit Faz 2: measure WAL insert cost FULL vs pre-remediation NORMAL baseline.

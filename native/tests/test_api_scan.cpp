@@ -1477,17 +1477,16 @@ TEST(ApiScanAudit, ConcurrentTeardownReincarnationKeepsChainIntact) {
 
     constexpr int kIterations = 40;
     std::atomic<int> completedCycles{0};
+    std::atomic<int> openFailures{0};
     const auto worker = [&] {
         for (int i = 0; i < kIterations; ++i) {
             bb_scan_options opts = makeOpts();
             bb_scan_session* s = bb_scan_create(&opts);
             if (!s) {
-                // Store-level write-transaction contention: every open()
-                // writes pragmas/no-op DDL without a busy timeout, so
-                // overlapping opens of one db can lose the write lock.
-                // Pre-existing MetadataStore limitation, orthogonal to the
-                // audit lifecycle under test — skip the cycle, keep the
-                // density up.
+                // Same-db opens must serialize on SQLite's busy timeout now;
+                // a failed open is the contention defect this hammer used to
+                // tolerate, not benign timing noise.
+                openFailures.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             // Deepen the dying logger's drain queue: a long drain keeps the
@@ -1504,11 +1503,13 @@ TEST(ApiScanAudit, ConcurrentTeardownReincarnationKeepsChainIntact) {
     std::thread t2(worker);
     t1.join();
     t2.join();
-    // The hammer only pins anything if a meaningful number of create/destroy
-    // cycles actually overlapped; with warm schema the large majority of
-    // opens succeed.
-    EXPECT_GE(completedCycles.load(), kIterations)
-        << "too few overlapping create/destroy cycles for the race to be exercised";
+    // Every overlapping create/destroy cycle must complete now that same-db
+    // opens wait on SQLite's busy timeout; accepting only a majority made the
+    // lock-contention defect a timing-dependent red/green oracle.
+    EXPECT_EQ(openFailures.load(), 0)
+        << "overlapping same-db opens lost the write lock despite the busy timeout";
+    EXPECT_EQ(completedCycles.load(), 2 * kIterations)
+        << "not every overlapping create/destroy cycle completed";
 
     const auto verify =
         forensic::VerifyAuditChainFile(tmp.dbPath + ".audit.log");
