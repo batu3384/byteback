@@ -43,6 +43,13 @@
 // like the bridge: the evidence is a static file, writes to its host
 // volume cannot destroy it.
 //
+// PhysicalDriveN itself is positional, not media identity. Before recovery
+// re-resolves it, verifySessionPhysicalMedia compares the device/volume
+// identity snapshot captured at scan start; a renumbered or unverifiable
+// slot fails closed before either evidence reads or destination validation.
+// Phase 2 sessions are in-memory, so a future cross-restart scan-adopt API
+// must persist the same identity in the scan database.
+//
 // Residual TOCTOU (documented, inherent): the guard runs synchronously at
 // call time while the writes happen later on the worker thread. Re-validated
 // input is frozen to the canonical target, but an attacker (or a careless
@@ -542,6 +549,17 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
     if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
         setError("bb_recover_files: invalid source id: " + s->sourceId);
         return -1;
+    }
+    if (driveIndex >= 0) {
+        // Recovery resolves file bytes through the same positional drive
+        // string. Verify the media before both reading and applying the
+        // evidence-destination guard; otherwise renumbering can read the
+        // wrong disk and can make the overwrite guard compare the wrong disk.
+        std::string mediaErr;
+        if (!byteback::api::verifySessionPhysicalMedia(*s, driveIndex, mediaErr)) {
+            setError("bb_recover_files: " + mediaErr + "; refusing recovery");
+            return -1;
+        }
     }
 
     // Destination gate, synchronous per the facade error contract: the

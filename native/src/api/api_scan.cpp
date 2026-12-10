@@ -694,6 +694,67 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
     return true;
 }
 
+PhysicalMediaIdentity capturePhysicalMediaIdentity(int driveIndex, byteback::DiskReader* reader) {
+    PhysicalMediaIdentity identity;
+    byteback::DiskReader enumeration;
+    for (const byteback::DriveInfo& drive : enumeration.enumerateDrives()) {
+        if (drive.index != driveIndex) continue;
+        identity.captured = true;
+        identity.model = drive.model;
+        identity.serial = drive.serial;
+        identity.sizeBytes = drive.sizeBytes;
+        identity.sectorSize = drive.sectorSize;
+        break;
+    }
+    if (reader != nullptr && reader->isOpen()) {
+        identity.volumes = byteback::collectVolumeIdentities(*reader);
+    }
+    return identity;
+}
+
+bool physicalMediaIdentityMatches(const PhysicalMediaIdentity& original,
+                                  const PhysicalMediaIdentity& current) {
+    if (!original.captured || !current.captured) return false;
+    if (original.model != current.model ||
+        original.serial != current.serial ||
+        original.sizeBytes != current.sizeBytes ||
+        original.sectorSize != current.sectorSize) {
+        return false;
+    }
+
+    // A non-empty device serial is the strong identity. Model+size equality
+    // alone is not: two same-model drives can occupy the renumbered slot.
+    if (!original.serial.empty()) return true;
+
+    // Serial-less devices need a content-derived corroborator. Require an
+    // exact boot serial plus volume-size overlap; if either side cannot
+    // produce volume identities, the media is unverifiable and fails closed.
+    if (original.volumes.empty() || current.volumes.empty()) return false;
+    for (const byteback::VolumeIdentity& before : original.volumes) {
+        for (const byteback::VolumeIdentity& now : current.volumes) {
+            if (byteback::volumeIdentityMatches(before, now.serial, now.sizeBytes)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
+                                std::string& err) {
+    byteback::DiskReader probe;
+    if (!probe.openDrive(driveIndex)) {
+        err = "cannot reopen positional scan source for media verification";
+        return false;
+    }
+    const PhysicalMediaIdentity current = capturePhysicalMediaIdentity(driveIndex, &probe);
+    if (!physicalMediaIdentityMatches(session.mediaIdentity, current)) {
+        err = "physical media identity changed or is unverifiable";
+        return false;
+    }
+    return true;
+}
+
 } // namespace byteback::api
 
 bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
@@ -818,6 +879,9 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
         }
         const uint32_t ss = probe.getSectorSize();
         s->sectorSize = ss ? ss : 512;
+        s->mediaIdentity = driveIndex >= 0
+            ? byteback::api::capturePhysicalMediaIdentity(driveIndex, &probe)
+            : PhysicalMediaIdentity{};
     }
 
     if (!tryAcquireScanSlot()) {
@@ -834,11 +898,10 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
         return -1;
     }
 
-    // I4: durable scan-volume binding, mirroring bridge_scan.cpp — a later
-    // resume (in any process) can prove it re-opens the media the scan row
-    // describes. The facade has no volumePath source form, so the binding is
-    // the image path for evidence images and the evidence disk set for
-    // physical drives.
+    // Retain the scan-volume binding in the scan row for diagnostics and a
+    // future scan-adopt API. For physical drives this disk set is positional
+    // metadata, not media proof: the enforceable Phase 2 identity is the
+    // in-memory snapshot captured above and checked on resume/recovery.
     {
         const std::string bindPath = target.imagePath;
         const std::vector<int> evidenceDisks =
@@ -1061,6 +1124,17 @@ int bb_scan_resume(bb_scan_session* s) {
     if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
         setError("bb_scan_resume: invalid source id: " + s->sourceId);
         return -1;
+    }
+    if (driveIndex >= 0) {
+        // PhysicalDriveN is only a positional slot. Before reusing it, prove
+        // that the media now behind N is the media captured when this scan
+        // started; otherwise a remove/reinsert or enumeration change could
+        // splice another disk into this scan generation.
+        std::string mediaErr;
+        if (!byteback::api::verifySessionPhysicalMedia(*s, driveIndex, mediaErr)) {
+            setError("bb_scan_resume: " + mediaErr + "; refusing resume");
+            return -1;
+        }
     }
     target.resumeAtSector = s->lastScanned.load();
     target.metadataComplete = s->checkpointMeta.load();

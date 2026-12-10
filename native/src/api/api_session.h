@@ -11,6 +11,7 @@
 #include "scan_coordinator.h"
 #include "scan/dedup_index.h"
 #include "forensic/audit_logger.h"
+#include "fs/volume_identity.h"
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,21 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// In-memory identity of the physical media bound at scan start. The id
+// string itself (\\.\PhysicalDriveN) is positional and can change meaning
+// across removal/re-enumeration, so resume/recovery compare this snapshot
+// before re-resolving that string. Phase 2 has no cross-restart scan-adopt
+// API; when one is added this identity must become scan-db durable rather
+// than session-local.
+struct PhysicalMediaIdentity {
+    bool captured = false;
+    std::string model;
+    std::string serial;
+    uint64_t sizeBytes = 0;
+    uint32_t sectorSize = 0;
+    std::vector<byteback::VolumeIdentity> volumes;
+};
 
 struct bb_scan_session {
     // Options copied at create; the caller keeps ownership of the originals.
@@ -90,6 +106,7 @@ struct bb_scan_session {
 
     int64_t scanId = -1;
     uint64_t sectorSize = 512;
+    PhysicalMediaIdentity mediaIdentity;
 
     // Resume cursor, fed by the engine checkpoint callback and progress.
     std::atomic<bool> checkpointMeta{false};
@@ -162,5 +179,16 @@ namespace byteback::api {
 // session source exactly like the scan legs do.
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex);
+
+// Capture/compare physical-media identity for the positional PhysicalDriveN
+// re-resolution guard. reader may be an already-open probe; when present its
+// partition boot serials become part of the snapshot. The matcher fails
+// closed unless either the device serial matches or at least one volume
+// serial+size pair overlaps.
+PhysicalMediaIdentity capturePhysicalMediaIdentity(int driveIndex, byteback::DiskReader* reader);
+bool physicalMediaIdentityMatches(const PhysicalMediaIdentity& original,
+                                  const PhysicalMediaIdentity& current);
+bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
+                                std::string& err);
 
 } // namespace byteback::api

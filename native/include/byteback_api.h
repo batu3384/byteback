@@ -32,7 +32,8 @@ typedef struct bb_scan_session bb_scan_session;
 
 // drive enumeration
 typedef struct {
-  char id[256];        // stable engine id (\\\\.\\PhysicalDriveN or posix path)
+  char id[256];        // engine id for this enumeration; positional on Windows,
+                       // not durable media identity (\\\\.\\PhysicalDriveN or posix path)
   char label[256];     // friendly name
   uint64_t size_bytes;
   int    is_removable; // 0/1
@@ -143,8 +144,10 @@ int  bb_scan_pause(bb_scan_session*);   // checkpoint-stop semantics per spec
  * Callbacks fire on engine worker threads; their user pointer remains
  * caller-owned. bb_scan_destroy blocks until no callbacks are in flight.
  *
- * Resume is valid only from a genuinely paused scan. Lifecycle control
- * calls (start/pause/cancel/resume) are internally serialized end-to-end
+ * Resume is valid only from a genuinely paused deep scan. A quick scan can
+ * checkpoint-stop into the paused state, but it has no carve checkpoint and
+ * resume rejects it; start a new scan instead. Lifecycle control calls
+ * (start/pause/cancel/resume) are internally serialized end-to-end
  * against one another and validated against the scan worker's state
  * transitions. A cancel racing a resume therefore linearizes either before
  * the resume operation — the resume then fails and the cancelled scan stays
@@ -153,6 +156,8 @@ int  bb_scan_pause(bb_scan_session*);   // checkpoint-stop semantics per spec
  * cannot join or stop the winner's leg. A scan closed by cancellation is
  * never resurrected, and no non-terminal lifecycle event ever follows the
  * terminal one even under concurrent control calls from independent threads.
+ * Physical-drive ids are positional: resume fails closed when the media now
+ * behind that id cannot be verified as the media bound at scan start.
  */
 int  bb_scan_resume(bb_scan_session*);
 
@@ -217,7 +222,9 @@ typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user
  * FAILS CLOSED: when the destination volume cannot be classified at all,
  * the recovery is rejected rather than risk overwriting evidence. The only
  * exemption is evidence-image scans — the image is a static file, writes to
- * its host volume cannot destroy it.
+ * its host volume cannot destroy it. For physical-drive scans the engine
+ * first verifies that the media now behind the positional drive id matches
+ * the media bound at scan start; unverifiable or changed media fails closed.
  * The canonical destination — not the caller's spelling — is what the
  * worker writes into. One recovery batch at a time per session.
  *

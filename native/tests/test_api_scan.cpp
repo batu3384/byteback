@@ -1142,6 +1142,47 @@ TEST(ApiScan, DeviceSpellingsNeverImageClassify) {
               std::make_pair(true, static_cast<int>(byteback::kScanImageDriveIndex)));
 }
 
+TEST(ApiScan, PhysicalMediaIdentityMatchFailsClosed) {
+    PhysicalMediaIdentity original;
+    original.captured = true;
+    original.model = "USB Model";
+    original.serial = "SER123";
+    original.sizeBytes = 1024 * 1024;
+    original.sectorSize = 512;
+
+    PhysicalMediaIdentity current = original;
+    EXPECT_TRUE(byteback::api::physicalMediaIdentityMatches(original, current))
+        << "same device serial/model/geometry must match without volume serials";
+
+    current.serial = "OTHER";
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current))
+        << "a different device in the same positional slot must reject";
+    current = original;
+    current.sizeBytes += 512;
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current));
+    current = original;
+    current.captured = false;
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current));
+
+    // Serial-less devices cannot trust model+size alone. A content-derived
+    // boot serial plus size overlap is the corroborating identity.
+    original.serial.clear();
+    original.model = "Generic Flash";
+    original.volumes.push_back({0xAABBCCDD, 4096, 0});
+    current = original;
+    EXPECT_TRUE(byteback::api::physicalMediaIdentityMatches(original, current));
+
+    current.volumes.front().serial = 0x11223344;
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current));
+    current = original;
+    current.volumes.front().sizeBytes = 8192;
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current));
+    current = original;
+    current.volumes.clear();
+    EXPECT_FALSE(byteback::api::physicalMediaIdentityMatches(original, current))
+        << "serial-less media with no readable volume identity fails closed";
+}
+
 TEST(ApiScanClassifier, ForwardSlashDeviceSpellingNeverImageClassifies) {
     // C1 residual: Windows resolves forward-slash device namespace spellings
     // to the same device objects as the backslash forms (probed read-only in
