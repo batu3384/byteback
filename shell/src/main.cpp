@@ -1,12 +1,16 @@
 #include <QEventLoop>
+#include <QFile>
 #include <QGuiApplication>
 #include <QMetaType>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQuickStyle>
 #include <QTimer>
 #include <QUrl>
 
 #include <cstdio>
+#include <cstring>
+#include <memory>
 
 #include "drives_model.h"
 #include "results_model.h"
@@ -59,6 +63,256 @@ bool scanActive(ScanController::State state)
     return state == ScanController::Scanning || state == ScanController::Paused;
 }
 
+bool qmlIdentifierChar(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+bool qmlIdentifierAt(const QByteArray& code, int pos, const char* identifier)
+{
+    const int len = static_cast<int>(std::strlen(identifier));
+    if (pos < 0 || pos + len > code.size() ||
+        code.mid(pos, len) != QByteArray(identifier, len)) {
+        return false;
+    }
+    const bool before = pos > 0 && qmlIdentifierChar(code.at(pos - 1));
+    const bool after = pos + len < code.size() && qmlIdentifierChar(code.at(pos + len));
+    return !before && !after;
+}
+
+// Replace comments and string contents with spaces, preserving byte positions
+// and newlines. The plaintext inventory below is a lexer-level regression
+// oracle, not a formatting-sensitive substring count: markup inside strings
+// and commented-out examples must not become false Text objects.
+QByteArray maskQmlNonCode(const QByteArray& source)
+{
+    QByteArray out = source;
+    bool lineComment = false;
+    bool blockComment = false;
+    char quote = '\0';
+    bool escaped = false;
+    for (int i = 0; i < source.size(); ++i) {
+        const char c = source.at(i);
+        const char next = i + 1 < source.size() ? source.at(i + 1) : '\0';
+        if (lineComment) {
+            if (c == '\n') lineComment = false;
+            else out[i] = ' ';
+            continue;
+        }
+        if (blockComment) {
+            if (c == '*' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                blockComment = false;
+            } else if (c != '\n') {
+                out[i] = ' ';
+            }
+            continue;
+        }
+        if (quote != '\0') {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == quote) {
+                quote = '\0';
+            }
+            if (c != '\n') out[i] = ' ';
+            continue;
+        }
+        if (c == '/' && next == '/') {
+            out[i] = out[i + 1] = ' ';
+            ++i;
+            lineComment = true;
+        } else if (c == '/' && next == '*') {
+            out[i] = out[i + 1] = ' ';
+            ++i;
+            blockComment = true;
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+            out[i] = ' ';
+        }
+    }
+    return out;
+}
+
+int skipQmlSpace(const QByteArray& code, int pos)
+{
+    while (pos < code.size() && (code.at(pos) == ' ' || code.at(pos) == '\t' ||
+                                 code.at(pos) == '\r' || code.at(pos) == '\n')) {
+        ++pos;
+    }
+    return pos;
+}
+
+int matchingQmlBrace(const QByteArray& code, int openPos)
+{
+    int depth = 0;
+    for (int i = openPos; i < code.size(); ++i) {
+        if (code.at(i) == '{') ++depth;
+        else if (code.at(i) == '}' && --depth == 0) return i;
+    }
+    return -1;
+}
+
+bool directPlainTextFormat(const QByteArray& code, int openPos, int closePos)
+{
+    int depth = 1;
+    for (int i = openPos + 1; i < closePos; ++i) {
+        if (code.at(i) == '{') {
+            ++depth;
+            continue;
+        }
+        if (code.at(i) == '}') {
+            --depth;
+            continue;
+        }
+        if (depth != 1 || !qmlIdentifierAt(code, i, "textFormat")) {
+            continue;
+        }
+        int pos = skipQmlSpace(code, i + static_cast<int>(std::strlen("textFormat")));
+        if (pos >= closePos || code.at(pos) != ':') continue;
+        pos = skipQmlSpace(code, pos + 1);
+        if (!qmlIdentifierAt(code, pos, "Text")) continue;
+        pos = skipQmlSpace(code, pos + static_cast<int>(std::strlen("Text")));
+        if (pos >= closePos || code.at(pos) != '.') continue;
+        pos = skipQmlSpace(code, pos + 1);
+        if (qmlIdentifierAt(code, pos, "PlainText")) return true;
+    }
+    return false;
+}
+
+void inventoryTextBlocks(const QByteArray& source, int& textBlocks, int& plainTextBlocks)
+{
+    textBlocks = 0;
+    plainTextBlocks = 0;
+    const QByteArray code = maskQmlNonCode(source);
+    for (int i = 0; i < code.size(); ++i) {
+        if (!qmlIdentifierAt(code, i, "Text")) continue;
+        const int openPos = skipQmlSpace(code, i + static_cast<int>(std::strlen("Text")));
+        if (openPos >= code.size() || code.at(openPos) != '{') continue;
+        const int closePos = matchingQmlBrace(code, openPos);
+        if (closePos < 0) continue;
+        ++textBlocks;
+        if (directPlainTextFormat(code, openPos, closePos)) {
+            ++plainTextBlocks;
+        }
+    }
+}
+
+void auditTextFormats(QObject* object, int expectedPlainTextFormat, int& textCount, int& wrongFormatCount)
+{
+    if (object == nullptr) {
+        return;
+    }
+    const QVariant textFormat = object->property("textFormat");
+    if (textFormat.isValid()) {
+        ++textCount;
+        if (!textFormat.canConvert<int>() || textFormat.toInt() != expectedPlainTextFormat) {
+            ++wrongFormatCount;
+        }
+    }
+    // Qt Quick Controls own internal style text objects. Those are toolkit
+    // implementation details with static shell-authored labels, not the
+    // shell's Main.qml text surface; descending into them would audit the
+    // wrong boundary. QObject::inherits intentionally needs no private Qt
+    // headers.
+    if (object->inherits("QQuickControl")) {
+        return;
+    }
+    const QObjectList children = object->children();
+    for (QObject* child : children) {
+        auditTextFormats(child, expectedPlainTextFormat, textCount, wrongFormatCount);
+    }
+}
+
+// The drive smoke already starts the production binary. Finish it by loading
+// the production QML scene too, so CI proves delegate/type/binding
+// instantiation rather than only facade linkage. The plaintext audit is the
+// CVE-2025-12385 regression pin: hostile device/file strings must never reach
+// Qt's styled-text parser.
+int runProductionQmlSmoke()
+{
+    QQmlApplicationEngine engine;
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
+    if (engine.rootObjects().isEmpty()) {
+        std::fprintf(stderr, "SMOKE_FAIL production QML scene did not instantiate\n");
+        return 1;
+    }
+
+    // Delegates instantiate lazily, so the live object tree cannot see every
+    // production Text item in an offscreen smoke. The source inventory is the
+    // precise invariant for those lazy branches: every Text block must carry
+    // PlainText explicitly. The runtime object-tree audit below still covers
+    // the instantiated scene end to end.
+    QFile qmlSource(QStringLiteral(":/qt/qml/Byteback/qml/Main.qml"));
+    if (!qmlSource.open(QIODevice::ReadOnly)) {
+        std::fprintf(stderr, "SMOKE_FAIL production QML source unavailable for plaintext audit\n");
+        return 1;
+    }
+    const QByteArray source = qmlSource.readAll();
+    int declaredTexts = 0;
+    int plaintextTexts = 0;
+    inventoryTextBlocks(source, declaredTexts, plaintextTexts);
+    if (declaredTexts < 10 || declaredTexts != plaintextTexts) {
+        std::fprintf(stderr, "SMOKE_FAIL plaintext source inventory text=%d plaintext=%d\n",
+                     declaredTexts, plaintextTexts);
+        return 1;
+    }
+
+    QQmlComponent hostileComponent(&engine);
+    const QByteArray hostileQml = R"qml(import QtQuick
+Text {
+    width: 360
+    wrapMode: Text.WrapAnywhere
+    textFormat: Text.PlainText
+    text: '<img src="x" width="2000000000">'
+}
+)qml";
+    hostileComponent.setData(hostileQml, QUrl(QStringLiteral("qrc:/byteback-hostile-probe.qml")));
+    if (hostileComponent.isError()) {
+        std::fprintf(stderr, "SMOKE_FAIL hostile plaintext probe did not compile\n");
+        return 1;
+    }
+    std::unique_ptr<QObject> hostileText(hostileComponent.create());
+    if (!hostileText) {
+        std::fprintf(stderr, "SMOKE_FAIL hostile plaintext probe did not instantiate\n");
+        return 1;
+    }
+    const QString hostileString = QStringLiteral("<img src=\"x\" width=\"2000000000\">");
+    if (hostileText->property("text").toString() != hostileString) {
+        std::fprintf(stderr, "SMOKE_FAIL hostile probe text did not remain literal\n");
+        return 1;
+    }
+    const QVariant plainTextFormat = hostileText->property("textFormat");
+    if (!plainTextFormat.isValid() || !plainTextFormat.canConvert<int>()) {
+        std::fprintf(stderr, "SMOKE_FAIL plaintext probe format did not round-trip\n");
+        return 1;
+    }
+
+    int textCount = 0;
+    int wrongFormatCount = 0;
+    for (QObject* root : engine.rootObjects()) {
+        auditTextFormats(root, plainTextFormat.toInt(), textCount, wrongFormatCount);
+    }
+    QCoreApplication::processEvents();
+
+    // Delegates instantiate lazily, so this is a non-vacuity floor for the
+    // live tree rather than the full visual inventory audited above.
+    if (textCount < 5) {
+        std::fprintf(stderr, "SMOKE_FAIL production text inventory missing (count=%d)\n", textCount);
+        return 1;
+    }
+    if (wrongFormatCount != 0) {
+        std::fprintf(stderr, "SMOKE_FAIL %d production Text items are not plaintext\n", wrongFormatCount);
+        return 1;
+    }
+
+    std::printf("QML_SMOKE_OK text=%d\n", textCount);
+    return 0;
+}
+
 int runDriveSmoke()
 {
     DrivesModel model;
@@ -86,6 +340,9 @@ int runDriveSmoke()
     }
     if (count > 0 && !firstDrivePayloadRoundTripped(model)) {
         std::fprintf(stderr, "SMOKE_FAIL first row payload did not round-trip through the model\n");
+        return 1;
+    }
+    if (runProductionQmlSmoke() != 0) {
         return 1;
     }
 

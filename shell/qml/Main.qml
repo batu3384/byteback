@@ -72,6 +72,7 @@ ApplicationWindow {
                     width: parent.width
                     elide: Text.ElideRight
                     font.bold: true
+                    textFormat: Text.PlainText
                     text: label
                 }
 
@@ -79,6 +80,7 @@ ApplicationWindow {
                     width: parent.width
                     elide: Text.ElideRight
                     color: "#555555"
+                    textFormat: Text.PlainText
                     text: driveId + " • " + window.formatSize(sizeBytes) +
                           (isSystem ? " • System drive" : isRemovable ? " • USB" : "")
                 }
@@ -116,6 +118,7 @@ ApplicationWindow {
         wrapMode: Text.WordWrap
         visible: !window.scanViewVisible && drivesModel.enumerationComplete &&
                  drivesModel.errorString.length > 0
+        textFormat: Text.PlainText
         text: "Drives could not be listed"
         color: "#a4262c"
     }
@@ -127,6 +130,7 @@ ApplicationWindow {
         wrapMode: Text.WordWrap
         visible: !window.scanViewVisible && drivesModel.enumerationComplete &&
                  drivesModel.errorString.length === 0 && drivesModel.nonSystemDriveCount === 0
+        textFormat: Text.PlainText
         text: "No external drives found — connect a USB drive"
         color: "#666666"
     }
@@ -240,6 +244,7 @@ ApplicationWindow {
                         width: parent.width
                         elide: Text.ElideRight
                         font.bold: true
+                        textFormat: Text.PlainText
                         text: name
                     }
 
@@ -247,6 +252,7 @@ ApplicationWindow {
                         width: parent.width
                         elide: Text.ElideMiddle
                         color: "#555555"
+                        textFormat: Text.PlainText
                         text: path + " • " + window.formatSize(sizeBytes)
                     }
                 }
@@ -260,6 +266,7 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             visible: scanController.filesFound === 0
             color: "#666666"
+            textFormat: Text.PlainText
             text: scanController.state === ScanController.Completed ?
                       "No files found" : "Files will appear here as they are found"
         }
