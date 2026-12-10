@@ -1592,6 +1592,14 @@ struct QueryProbe {
     std::atomic<bool> latchUsed{false};
     std::atomic<bool> latchEntered{false};
     std::atomic<bool> latchRelease{false};
+    // Mid-scan insert: latch the first results callback (scanFinished, rows committed).
+    std::atomic<bool> batchUsed{false};
+    std::atomic<bool> batchEntered{false};
+    std::atomic<bool> batchRelease{false};
+    // Reset race: latch the first RESET (after the bump and the clear).
+    std::atomic<bool> resetUsed{false};
+    std::atomic<bool> resetEntered{false};
+    std::atomic<bool> resetRelease{false};
 };
 
 void queryResults(const bb_file_entry* batch, uint32_t count, void* user) {
@@ -1621,6 +1629,34 @@ void queryLatchProgress(const bb_scan_progress* p, void* user) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
+// Parks the calling scan thread until release is set (15 s bound, so a
+// broken test cannot hang the suite).
+void parkUntil(const std::atomic<bool>& release) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!release.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// First delivered batch: in scanFinished every row is already committed, the
+// store lock is not held, and the session is still Running.
+void queryBatchLatch(const bb_file_entry* batch, uint32_t count, void* user) {
+    queryResults(batch, count, user);
+    auto* x = static_cast<QueryProbe*>(user);
+    if (x->batchUsed.exchange(true)) return;
+    x->batchEntered.store(true);
+    parkUntil(x->batchRelease);
+}
+
+// First RESET: fires after the generation bump and the row clear, before any
+// replacement row is buffered.
+void queryResetLatch(bb_scan_event_kind kind, const char* error, void* user) {
+    queryEvents(kind, error, user);
+    auto* x = static_cast<QueryProbe*>(user);
+    if (kind != BB_SCAN_EVENT_RESET || x->resetUsed.exchange(true)) return;
+    x->resetEntered.store(true);
+    parkUntil(x->resetRelease);
+}
+
 // Deep-scan fixture: TEST.TXT plus two carved PNGs in unallocated space.
 std::string writeQueryFixture(const std::string& stem) {
     auto fatVol = byteback::testfix::buildFat16Volume();
@@ -1642,6 +1678,10 @@ void expectSameEntry(const bb_file_entry& a, const bb_file_entry& b) {
 
 // Walks every keyset page of the given size. Every page must succeed and
 // report one generation; rows come back in read order.
+// Bound on any walk: a keyset that stops advancing (e.g. `>=`) must fail
+// fast, not spin.
+constexpr size_t kMaxWalkRows = 1000;
+
 void walkPages(bb_scan_session* session, uint32_t limit, std::vector<bb_file_entry>& rows,
                uint32_t& generation) {
     std::vector<bb_file_entry> page(limit);
@@ -1657,6 +1697,7 @@ void walkPages(bb_scan_session* session, uint32_t limit, std::vector<bb_file_ent
         if (n == 0) break;
         rows.insert(rows.end(), page.begin(), page.begin() + n);
         cursor = page[n - 1].file_id;
+        ASSERT_LE(rows.size(), kMaxWalkRows) << "walk does not terminate: cursor not advancing";
     }
 }
 
@@ -1708,30 +1749,23 @@ TEST(ApiQuery, RowsInsertedBetweenPagesAreNeitherSkippedNorDuplicated) {
     opts.db_path = tmp.dbPath.c_str();
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
-    ASSERT_EQ(bb_scan_start(session, nullptr, queryResults, queryEvents, &probe), 0)
+    ASSERT_EQ(bb_scan_start(session, nullptr, queryBatchLatch, queryEvents, &probe), 0)
         << bb_last_error();
-    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
-        << "scan never reached a terminal event";
+    ASSERT_TRUE(waitFor(probe.batchEntered, 15000)) << "scan never delivered its first batch";
 
-    std::vector<bb_file_entry> page(2);
+    // Live session: the scan thread is parked in scanFinished with every row
+    // committed. Read page 1 (one row) from here.
+    std::vector<bb_file_entry> page(1);
     uint32_t n = 0;
     uint32_t gen = 0;
-    ASSERT_EQ(bb_query_files(session, 0, 2, page.data(), &n, &gen), 0) << bb_last_error();
-    ASSERT_EQ(n, 2u) << "fixture should need more than one page";
-    std::vector<uint64_t> walked;
-    for (uint32_t i = 0; i < n; ++i) walked.push_back(page[i].file_id);
+    ASSERT_EQ(bb_query_files(session, 0, 1, page.data(), &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 1u);
+    std::vector<uint64_t> walked{page[0].file_id};
 
-    // Rows arrive mid-walk through the same store call the scan path uses to
-    // flush its file buffer. They must land after the cursor, exactly once.
-    int64_t watermark = 0;
-    std::vector<uint64_t> expected;
-    {
-        std::lock_guard<std::mutex> lock(probe.mu);
-        for (const auto& e : probe.streamed) {
-            expected.push_back(e.file_id);
-            watermark = std::max(watermark, static_cast<int64_t>(e.file_id));
-        }
-    }
+    // Rows land after the cursor mid-walk: two for this scan, and one for a
+    // second scan in the same db that the keyset must never return.
+    const int64_t otherScan = session->store.createScan(0, "quick", 0);
+    ASSERT_GT(otherScan, 0);
     byteback::FileRecord late;
     late.name = "LATE.BIN";
     late.extension = ".bin";
@@ -1741,23 +1775,124 @@ TEST(ApiQuery, RowsInsertedBetweenPagesAreNeitherSkippedNorDuplicated) {
     late.category = "Other";
     late.source = "carve";
     ASSERT_TRUE(session->store.insertFilesBatch(session->scanId, {late, late}));
-    const std::vector<int64_t> lateIds =
-        session->store.getFileIdsAfter(session->scanId, watermark);
-    ASSERT_EQ(lateIds.size(), 2u);
-    for (const int64_t id : lateIds) expected.push_back(static_cast<uint64_t>(id));
+    ASSERT_TRUE(session->store.insertFilesBatch(otherScan, {late}));
 
+    // Walk the rest of the live session one row per page.
     uint64_t cursor = walked.back();
     for (;;) {
-        ASSERT_EQ(bb_query_files(session, cursor, 2, page.data(), &n, &gen), 0)
+        ASSERT_EQ(bb_query_files(session, cursor, 1, page.data(), &n, &gen), 0)
             << bb_last_error();
         if (n == 0) break;
-        for (uint32_t i = 0; i < n; ++i) walked.push_back(page[i].file_id);
-        cursor = page[n - 1].file_id;
+        walked.push_back(page[0].file_id);
+        cursor = page[0].file_id;
+        // EXPECT, not ASSERT: the scan thread is parked and must still be released.
+        if (walked.size() > kMaxWalkRows) {
+            ADD_FAILURE() << "walk does not terminate: cursor not advancing";
+            break;
+        }
     }
-    for (size_t i = 1; i < walked.size(); ++i)
-        EXPECT_LT(walked[i - 1], walked[i]) << "duplicate or out-of-order id at " << i;
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(walked, expected) << "rows skipped or duplicated across pages";
+
+    // Release the scan and let it finish, then compare against the store.
+    probe.batchRelease.store(true);
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
+        << "scan never finished after release";
+    std::vector<uint64_t> expected;
+    for (const int64_t id : session->store.getFileIdsAfter(session->scanId, 0))
+        expected.push_back(static_cast<uint64_t>(id));
+    ASSERT_EQ(expected.size(), 5u) << "three streamed rows plus two inserted";
+    EXPECT_EQ(walked, expected) << "rows skipped, duplicated or taken from another scan";
+    bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, ResetRaceNeverMixesGenerations) {
+    ApiScanTemp tmp("byteback_api_query_reset_race");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_reset_race");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    // Same metadata-incomplete pause→resume shape as GenerationIncrementsOnReset.
+    ASSERT_EQ(bb_scan_start(session, queryLatchProgress, queryResults, queryResetLatch, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probe.latchEntered, 15000)) << "scan never reported a found file";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    probe.latchRelease.store(true);
+    ASSERT_TRUE(waitFor(probe.paused, 15000)) << "scan never paused";
+
+    std::vector<bb_file_entry> before;
+    uint32_t genBefore = 99;
+    walkPages(session, 8, before, genBefore);
+    ASSERT_FALSE(before.empty()) << "paused scan shows no rows";
+    std::vector<uint64_t> preIds;
+    for (const auto& r : before) preIds.push_back(r.file_id);
+
+    // A reader in flight across the RESET. Each page is one snapshot, so every
+    // id on it must belong to the generation the page reports.
+    std::atomic<bool> stop{false};
+    std::atomic<int> calls{0};
+    std::atomic<int> failures{0};
+    std::atomic<int> violations{0};
+    std::atomic<int> postPages{0};
+    std::thread reader([&] {
+        std::vector<bb_file_entry> page(8);
+        while (!stop.load()) {
+            uint32_t n = 0;
+            uint32_t gen = 0;
+            if (bb_query_files(session, 0, 8, page.data(), &n, &gen) != 0) {
+                failures.fetch_add(1);
+                continue;
+            }
+            calls.fetch_add(1);
+            if (gen != genBefore && gen != genBefore + 1) {
+                violations.fetch_add(1);
+                continue;
+            }
+            const bool expectPre = gen == genBefore;
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool isPre = std::find(preIds.begin(), preIds.end(), page[i].file_id) !=
+                                   preIds.end();
+                if (isPre != expectPre) violations.fetch_add(1);
+            }
+            if (gen == genBefore + 1 && n > 0) postPages.fetch_add(1);
+        }
+    });
+
+    // No ASSERT between starting the reader and joining it.
+    const int resumeRc = bb_scan_resume(session);
+    const bool resetReached = resumeRc == 0 && waitFor(probe.resetEntered, 30000);
+    if (resetReached) {
+        // The scan thread is parked after the bump and the clear: this read
+        // must already report the new generation with no rows.
+        std::vector<bb_file_entry> page(8);
+        uint32_t n = 99;
+        uint32_t gen = 99;
+        EXPECT_EQ(bb_query_files(session, 0, 8, page.data(), &n, &gen), 0) << bb_last_error();
+        EXPECT_EQ(gen, genBefore + 1) << "RESET did not advance the generation before it fired";
+        EXPECT_EQ(n, 0u) << "cleared generation still returned rows at RESET";
+    }
+    probe.resetRelease.store(true);
+    const bool finished = waitForCounterAtLeast(probe.terminal, 1, 30000);
+    stop.store(true);
+    reader.join();
+
+    ASSERT_EQ(resumeRc, 0) << bb_last_error();
+    ASSERT_TRUE(resetReached) << "resumed scan never reached RESET";
+    ASSERT_TRUE(finished) << "resumed scan never completed";
+    EXPECT_EQ(probe.resets.load(), 1);
+    EXPECT_GT(calls.load(), 0) << "reader never completed a query";
+    EXPECT_EQ(failures.load(), 0) << "a query failed during the reset";
+    EXPECT_EQ(violations.load(), 0)
+        << "a page mixed generations or labelled rows with the wrong generation";
+    EXPECT_GT(postPages.load(), 0) << "reader never observed the replacement generation";
+
+    std::vector<bb_file_entry> after;
+    uint32_t genAfter = 99;
+    walkPages(session, 8, after, genAfter);
+    EXPECT_EQ(genAfter, genBefore + 1);
+    ASSERT_FALSE(after.empty()) << "replacement generation has no rows";
     bb_scan_destroy(session);
 }
 
@@ -1795,10 +1930,12 @@ TEST(ApiQuery, GenerationIncrementsOnReset) {
     EXPECT_EQ(genBefore, 0u) << "a fresh session starts at generation 0";
     EXPECT_EQ(genAfter, genBefore + 1) << "RESET must advance the generation by one";
     ASSERT_FALSE(after.empty()) << "replacement generation has no rows";
-    for (const auto& old : before)
-        for (const auto& now : after)
-            EXPECT_NE(old.file_id, now.file_id)
-                << "pre-reset id " << old.file_id << " returned after reset";
+    uint64_t maxBefore = 0;
+    for (const auto& old : before) maxBefore = std::max(maxBefore, old.file_id);
+    uint64_t minAfter = UINT64_MAX;
+    for (const auto& now : after) minAfter = std::min(minAfter, now.file_id);
+    EXPECT_GT(minAfter, maxBefore)
+        << "replacement ids must lie above every pre-reset id (resetWatermark)";
     bb_scan_destroy(session);
 }
 

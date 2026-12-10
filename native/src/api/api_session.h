@@ -23,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+struct sqlite3;
+
 // In-memory identity of the physical media bound at scan start. The id
 // string itself (\\.\PhysicalDriveN) is positional and can change meaning
 // across removal/re-enumeration, so resume/recovery compare this snapshot

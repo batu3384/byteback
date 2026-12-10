@@ -245,12 +245,13 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
  * within it (see bb_file_entry). Every BB_SCAN_EVENT_RESET starts a new
  * generation, so a walk must discard pages whose generation differs and
  * restart from 0. Returns 0 on success, negative on error with bb_last_error
- * set. Fails before bb_scan_start (no scan database yet) and never creates
- * a database file. A RESET racing the read is retried internally; the call
- * fails only if the generation keeps changing, so retry it.
+ * set. Fails before bb_scan_start (no scan bound to the session) and never
+ * creates a database file. A RESET racing the read is retried internally; the
+ * call fails only if the generation keeps changing, so retry it.
  *
  * Read-only, on its own connection, and never waits on the scan lifecycle:
- * it may run while a scan is active, paused or finished.
+ * it may run while a scan is active, paused or finished. Like every bb_* call
+ * it must not overlap bb_scan_destroy on the same session.
  */
 int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
                     bb_file_entry* out, uint32_t* count, uint32_t* generation);
