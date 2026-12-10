@@ -38,6 +38,7 @@ typedef struct {
   uint64_t size_bytes;
   int    is_removable; // 0/1
   int    is_system;    // 0/1
+  int    is_ssd;       // 1 SSD, 0 HDD, -1 unknown (unknown is not HDD; treat as SSD)
 } bb_drive_info;
 typedef void (*bb_drive_cb)(const bb_drive_info* drive, void* user);
 

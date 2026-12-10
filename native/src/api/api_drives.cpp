@@ -48,7 +48,41 @@ int systemDiskIndex() {
 #endif
 }
 
+// is_ssd for one physical drive. Opens with no access rights, like the
+// enumeration: IOCTL_STORAGE_QUERY_PROPERTY needs none, so no admin is needed.
+int queryIsSsd(int driveIndex) {
+#ifdef _WIN32
+    const std::wstring path = L"\\\\.\\PhysicalDrive" + std::to_wstring(driveIndex);
+    HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceSeekPenaltyProperty;
+    query.QueryType = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR penalty{};
+    DWORD bytesReturned = 0;
+    const BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
+                                    &query, sizeof(query), &penalty, sizeof(penalty),
+                                    &bytesReturned, nullptr);
+    CloseHandle(h);
+    const bool wellFormed = ok && bytesReturned >= sizeof(penalty) && penalty.Version >= sizeof(penalty);
+    return byteback::api::seekPenaltyToIsSsd(wellFormed, penalty.IncursSeekPenalty);
+#else
+    (void)driveIndex;
+    return -1;
+#endif
+}
+
 } // namespace
+
+namespace byteback::api {
+
+int seekPenaltyToIsSsd(bool wellFormed, uint8_t incursSeekPenalty) {
+    if (!wellFormed || incursSeekPenalty > 1) return -1;
+    return incursSeekPenalty == 1 ? 0 : 1; // TRUE = seek penalty = HDD
+}
+
+} // namespace byteback::api
 
 int bb_list_drives(bb_drive_cb cb, void* user) {
     if (!cb) {
@@ -79,6 +113,7 @@ int bb_list_drives(bb_drive_cb cb, void* user) {
                     info.size_bytes = d.sizeBytes;
                     info.is_removable = d.type == "USB" ? 1 : 0;
                     info.is_system = d.index == sysIndex ? 1 : 0;
+                    info.is_ssd = queryIsSsd(d.index);
                     cb(&info, user);
                     ++count;
                 }

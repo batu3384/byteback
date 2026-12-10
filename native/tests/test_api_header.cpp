@@ -35,6 +35,7 @@ BB_ASSERT_MEMBER_TYPE(bb_drive_info, label, char[256]);
 BB_ASSERT_MEMBER_TYPE(bb_drive_info, size_bytes, uint64_t);
 BB_ASSERT_MEMBER_TYPE(bb_drive_info, is_removable, int);
 BB_ASSERT_MEMBER_TYPE(bb_drive_info, is_system, int);
+BB_ASSERT_MEMBER_TYPE(bb_drive_info, is_ssd, int);
 
 BB_ASSERT_MEMBER_TYPE(bb_scan_options, source_id, const char*);
 BB_ASSERT_MEMBER_TYPE(bb_scan_options, deep, int);
@@ -70,7 +71,8 @@ static_assert(offsetof(bb_drive_info, label) == 256, "bb_drive_info.label offset
 static_assert(offsetof(bb_drive_info, size_bytes) == 512, "bb_drive_info.size_bytes offset changed");
 static_assert(offsetof(bb_drive_info, is_removable) == 520, "bb_drive_info.is_removable offset changed");
 static_assert(offsetof(bb_drive_info, is_system) == 524, "bb_drive_info.is_system offset changed");
-static_assert(sizeof(bb_drive_info) == 528, "bb_drive_info size changed");
+static_assert(offsetof(bb_drive_info, is_ssd) == 528, "bb_drive_info.is_ssd offset changed");
+static_assert(sizeof(bb_drive_info) == 536, "bb_drive_info size changed");
 
 static_assert(offsetof(bb_file_entry, file_id) == 0, "bb_file_entry.file_id offset changed");
 static_assert(offsetof(bb_file_entry, path) == 8, "bb_file_entry.path offset changed");
@@ -136,12 +138,13 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     // native/src/api/api_layout_pins.cpp: if any of these drifts, the C ABI
     // the Qt shell binds against has changed and the static_asserts there
     // must be revisited deliberately — never adjusted casually.
-    EXPECT_EQ(sizeof(bb_drive_info), 528u);
+    EXPECT_EQ(sizeof(bb_drive_info), 536u); // 8-byte alignment from size_bytes
     EXPECT_EQ(offsetof(bb_drive_info, id), 0u);
     EXPECT_EQ(offsetof(bb_drive_info, label), 256u);
     EXPECT_EQ(offsetof(bb_drive_info, size_bytes), 512u);
     EXPECT_EQ(offsetof(bb_drive_info, is_removable), 520u);
     EXPECT_EQ(offsetof(bb_drive_info, is_system), 524u);
+    EXPECT_EQ(offsetof(bb_drive_info, is_ssd), 528u);
 
     EXPECT_EQ(sizeof(bb_scan_options), 24u);
     EXPECT_EQ(offsetof(bb_scan_options, source_id), 0u);

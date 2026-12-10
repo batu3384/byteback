@@ -1049,6 +1049,18 @@ TEST(ApiScan, ListDrivesReturnsWithoutCrash) {
     if (count > 0) EXPECT_FALSE(probe.wrongThread.load());
 }
 
+TEST(ApiDrives, IsSsdIsUnknownNotHddWhenUndetermined) {
+    // A failed query leaves the descriptor zeroed, and zero reads as "no
+    // seek penalty" (SSD). The failure must still map to unknown.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 0), -1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(false, 1), -1);
+    // A well-formed reply with a non-boolean value is unknown too.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 2), -1);
+    // Clean answers: FALSE = no seek penalty = SSD, TRUE = seek penalty = HDD.
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 0), 1);
+    EXPECT_EQ(byteback::api::seekPenaltyToIsSsd(true, 1), 0);
+}
+
 TEST(ApiScan, DoubleDestroySafe) {
     // Documented contract: bb_scan_destroy(NULL) is a no-op; destroying the
     // same non-null handle twice is undefined (plain C handle discipline).

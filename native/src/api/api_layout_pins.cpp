@@ -43,7 +43,8 @@ static_assert(offsetof(bb_drive_info, label) == 256, "bb_drive_info.label offset
 static_assert(offsetof(bb_drive_info, size_bytes) == 512, "bb_drive_info.size_bytes offset changed");
 static_assert(offsetof(bb_drive_info, is_removable) == 520, "bb_drive_info.is_removable offset changed");
 static_assert(offsetof(bb_drive_info, is_system) == 524, "bb_drive_info.is_system offset changed");
-static_assert(sizeof(bb_drive_info) == 528, "bb_drive_info size changed");
+static_assert(offsetof(bb_drive_info, is_ssd) == 528, "bb_drive_info.is_ssd offset changed");
+static_assert(sizeof(bb_drive_info) == 536, "bb_drive_info size changed");
 
 // bb_scan_options
 static_assert(offsetof(bb_scan_options, source_id) == 0, "bb_scan_options.source_id offset changed");
