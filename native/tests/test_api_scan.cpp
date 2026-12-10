@@ -912,6 +912,25 @@ TEST(ApiScan, TruncationNeverSplitsUtf8) {
     copyTruncated(buf, 16, std::string("ab\xC3\xA9", 4));
     EXPECT_EQ(std::strlen(buf), 4u);
     EXPECT_EQ(std::memcmp(buf, "ab\xC3\xA9", 5), 0);
+
+    // The facade promises valid UTF-8 even when a byte-oriented filesystem or
+    // device descriptor supplies invalid bytes. Invalid bytes become ASCII
+    // replacement bytes before truncation instead of crossing the ABI.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 16, std::string("a\xFFz", 3));
+    EXPECT_EQ(std::strlen(buf), 3u);
+    EXPECT_EQ(std::memcmp(buf, "a?z", 4), 0);
+
+    // Overlong and surrogate-shaped sequences are invalid scalar values, not
+    // valid UTF-8 to pass through: every offending byte is replaced.
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 16, std::string("\xC0\xAF", 2));
+    EXPECT_EQ(std::strlen(buf), 2u);
+    EXPECT_EQ(std::memcmp(buf, "??", 3), 0);
+    std::memset(buf, 0xFF, sizeof(buf));
+    copyTruncated(buf, 16, std::string("\xED\xA0\x80", 3));
+    EXPECT_EQ(std::strlen(buf), 3u);
+    EXPECT_EQ(std::memcmp(buf, "???", 4), 0);
 }
 
 TEST(ApiScan, AsciiLowerIsLocaleIndependent) {

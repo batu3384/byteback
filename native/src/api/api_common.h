@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "util/utf8_sanitize.h"
+
 namespace byteback::api {
 
 // Thread-local error slot backing bb_last_error. Defined in api_scan.cpp;
@@ -79,9 +81,9 @@ inline char asciiLower(char c) {
 }
 
 // Length of the longest byte prefix of [data, data+n) that does not split a
-// UTF-8 multi-byte sequence. Input is UTF-8 per the facade contract; stray
-// continuation bytes (already-invalid input) pass through as single bytes —
-// the guarantee is that a VALID sequence is never cut in the middle.
+// UTF-8 multi-byte sequence. Input is already sanitized valid UTF-8 at the
+// copyTruncated boundary; the guarantee is that a valid sequence is never
+// cut in the middle.
 inline std::size_t utf8CompletePrefixBytes(const char* data, std::size_t n) {
     std::size_t len = 0;
     while (len < n) {
@@ -99,12 +101,16 @@ inline std::size_t utf8CompletePrefixBytes(const char* data, std::size_t n) {
 // String contract: fixed-size char arrays are always NUL-terminated;
 // overlong input is truncated, never unterminated, and truncation backs off
 // to the last complete UTF-8 codepoint boundary so the output stays valid
-// UTF-8.
+// UTF-8. Byte-oriented filesystems and device descriptors do not always honor
+// the facade's valid-UTF-8 input assumption, so invalid input is repaired at
+// this marshaling boundary instead of being allowed to falsify the public
+// string contract.
 inline void copyTruncated(char* dst, std::size_t cap, const std::string& s) {
     if (cap == 0) return;
-    std::size_t n = s.size() < cap - 1 ? s.size() : cap - 1;
-    n = utf8CompletePrefixBytes(s.data(), n);
-    std::memcpy(dst, s.data(), n);
+    const std::string valid = byteback::utf8SanitizeLenientPreserving(s);
+    std::size_t n = valid.size() < cap - 1 ? valid.size() : cap - 1;
+    n = utf8CompletePrefixBytes(valid.data(), n);
+    std::memcpy(dst, valid.data(), n);
     dst[n] = '\0';
 }
 
