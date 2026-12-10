@@ -423,7 +423,8 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
         }
         // Bumped after the clear commits and before RESET fires: a query that
         // reads the new generation can only see the cleared rows. A failed
-        // clear still bumps: the session is failing and its consumer must drop all rows.
+        // clear still bumps (the session is failing): rows it did not remove
+        // are then labelled with the new generation.
         s->resultsGeneration.fetch_add(1);
         fireEvent(s, BB_SCAN_EVENT_RESET, "");
         if (!cleared) {

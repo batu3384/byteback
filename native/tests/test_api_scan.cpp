@@ -16,6 +16,8 @@
 // Chain verification pin: two writers on one physical log fork the hash
 // chain, which is only machine-checkable through VerifyAuditChainFile.
 #include "forensic/audit_logger.h"
+// Progress handler for the retry-branch test (sqlite3_progress_handler).
+#include "sqlite3.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -1657,6 +1659,52 @@ void queryResetLatch(bb_scan_event_kind kind, const char* error, void* user) {
     parkUntil(x->resetRelease);
 }
 
+// Scope guard for tests whose scan thread can park inside a latch callback
+// that references the stack probe. Declared after the probe, so it runs first:
+// on success and on ASSERT failure alike it releases every latch and destroys
+// the session (joining the scan thread) before the probe goes out of scope.
+struct ParkedScanGuard {
+    QueryProbe& probe;
+    bb_scan_session* session;
+    ~ParkedScanGuard() {
+        probe.latchRelease.store(true);
+        probe.batchRelease.store(true);
+        probe.resetRelease.store(true);
+        bb_scan_destroy(session);
+    }
+};
+
+// Progress handler for the retry-branch test. It runs inside bb_query_files'
+// SELECT, i.e. between the two generation loads. Armed once, it either bumps
+// the generation or clears the rows and then bumps, in production order. With
+// bumpAlways it bumps on every callback, so no attempt can settle.
+struct RetryHook {
+    bb_scan_session* session = nullptr;
+    bool clearRows = false;
+    bool bumpAlways = false;
+    std::atomic<bool> armed{false};
+    bool clearOk = true;
+};
+
+int retryProgress(void* user) {
+    auto* h = static_cast<RetryHook*>(user);
+    if (h->bumpAlways) {
+        h->session->resultsGeneration.fetch_add(1);
+    } else if (h->armed.exchange(false)) {
+        if (h->clearRows)
+            h->clearOk = h->session->store.clearScanRecords(h->session->scanId);
+        h->session->resultsGeneration.fetch_add(1);
+    }
+    return 0;
+}
+
+// The reader connection is only used under queryMu, so the handler is
+// installed and removed under it too.
+void setRetryHook(bb_scan_session* s, RetryHook* hook) {
+    std::lock_guard<std::mutex> lock(s->queryMu);
+    sqlite3_progress_handler(s->queryDb, hook ? 1 : 0, hook ? retryProgress : nullptr, hook);
+}
+
 // Deep-scan fixture: TEST.TXT plus two carved PNGs in unallocated space.
 std::string writeQueryFixture(const std::string& stem) {
     auto fatVol = byteback::testfix::buildFat16Volume();
@@ -1676,12 +1724,12 @@ void expectSameEntry(const bb_file_entry& a, const bb_file_entry& b) {
     EXPECT_EQ(a.type_tag, b.type_tag);
 }
 
-// Walks every keyset page of the given size. Every page must succeed and
-// report one generation; rows come back in read order.
 // Bound on any walk: a keyset that stops advancing (e.g. `>=`) must fail
 // fast, not spin.
 constexpr size_t kMaxWalkRows = 1000;
 
+// Walks every keyset page of the given size. Every page must succeed and
+// report one generation; rows come back in read order.
 void walkPages(bb_scan_session* session, uint32_t limit, std::vector<bb_file_entry>& rows,
                uint32_t& generation) {
     std::vector<bb_file_entry> page(limit);
@@ -1749,6 +1797,7 @@ TEST(ApiQuery, RowsInsertedBetweenPagesAreNeitherSkippedNorDuplicated) {
     opts.db_path = tmp.dbPath.c_str();
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
     ASSERT_EQ(bb_scan_start(session, nullptr, queryBatchLatch, queryEvents, &probe), 0)
         << bb_last_error();
     ASSERT_TRUE(waitFor(probe.batchEntered, 15000)) << "scan never delivered its first batch";
@@ -1801,7 +1850,6 @@ TEST(ApiQuery, RowsInsertedBetweenPagesAreNeitherSkippedNorDuplicated) {
         expected.push_back(static_cast<uint64_t>(id));
     ASSERT_EQ(expected.size(), 5u) << "three streamed rows plus two inserted";
     EXPECT_EQ(walked, expected) << "rows skipped, duplicated or taken from another scan";
-    bb_scan_destroy(session);
 }
 
 TEST(ApiQuery, ResetRaceNeverMixesGenerations) {
@@ -1815,6 +1863,7 @@ TEST(ApiQuery, ResetRaceNeverMixesGenerations) {
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
     // Same metadata-incomplete pause→resume shape as GenerationIncrementsOnReset.
+    ParkedScanGuard guard{probe, session};
     ASSERT_EQ(bb_scan_start(session, queryLatchProgress, queryResults, queryResetLatch, &probe), 0)
         << bb_last_error();
     ASSERT_TRUE(waitFor(probe.latchEntered, 15000)) << "scan never reported a found file";
@@ -1893,7 +1942,6 @@ TEST(ApiQuery, ResetRaceNeverMixesGenerations) {
     walkPages(session, 8, after, genAfter);
     EXPECT_EQ(genAfter, genBefore + 1);
     ASSERT_FALSE(after.empty()) << "replacement generation has no rows";
-    bb_scan_destroy(session);
 }
 
 TEST(ApiQuery, GenerationIncrementsOnReset) {
@@ -1908,6 +1956,7 @@ TEST(ApiQuery, GenerationIncrementsOnReset) {
     ASSERT_NE(session, nullptr) << bb_last_error();
     // Same metadata-incomplete pause→resume shape as ApiScanReset: the resume
     // re-walks the tables and RESET replaces the generation.
+    ParkedScanGuard guard{probe, session};
     ASSERT_EQ(bb_scan_start(session, queryLatchProgress, queryResults, queryEvents, &probe), 0)
         << bb_last_error();
     ASSERT_TRUE(waitFor(probe.latchEntered, 15000)) << "scan never reported a found file";
@@ -1936,7 +1985,6 @@ TEST(ApiQuery, GenerationIncrementsOnReset) {
     for (const auto& now : after) minAfter = std::min(minAfter, now.file_id);
     EXPECT_GT(minAfter, maxBefore)
         << "replacement ids must lie above every pre-reset id (resetWatermark)";
-    bb_scan_destroy(session);
 }
 
 TEST(ApiQuery, NoScanDbReturnsErrorWithoutCreatingFile) {
@@ -1971,5 +2019,69 @@ TEST(ApiQuery, NoScanDbReturnsErrorWithoutCreatingFile) {
     ASSERT_FALSE(std::filesystem::exists(tmp.dbPath)) << "test could not remove the scan db";
     EXPECT_LT(bb_query_files(session, 0, 2, page.data(), &n, &gen), 0);
     EXPECT_FALSE(std::filesystem::exists(tmp.dbPath)) << "query recreated the scan database";
+    bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, RetryBranchServesTheSettledGeneration) {
+    ApiScanTemp tmp("byteback_api_query_retry");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_retry");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, nullptr, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000))
+        << "scan never reached a terminal event";
+
+    // The first walk also opens session->queryDb, which the hook needs.
+    std::vector<bb_file_entry> before;
+    uint32_t genBefore = 99;
+    walkPages(session, 8, before, genBefore);
+    ASSERT_FALSE(before.empty()) << "fixture produced no rows";
+
+    std::vector<bb_file_entry> page(8);
+    uint32_t n = 0;
+    uint32_t gen = 0;
+
+    // Case 1: the generation moves once mid-read. The first attempt is
+    // discarded; the retry returns the same rows under the new generation.
+    RetryHook bump{session};
+    bump.armed.store(true);
+    setRetryHook(session, &bump);
+    const int rcBump = bb_query_files(session, 0, 8, page.data(), &n, &gen);
+    setRetryHook(session, nullptr);
+    EXPECT_FALSE(bump.armed.load()) << "progress handler never fired: retry not reached";
+    ASSERT_EQ(rcBump, 0) << bb_last_error();
+    EXPECT_EQ(gen, genBefore + 1);
+    ASSERT_EQ(static_cast<size_t>(n), before.size());
+    for (uint32_t i = 0; i < n; ++i) expectSameEntry(page[i], before[i]);
+
+    // Case 2: RESET lands mid-read (rows cleared, then the bump). The retry
+    // must read the cleared generation: no rows, the next generation.
+    RetryHook reset{session};
+    reset.clearRows = true;
+    reset.armed.store(true);
+    setRetryHook(session, &reset);
+    const int rcReset = bb_query_files(session, 0, 8, page.data(), &n, &gen);
+    setRetryHook(session, nullptr);
+    EXPECT_FALSE(reset.armed.load()) << "progress handler never fired: retry not reached";
+    EXPECT_TRUE(reset.clearOk) << "hook could not clear the rows";
+    ASSERT_EQ(rcReset, 0) << bb_last_error();
+    EXPECT_EQ(gen, genBefore + 2);
+    EXPECT_EQ(n, 0u) << "retry returned rows from the cleared generation";
+
+    // Case 3: the generation moves on every attempt. The retries run out and
+    // the call fails with the documented error.
+    RetryHook churn{session};
+    churn.bumpAlways = true;
+    setRetryHook(session, &churn);
+    const int rcChurn = bb_query_files(session, 0, 8, page.data(), &n, &gen);
+    setRetryHook(session, nullptr);
+    EXPECT_LT(rcChurn, 0) << "a generation that never settles must fail";
+    EXPECT_NE(std::string(bb_last_error()).find("retry"), std::string::npos) << bb_last_error();
     bb_scan_destroy(session);
 }
