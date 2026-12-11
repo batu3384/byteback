@@ -7,26 +7,6 @@ on:
     branches: [main]
 
 jobs:
-  typecheck:
-    name: Type-check (tsc)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Use Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
-
-      - name: Audit roadmap gate (typecheck + audit + Vitest)
-        run: npm run verify:audit
-
   native-posix-syntax:
     name: Native POSIX syntax proof (g++ -fsyntax-only)
     runs-on: ubuntu-latest
@@ -40,8 +20,37 @@ jobs:
           bash engine/scripts/posix-syntax-check.verify.sh
           bash engine/scripts/posix-syntax-check.sh
 
+  build-engine-tests:
+    name: Build and test (engine, Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure engine with tests
+        run: cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+        shell: pwsh
+
+      - name: Build engine tests
+        run: cmake --build engine/build --config Release --target byteback_tests --parallel
+        shell: pwsh
+
+      - name: Engine unit tests
+        run: ctest --test-dir engine/build -C Release --output-on-failure
+        shell: pwsh
+
+      - name: E01 ewfinfo cross-check (optional)
+        run: |
+          $ewf = Get-Command ewfinfo -ErrorAction SilentlyContinue
+          if ($ewf) {
+            $env:BYTEBACK_EWFINFO = $ewf.Source
+            ctest --test-dir engine/build -C Release -R "Ewf.OptionalEwfinfoCrossCheck" --output-on-failure
+          } else {
+            Write-Host "ewfinfo not on PATH — skipping E01 cross-check"
+          }
+        shell: pwsh
+
   build-qt-shell:
-    name: Build (Qt shell)
+    name: Build and test (Qt shell, Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,106 +67,16 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure Qt shell
-        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DBYTEBACK_STANDALONE=ON
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
         shell: pwsh
 
       - name: Build Qt shell
         run: cmake --build shell/build --config Release --parallel
         shell: pwsh
 
-      - name: Qt shell drive smoke test
-        run: ctest --test-dir shell/build -C Release -R "^shell_smoke$" --output-on-failure
+      - name: Qt shell tests
+        run: ctest --test-dir shell/build -C Release --output-on-failure
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
           BYTEBACK_SMOKE_REQUIRE_DRIVES: '1'
-
-      - name: Qt shell scan smoke test
-        run: ctest --test-dir shell/build -C Release -R "^shell_scan_smoke$" --output-on-failure
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-
-      - name: Qt shell scan lifecycle tests
-        run: ctest --test-dir shell/build -C Release -R "^shell_scan_(event_ordering|db_placement|pause_cancel|pause_resume_reset|teardown)$" --output-on-failure
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-
-  build-windows:
-    name: Build (Windows, native + Electron)
-    runs-on: windows-latest
-    needs: typecheck
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Use Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: |
-          if (Test-Path package-lock.json) { npm ci } else { npm install }
-        shell: pwsh
-
-      - name: Configure CMake
-        run: cmake -S engine -B engine/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-        shell: pwsh
-
-      - name: Build native engine
-        run: npm run build:native
-
-      - name: Verify native artifact
-        run: |
-          if (-Not (Test-Path engine\build\Release\byteback_engine.node)) {
-            throw "byteback_engine.node was not produced"
-          }
-        shell: pwsh
-
-      - name: Build Electron app
-        run: npm run build
-
-      - name: Native unit tests
-        run: |
-          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
-          cmake --build engine/build --config Release --target byteback_tests
-          ctest --test-dir engine/build -C Release --output-on-failure
-        shell: pwsh
-
-      - name: E01 ewfinfo cross-check (optional)
-        run: |
-          $ewf = Get-Command ewfinfo -ErrorAction SilentlyContinue
-          if ($ewf) {
-            $env:BYTEBACK_EWFINFO = $ewf.Source
-            ctest --test-dir engine/build -C Release -R "Ewf.OptionalEwfinfoCrossCheck" --output-on-failure
-          } else {
-            Write-Host "ewfinfo not on PATH — skipping E01 cross-check"
-          }
-        shell: pwsh
-
-      - name: Renderer unit tests (Vitest)
-        run: npm run test
-        shell: pwsh
-
-      - name: Electron Playwright smoke
-        run: npm run test:e2e
-        shell: pwsh
-
-      - name: Unpackaged dist smoke (asarUnpack .node)
-        run: |
-          npx electron-builder --win dir --x64
-          $node = Get-ChildItem -Path release -Recurse -Filter byteback_engine.node -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $node) { throw "packaged byteback_engine.node missing under release/" }
-          Write-Host "found $($node.FullName)"
-        shell: pwsh
-
-      - name: Upload native addon artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: byteback_engine-windows-x64
-          path: engine/build/Release/byteback_engine.node
-          if-no-files-found: error
-          retention-days: 14
