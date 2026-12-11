@@ -39,6 +39,14 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
 
 ### Added (expert view, after 1.0.0)
 
+- Disk image of a source (raw or E01 with an MD5 digest). Refused when the
+  destination exists, lies on the source disk, cannot be classified, or lacks room.
+  A stopped image is not saved under its file name.
+- Lost-partition search: a signature scan of the whole source for partitions the
+  table no longer lists. It can be stopped; a stopped search starts over next time.
+- RAID layout check of 2 to 16 member images or drives: reports the layout, stripe
+  size and member order. It does not assemble the volume, so a RAID set cannot be
+  scanned, recovered or imaged as one yet.
 - Expert drive details: partition table of the scanned source and SMART health
   (Windows, physical drives), read off the GUI thread.
 - Expert results table: one page of results with selection, paging and the

@@ -32,9 +32,11 @@ this release.
 
 Not in version 1.0:
 
-- Disk imaging, RAID assembly, and lost-partition search (planned for a later release)
-- Content search and reports, drive details and the results table are in the
-  current source and ship in the next release (not in 1.0.0)
+- RAID assembly: the layout check reports a RAID set, but the volume cannot yet be
+  scanned, recovered or imaged as one (planned for a later release)
+- Disk imaging, lost-partition search, content search, reports, drive details, the
+  results table and the RAID layout check are in the current source and ship in
+  the next release (not in 1.0.0)
 - Encrypted partitions behind a partition table
 - macOS and Linux builds
 

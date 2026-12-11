@@ -7,7 +7,7 @@
 | 3A. Simple flow | Done | Drive → search → results pages, paged results, SSD notice, plain-language copy |
 | 3B. Previews | Done | Thumbnails on a worker-decoded, cached provider; selection preview pane |
 | 3C. Recovery and unlock | Done (limits noted) | Recovery wizard with per-file outcomes, pause and resume, BitLocker and LUKS unlock for containers at the start of a source. Encrypted partitions behind a partition table are not detected yet |
-| 4. Expert view | Partial | Raw bytes, activity log check, CSV export, drive details (partitions, SMART), results table, HTML report, content search; Electron shell removed. Imaging, RAID and lost-partition search are not built yet |
+| 4. Expert view | Done, except RAID assembly | Raw bytes, activity log check, CSV export, drive details (partitions, SMART), results table, HTML report, content search, disk image, lost-partition search, RAID layout check; Electron shell removed. RAID volumes cannot yet be scanned, recovered or imaged |
 | 5. Windows release | In progress | Installer, portable zip, checksums, SmartScreen guide |
 | 6. macOS | Later | Starts after Windows is complete and field-tested |
 
