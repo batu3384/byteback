@@ -2318,6 +2318,98 @@ TEST(ApiExpert, LostPartitionSearchFindsTablelessVolume) {
     EXPECT_EQ(bb_find_lost_partitions(nullptr, 0, nullptr, collectPartition, &lost), -1);
 }
 
+namespace {
+// RAID5 over three images with 64 KiB blocks, written with the engine's own layout
+// functions. The engine never emits RAID0 without metadata, so parity is what makes
+// the set detectable.
+std::vector<std::string> writeRaid5Members(const std::vector<uint8_t>& volume, const std::string& stem) {
+    constexpr size_t kBlock = 64 * 1024;
+    constexpr uint32_t kDisks = 3;
+    const auto algo = byteback::raid_layout::Raid5Algorithm::LeftAsymmetric;
+    const size_t dataBlocks = (volume.size() + kBlock - 1) / kBlock;
+    const size_t stripes = (dataBlocks + kDisks - 2) / (kDisks - 1);
+    std::vector<std::vector<uint8_t>> disks(kDisks, std::vector<uint8_t>(stripes * kBlock, 0));
+    for (size_t stripe = 0; stripe < stripes; ++stripe) {
+        std::vector<uint8_t> parity(kBlock, 0);
+        for (uint32_t inStripe = 0; inStripe < kDisks - 1; ++inStripe) {
+            const size_t block = stripe * (kDisks - 1) + inStripe;
+            std::vector<uint8_t> data(kBlock, 0);
+            if (block < dataBlocks) {
+                const size_t off = block * kBlock;
+                std::memcpy(data.data(), volume.data() + off, std::min(kBlock, volume.size() - off));
+            }
+            std::memcpy(disks[byteback::raid_layout::raid5DataDisk(stripe, inStripe, kDisks, algo)].data() +
+                            stripe * kBlock,
+                        data.data(), kBlock);
+            for (size_t i = 0; i < kBlock; ++i) parity[i] ^= data[i];
+        }
+        std::memcpy(disks[byteback::raid_layout::raid5ParityDisk(stripe, kDisks, algo)].data() + stripe * kBlock,
+                    parity.data(), kBlock);
+    }
+    std::vector<std::string> paths;
+    for (size_t d = 0; d < kDisks; ++d) paths.push_back(writeImage(disks[d], stem + "_d" + std::to_string(d)));
+    return paths;
+}
+
+// Scans the RAID set and reports whether the FAT root entry TEST.TXT is found.
+bool raidScanFindsTestTxt(const std::string& source, const std::string& stem) {
+    ApiScanTemp tmp(stem);
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = source.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    EXPECT_NE(session, nullptr) << bb_last_error();
+    if (!session) return false;
+    ParkedScanGuard guard{probe, session};
+    EXPECT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0) << bb_last_error();
+    EXPECT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    for (const auto& row : rows) {
+        if (std::string(row.name) == "TEST.TXT") return true;
+    }
+    return false;
+}
+} // namespace
+
+TEST(ApiRaid, Raid5SetScansTheAssembledVolumeInAnyMemberOrder) {
+    const auto volume = byteback::testfix::buildFat16Volume();
+    const auto m = writeRaid5Members(volume, "byteback_api_raid_scan");
+    EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[0] + "|" + m[1] + "|" + m[2], "byteback_api_raid_fwd"));
+    EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[1] + "|" + m[2] + "|" + m[0], "byteback_api_raid_rot"));
+}
+
+TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
+    const auto m = writeRaid5Members(byteback::testfix::buildFat16Volume(), "byteback_api_raid_refuse");
+    const std::string set = "raid:" + m[0] + "|" + m[1] + "|" + m[2];
+    PartitionsSeen seen;
+    EXPECT_EQ(bb_list_partitions(set.c_str(), collectPartition, &seen), -1);
+    EXPECT_EQ(bb_detect_encryption(set.c_str()), -1);
+
+    ApiScanTemp tmp("byteback_api_raid_refuse_db");
+    bb_scan_options opts{};
+    opts.db_path = tmp.dbPath.c_str();
+    opts.deep = 0;
+    const std::string single = "raid:" + m[0];
+    opts.source_id = single.c_str();
+    EXPECT_EQ(bb_scan_create(&opts), nullptr);
+    EXPECT_NE(std::string(bb_last_error()).find("2 to 16"), std::string::npos) << bb_last_error();
+
+    const std::string drive = "raid:\\\\.\\PhysicalDrive0|" + m[1] + "|" + m[2];
+    opts.source_id = drive.c_str();
+    EXPECT_EQ(bb_scan_create(&opts), nullptr);
+    EXPECT_NE(std::string(bb_last_error()).find("must be image files"), std::string::npos) << bb_last_error();
+
+    opts.source_id = set.c_str();
+    opts.unlock_kind = BB_UNLOCK_LUKS1;
+    opts.unlock_secret = "passphrase";
+    EXPECT_EQ(bb_scan_create(&opts), nullptr);
+    EXPECT_NE(std::string(bb_last_error()).find("cannot be unlocked"), std::string::npos) << bb_last_error();
+}
+
 TEST(ApiExpert, RaidDetectRejectsBadMemberSets) {
     const std::string one = writeImage(byteback::testfix::buildFat16Volume(), "byteback_api_raid_one");
     const std::string small = writeImage(std::vector<uint8_t>(64 * 1024, 0), "byteback_api_raid_small");

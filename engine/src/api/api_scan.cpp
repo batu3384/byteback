@@ -699,7 +699,7 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
     byteback::ScanCheckpointCallback onCheckpoint =
         [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
     s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
-                             onFileFound, onProgress, nullptr, nullptr, onFinished,
+                             onFileFound, onProgress, nullptr, s->raid, onFinished,
                              s->fvek.get(), std::move(target), onCheckpoint);
 }
 
@@ -749,8 +749,16 @@ bool startsWithNoCase(const std::string& s, const char* prefix) {
 // and must not be rejected for merely LOOKING like a Windows device
 // namespace. POSIX device evidence (/dev/...) is rejected separately in
 // attachEvidenceImage, so nothing here weakens the POSIX boundary.
+// A RAID set is a source id "raid:<image>|<image>|...". Only the scan path accepts
+// it (resolveScanSource); every other facade call treats it as an unknown source.
+constexpr const char kRaidPrefix[] = "raid:";
+bool isRaidSourceId(const std::string& sourceId) {
+    return startsWithNoCase(sourceId, kRaidPrefix);
+}
+
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
+    if (isRaidSourceId(sourceId)) return false;
     std::string norm = sourceId;
 #ifdef _WIN32
     for (char& c : norm) {
@@ -863,6 +871,83 @@ bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
 
 } // namespace byteback::api
 
+namespace byteback::api {
+
+// Detects the layout of a RAID set's member images and builds the assembled volume.
+// Members must be image files in this release; a physical drive is refused.
+std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& memberList, std::string& err) {
+    std::vector<std::string> paths;
+    for (size_t start = 0;;) {
+        const size_t bar = memberList.find('|', start);
+        paths.push_back(memberList.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+        if (bar == std::string::npos) break;
+        start = bar + 1;
+    }
+    if (paths.size() < 2 || paths.size() > 16) {
+        err = "a RAID set needs 2 to 16 members";
+        return nullptr;
+    }
+    std::vector<std::unique_ptr<byteback::DiskReader>> owned;
+    std::vector<byteback::DiskReader*> members;
+    for (const std::string& path : paths) {
+        byteback::ScanTarget target;
+        std::string drivePath;
+        int driveIndex = 0;
+        if (!resolveSource(path, drivePath, target, driveIndex) || target.imagePath.empty()) {
+            err = "RAID members must be image files: " + path;
+            return nullptr;
+        }
+        owned.push_back(std::make_unique<byteback::DiskReader>());
+        if (!owned.back()->attachEvidenceImage(target.imagePath, &err)) {
+            err = "cannot open RAID member: " + path;
+            return nullptr;
+        }
+        members.push_back(owned.back().get());
+    }
+    const uint64_t size = members[0]->getDiskSize();
+    for (const byteback::DiskReader* m : members) {
+        if (m->getDiskSize() != size) {
+            err = "RAID members differ in size";
+            return nullptr;
+        }
+    }
+    byteback::RaidGeometry geometry;
+    if (!byteback::detectRaidGeometry(members, geometry)) {
+        err = "no RAID layout reached the confidence floor for these members";
+        return nullptr;
+    }
+    // Assembled slot i is input member memberOrder[i]; an empty order is the input order.
+    std::vector<std::string> ordered;
+    for (size_t slot = 0; slot < paths.size(); ++slot) {
+        ordered.push_back(paths[geometry.memberOrder.empty() ? slot : geometry.memberOrder[slot]]);
+    }
+    try {
+        auto raid = std::make_shared<byteback::VirtualRaid>(byteback::VirtualRaid::fromEvidencePaths(
+            geometry.level, ordered, geometry.blockSize, geometry.dataOffsetSectors * 512, geometry.raid5Algorithm));
+        if (raid->read(0, 512).size() < 512) {
+            err = "the RAID volume could not be read from its members";
+            return nullptr;
+        }
+        return raid;
+    } catch (const std::exception& e) {
+        err = std::string("the RAID volume could not be assembled: ") + e.what();
+        return nullptr;
+    }
+}
+
+// The scan path's source: a RAID set resolves to the "raid" drive path with no drive index.
+bool resolveScanSource(const bb_scan_session& s, std::string& drivePath, byteback::ScanTarget& target,
+                       int& driveIndex) {
+    if (s.raid) {
+        drivePath = "raid";
+        driveIndex = -1;
+        return true;
+    }
+    return resolveSource(s.sourceId, drivePath, target, driveIndex);
+}
+
+} // namespace byteback::api
+
 bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
     if (!opts) {
         setError("bb_scan_create: options are null");
@@ -895,6 +980,20 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
         setError("bb_scan_create: an unlock kind needs a secret");
         delete s;
         return nullptr;
+    }
+    if (byteback::api::isRaidSourceId(s->sourceId)) {
+        if (s->unlockKind != BB_UNLOCK_NONE) {
+            setError("bb_scan_create: a RAID set cannot be unlocked in this release");
+            delete s;
+            return nullptr;
+        }
+        std::string err;
+        s->raid = byteback::api::assembleRaidSet(s->sourceId.substr(sizeof(byteback::api::kRaidPrefix) - 1), err);
+        if (!s->raid) {
+            setError("bb_scan_create: " + err);
+            delete s;
+            return nullptr;
+        }
     }
     if (!s->store.open(s->dbPath)) {
         setError("bb_scan_create: cannot open scan database: " + s->dbPath);
@@ -971,7 +1070,7 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError("bb_scan_start: invalid source id: " + s->sourceId);
         return -1;
     }
@@ -988,7 +1087,10 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
         byteback::DiskReader probe;
         bool opened = false;
         std::string err;
-        if (!target.imagePath.empty()) {
+        if (s->raid) {
+            probe.setRaidBackend(s->raid);
+            opened = true;
+        } else if (!target.imagePath.empty()) {
             opened = probe.attachEvidenceImage(target.imagePath, &err);
         } else {
             opened = probe.openDrive(driveIndex);
@@ -1243,7 +1345,7 @@ int bb_scan_resume(bb_scan_session* s) {
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError("bb_scan_resume: invalid source id: " + s->sourceId);
         return -1;
     }

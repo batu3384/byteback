@@ -9,6 +9,8 @@
 #include "byteback_api.h"
 #include "byteback_db.h"
 #include "byteback_io.h"
+#include "fs/raid_detect.h"
+#include "fs/virtual_raid.h"
 #include "scan_coordinator.h"
 #include "scan/dedup_index.h"
 #include "forensic/audit_logger.h"
@@ -51,6 +53,8 @@ struct bb_scan_session {
     int unlockKind = 0;
     std::string unlockSecret;
     std::shared_ptr<byteback::DiskReader> fvek;
+    // RAID set assembled at create time from "raid:<image>|<image>..."; scanned as the "raid" drive path.
+    std::shared_ptr<byteback::VirtualRaid> raid;
     int64_t unlockPayloadSector = -1; // LUKS payload start; -1 when not LUKS
     uint64_t unlockSizeSectors = 0;
     std::atomic<bool> holdsScanSlot{false};
