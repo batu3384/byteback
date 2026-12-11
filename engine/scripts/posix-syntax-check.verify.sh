@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 is_excluded() {
   local f="$1"
   case "$f" in
-    src/bridge/*|src/byteback_engine.cpp) return 0 ;;
+    src/byteback_engine.cpp) return 0 ;;
     src/io/disk_reader_win.cpp|src/io/volume_mapper_win.cpp) return 0 ;;
     src/smart/smart_monitor.cpp|src/security/data_shredder.cpp) return 0 ;;
     src/recovery/process_util.cpp) return 0 ;;
@@ -31,5 +31,4 @@ has() {
 
 has src/io/vhdx_source.cpp
 has src/search/hex_search.cpp
-! has src/bridge/bridge_scan.cpp
 echo "posix-syntax-check.verify: ok (${#included[@]} files)"

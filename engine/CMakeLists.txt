@@ -9,34 +9,6 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Configure with: cmake -S engine -B engine/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(BYTEBACK_STANDALONE "Build byteback-core without node.js addon" OFF)
-
-if(NOT BYTEBACK_STANDALONE)
-  # cmake-js injects these variables
-  include_directories(${CMAKE_JS_INC})
-
-  # node-addon-api headers
-  set(NODE_ADDON_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../node_modules/node-addon-api")
-  execute_process(
-    COMMAND node -p "require('node-addon-api').include"
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..
-    OUTPUT_VARIABLE NODE_ADDON_API_DIR_RESOLVED
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    RESULT_VARIABLE NODE_ADDON_API_RESULT
-    ERROR_QUIET
-  )
-  if(NODE_ADDON_API_RESULT EQUAL 0 AND NODE_ADDON_API_DIR_RESOLVED)
-    string(REPLACE "\"" "" NODE_ADDON_API_DIR ${NODE_ADDON_API_DIR_RESOLVED})
-  endif()
-  if(NOT EXISTS "${NODE_ADDON_API_DIR}")
-    message(FATAL_ERROR "node-addon-api headers not found. Run npm ci in the repo root before configuring CMake.")
-  endif()
-  include_directories(${NODE_ADDON_API_DIR})
-
-  # Define NAPI_VERSION
-  add_definitions(-DNAPI_VERSION=8)
-endif()
-
 # Vendored zlib 1.3.1 (engine/third_party/zlib, license in zlib/README) — used
 # by the EWF (E01) sectors-chunk compression (EwfWriter deflate / EwfReader
 # inflate). Linked into BOTH the engine and the test binary.
@@ -66,17 +38,6 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib)
 set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
-
-if(NOT BYTEBACK_STANDALONE)
-  set(BRIDGE_SOURCES
-    src/bridge/napi_bridge.cpp
-    src/bridge/bridge_drives.cpp
-    src/bridge/bridge_scan.cpp
-    src/bridge/bridge_imager.cpp
-    src/bridge/bridge_wipe.cpp
-    src/bridge/bridge_ops.cpp
-  )
-endif()
 
 set(CORE_SOURCES
   src/byteback_engine.cpp
@@ -165,18 +126,10 @@ endif()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
-# Build the core static library and the thin N-API addon
+# The engine core: a static library consumed by the Qt shell and the tests.
 add_library(byteback-core STATIC ${CORE_SOURCES})
-
-if(NOT BYTEBACK_STANDALONE)
-  add_library(${PROJECT_NAME} SHARED ${BRIDGE_SOURCES} ${CMAKE_JS_SRC})
-  set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "" SUFFIX ".node")
-  target_link_libraries(${PROJECT_NAME} byteback-core ${CMAKE_JS_LIB})
-
-  # Windows-specific libraries
-  if(WIN32)
-    target_link_libraries(${PROJECT_NAME} setupapi winhttp)
-  endif()
+if(WIN32)
+  target_link_libraries(byteback-core PUBLIC setupapi winhttp)
 endif()
 
 # ----------------------------------------------------------------------------
