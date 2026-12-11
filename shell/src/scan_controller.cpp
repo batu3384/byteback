@@ -134,7 +134,7 @@ QString ScanController::errorMessage() const
     return errorMessage_;
 }
 
-void ScanController::startScan(const QString& driveId)
+void ScanController::startScan(const QString& driveId, bool deep)
 {
     if (state_ == Scanning || state_ == Paused) {
         return;
@@ -217,10 +217,9 @@ void ScanController::startScan(const QString& driveId)
     const QByteArray dbPath = scanDir_->filePath(QStringLiteral("scan.db")).toUtf8();
     bb_scan_options options{};
     options.source_id = sourceId.constData();
-    // Deep keeps the exposed pause/resume slots meaningful: the facade
-    // deliberately rejects resume of a quick scan. The quick/deep choice UI
-    // belongs to Phase 3.
-    options.deep = 1;
+    // The facade deliberately rejects resume of a quick scan, so pause and
+    // resume are meaningful only for deep scans.
+    options.deep = deep ? 1 : 0;
     options.db_path = dbPath.constData();
 
     session_ = bb_scan_create(&options);

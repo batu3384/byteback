@@ -27,6 +27,11 @@ qt_add_qml_module(byteback-shell
   VERSION 1.0
   QML_FILES
     qml/Main.qml
+    qml/DrivePage.qml
+    qml/ScanTypePage.qml
+    qml/ScanningPage.qml
+    qml/ResultsPage.qml
+    qml/Format.js
   SOURCES
     src/drives_model.h
     src/drives_model.cpp

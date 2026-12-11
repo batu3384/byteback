@@ -47,7 +47,8 @@ DrivesModel::EnumerationResult DrivesModel::enumerateDrives()
                 QString::fromUtf8(drive->label),
                 drive->size_bytes,
                 drive->is_removable != 0,
-                drive->is_system != 0
+                drive->is_system != 0,
+                drive->is_ssd
             });
         }, &result.rows);
 
@@ -117,6 +118,8 @@ QVariant DrivesModel::data(const QModelIndex& index, int role) const
         return row.isRemovable;
     case IsSystemRole:
         return row.isSystem;
+    case IsSsdRole:
+        return row.isSsd;
     default:
         return {};
     }
@@ -129,7 +132,8 @@ QHash<int, QByteArray> DrivesModel::roleNames() const
         {LabelRole, "label"},
         {SizeBytesRole, "sizeBytes"},
         {IsRemovableRole, "isRemovable"},
-        {IsSystemRole, "isSystem"}
+        {IsSystemRole, "isSystem"},
+        {IsSsdRole, "isSsd"}
     };
 }
 

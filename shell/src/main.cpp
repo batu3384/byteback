@@ -246,15 +246,24 @@ int runProductionQmlSmoke()
     // precise invariant for those lazy branches: every Text block must carry
     // PlainText explicitly. The runtime object-tree audit below still covers
     // the instantiated scene end to end.
-    QFile qmlSource(QStringLiteral(":/qt/qml/Byteback/qml/Main.qml"));
-    if (!qmlSource.open(QIODevice::ReadOnly)) {
-        std::fprintf(stderr, "SMOKE_FAIL production QML source unavailable for plaintext audit\n");
-        return 1;
-    }
-    const QByteArray source = qmlSource.readAll();
+    const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
+                                       QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
+                                       QStringLiteral("ResultsPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
-    inventoryTextBlocks(source, declaredTexts, plaintextTexts);
+    for (const QString& name : productionQml) {
+        QFile qmlSource(QStringLiteral(":/qt/qml/Byteback/qml/") + name);
+        if (!qmlSource.open(QIODevice::ReadOnly)) {
+            std::fprintf(stderr, "SMOKE_FAIL production QML source unavailable for plaintext audit: %s\n",
+                         qPrintable(name));
+            return 1;
+        }
+        int declared = 0;
+        int plain = 0;
+        inventoryTextBlocks(qmlSource.readAll(), declared, plain);
+        declaredTexts += declared;
+        plaintextTexts += plain;
+    }
     if (declaredTexts < 10 || declaredTexts != plaintextTexts) {
         std::fprintf(stderr, "SMOKE_FAIL plaintext source inventory text=%d plaintext=%d\n",
                      declaredTexts, plaintextTexts);
@@ -295,6 +304,30 @@ Text {
     int wrongFormatCount = 0;
     for (QObject* root : engine.rootObjects()) {
         auditTextFormats(root, plainTextFormat.toInt(), textCount, wrongFormatCount);
+    }
+    // Pages after the first are created on navigation, so each one is
+    // instantiated here with the arguments its navigation supplies.
+    ScanController probeScan;
+    DrivesModel probeDrives;
+    const QVariant scanArg = QVariant::fromValue(&probeScan);
+    const std::vector<std::pair<QString, QVariantMap>> pages = {
+        {QStringLiteral("DrivePage.qml"),
+         {{QStringLiteral("drives"), QVariant::fromValue(&probeDrives)}, {QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ScanTypePage.qml"),
+         {{QStringLiteral("scan"), scanArg}, {QStringLiteral("driveId"), QStringLiteral("probe")},
+          {QStringLiteral("driveLabel"), QStringLiteral("probe")}, {QStringLiteral("isSsd"), -1}}},
+        {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+    };
+    for (const auto& [name, props] : pages) {
+        QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/") + name));
+        std::unique_ptr<QObject> page(component.createWithInitialProperties(props, engine.rootContext()));
+        if (!page) {
+            std::fprintf(stderr, "SMOKE_FAIL %s did not instantiate: %s\n", qPrintable(name),
+                         qPrintable(component.errorString()));
+            return 1;
+        }
+        auditTextFormats(page.get(), plainTextFormat.toInt(), textCount, wrongFormatCount);
     }
     QCoreApplication::processEvents();
 

@@ -48,7 +48,7 @@ public:
     QString errorMessage() const;
 
 public slots:
-    void startScan(const QString& driveId);
+    void startScan(const QString& driveId, bool deep = true);
     void cancel();
     void pause();
     void resume();

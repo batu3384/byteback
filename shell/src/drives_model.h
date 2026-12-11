@@ -24,7 +24,8 @@ public:
         LabelRole,
         SizeBytesRole,
         IsRemovableRole,
-        IsSystemRole
+        IsSystemRole,
+        IsSsdRole
     };
 
     explicit DrivesModel(QObject* parent = nullptr);
@@ -51,6 +52,7 @@ private:
         uint64_t sizeBytes = 0;
         bool isRemovable = false;
         bool isSystem = false;
+        int isSsd = -1;
     };
 
     struct EnumerationResult {
