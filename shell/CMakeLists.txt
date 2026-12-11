@@ -10,7 +10,10 @@ project(byteback_shell LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Concurrent Quick QuickControls2)
+# The pinned Qt 6.8.3 install ships its module imports only as Debug and
+# RelWithDebInfo; Release builds map to the optimized RelWithDebInfo libraries.
+set(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)
+find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2)
 qt_standard_project_setup()
 qt_policy(SET QTP0001 NEW)
 qt_policy(SET QTP0004 NEW)
@@ -32,6 +35,7 @@ qt_add_qml_module(byteback-shell
     qml/ScanningPage.qml
     qml/ResultsPage.qml
     qml/PreviewPane.qml
+    qml/RecoveryPage.qml
     qml/Format.js
     qml/Theme.js
   SOURCES
@@ -45,6 +49,8 @@ qt_add_qml_module(byteback-shell
     src/thumbnail_decoder.cpp
     src/preview_provider.h
     src/preview_provider.cpp
+    src/recovery_model.h
+    src/recovery_model.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -57,6 +63,7 @@ target_link_libraries(byteback-shell PRIVATE
   Qt6::Concurrent
   Qt6::Quick
   Qt6::QuickControls2
+  Qt6::QuickDialogs2
 )
 
 add_executable(shell-scan-fixture-writer
@@ -70,6 +77,7 @@ target_include_directories(shell-scan-fixture-writer PRIVATE
 add_executable(shell-scan-controller-lifecycle
   tests/scan_controller_lifecycle.cpp
   src/results_model.cpp
+  src/recovery_model.cpp
   src/scan_controller.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE

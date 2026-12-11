@@ -50,6 +50,8 @@ QVariant ResultsModel::data(const QModelIndex& index, int role) const
         return row.confidenceTier;
     case TypeTagRole:
         return QVariant::fromValue(static_cast<quint32>(row.typeTag));
+    case SelectedRole:
+        return selected_.contains(row.fileId);
     default:
         return {};
     }
@@ -63,8 +65,62 @@ QHash<int, QByteArray> ResultsModel::roleNames() const
         {NameRole, "name"},
         {SizeBytesRole, "sizeBytes"},
         {ConfidenceTierRole, "confidenceTier"},
-        {TypeTagRole, "typeTag"}
+        {TypeTagRole, "typeTag"},
+        {SelectedRole, "selected"}
     };
+}
+
+void ResultsModel::toggleSelected(int row)
+{
+    if (row < 0 || row >= rows_.size()) {
+        return;
+    }
+    const Row& r = rows_.at(row);
+    if (selected_.contains(r.fileId)) {
+        selected_.remove(r.fileId);
+    } else {
+        selected_.insert(r.fileId, r.name);
+    }
+    emit dataChanged(index(row, 0), index(row, 0), {SelectedRole});
+    emit selectionChanged();
+}
+
+void ResultsModel::setPageSelected(bool selected)
+{
+    for (const Row& r : rows_) {
+        if (selected) {
+            selected_.insert(r.fileId, r.name);
+        } else {
+            selected_.remove(r.fileId);
+        }
+    }
+    if (!rows_.isEmpty()) {
+        emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
+    }
+    emit selectionChanged();
+}
+
+QVariantList ResultsModel::selectedRows() const
+{
+    QVariantList out;
+    for (auto it = selected_.constBegin(); it != selected_.constEnd(); ++it) {
+        out.append(QVariantMap{{QStringLiteral("fileId"), QVariant::fromValue(static_cast<qulonglong>(it.key()))},
+                               {QStringLiteral("name"), it.value()}});
+    }
+    return out;
+}
+
+int ResultsModel::selectedCount() const
+{
+    return static_cast<int>(selected_.size());
+}
+
+void ResultsModel::dropSelection()
+{
+    if (!selected_.isEmpty()) {
+        selected_.clear();
+        emit selectionChanged();
+    }
 }
 
 void ResultsModel::setPageReader(PageReader reader)
@@ -83,6 +139,7 @@ void ResultsModel::clearResults()
     beginResetModel();
     rows_.clear();
     endResetModel();
+    dropSelection();
     cursors_ = {0};
     hasNext_ = false;
     if (totalCount_ != 0) {
@@ -155,6 +212,7 @@ ResultsModel::Load ResultsModel::loadPage(uint64_t afterFileId)
             beginResetModel();
             rows_.clear();
             endResetModel();
+            dropSelection();
             generation_ = generation;
             emit generationChanged();
             cursors_ = {0};

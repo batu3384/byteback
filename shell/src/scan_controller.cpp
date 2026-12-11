@@ -137,7 +137,8 @@ QString ScanController::errorMessage() const
 
 void ScanController::startScan(const QString& driveId, bool deep)
 {
-    if (state_ == Scanning || state_ == Paused) {
+    // A session cannot be replaced while a recovery batch still uses it.
+    if (state_ == Scanning || state_ == Paused || recoveryRunning_) {
         return;
     }
     // Terminal sessions stay alive after their last event so the streamed
@@ -469,6 +470,113 @@ void ScanController::destroySession()
     bb_scan_destroy(session_);
     session_ = nullptr;
     scanDir_.reset();
+}
+
+bool ScanController::recoveryRunning() const { return recoveryRunning_; }
+int ScanController::recoveryDone() const { return recoveryDone_; }
+int ScanController::recoveryTotal() const { return recoveryTotal_; }
+int ScanController::recoveredCount() const { return recoveredCount_; }
+QString ScanController::recoveryError() const { return recoveryError_; }
+QString ScanController::recoveryFolder() const { return recoveryFolder_; }
+RecoveryModel* ScanController::recoveryResults() { return &recoveryResults_; }
+
+void ScanController::startRecovery(const QString& destination)
+{
+    if (session_ == nullptr || recoveryRunning_ || destination.trimmed().isEmpty()) {
+        return;
+    }
+    const QVariantList selected = resultsModel_.selectedRows();
+    if (selected.isEmpty()) {
+        return;
+    }
+    std::vector<uint64_t> ids;
+    recoveryNames_.clear();
+    for (const QVariant& entry : selected) {
+        const QVariantMap row = entry.toMap();
+        ids.push_back(row.value(QStringLiteral("fileId")).toULongLong());
+        recoveryNames_.append(row.value(QStringLiteral("name")).toString());
+    }
+    recoveryResults_.clear();
+    recoveryIndex_ = 0;
+    recoveryDone_ = 0;
+    recoveryTotal_ = static_cast<int>(ids.size());
+    recoveredCount_ = 0;
+    recoveryError_.clear();
+    recoveryFolder_ = destination;
+    // The engine copies the destination, and results come back in request order.
+    const QByteArray folder = destination.toUtf8();
+    if (bb_recover_files(session_, ids.data(), static_cast<uint32_t>(ids.size()), folder.constData(),
+                         &ScanController::recoveryProgressCallback,
+                         &ScanController::recoveryResultCallback, this) != 0) {
+        qWarning() << "recovery rejected:" << bb_last_error();
+        recoveryError_ = QStringLiteral("This folder cannot be used for recovery. Choose a folder on a different drive.");
+        recoveryTotal_ = 0;
+        emit recoveryChanged();
+        return;
+    }
+    recoveryRunning_ = true;
+    emit recoveryChanged();
+}
+
+void ScanController::recoveryProgressCallback(uint32_t done, uint32_t total, void* user)
+{
+    auto* self = static_cast<ScanController*>(user);
+    QMetaObject::invokeMethod(self, [self, done, total] {
+        self->setRecoveryProgress(static_cast<int>(done), static_cast<int>(total));
+    }, Qt::QueuedConnection);
+}
+
+void ScanController::recoveryResultCallback(const bb_recover_result* result, void* user)
+{
+    auto* self = static_cast<ScanController*>(user);
+    const bool recovered = result->status == BB_RECOVER_OK;
+    QString outcome;
+    switch (result->status) {
+    case BB_RECOVER_OK:
+        outcome = QStringLiteral("Recovered");
+        break;
+    case BB_RECOVER_SOURCE_GONE:
+        outcome = QStringLiteral("Not recovered. The file's data is no longer on this drive.");
+        break;
+    case BB_RECOVER_WRITE_FAILED:
+        outcome = QStringLiteral("Not recovered. The file could not be saved to this folder.");
+        break;
+    default:
+        outcome = QStringLiteral("Not recovered. Recovery stopped before this file.");
+        break;
+    }
+    QMetaObject::invokeMethod(self, [self, outcome, recovered] {
+        self->appendRecoveryResult(outcome, recovered);
+    }, Qt::QueuedConnection);
+}
+
+void ScanController::setRecoveryProgress(int done, int total)
+{
+    recoveryDone_ = done;
+    recoveryTotal_ = total;
+    emit recoveryChanged();
+    finishRecoveryIfDone();
+}
+
+void ScanController::appendRecoveryResult(const QString& outcome, bool recovered)
+{
+    const QString name = recoveryIndex_ < recoveryNames_.size() ? recoveryNames_.at(recoveryIndex_) : QString();
+    ++recoveryIndex_;
+    recoveryResults_.append(name, outcome, recovered);
+    if (recovered) {
+        ++recoveredCount_;
+    }
+    emit recoveryChanged();
+    finishRecoveryIfDone();
+}
+
+void ScanController::finishRecoveryIfDone()
+{
+    if (!recoveryRunning_ || recoveryIndex_ < recoveryTotal_ || recoveryDone_ < recoveryTotal_) {
+        return;
+    }
+    recoveryRunning_ = false;
+    emit recoveryChanged();
 }
 
 void ScanController::setState(State state)

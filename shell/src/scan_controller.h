@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "byteback_api.h"
+#include "recovery_model.h"
 #include "results_model.h"
 
 class QTemporaryDir;
@@ -30,6 +32,13 @@ class ScanController : public QObject
     Q_PROPERTY(ResultsModel* resultsModel READ resultsModel CONSTANT)
     Q_PROPERTY(bool scanDbOnEvidence READ scanDbOnEvidence NOTIFY scanDbOnEvidenceChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
+    Q_PROPERTY(bool recoveryRunning READ recoveryRunning NOTIFY recoveryChanged)
+    Q_PROPERTY(int recoveryDone READ recoveryDone NOTIFY recoveryChanged)
+    Q_PROPERTY(int recoveryTotal READ recoveryTotal NOTIFY recoveryChanged)
+    Q_PROPERTY(int recoveredCount READ recoveredCount NOTIFY recoveryChanged)
+    Q_PROPERTY(QString recoveryError READ recoveryError NOTIFY recoveryChanged)
+    Q_PROPERTY(QString recoveryFolder READ recoveryFolder NOTIFY recoveryChanged)
+    Q_PROPERTY(RecoveryModel* recoveryResults READ recoveryResults CONSTANT)
 
 public:
     enum State {
@@ -54,6 +63,16 @@ public:
     ResultsModel* resultsModel();
     bool scanDbOnEvidence() const;
     QString errorMessage() const;
+    bool recoveryRunning() const;
+    int recoveryDone() const;
+    int recoveryTotal() const;
+    int recoveredCount() const;
+    QString recoveryError() const;
+    QString recoveryFolder() const;
+    RecoveryModel* recoveryResults();
+
+    // Recovers every selected file into destination. Only one batch runs at a time.
+    Q_INVOKABLE void startRecovery(const QString& destination);
 
 public slots:
     void startScan(const QString& driveId, bool deep = true);
@@ -67,6 +86,7 @@ signals:
     void filesFoundChanged();
     void scanDbOnEvidenceChanged();
     void errorMessageChanged();
+    void recoveryChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -95,6 +115,11 @@ private:
     static void progressCallback(const bb_scan_progress* progress, void* user);
     static void resultsCallback(const bb_file_entry* batch, uint32_t count, void* user);
     static void eventCallback(bb_scan_event_kind kind, const char* error, void* user);
+    static void recoveryProgressCallback(uint32_t done, uint32_t total, void* user);
+    static void recoveryResultCallback(const bb_recover_result* result, void* user);
+    void setRecoveryProgress(int done, int total);
+    void appendRecoveryResult(const QString& outcome, bool recovered);
+    void finishRecoveryIfDone();
 
     void postFacadeMessage(FacadeMessage message);
     void destroySession();
@@ -107,6 +132,15 @@ private:
     static std::shared_ptr<byteback::shell::PreviewGate> previewGate_;
 
     ResultsModel resultsModel_;
+    RecoveryModel recoveryResults_;
+    QStringList recoveryNames_;
+    int recoveryIndex_ = 0;
+    int recoveryDone_ = 0;
+    int recoveryTotal_ = 0;
+    int recoveredCount_ = 0;
+    bool recoveryRunning_ = false;
+    QString recoveryError_;
+    QString recoveryFolder_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;

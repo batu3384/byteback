@@ -40,7 +40,8 @@ Item {
             font.pixelSize: Theme.fontSize.body
             color: page.tokens.textMuted
             textFormat: Text.PlainText
-            text: page.scan.resultsModel.totalCount + " files in this search"
+            text: page.scan.resultsModel.totalCount + " files in this search · " +
+                  page.scan.resultsModel.selectedCount + " selected"
         }
 
         Row {
@@ -139,6 +140,29 @@ Item {
                 anchors.fill: parent
                 onClicked: grid.currentIndex = index
             }
+
+            CheckBox {
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: Theme.space.xs
+                checked: selected
+                Accessible.name: "Select " + name
+                onToggled: page.scan.resultsModel.toggleSelected(index)
+            }
+        }
+    }
+
+    Row {
+        id: headerActions
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: Theme.space.lg
+        spacing: Theme.space.sm
+
+        Button {
+            text: "Select all on this page"
+            enabled: grid.count > 0
+            onClicked: page.scan.resultsModel.setPageSelected(true)
         }
     }
 
@@ -198,11 +222,21 @@ Item {
         }
     }
 
-    Button {
+    Row {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: Theme.space.lg
-        text: "Back to start"
-        onClicked: page.StackView.view.pop(null)
+        spacing: Theme.space.sm
+
+        Button {
+            text: "Recover selected"
+            enabled: page.scan.resultsModel.selectedCount > 0
+            onClicked: page.StackView.view.push(Qt.resolvedUrl("RecoveryPage.qml"), {scan: page.scan})
+        }
+
+        Button {
+            text: "Back to start"
+            onClicked: page.StackView.view.pop(null)
+        }
     }
 }

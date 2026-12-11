@@ -25,6 +25,7 @@ class ResultsModel : public QAbstractListModel
     Q_PROPERTY(bool hasNext READ hasNext NOTIFY pageChanged)
     Q_PROPERTY(bool hasPrev READ hasPrev NOTIFY pageChanged)
     Q_PROPERTY(int pageSize READ pageSize CONSTANT)
+    Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
 
 public:
     // One page of rows is held at a time. The scan database keeps every row;
@@ -40,7 +41,8 @@ public:
         NameRole,
         SizeBytesRole,
         ConfidenceTierRole,
-        TypeTagRole
+        TypeTagRole,
+        SelectedRole
     };
 
     struct Row {
@@ -77,6 +79,13 @@ public:
     // Fields of one loaded row for selection and the preview pane. Empty when
     // the row is out of range.
     Q_INVOKABLE QVariantMap rowAt(int row) const;
+    // Selection survives page navigation. Ids die with their generation, so a
+    // reset or a clear drops the selection too.
+    Q_INVOKABLE void toggleSelected(int row);
+    Q_INVOKABLE void setPageSelected(bool selected);
+    QVariantList selectedRows() const;
+    int selectedCount() const;
+    void dropSelection();
     int generation() const;
     int totalCount() const;
     bool loadFailed() const;
@@ -86,6 +95,7 @@ public:
     int pageSize() const;
 
 signals:
+    void selectionChanged();
     void generationChanged();
     void totalCountChanged();
     void loadFailedChanged();
@@ -96,6 +106,7 @@ private:
     Load loadPage(uint64_t afterFileId);
 
     QVector<Row> rows_;
+    QHash<uint64_t, QString> selected_; // file id -> name, across pages
     // after_file_id of each page on the current walk; the last one is on screen.
     QVector<uint64_t> cursors_ = {0};
     std::vector<bb_file_entry> buffer_;

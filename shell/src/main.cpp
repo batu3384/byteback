@@ -1,6 +1,9 @@
+#include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QTemporaryDir>
 #include <QMetaType>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
@@ -259,7 +262,8 @@ int runProductionQmlSmoke()
     // the instantiated scene end to end.
     const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
                                        QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
-                                       QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml")};
+                                       QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
+                                       QStringLiteral("RecoveryPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -329,6 +333,7 @@ Text {
           {QStringLiteral("driveLabel"), QStringLiteral("probe")}, {QStringLiteral("isSsd"), -1}}},
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("PreviewPane.qml"),
          {{QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
                                               {QStringLiteral("name"), QStringLiteral("probe")},
@@ -445,7 +450,41 @@ int runScanSmoke(const QString& imagePath)
         return 1;
     }
 
-    std::printf("SMOKE_OK files=%d\n", files);
+    // Recovery through the facade: select the fixture's file, recover it into a
+    // scratch folder, and check the bytes that landed on disk.
+    QTemporaryDir destination;
+    if (!destination.isValid()) {
+        std::fprintf(stderr, "SMOKE_FAIL recovery folder unavailable\n");
+        return 1;
+    }
+    controller.resultsModel()->setPageSelected(true);
+    controller.startRecovery(destination.path());
+    if (controller.recoveryRunning()) {
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        QObject::connect(&controller, &ScanController::recoveryChanged, &loop, [&controller, &loop] {
+            if (!controller.recoveryRunning()) {
+                loop.quit();
+            }
+        });
+        timeout.start(20000);
+        loop.exec();
+    }
+    if (controller.recoveryRunning() || controller.recoveredCount() != 1) {
+        std::fprintf(stderr, "SMOKE_FAIL recovery recovered %d of %d\n", controller.recoveredCount(),
+                     controller.recoveryTotal());
+        return 1;
+    }
+    const QFileInfoList recoveredFiles = QDir(destination.path()).entryInfoList(QDir::Files);
+    if (recoveredFiles.size() != 1 || recoveredFiles.first().size() != 11) {
+        std::fprintf(stderr, "SMOKE_FAIL recovered file missing or wrong size (files=%lld)\n",
+                     static_cast<long long>(recoveredFiles.size()));
+        return 1;
+    }
+
+    std::printf("SMOKE_OK files=%d recovered=%d\n", files, controller.recoveredCount());
     std::fflush(stdout);
     return 0;
 }

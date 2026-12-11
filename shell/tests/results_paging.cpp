@@ -225,10 +225,44 @@ void failedLoadKeepsPageAndRecovers()
           "the retried page loads", recovered.rowCount());
 }
 
+// Selection spans pages and dies with its generation: a clear or a generation
+// change drops every selected id.
+void selectionSurvivesPagesAndDiesWithItsGeneration()
+{
+    FakeFacade facade;
+    facade.ids = idRange(1, 1300);
+    ResultsModel model;
+    model.setPageReader(facade.reader());
+    model.noteStreamed(1300);
+    model.reload();
+    model.toggleSelected(0);
+    model.nextPage();
+    model.toggleSelected(0);
+    check(model.selectedCount() == 2, "selection spans pages", model.selectedCount());
+    model.prevPage();
+    check(model.data(model.index(0, 0), ResultsModel::SelectedRole).toBool(),
+          "selected row shows as selected on its page", 0);
+    const QVariantList rows = model.selectedRows();
+    check(rows.size() == 2, "selected rows list every selection", static_cast<long long>(rows.size()));
+    model.toggleSelected(0);
+    check(model.selectedCount() == 1, "toggle removes a selection", model.selectedCount());
+
+    facade.generation = 1;
+    facade.ids = idRange(2001, 2100);
+    model.reload();
+    check(model.selectedCount() == 0, "a new generation drops the selection", model.selectedCount());
+
+    model.setPageSelected(true);
+    check(model.selectedCount() == 100, "select all selects the loaded page", model.selectedCount());
+    model.clearResults();
+    check(model.selectedCount() == 0, "clear drops the selection", model.selectedCount());
+}
+
 } // namespace
 
 int main()
 {
+    selectionSurvivesPagesAndDiesWithItsGeneration();
     pageNavigationHoldsOnePage();
     reentrantNavigationFromModelResetIsRefused();
     generationMismatchRestartsFromFirstPage();
