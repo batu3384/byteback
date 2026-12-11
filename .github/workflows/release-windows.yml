@@ -84,7 +84,9 @@ jobs:
       - name: Checksums
         shell: pwsh
         run: |
-          Get-ChildItem dist -File -Include *.exe, *.zip | ForEach-Object {
+          $artifacts = @(Get-ChildItem -Path 'dist/*' -File -Include *.exe, *.zip)
+          if ($artifacts.Count -eq 0) { throw 'no installer or zip found in dist/' }
+          $artifacts | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
