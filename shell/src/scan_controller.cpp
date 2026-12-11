@@ -603,6 +603,8 @@ QString ScanController::partitionError() const { return partitionError_; }
 QVariantMap ScanController::health() const { return health_; }
 bool ScanController::driveInfoLoading() const { return driveInfoLoading_; }
 
+ExpertTools* ScanController::tools() { return &tools_; }
+QString ScanController::sourceId() const { return driveId_; }
 QVariantList ScanController::contentMatches() const { return contentMatches_; }
 bool ScanController::contentSearching() const { return contentSearching_; }
 QString ScanController::contentError() const { return contentError_; }

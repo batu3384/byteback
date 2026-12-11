@@ -266,7 +266,8 @@ int runProductionQmlSmoke()
                                        QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
                                        QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
                                        QStringLiteral("RecoveryPage.qml"), QStringLiteral("ExpertPage.qml"),
-                                       QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml")};
+                                       QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml"),
+                                       QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -340,6 +341,8 @@ Text {
         {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertDrivePage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ExpertImagePage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("RaidPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertPage.qml"),
          {{QStringLiteral("scan"), scanArg},
           {QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
@@ -414,6 +417,27 @@ int runDriveSmoke()
     std::printf("drives=%d\nSMOKE_OK\n", count);
     std::fflush(stdout);
     return 0;
+}
+
+// Polls until done() holds or ms elapse; returns whether done() holds at the end.
+template <typename Done>
+bool waitUntil(Done done, int ms)
+{
+    QEventLoop loop;
+    QTimer poll;
+    poll.setInterval(20);
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (done()) {
+            loop.quit();
+        }
+    });
+    QTimer limit;
+    limit.setSingleShot(true);
+    QObject::connect(&limit, &QTimer::timeout, &loop, &QEventLoop::quit);
+    poll.start();
+    limit.start(ms);
+    loop.exec();
+    return done();
 }
 
 int runScanSmoke(const QString& imagePath)
@@ -555,6 +579,29 @@ int runScanSmoke(const QString& imagePath)
     contentLoop.exec();
     if (controller.contentSearching() || !controller.contentError().isEmpty()) {
         std::fprintf(stderr, "SMOKE_FAIL content search: %s\n", controller.contentError().toUtf8().constData());
+        return 1;
+    }
+
+    const QString imageCopy = exportDir.path() + QStringLiteral("/smoke-image.img");
+    controller.tools()->startImage(imagePath, imageCopy, false);
+    if (!waitUntil([&] { return !controller.tools()->imageRunning(); }, 60000) ||
+        controller.tools()->imageState() != 1 || QFileInfo(imageCopy).size() != QFileInfo(imagePath).size()) {
+        std::fprintf(stderr, "SMOKE_FAIL image copy: state=%d error=%s\n", controller.tools()->imageState(),
+                     controller.tools()->imageError().toUtf8().constData());
+        return 1;
+    }
+    controller.tools()->findLostPartitions(imagePath);
+    if (!waitUntil([&] { return !controller.tools()->lostSearching(); }, 120000) ||
+        !controller.tools()->lostError().isEmpty()) {
+        std::fprintf(stderr, "SMOKE_FAIL lost partition search: %s\n",
+                     controller.tools()->lostError().toUtf8().constData());
+        return 1;
+    }
+
+    controller.tools()->detectRaid(QStringList{imagePath, imagePath});
+    if (!waitUntil([&] { return !controller.tools()->raidSearching(); }, 120000) ||
+        !controller.tools()->raidError().isEmpty() || !controller.tools()->raidReport().contains(QStringLiteral("valid"))) {
+        std::fprintf(stderr, "SMOKE_FAIL RAID check: %s\n", controller.tools()->raidError().toUtf8().constData());
         return 1;
     }
 

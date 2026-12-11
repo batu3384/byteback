@@ -38,6 +38,8 @@ qt_add_qml_module(byteback-shell
     qml/ExpertPage.qml
     qml/ExpertDrivePage.qml
     qml/ExpertResultsPage.qml
+    qml/ExpertImagePage.qml
+    qml/RaidPage.qml
     qml/Format.js
     qml/Theme.js
   SOURCES
@@ -55,6 +57,8 @@ qt_add_qml_module(byteback-shell
     src/recovery_model.cpp
     src/expert_format.h
     src/expert_format.cpp
+    src/expert_tools.h
+    src/expert_tools.cpp
     src/unlock_policy.h
     src/unlock_policy.cpp
 )
@@ -86,6 +90,7 @@ add_executable(shell-scan-controller-lifecycle
   src/recovery_model.cpp
   src/expert_format.cpp
   src/unlock_policy.cpp
+  src/expert_tools.cpp
   src/scan_controller.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE

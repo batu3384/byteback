@@ -145,6 +145,84 @@ Item {
                 }
             }
 
+            Text {
+                width: parent.width
+                font.pixelSize: Theme.fontSize.body
+                font.bold: true
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: "Lost partitions"
+            }
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.caption
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: "Reads the whole source to find partitions the table no longer lists. This can take hours on a large drive."
+            }
+
+            Row {
+                spacing: Theme.space.sm
+
+                Button {
+                    text: "Search whole source"
+                    enabled: !page.scan.tools.lostSearching
+                    onClicked: page.scan.tools.findLostPartitions(page.scan.sourceId)
+                }
+
+                Button {
+                    text: "Stop search"
+                    enabled: page.scan.tools.lostSearching
+                    onClicked: page.scan.tools.stopLostSearch()
+                }
+            }
+
+            Text {
+                width: parent.width
+                visible: page.scan.tools.lostSearching
+                font.pixelSize: Theme.fontSize.body
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: "Searching " + page.scan.tools.lostProgress + " %"
+            }
+
+            Text {
+                width: parent.width
+                visible: page.scan.tools.lostError.length > 0
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: page.tokens.danger
+                textFormat: Text.PlainText
+                text: page.scan.tools.lostError
+            }
+
+            Text {
+                width: parent.width
+                visible: page.scan.tools.lostPartitions.length > 0
+                font.pixelSize: Theme.fontSize.body
+                font.bold: true
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: page.scan.tools.lostPartitions.length + " lost partition(s) found"
+            }
+
+            Repeater {
+                model: page.scan.tools.lostPartitions
+                delegate: Text {
+                    required property var modelData
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: Theme.fontSize.caption
+                    color: page.tokens.text
+                    textFormat: Text.PlainText
+                    text: "Lost partition " + modelData.number + "  " + modelData.type +
+                          "  starts at sector " + modelData.startSector + ", " +
+                          Format.formatSize(modelData.sizeSectors * 512)
+                }
+            }
+
             Rectangle {
                 width: parent.width
                 height: healthColumn.implicitHeight + Theme.space.md * 2
@@ -203,6 +281,11 @@ Item {
         anchors.bottom: parent.bottom
         anchors.margins: Theme.space.lg
         spacing: Theme.space.sm
+
+        Button {
+            text: "Create disk image"
+            onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: page.scan})
+        }
 
         Button {
             text: "Reload"

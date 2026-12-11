@@ -26,10 +26,20 @@ Item {
         onToggled: settings.expertMode = checked
     }
 
+    Button {
+        id: raidButton
+        anchors.right: expertSwitch.left
+        anchors.rightMargin: Theme.space.md
+        anchors.verticalCenter: expertSwitch.verticalCenter
+        visible: settings.expertMode
+        text: "RAID layout"
+        onClicked: page.StackView.view.push(Qt.resolvedUrl("RaidPage.qml"), {scan: page.scan})
+    }
+
     Column {
         id: heading
         anchors.left: parent.left
-        anchors.right: expertSwitch.left
+        anchors.right: raidButton.left
         anchors.top: parent.top
         anchors.margins: Theme.space.lg
         spacing: Theme.space.xs

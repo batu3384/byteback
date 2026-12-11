@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "byteback_api.h"
+#include "expert_tools.h"
 #include "recovery_model.h"
 #include "results_model.h"
 
@@ -50,6 +51,8 @@ class ScanController : public QObject
     Q_PROPERTY(QString partitionError READ partitionError NOTIFY driveInfoChanged)
     Q_PROPERTY(QVariantMap health READ health NOTIFY driveInfoChanged)
     Q_PROPERTY(bool driveInfoLoading READ driveInfoLoading NOTIFY driveInfoChanged)
+    Q_PROPERTY(ExpertTools* tools READ tools CONSTANT)
+    Q_PROPERTY(QString sourceId READ sourceId NOTIFY stateChanged)
     Q_PROPERTY(QVariantList contentMatches READ contentMatches NOTIFY contentChanged)
     Q_PROPERTY(bool contentSearching READ contentSearching NOTIFY contentChanged)
     Q_PROPERTY(QString contentError READ contentError NOTIFY contentChanged)
@@ -111,6 +114,8 @@ public:
 
     // Finds files whose content contains query, off the GUI thread. Only one search runs at a time.
     Q_INVOKABLE void searchContent(const QString& query, bool useRegex);
+    ExpertTools* tools();
+    QString sourceId() const;
     QVariantList contentMatches() const;
     bool contentSearching() const;
     QString contentError() const;
@@ -196,6 +201,7 @@ private:
     bool contentSearching_ = false;
     int contentGeneration_ = 0;
     QFuture<ContentOutcome> contentFuture_;
+    ExpertTools tools_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;
