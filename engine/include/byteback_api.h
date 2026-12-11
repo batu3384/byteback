@@ -299,6 +299,53 @@ typedef void (*bb_partition_cb)(const bb_partition_info* part, void* user);
  */
 int bb_list_partitions(const char* source_id, bb_partition_cb cb, void* user);
 
+/* Progress of a long read: return 0 to stop the search, nonzero to continue. */
+typedef int (*bb_continue_cb)(uint64_t current_sector, uint64_t total_sectors, void* user);
+
+/*
+ * Signature search for partitions the partition table no longer lists. Reads
+ * the whole source in step_sectors steps (0 picks the default). Found
+ * partitions go to cb, which runs on the calling thread. Returns the count,
+ * -2 when progress stopped the search, or a negative error. The search cannot
+ * resume: a stopped search starts over on the next call.
+ */
+int bb_find_lost_partitions(const char* source_id, uint32_t step_sectors,
+                            bb_continue_cb progress, bb_partition_cb cb, void* user);
+
+/* Image a source (drive id or image path) to a new file. */
+typedef enum {
+  BB_IMAGE_RAW = 0, /* byte-for-byte copy */
+  BB_IMAGE_EWF = 1  /* Expert Witness (.E01) with an MD5 digest */
+} bb_image_format;
+
+typedef enum {
+  BB_IMAGE_RUNNING  = 0,
+  BB_IMAGE_COMPLETE = 1,
+  BB_IMAGE_STOPPED  = 2, /* stopped before the whole source was read */
+  BB_IMAGE_FAILED   = 3
+} bb_image_status;
+
+typedef struct bb_image_job bb_image_job;
+typedef void (*bb_image_progress_cb)(uint64_t current_sector, uint64_t total_sectors, void* user);
+
+/*
+ * Start imaging. Refused, with NULL and the facade error set, when dest_path
+ * already exists, its folder is missing, it is a system location, it lies on
+ * the source disk or on a volume that cannot be classified, or the destination
+ * has less free space than the source size. The writer runs on its own thread
+ * and reports progress through cb; the final call has current == total (or
+ * total == 0 on failure). Partial output is written under a temporary name
+ * and is not left at dest_path when the run stops.
+ */
+bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int format,
+                             bb_image_progress_cb cb, void* user);
+void bb_image_stop(bb_image_job* job);
+int bb_image_state(const bb_image_job* job);
+/* Writes the MD5 hex digest of the imaged data (both formats) once the run completed; returns its length, 0 when none. */
+int bb_image_md5(const bb_image_job* job, char* out, size_t cap);
+/* Stops the run, waits for the writer to finish, and frees the job. */
+void bb_image_destroy(bb_image_job* job);
+
 typedef struct {
   int  valid;              // 1 when the drive reported SMART data
   char model[128];
@@ -317,6 +364,26 @@ typedef struct {
  * negative error. Returns 0 when the query ran (read out->valid).
  */
 int bb_drive_health(const char* source_id, bb_drive_health_info* out);
+
+/*
+ * RAID layout detection over 2 to 16 members (drive ids or image paths, all
+ * the same size). Read only; reports the layout, it does not assemble a
+ * volume to scan. level: 0 RAID0, 1 RAID1, 2 RAID5, 3 RAID6, 4 RAID10,
+ * 5 JBOD, 6 RAID1E. member_order lists the input indices in assembled order.
+ * Returns 0 when the check ran (read out->valid), or a negative error.
+ */
+typedef struct {
+  int      valid;                 /* 1 when a layout reached the confidence floor */
+  int      level;
+  int      member_count;
+  int      filesystem_confirmed;  /* 1 when the assembled view shows a known filesystem */
+  uint64_t block_bytes;           /* stripe size */
+  uint64_t data_offset_sectors;   /* per-member start offset */
+  double   confidence;            /* 0..1 parity consistency */
+  int      member_order[16];
+} bb_raid_info;
+
+int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out);
 
 // encryption detection
 typedef enum {

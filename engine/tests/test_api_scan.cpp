@@ -17,6 +17,12 @@
 // chain, which is only machine-checkable through VerifyAuditChainFile.
 #include "forensic/audit_logger.h"
 #include "fs/luks.h"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <thread>
 // Progress handler for the retry-branch test (sqlite3_progress_handler).
 #include "sqlite3.h"
 
@@ -2233,6 +2239,111 @@ TEST(ApiExpert, ContentSearchFindsMarkerAfterScan) {
     EXPECT_GE(regex, 1) << bb_last_error();
     EXPECT_EQ(bb_content_search(session, "(a+)+b", 1, collectContentHit, &hits), -1);
     EXPECT_EQ(bb_content_search(session, nullptr, 0, collectContentHit, &hits), -1);
+}
+
+namespace {
+int stopAtFirstStep(uint64_t, uint64_t, void*) { return 0; }
+
+std::vector<uint8_t> readAllBytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+} // namespace
+
+TEST(ApiExpert, ImageCopiesASourceToANewFile) {
+    namespace fs = std::filesystem;
+    const auto fatVol = byteback::testfix::buildFat16Volume();
+    const std::string source = writeImage(fatVol, "byteback_api_image_src");
+    const std::string dest = (fs::path(source).parent_path() / "byteback_api_image_out.bin").string();
+    std::error_code ec;
+    fs::remove(dest, ec);
+
+    bb_image_job* job = bb_image_start(source.c_str(), dest.c_str(), BB_IMAGE_RAW, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (bb_image_state(job) == BB_IMAGE_RUNNING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE);
+    char md5[64] = {};
+    EXPECT_EQ(bb_image_md5(job, md5, sizeof(md5)), 32) << "a completed run reports its MD5";
+    EXPECT_EQ(std::string(md5).find_first_not_of("0123456789abcdef"), std::string::npos) << md5;
+    bb_image_destroy(job);
+
+    EXPECT_EQ(readAllBytes(dest), readAllBytes(source)) << "the image is not byte-identical to the source";
+    EXPECT_FALSE(fs::exists(dest + ".part")) << "a completed run must not leave its temporary file";
+
+    EXPECT_EQ(bb_image_start(source.c_str(), dest.c_str(), BB_IMAGE_RAW, nullptr, nullptr), nullptr);
+    EXPECT_NE(std::string(bb_last_error()).find("already exists"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(bb_image_start(source.c_str(), (fs::path(source).parent_path() / "no-such-folder" / "x.bin").string().c_str(),
+                             BB_IMAGE_RAW, nullptr, nullptr),
+              nullptr);
+    EXPECT_EQ(bb_image_start(nullptr, dest.c_str(), BB_IMAGE_RAW, nullptr, nullptr), nullptr);
+    EXPECT_EQ(bb_image_start(source.c_str(), dest.c_str(), 99, nullptr, nullptr), nullptr);
+    fs::remove(dest, ec);
+}
+
+TEST(ApiExpert, ImageStopLeavesNoFinalFile) {
+    namespace fs = std::filesystem;
+    const auto fatVol = byteback::testfix::buildFat16Volume();
+    const std::string source = writeImage(fatVol, "byteback_api_image_stop_src");
+    const std::string dest = (fs::path(source).parent_path() / "byteback_api_image_stop_out.bin").string();
+    std::error_code ec;
+    fs::remove(dest, ec);
+
+    bb_image_job* job = bb_image_start(source.c_str(), dest.c_str(), BB_IMAGE_RAW, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    bb_image_stop(job);
+    bb_image_destroy(job);
+    EXPECT_FALSE(fs::exists(dest)) << "a stopped run must not publish the destination file";
+    fs::remove(dest + ".part", ec);
+    fs::remove(dest + ".part.json", ec);
+}
+
+TEST(ApiExpert, LostPartitionSearchFindsTablelessVolume) {
+    const auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    std::memset(disk.data() + 446, 0, 64); // erase the four MBR partition entries
+    const std::string path = writeImage(disk, "byteback_api_lost");
+    PartitionsSeen table;
+    EXPECT_EQ(bb_list_partitions(path.c_str(), collectPartition, &table), 0) << bb_last_error();
+    PartitionsSeen lost;
+    ASSERT_GE(bb_find_lost_partitions(path.c_str(), 0, nullptr, collectPartition, &lost), 1)
+        << bb_last_error();
+    EXPECT_EQ(lost.parts[0].start_sector, 2048u);
+    PartitionsSeen stopped;
+    EXPECT_EQ(bb_find_lost_partitions(path.c_str(), 0, stopAtFirstStep, collectPartition, &stopped), -2);
+    EXPECT_TRUE(stopped.parts.empty()) << "a stopped search must not report partitions";
+    EXPECT_NE(std::string(bb_last_error()).find("stopped"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(bb_find_lost_partitions(nullptr, 0, nullptr, collectPartition, &lost), -1);
+}
+
+TEST(ApiExpert, RaidDetectRejectsBadMemberSets) {
+    const std::string one = writeImage(byteback::testfix::buildFat16Volume(), "byteback_api_raid_one");
+    const std::string small = writeImage(std::vector<uint8_t>(64 * 1024, 0), "byteback_api_raid_small");
+    const std::string big = writeImage(std::vector<uint8_t>(128 * 1024, 0), "byteback_api_raid_big");
+    bb_raid_info info{};
+    const char* single[] = {one.c_str()};
+    EXPECT_EQ(bb_raid_detect(single, 1, &info), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("2 to 16"), std::string::npos) << bb_last_error();
+    const char* uneven[] = {small.c_str(), big.c_str()};
+    EXPECT_EQ(bb_raid_detect(uneven, 2, &info), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("differ in size"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(bb_raid_detect(nullptr, 2, &info), -1);
+}
+
+TEST(ApiExpert, RaidDetectRunsOnEqualMembersWithoutAssembling) {
+    const auto disks = byteback::testfix::buildRaid0MemberDisks();
+    const std::string a = writeImage(disks.first, "byteback_api_raid_a");
+    const std::string b = writeImage(disks.second, "byteback_api_raid_b");
+    bb_raid_info info{};
+    const char* members[] = {a.c_str(), b.c_str()};
+    ASSERT_EQ(bb_raid_detect(members, 2, &info), 0) << bb_last_error();
+    EXPECT_EQ(info.member_count, 2);
+    EXPECT_GE(info.member_order[0], 0);
+    EXPECT_LT(info.member_order[0], 2);
+    EXPECT_GE(info.member_order[1], 0);
+    EXPECT_LT(info.member_order[1], 2);
 }
 
 TEST(ApiExpert, DriveHealthRefusesAnImage) {

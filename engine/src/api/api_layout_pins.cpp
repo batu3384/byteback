@@ -106,6 +106,13 @@ static_assert(BB_UNLOCK_NONE == 0 && BB_UNLOCK_BITLOCKER_PASSWORD == 1 &&
               "bb_unlock_kind values changed");
 static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCRYPTION_LUKS1 == 2,
               "bb_encryption_kind values changed");
+static_assert(offsetof(bb_raid_info, block_bytes) == 16, "bb_raid_info.block_bytes offset changed");
+static_assert(offsetof(bb_raid_info, confidence) == 32, "bb_raid_info.confidence offset changed");
+static_assert(offsetof(bb_raid_info, member_order) == 40, "bb_raid_info.member_order offset changed");
+static_assert(sizeof(bb_raid_info) == 104, "bb_raid_info size changed");
+static_assert(BB_IMAGE_RAW == 0 && BB_IMAGE_EWF == 1, "bb_image_format values changed");
+static_assert(BB_IMAGE_RUNNING == 0 && BB_IMAGE_COMPLETE == 1 && BB_IMAGE_STOPPED == 2 && BB_IMAGE_FAILED == 3,
+              "bb_image_state values changed");
 static_assert(sizeof(bb_audit_result) == 140, "bb_audit_result size changed");
 static_assert(offsetof(bb_audit_result, detail) == 12, "bb_audit_result.detail offset changed");
 
@@ -120,3 +127,4 @@ static_assert(offsetof(bb_drive_health_info, percentage_used) == 172, "bb_drive_
 static_assert(sizeof(bb_drive_health_info) == 176, "bb_drive_health_info size changed");
 
 static_assert(sizeof(bb_file_entry) > 0, "bb_content_match_cb entry type missing");
+static_assert(sizeof(bb_continue_cb) == sizeof(void*), "bb_continue_cb must be a plain function pointer");
