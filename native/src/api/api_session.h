@@ -173,6 +173,9 @@ struct bb_scan_session {
     // Results generation for bb_query_files: bumped on every RESET, after the
     // dying generation's rows are cleared (see scanFileFound).
     std::atomic<uint32_t> resultsGeneration{0};
+    // Set before the bump when a RESET clear fails: the rows of the dying
+    // generation survive, so bb_query_files refuses every read from then on.
+    std::atomic<bool> resetFailed{false};
     // Read-only scan-db connection for bb_query_files. Opened on first use,
     // closed by bb_scan_destroy. queryMu guards only this handle; the query
     // path takes no lifecycle lock.

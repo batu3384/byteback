@@ -2006,6 +2006,47 @@ TEST(ApiQuery, GenerationIncrementsOnReset) {
         << "replacement ids must lie above every pre-reset id (resetWatermark)";
 }
 
+TEST(ApiQuery, FailedResetServesNoPageAfterwards) {
+    ApiScanTemp tmp("byteback_api_query_reset_fail");
+    tmp.imagePath = writeQueryFixture("byteback_api_query_reset_fail");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, queryLatchProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitFor(probe.latchEntered, 15000)) << "scan never reported a found file";
+    ASSERT_EQ(bb_scan_pause(session), 0) << bb_last_error();
+    probe.latchRelease.store(true);
+    ASSERT_TRUE(waitFor(probe.paused, 15000)) << "scan never paused";
+
+    // Injected fault: the RESET clear deletes from files, so the whole clear rolls back.
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(tmp.dbPath.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TRIGGER byteback_test_fail_clear BEFORE DELETE ON files "
+                           "BEGIN SELECT RAISE(ABORT, 'injected clear failure'); END;",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(db);
+
+    ASSERT_EQ(bb_scan_resume(session), 0) << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "failed reset never ended the scan";
+    ASSERT_EQ(probe.resets.load(), 1) << "the injected fault was never reached by RESET";
+
+    std::vector<bb_file_entry> page(8);
+    uint32_t n = 0;
+    uint32_t gen = 0;
+    EXPECT_EQ(bb_query_files(session, 0, 8, page.data(), &n, &gen), -1)
+        << "a page was served after the reset failed";
+    EXPECT_NE(std::string(bb_last_error()).find("could not be reset"), std::string::npos)
+        << bb_last_error();
+}
+
 TEST(ApiQuery, NoScanDbReturnsErrorWithoutCreatingFile) {
     ApiScanTemp tmp("byteback_api_query_nodb");
     tmp.imagePath = writeQueryFixture("byteback_api_query_nodb");

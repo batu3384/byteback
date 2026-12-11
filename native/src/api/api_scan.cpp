@@ -423,8 +423,9 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
         }
         // Bumped after the clear commits and before RESET fires: a query that
         // reads the new generation can only see the cleared rows. A failed
-        // clear still bumps (the session is failing): rows it did not remove
-        // are then labelled with the new generation.
+        // clear still bumps, but resetFailed is set first, so no page is served
+        // under a generation whose clear did not complete.
+        if (!cleared) s->resetFailed.store(true);
         s->resultsGeneration.fetch_add(1);
         fireEvent(s, BB_SCAN_EVENT_RESET, "");
         if (!cleared) {
@@ -1314,6 +1315,12 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
         uint32_t n = 0;
         if (!queryFilePage(s->queryDb, s->scanId, afterFileId, limit, out, n)) return -1;
         if (s->resultsGeneration.load() == before) {
+            // resetFailed is set before the bump, so a read that finished
+            // unchanged while the failure was pending is refused as well.
+            if (s->resetFailed.load()) {
+                setError("bb_query_files: results could not be reset; the scan stopped");
+                return -1;
+            }
             *count = n;
             *generation = before;
             return 0;
