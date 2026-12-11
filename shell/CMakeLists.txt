@@ -179,6 +179,12 @@ set_tests_properties(shell_results_paging PROPERTIES
   PASS_REGULAR_EXPRESSION "RESULTS_PAGING_OK"
 )
 
+add_test(NAME shell_plain_language
+  COMMAND ${CMAKE_COMMAND} -DQML_DIR=${CMAKE_CURRENT_SOURCE_DIR}/qml
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_plain_language.cmake
+)
+set_tests_properties(shell_plain_language PROPERTIES TIMEOUT 30)
+
 add_executable(shell-ssd-gate
   tests/ssd_gate.cpp
 )
