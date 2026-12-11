@@ -32,9 +32,10 @@ this release.
 
 Not in version 1.0:
 
-- RAID recovery, previews and imaging: a RAID set can be scanned (member images
-  only), but its files cannot yet be recovered, previewed or imaged (planned for a
-  later release). RAID 0 sets are not detected without metadata.
+- RAID stripe size is inferred from parity. When only the first stripe carries a
+  filesystem signature, the largest consistent size can be chosen; check the RAID
+  report and the recovered files before trusting a set. RAID 0 sets are detected
+  only when they carry metadata.
 - Disk imaging, lost-partition search, content search, reports, drive details, the
   results table and the RAID layout check are in the current source and ship in
   the next release (not in 1.0.0)
