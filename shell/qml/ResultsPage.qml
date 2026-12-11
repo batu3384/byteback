@@ -1,11 +1,18 @@
 import QtQuick
 import QtQuick.Controls
+import QtCore
 import "Theme.js" as Theme
 
 Item {
     id: page
     required property var scan
     readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+
+    Settings {
+        id: settings
+        category: "Interface"
+        property bool expertMode: false
+    }
     readonly property int generation: page.scan.resultsModel.generation
     readonly property var selectedRow: grid.currentIndex >= 0 ? page.scan.resultsModel.rowAt(grid.currentIndex) : ({})
 
@@ -163,6 +170,16 @@ Item {
             text: "Select all on this page"
             enabled: grid.count > 0
             onClicked: page.scan.resultsModel.setPageSelected(true)
+        }
+
+        Button {
+            text: "Expert view"
+            visible: settings.expertMode
+            enabled: grid.currentIndex >= 0
+            onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertPage.qml"), {
+                scan: page.scan,
+                row: page.selectedRow
+            })
         }
     }
 

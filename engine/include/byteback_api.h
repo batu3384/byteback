@@ -284,6 +284,27 @@ typedef struct {
 int bb_read_preview(bb_scan_session*, uint64_t file_id, uint8_t* buf,
                     uint32_t cap, bb_preview_info* info);
 
+/*
+ * Raw bytes at the start of one file, undecoded (expert view). Same id,
+ * generation, failed-reset and physical-media rules as bb_read_preview; cap
+ * must be at least the 64 KiB preview prefix. Returns the byte count or a
+ * negative error.
+ */
+int bb_read_prefix(bb_scan_session*, uint64_t file_id, uint8_t* buf, uint32_t cap);
+
+typedef struct {
+  int  ok;           // 1 when every entry verified
+  int  entries;      // entries verified before the walk ended
+  int  broken_at;    // 1-based line of the first failure; 0 when none
+  char detail[128];  // "ok", "empty", "open failed", or the failure reason
+} bb_audit_result;
+
+/*
+ * Verify the tamper-evident activity log of this session's scan database.
+ * Returns 0 when the check ran (read out->ok), or a negative error.
+ */
+int bb_audit_verify(bb_scan_session*, bb_audit_result* out);
+
 // error strings
 /*
  * Return the most recent error string for the calling thread.

@@ -36,6 +36,7 @@ qt_add_qml_module(byteback-shell
     qml/ResultsPage.qml
     qml/PreviewPane.qml
     qml/RecoveryPage.qml
+    qml/ExpertPage.qml
     qml/Format.js
     qml/Theme.js
   SOURCES
@@ -51,6 +52,8 @@ qt_add_qml_module(byteback-shell
     src/preview_provider.cpp
     src/recovery_model.h
     src/recovery_model.cpp
+    src/expert_format.h
+    src/expert_format.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -78,6 +81,7 @@ add_executable(shell-scan-controller-lifecycle
   tests/scan_controller_lifecycle.cpp
   src/results_model.cpp
   src/recovery_model.cpp
+  src/expert_format.cpp
   src/scan_controller.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
@@ -216,6 +220,24 @@ add_test(NAME shell_preview_decode
 set_tests_properties(shell_preview_decode PROPERTIES
   TIMEOUT 30
   PASS_REGULAR_EXPRESSION "THUMBNAIL_DECODE_OK"
+)
+
+add_executable(shell-expert-format
+  tests/expert_format.cpp
+  src/expert_format.cpp
+)
+target_include_directories(shell-expert-format PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(shell-expert-format PRIVATE
+  Qt6::Core
+)
+add_test(NAME shell_expert_format
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-expert-format>
+)
+set_tests_properties(shell_expert_format PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "EXPERT_FORMAT_OK"
 )
 
 add_executable(shell-ssd-gate

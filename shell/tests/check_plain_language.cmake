@@ -10,6 +10,8 @@ endif()
 
 set(forbidden "mft|sector|carve|carving|fvek|e01|nsrl|audit|hash|lba|checkpoint|hex|unallocated|fragment")
 file(GLOB sources "${QML_DIR}/*.qml" "${QML_DIR}/*.js")
+# Expert pages are the one place technical vocabulary is allowed.
+list(FILTER sources EXCLUDE REGEX "/Expert[^/]*$")
 
 set(violations "")
 foreach(source IN LISTS sources)

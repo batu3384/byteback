@@ -680,6 +680,45 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
     return 0;
 }
 
+// Resolves one file of the current generation and binds a reader to its bytes.
+// Shared by the preview and the expert byte reads. Sets the facade error on failure.
+bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
+                    byteback::FileRecord& rec, byteback::DiskReader& reader) {
+    if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
+        setError(std::string(caller) + ": no scan has started on this session");
+        return false;
+    }
+    if (s->resetFailed.load()) {
+        setError(std::string(caller) + ": results could not be reset; the scan stopped");
+        return false;
+    }
+    std::vector<byteback::FileRecord> records;
+    uint64_t missing = 0;
+    if (!resolveIds(s, &fileId, 1, records, missing)) {
+        setError(std::string(caller) + ": file is not in scan results");
+        return false;
+    }
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError(std::string(caller) + ": invalid source id: " + s->sourceId);
+        return false;
+    }
+    std::string err;
+    if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
+        setError(std::string(caller) + ": " + err);
+        return false;
+    }
+    rec = records[0];
+    if (rec.residentData.empty() &&
+        !byteback::bindReaderForRecord(reader, rec, driveIndex, nullptr, err, target.imagePath)) {
+        setError(std::string(caller) + ": " + err);
+        return false;
+    }
+    return true;
+}
+
 int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t cap,
                     bb_preview_info* info) {
     if (!s || !buf || !info) {
@@ -692,40 +731,9 @@ int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t
     }
     std::memset(info, 0, sizeof(*info));
     info->kind = BB_PREVIEW_NONE;
-    if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
-        setError("bb_read_preview: no scan has started on this session");
-        return -1;
-    }
-    if (s->resetFailed.load()) {
-        setError("bb_read_preview: results could not be reset; the scan stopped");
-        return -1;
-    }
-
-    std::vector<byteback::FileRecord> records;
-    uint64_t missing = 0;
-    if (!resolveIds(s, &file_id, 1, records, missing)) {
-        setError("bb_read_preview: file is not in scan results");
-        return -1;
-    }
-
-    byteback::ScanTarget target;
-    std::string drivePath;
-    int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
-        setError("bb_read_preview: invalid source id: " + s->sourceId);
-        return -1;
-    }
-    std::string err;
-    if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
-        setError("bb_read_preview: " + err);
-        return -1;
-    }
-
-    const byteback::FileRecord& rec = records[0];
+    byteback::FileRecord rec;
     byteback::DiskReader reader;
-    if (rec.residentData.empty() &&
-        !byteback::bindReaderForRecord(reader, rec, driveIndex, nullptr, err, target.imagePath)) {
-        setError("bb_read_preview: " + err);
+    if (!bindFileReader(s, file_id, "bb_read_preview", rec, reader)) {
         return -1;
     }
     const byteback::FilePreviewResult preview =
@@ -750,5 +758,29 @@ int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t
     }
     const uint32_t n = static_cast<uint32_t>(std::min<size_t>(preview.data.size(), cap));
     std::memcpy(buf, preview.data.data(), n);
+    return static_cast<int>(n);
+}
+
+int bb_read_prefix(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t cap) {
+    if (!s || !buf) {
+        setError("bb_read_prefix: null argument");
+        return -1;
+    }
+    if (cap < byteback::kPreviewMaxBytes) {
+        setError("bb_read_prefix: buffer smaller than the preview prefix");
+        return -1;
+    }
+    byteback::FileRecord rec;
+    byteback::DiskReader reader;
+    if (!bindFileReader(s, file_id, "bb_read_prefix", rec, reader)) {
+        return -1;
+    }
+    std::vector<uint8_t> bytes;
+    if (!byteback::readRecordPrefix(reader, rec, bytes, byteback::kPreviewMaxBytes)) {
+        setError("bb_read_prefix: could not read the file's bytes");
+        return -1;
+    }
+    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(bytes.size(), cap));
+    std::memcpy(buf, bytes.data(), n);
     return static_cast<int>(n);
 }

@@ -78,6 +78,12 @@ public:
     // Recovers every selected file into destination. Only one batch runs at a time.
     Q_INVOKABLE void startRecovery(const QString& destination);
 
+    // Expert view: raw bytes of one result, the activity log check, and a CSV
+    // export of every result. Each returns plain text for the view, or "" on failure.
+    Q_INVOKABLE QString hexDump(qulonglong fileId);
+    Q_INVOKABLE QString verifyActivityLog();
+    Q_INVOKABLE QString exportResultsCsv(const QString& folder);
+
 public slots:
     void startScan(const QString& driveId, bool deep = true);
     void cancel();

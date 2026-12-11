@@ -25,6 +25,8 @@
 #include <chrono>
 #include <cstdint>
 #include <condition_variable>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -1332,4 +1334,23 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
 
 const char* bb_last_error(void) {
     return byteback::api::errorSlot();
+}
+
+int bb_audit_verify(bb_scan_session* s, bb_audit_result* out) {
+    if (!s || !out) {
+        setError("bb_audit_verify: null argument");
+        return -1;
+    }
+    std::memset(out, 0, sizeof(*out));
+    if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
+        setError("bb_audit_verify: no scan has started on this session");
+        return -1;
+    }
+    // The logger writes to <db path>.audit.log (see auditLoggerForDb).
+    const auto result = forensic::VerifyAuditChainFile(s->dbPath + ".audit.log");
+    out->ok = result.ok ? 1 : 0;
+    out->entries = result.entries;
+    out->broken_at = result.brokenAt;
+    std::snprintf(out->detail, sizeof(out->detail), "%s", result.detail.c_str());
+    return 0;
 }

@@ -98,3 +98,6 @@ static_assert(BB_PREVIEW_NONE == 0, "BB_PREVIEW_NONE value changed");
 static_assert(BB_PREVIEW_IMAGE == 1, "BB_PREVIEW_IMAGE value changed");
 static_assert(BB_PREVIEW_TEXT == 2, "BB_PREVIEW_TEXT value changed");
 static_assert(BB_PREVIEW_OTHER == 3, "BB_PREVIEW_OTHER value changed");
+
+static_assert(sizeof(bb_audit_result) == 140, "bb_audit_result size changed");
+static_assert(offsetof(bb_audit_result, detail) == 12, "bb_audit_result.detail offset changed");

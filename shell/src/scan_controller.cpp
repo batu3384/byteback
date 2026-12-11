@@ -2,9 +2,12 @@
 
 #include <QDebug>
 #include <QDir>
+#include <QFile>
 #include <QMetaObject>
 #include <QStorageInfo>
+#include <QStringConverter>
 #include <QTemporaryDir>
+#include <QTextStream>
 
 #include <algorithm>
 
@@ -13,6 +16,7 @@
 // evidence-disk classification in Qt code.
 #include "api/api_common.h"
 #include "api/api_session.h"
+#include "expert_format.h"
 #include "preview_gate.h"
 
 namespace byteback::shell {
@@ -583,6 +587,98 @@ void ScanController::finishRecoveryIfDone()
     }
     recoveryRunning_ = false;
     emit recoveryChanged();
+}
+
+QString ScanController::hexDump(qulonglong fileId)
+{
+    if (session_ == nullptr) {
+        return QString();
+    }
+    constexpr int kBufferBytes = 64 * 1024;
+    constexpr int kDumpBytes = 512;
+    QByteArray buffer(kBufferBytes, Qt::Uninitialized);
+    const int n = bb_read_prefix(session_, fileId, reinterpret_cast<uint8_t*>(buffer.data()), kBufferBytes);
+    if (n < 0) {
+        return QStringLiteral("Could not read this file. %1").arg(QString::fromUtf8(bb_last_error()));
+    }
+    buffer.truncate(n);
+    return formatHexDump(buffer, kDumpBytes);
+}
+
+QString ScanController::verifyActivityLog()
+{
+    if (session_ == nullptr) {
+        return QStringLiteral("Start a scan first; there is no activity log yet.");
+    }
+    bb_audit_result result{};
+    if (bb_audit_verify(session_, &result) != 0) {
+        return QString::fromUtf8(bb_last_error());
+    }
+    if (result.ok != 0) {
+        return QStringLiteral("Activity log verified: %1 entries, no changes detected.").arg(result.entries);
+    }
+    if (result.broken_at > 0) {
+        return QStringLiteral("Activity log check failed at line %1: %2")
+            .arg(result.broken_at)
+            .arg(QString::fromUtf8(result.detail));
+    }
+    return QStringLiteral("Activity log check failed: %1").arg(QString::fromUtf8(result.detail));
+}
+
+QString ScanController::exportResultsCsv(const QString& folder)
+{
+    constexpr uint32_t kExportPage = 500;
+    constexpr int kAttempts = 3;
+    if (session_ == nullptr || folder.trimmed().isEmpty()) {
+        return QString();
+    }
+    const QString path = QDir(folder).filePath(QStringLiteral("byteback-results.csv"));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        qWarning() << "cannot create export file:" << path;
+        return QString();
+    }
+    QTextStream out(&file);
+    out.setEncoding(QStringConverter::Utf8);
+    out << "fileId,name,path,sizeBytes,confidenceTier\n";
+
+    std::vector<bb_file_entry> page(kExportPage);
+    uint64_t cursor = 0;
+    uint32_t firstGeneration = 0;
+    bool haveGeneration = false;
+    int failures = 0;
+    for (;;) {
+        uint32_t count = 0;
+        uint32_t generation = 0;
+        if (bb_query_files(session_, cursor, kExportPage, page.data(), &count, &generation) != 0) {
+            if (++failures >= kAttempts) {
+                file.close();
+                return QString();
+            }
+            continue;
+        }
+        failures = 0;
+        // Rows of two generations must never mix in one export.
+        if (haveGeneration && generation != firstGeneration) {
+            file.close();
+            return QString();
+        }
+        firstGeneration = generation;
+        haveGeneration = true;
+        if (count == 0) {
+            break;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const bb_file_entry& row = page[i];
+            out << static_cast<qulonglong>(row.file_id) << ',' << csvField(QString::fromUtf8(row.name)) << ','
+                << csvField(QString::fromUtf8(row.path)) << ',' << static_cast<qulonglong>(row.size_bytes)
+                << ',' << row.confidence_tier << '\n';
+        }
+        cursor = page[count - 1].file_id;
+    }
+    out.flush();
+    file.close();
+    return path;
 }
 
 void ScanController::setState(State state)

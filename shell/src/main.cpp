@@ -263,7 +263,7 @@ int runProductionQmlSmoke()
     const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
                                        QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
                                        QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
-                                       QStringLiteral("RecoveryPage.qml")};
+                                       QStringLiteral("RecoveryPage.qml"), QStringLiteral("ExpertPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -334,6 +334,10 @@ Text {
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ExpertPage.qml"),
+         {{QStringLiteral("scan"), scanArg},
+          {QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
+                                              {QStringLiteral("path"), QStringLiteral("probe")}}}}},
         {QStringLiteral("PreviewPane.qml"),
          {{QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
                                               {QStringLiteral("name"), QStringLiteral("probe")},
@@ -484,6 +488,29 @@ int runScanSmoke(const QString& imagePath)
         return 1;
     }
 
+    // Expert view through the facade: CSV export, activity log check and raw bytes.
+    QTemporaryDir exportDir;
+    const QString csvPath = controller.exportResultsCsv(exportDir.path());
+    QFile csv(csvPath);
+    if (csvPath.isEmpty() || !csv.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        std::fprintf(stderr, "SMOKE_FAIL results CSV export failed\n");
+        return 1;
+    }
+    const QStringList csvLines = QString::fromUtf8(csv.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (csvLines.size() != 2 || !csvLines.value(0).startsWith(QStringLiteral("fileId,name,path"))) {
+        std::fprintf(stderr, "SMOKE_FAIL results CSV has %lld lines\n", static_cast<long long>(csvLines.size()));
+        return 1;
+    }
+    if (!controller.verifyActivityLog().startsWith(QStringLiteral("Activity log verified"))) {
+        std::fprintf(stderr, "SMOKE_FAIL activity log did not verify\n");
+        return 1;
+    }
+    const qulonglong fileId = controller.resultsModel()->rowAt(0).value(QStringLiteral("fileId")).toULongLong();
+    if (!controller.hexDump(fileId).startsWith(QStringLiteral("00000000  "))) {
+        std::fprintf(stderr, "SMOKE_FAIL raw bytes view did not produce a dump\n");
+        return 1;
+    }
+
     std::printf("SMOKE_OK files=%d recovered=%d\n", files, controller.recoveredCount());
     std::fflush(stdout);
     return 0;
@@ -497,6 +524,9 @@ int main(int argc, char* argv[])
     // style module exists in the pinned toolchain.
     QQuickStyle::setStyle("FluentWinUI3");
     QGuiApplication app(argc, argv);
+    // Settings (such as expert mode) are stored under this organisation and application.
+    QCoreApplication::setOrganizationName(QStringLiteral("Byteback"));
+    QCoreApplication::setApplicationName(QStringLiteral("Byteback"));
 
     // Smoke proves facade linkage without loading QML. With no image argument
     // it exercises live drive enumeration; with an image path it exercises the

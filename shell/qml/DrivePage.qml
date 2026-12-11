@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtCore
 import "Format.js" as Format
 import "Theme.js" as Theme
 
@@ -9,10 +10,26 @@ Item {
     required property var scan
     readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
+    Settings {
+        id: settings
+        category: "Interface"
+        property bool expertMode: false
+    }
+
+    Switch {
+        id: expertSwitch
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: Theme.space.lg
+        text: "Expert mode"
+        checked: settings.expertMode
+        onToggled: settings.expertMode = checked
+    }
+
     Column {
         id: heading
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.right: expertSwitch.left
         anchors.top: parent.top
         anchors.margins: Theme.space.lg
         spacing: Theme.space.xs
