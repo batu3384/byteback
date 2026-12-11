@@ -541,6 +541,23 @@ int runScanSmoke(const QString& imagePath)
         return 1;
     }
 
+    controller.searchContent(QStringLiteral("IEND"), false);
+    QEventLoop contentLoop;
+    QTimer contentTimeout;
+    contentTimeout.setSingleShot(true);
+    QObject::connect(&contentTimeout, &QTimer::timeout, &contentLoop, &QEventLoop::quit);
+    QObject::connect(&controller, &ScanController::contentChanged, &contentLoop, [&controller, &contentLoop] {
+        if (!controller.contentSearching()) {
+            contentLoop.quit();
+        }
+    });
+    contentTimeout.start(20000);
+    contentLoop.exec();
+    if (controller.contentSearching() || !controller.contentError().isEmpty()) {
+        std::fprintf(stderr, "SMOKE_FAIL content search: %s\n", controller.contentError().toUtf8().constData());
+        return 1;
+    }
+
     std::printf("SMOKE_OK files=%d recovered=%d\n", files, controller.recoveredCount());
     std::fflush(stdout);
     return 0;

@@ -59,11 +59,46 @@ Item {
         }
     }
 
+    Row {
+        id: searchRow
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: heading.bottom
+        anchors.leftMargin: Theme.space.lg
+        anchors.rightMargin: Theme.space.lg
+        anchors.topMargin: Theme.space.md
+        spacing: Theme.space.sm
+
+        function runSearch() {
+            page.scan.searchContent(contentQuery.text, regexBox.checked)
+        }
+
+        TextField {
+            id: contentQuery
+            width: searchRow.width - regexBox.width - searchButton.width - Theme.space.sm * 2
+            placeholderText: "Text to find inside files"
+            Accessible.name: "Text to find inside files"
+            onAccepted: searchRow.runSearch()
+        }
+
+        CheckBox {
+            id: regexBox
+            text: "Regular expression"
+        }
+
+        Button {
+            id: searchButton
+            text: "Search content"
+            enabled: !page.scan.contentSearching && contentQuery.text.trim().length > 0
+            onClicked: searchRow.runSearch()
+        }
+    }
+
     Rectangle {
         id: header
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: heading.bottom
+        anchors.top: searchRow.bottom
         anchors.leftMargin: Theme.space.lg
         anchors.rightMargin: Theme.space.lg
         anchors.topMargin: Theme.space.md
@@ -88,7 +123,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: header.bottom
-        anchors.bottom: footer.top
+        anchors.bottom: matchPanel.top
         anchors.leftMargin: Theme.space.lg
         anchors.rightMargin: Theme.space.lg
         anchors.topMargin: Theme.space.xs
@@ -158,6 +193,50 @@ Item {
                     textFormat: Text.PlainText
                     text: model.typeTag
                 }
+            }
+        }
+    }
+
+    Column {
+        id: matchPanel
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: footer.top
+        anchors.leftMargin: Theme.space.lg
+        anchors.rightMargin: Theme.space.lg
+        anchors.bottomMargin: Theme.space.sm
+        spacing: Theme.space.xs
+        visible: page.scan.contentSearching || page.scan.contentError.length > 0 || matchList.count > 0
+
+        Text {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.body
+            font.bold: true
+            color: page.scan.contentError.length > 0 ? page.tokens.danger : page.tokens.text
+            textFormat: Text.PlainText
+            text: page.scan.contentSearching ? "Searching the content of the files..." :
+                  (page.scan.contentError.length > 0 ? page.scan.contentError :
+                   page.scan.contentMatches.length + " file(s) contain this text")
+        }
+
+        ListView {
+            id: matchList
+            width: parent.width
+            height: Math.min(count, 4) * 32
+            clip: true
+            model: page.scan.contentMatches
+
+            delegate: Text {
+                required property var modelData
+                width: matchList.width
+                height: 32
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideMiddle
+                font.pixelSize: Theme.fontSize.caption
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: modelData.path + "  " + Format.formatSize(modelData.sizeBytes)
             }
         }
     }

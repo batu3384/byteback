@@ -505,9 +505,19 @@ void ScanController::destroySession()
         std::unique_lock lock(previewGate_->mutex);
         previewGate_->session = nullptr;
     }
+    // A content search reads the session and the facade cannot cancel it, so
+    // destruction waits for it; closing the window during a search waits too.
+    if (contentFuture_.isRunning()) {
+        contentFuture_.waitForFinished();
+    }
+    ++contentGeneration_;
+    contentSearching_ = false;
+    contentMatches_.clear();
+    contentError_.clear();
     bb_scan_destroy(session_);
     session_ = nullptr;
     scanDir_.reset();
+    emit contentChanged();
 }
 
 namespace {
@@ -556,6 +566,30 @@ DriveInfo readDriveInfo(const QByteArray driveId)
 
 } // namespace
 
+namespace {
+
+void collectContentMatch(const bb_file_entry* entry, void* user)
+{
+    QVariantMap row;
+    row.insert(QStringLiteral("fileId"), static_cast<qulonglong>(entry->file_id));
+    row.insert(QStringLiteral("name"), QString::fromUtf8(entry->name));
+    row.insert(QStringLiteral("path"), QString::fromUtf8(entry->path));
+    row.insert(QStringLiteral("sizeBytes"), static_cast<qulonglong>(entry->size_bytes));
+    static_cast<QVariantList*>(user)->append(row);
+}
+
+// Runs on a worker thread; bb_last_error is thread-local, so the error read here belongs to this search.
+ContentOutcome searchContentWorker(bb_scan_session* session, QByteArray query, bool useRegex)
+{
+    ContentOutcome out;
+    if (bb_content_search(session, query.constData(), useRegex ? 1 : 0, collectContentMatch, &out.matches) < 0) {
+        out.error = QString::fromUtf8(bb_last_error());
+    }
+    return out;
+}
+
+} // namespace
+
 bool ScanController::recoveryRunning() const { return recoveryRunning_; }
 int ScanController::recoveryDone() const { return recoveryDone_; }
 int ScanController::recoveryTotal() const { return recoveryTotal_; }
@@ -568,6 +602,37 @@ QVariantList ScanController::partitions() const { return partitions_; }
 QString ScanController::partitionError() const { return partitionError_; }
 QVariantMap ScanController::health() const { return health_; }
 bool ScanController::driveInfoLoading() const { return driveInfoLoading_; }
+
+QVariantList ScanController::contentMatches() const { return contentMatches_; }
+bool ScanController::contentSearching() const { return contentSearching_; }
+QString ScanController::contentError() const { return contentError_; }
+
+void ScanController::searchContent(const QString& query, bool useRegex)
+{
+    if (session_ == nullptr || contentSearching_ || query.trimmed().isEmpty() ||
+        state_ == Scanning || state_ == Paused) {
+        return;
+    }
+    const int generation = ++contentGeneration_;
+    contentSearching_ = true;
+    contentError_.clear();
+    contentMatches_.clear();
+    emit contentChanged();
+    auto* watcher = new QFutureWatcher<ContentOutcome>(this);
+    connect(watcher, &QFutureWatcher<ContentOutcome>::finished, this, [this, watcher, generation] {
+        const ContentOutcome outcome = watcher->result();
+        watcher->deleteLater();
+        if (generation != contentGeneration_) {
+            return;
+        }
+        contentSearching_ = false;
+        contentMatches_ = outcome.matches;
+        contentError_ = outcome.error;
+        emit contentChanged();
+    });
+    contentFuture_ = QtConcurrent::run(searchContentWorker, session_, query.toUtf8(), useRegex);
+    watcher->setFuture(contentFuture_);
+}
 
 void ScanController::loadDriveInfo()
 {

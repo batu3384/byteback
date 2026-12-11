@@ -1,6 +1,7 @@
 #ifndef BYTEBACK_SCAN_CONTROLLER_H
 #define BYTEBACK_SCAN_CONTROLLER_H
 
+#include <QFuture>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -21,6 +22,11 @@ class QTemporaryDir;
 namespace byteback::shell {
 struct PreviewGate;
 }
+
+struct ContentOutcome {
+    QVariantList matches;
+    QString error;
+};
 
 class ScanController : public QObject
 {
@@ -44,6 +50,9 @@ class ScanController : public QObject
     Q_PROPERTY(QString partitionError READ partitionError NOTIFY driveInfoChanged)
     Q_PROPERTY(QVariantMap health READ health NOTIFY driveInfoChanged)
     Q_PROPERTY(bool driveInfoLoading READ driveInfoLoading NOTIFY driveInfoChanged)
+    Q_PROPERTY(QVariantList contentMatches READ contentMatches NOTIFY contentChanged)
+    Q_PROPERTY(bool contentSearching READ contentSearching NOTIFY contentChanged)
+    Q_PROPERTY(QString contentError READ contentError NOTIFY contentChanged)
 
 public:
     enum State {
@@ -100,6 +109,12 @@ public:
     // Reads the partition table and SMART health of the scanned drive off the GUI thread.
     Q_INVOKABLE void loadDriveInfo();
 
+    // Finds files whose content contains query, off the GUI thread. Only one search runs at a time.
+    Q_INVOKABLE void searchContent(const QString& query, bool useRegex);
+    QVariantList contentMatches() const;
+    bool contentSearching() const;
+    QString contentError() const;
+
 public slots:
     // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS passphrase).
     void startScan(const QString& driveId, bool deep = true, const QString& secret = QString());
@@ -115,6 +130,7 @@ signals:
     void errorMessageChanged();
     void recoveryChanged();
     void driveInfoChanged();
+    void contentChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -175,6 +191,11 @@ private:
     QVariantMap health_;
     bool driveInfoLoading_ = false;
     int driveInfoGeneration_ = 0;
+    QVariantList contentMatches_;
+    QString contentError_;
+    bool contentSearching_ = false;
+    int contentGeneration_ = 0;
+    QFuture<ContentOutcome> contentFuture_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;
