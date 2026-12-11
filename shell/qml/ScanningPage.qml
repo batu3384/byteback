@@ -59,6 +59,16 @@ Item {
             text: page.scan.filesFound + " files found so far"
         }
 
+        Text {
+            width: parent.width
+            visible: page.scan.state === ScanController.Paused
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.body
+            color: page.tokens.textMuted
+            textFormat: Text.PlainText
+            text: "Paused. Resume to pick up where the search stopped."
+        }
+
         Rectangle {
             id: evidenceNotice
             width: parent.width
@@ -108,6 +118,18 @@ Item {
             text: "Show files"
             visible: !page.active && page.scan.state === ScanController.Completed && page.scan.filesFound > 0
             onClicked: page.StackView.view.push(Qt.resolvedUrl("ResultsPage.qml"), {scan: page.scan})
+        }
+
+        Button {
+            text: "Pause"
+            visible: page.scan.state === ScanController.Scanning && page.scan.deepScan
+            onClicked: page.scan.pause()
+        }
+
+        Button {
+            text: "Resume"
+            visible: page.scan.state === ScanController.Paused && page.scan.deepScan
+            onClicked: page.scan.resume()
         }
 
         Button {

@@ -125,6 +125,11 @@ ResultsModel* ScanController::resultsModel()
     return &resultsModel_;
 }
 
+bool ScanController::deepScan() const
+{
+    return deepScan_;
+}
+
 bool ScanController::scanDbOnEvidence() const
 {
     return scanDbOnEvidence_;
@@ -222,6 +227,7 @@ void ScanController::startScan(const QString& driveId, bool deep)
     // The facade deliberately rejects resume of a quick scan, so pause and
     // resume are meaningful only for deep scans.
     options.deep = deep ? 1 : 0;
+    deepScan_ = deep;
     options.db_path = dbPath.constData();
 
     session_ = bb_scan_create(&options);

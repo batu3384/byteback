@@ -31,6 +31,7 @@ class ScanController : public QObject
     Q_PROPERTY(int filesFound READ filesFound NOTIFY filesFoundChanged)
     Q_PROPERTY(ResultsModel* resultsModel READ resultsModel CONSTANT)
     Q_PROPERTY(bool scanDbOnEvidence READ scanDbOnEvidence NOTIFY scanDbOnEvidenceChanged)
+    Q_PROPERTY(bool deepScan READ deepScan NOTIFY stateChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
     Q_PROPERTY(bool recoveryRunning READ recoveryRunning NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveryDone READ recoveryDone NOTIFY recoveryChanged)
@@ -62,6 +63,9 @@ public:
     int filesFound() const;
     ResultsModel* resultsModel();
     bool scanDbOnEvidence() const;
+    // Pause and resume are offered for deep scans only: the engine rejects
+    // resuming a quick scan.
+    bool deepScan() const;
     QString errorMessage() const;
     bool recoveryRunning() const;
     int recoveryDone() const;
@@ -146,6 +150,7 @@ private:
     State state_ = Idle;
     bool terminalEventSeen_ = false;
     bool scanDbOnEvidence_ = false;
+    bool deepScan_ = true;
     double progress_ = 0.0;
     int filesFound_ = 0;
     QString errorMessage_;
