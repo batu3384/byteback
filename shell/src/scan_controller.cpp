@@ -3,11 +3,14 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QMetaObject>
 #include <QStorageInfo>
 #include <QStringConverter>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QtConcurrent>
+#include <functional>
 
 #include <algorithm>
 
@@ -175,6 +178,12 @@ void ScanController::startScan(const QString& driveId, bool deep, const QString&
     }
 
     const QByteArray sourceId = driveId.toUtf8();
+    driveId_ = driveId;
+    ++driveInfoGeneration_;
+    driveInfoLoading_ = false;
+    partitions_.clear();
+    partitionError_.clear();
+    health_.clear();
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = byteback::kScanImageDriveIndex;
@@ -501,6 +510,52 @@ void ScanController::destroySession()
     scanDir_.reset();
 }
 
+namespace {
+
+struct DriveInfo {
+    QVariantList partitions;
+    QString partitionError;
+    QVariantMap health;
+};
+
+void collectPartition(const bb_partition_info* part, void* user)
+{
+    QVariantMap row;
+    row.insert(QStringLiteral("number"), part->index + 1);
+    row.insert(QStringLiteral("type"), QString::fromUtf8(part->type));
+    row.insert(QStringLiteral("startSector"), static_cast<qulonglong>(part->start_sector));
+    row.insert(QStringLiteral("sizeSectors"), static_cast<qulonglong>(part->size_sectors));
+    row.insert(QStringLiteral("label"), QString::fromUtf8(part->label));
+    row.insert(QStringLiteral("active"), part->is_active != 0);
+    static_cast<QVariantList*>(user)->append(row);
+}
+
+// Runs on a worker thread; bb_last_error is thread-local, so it reads this thread's error.
+DriveInfo readDriveInfo(const QByteArray driveId)
+{
+    DriveInfo info;
+    if (bb_list_partitions(driveId.constData(), collectPartition, &info.partitions) < 0) {
+        info.partitionError = QString::fromUtf8(bb_last_error());
+    }
+    bb_drive_health_info h{};
+    if (bb_drive_health(driveId.constData(), &h) != 0) {
+        info.health.insert(QStringLiteral("error"), QString::fromUtf8(bb_last_error()));
+        return info;
+    }
+    info.health.insert(QStringLiteral("model"), QString::fromUtf8(h.model));
+    info.health.insert(QStringLiteral("health"), QString::fromUtf8(h.health));
+    info.health.insert(QStringLiteral("temperatureC"), h.temperature_c);
+    info.health.insert(QStringLiteral("powerOnHours"), h.power_on_hours);
+    info.health.insert(QStringLiteral("reallocatedSectors"), h.reallocated_sectors);
+    info.health.insert(QStringLiteral("pendingSectors"), h.pending_sectors);
+    info.health.insert(QStringLiteral("isSsd"), h.is_ssd);
+    info.health.insert(QStringLiteral("isNvme"), h.is_nvme != 0);
+    info.health.insert(QStringLiteral("percentageUsed"), h.percentage_used);
+    return info;
+}
+
+} // namespace
+
 bool ScanController::recoveryRunning() const { return recoveryRunning_; }
 int ScanController::recoveryDone() const { return recoveryDone_; }
 int ScanController::recoveryTotal() const { return recoveryTotal_; }
@@ -508,6 +563,36 @@ int ScanController::recoveredCount() const { return recoveredCount_; }
 QString ScanController::recoveryError() const { return recoveryError_; }
 QString ScanController::recoveryFolder() const { return recoveryFolder_; }
 RecoveryModel* ScanController::recoveryResults() { return &recoveryResults_; }
+
+QVariantList ScanController::partitions() const { return partitions_; }
+QString ScanController::partitionError() const { return partitionError_; }
+QVariantMap ScanController::health() const { return health_; }
+bool ScanController::driveInfoLoading() const { return driveInfoLoading_; }
+
+void ScanController::loadDriveInfo()
+{
+    if (driveId_.isEmpty()) {
+        return;
+    }
+    // A result that arrives after a newer request or a new scan is dropped.
+    const int generation = ++driveInfoGeneration_;
+    driveInfoLoading_ = true;
+    emit driveInfoChanged();
+    auto* watcher = new QFutureWatcher<DriveInfo>(this);
+    connect(watcher, &QFutureWatcher<DriveInfo>::finished, this, [this, watcher, generation] {
+        const DriveInfo info = watcher->result();
+        watcher->deleteLater();
+        if (generation != driveInfoGeneration_) {
+            return;
+        }
+        partitions_ = info.partitions;
+        partitionError_ = info.partitionError;
+        health_ = info.health;
+        driveInfoLoading_ = false;
+        emit driveInfoChanged();
+    });
+    watcher->setFuture(QtConcurrent::run(readDriveInfo, driveId_.toUtf8()));
+}
 
 void ScanController::startRecovery(const QString& destination)
 {
@@ -644,10 +729,49 @@ QString ScanController::verifyActivityLog()
     return QStringLiteral("Activity log check failed: %1").arg(QString::fromUtf8(result.detail));
 }
 
+namespace {
+
+// Calls row for every result of one generation, in file id order. Returns false when
+// queries keep failing or the generation changes mid-walk, so no mixed set is written.
+bool walkResults(bb_scan_session* session, const std::function<void(const bb_file_entry&)>& row)
+{
+    constexpr uint32_t kPage = 500;
+    constexpr int kAttempts = 3;
+    std::vector<bb_file_entry> page(kPage);
+    uint64_t cursor = 0;
+    uint32_t firstGeneration = 0;
+    bool haveGeneration = false;
+    int failures = 0;
+    for (;;) {
+        uint32_t count = 0;
+        uint32_t generation = 0;
+        if (bb_query_files(session, cursor, kPage, page.data(), &count, &generation) != 0) {
+            if (++failures >= kAttempts) {
+                return false;
+            }
+            continue;
+        }
+        failures = 0;
+        // Rows of two generations must never mix in one export.
+        if (haveGeneration && generation != firstGeneration) {
+            return false;
+        }
+        firstGeneration = generation;
+        haveGeneration = true;
+        if (count == 0) {
+            return true;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            row(page[i]);
+        }
+        cursor = page[count - 1].file_id;
+    }
+}
+
+} // namespace
+
 QString ScanController::exportResultsCsv(const QString& folder)
 {
-    constexpr uint32_t kExportPage = 500;
-    constexpr int kAttempts = 3;
     if (session_ == nullptr || folder.trimmed().isEmpty()) {
         return QString();
     }
@@ -660,43 +784,56 @@ QString ScanController::exportResultsCsv(const QString& folder)
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
     out << "fileId,name,path,sizeBytes,confidenceTier\n";
-
-    std::vector<bb_file_entry> page(kExportPage);
-    uint64_t cursor = 0;
-    uint32_t firstGeneration = 0;
-    bool haveGeneration = false;
-    int failures = 0;
-    for (;;) {
-        uint32_t count = 0;
-        uint32_t generation = 0;
-        if (bb_query_files(session_, cursor, kExportPage, page.data(), &count, &generation) != 0) {
-            if (++failures >= kAttempts) {
-                file.close();
-                return QString();
-            }
-            continue;
-        }
-        failures = 0;
-        // Rows of two generations must never mix in one export.
-        if (haveGeneration && generation != firstGeneration) {
-            file.close();
-            return QString();
-        }
-        firstGeneration = generation;
-        haveGeneration = true;
-        if (count == 0) {
-            break;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            const bb_file_entry& row = page[i];
-            out << static_cast<qulonglong>(row.file_id) << ',' << csvField(QString::fromUtf8(row.name)) << ','
-                << csvField(QString::fromUtf8(row.path)) << ',' << static_cast<qulonglong>(row.size_bytes)
-                << ',' << row.confidence_tier << '\n';
-        }
-        cursor = page[count - 1].file_id;
-    }
+    const bool complete = walkResults(session_, [&out](const bb_file_entry& row) {
+        out << static_cast<qulonglong>(row.file_id) << ',' << csvField(QString::fromUtf8(row.name)) << ','
+            << csvField(QString::fromUtf8(row.path)) << ',' << static_cast<qulonglong>(row.size_bytes)
+            << ',' << row.confidence_tier << '\n';
+    });
     out.flush();
     file.close();
+    if (!complete) {
+        QFile::remove(path);
+        return QString();
+    }
+    return path;
+}
+
+QString ScanController::writeReport(const QString& folder)
+{
+    if (session_ == nullptr || folder.trimmed().isEmpty()) {
+        return QString();
+    }
+    const QString path = QDir(folder).filePath(QStringLiteral("byteback-report.html"));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        qWarning() << "cannot create report file:" << path;
+        return QString();
+    }
+    bb_audit_result audit{};
+    QString activity = QStringLiteral("not checked");
+    if (bb_audit_verify(session_, &audit) == 0) {
+        activity = audit.ok != 0 ? QStringLiteral("verified, %1 entries").arg(audit.entries)
+                                 : QStringLiteral("failed: %1").arg(QString::fromUtf8(audit.detail));
+    }
+    QTextStream out(&file);
+    out.setEncoding(QStringConverter::Utf8);
+    out << "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Byteback report</title>\n"
+        << "<h1>Byteback report</h1>\n"
+        << "<p>Source: " << htmlEscape(driveId_) << "</p>\n"
+        << "<p>Activity log: " << htmlEscape(activity) << "</p>\n"
+        << "<table>\n<tr><th>Name</th><th>Path</th><th>Size (bytes)</th><th>Confidence</th></tr>\n";
+    const bool complete = walkResults(session_, [&out](const bb_file_entry& row) {
+        out << "<tr><td>" << htmlEscape(QString::fromUtf8(row.name)) << "</td><td>"
+            << htmlEscape(QString::fromUtf8(row.path)) << "</td><td>" << static_cast<qulonglong>(row.size_bytes)
+            << "</td><td>" << row.confidence_tier << "</td></tr>\n";
+    });
+    out << "</table>\n";
+    out.flush();
+    file.close();
+    if (!complete) {
+        QFile::remove(path);
+        return QString();
+    }
     return path;
 }
 

@@ -52,6 +52,17 @@ void csvFieldQuotesAndNeutralisesFormulas()
     check(csvField(QStringLiteral("line\nbreak")) == QStringLiteral("\"line\nbreak\""), "newline forces quotes");
 }
 
+void htmlEscapeNeutralisesMarkup()
+{
+    check(htmlEscape(QStringLiteral("<img src=x onerror=alert(1)>")) ==
+              QStringLiteral("&lt;img src=x onerror=alert(1)&gt;"),
+          "angle brackets become entities");
+    check(htmlEscape(QStringLiteral("a & b \"c\" 'd'")) == QStringLiteral("a &amp; b &quot;c&quot; &#39;d&#39;"),
+          "ampersand and quotes become entities");
+    check(htmlEscape(QStringLiteral("plain name.txt")) == QStringLiteral("plain name.txt"),
+          "plain text is unchanged");
+}
+
 } // namespace
 
 int main()
@@ -59,6 +70,7 @@ int main()
     hexDumpShowsOffsetsBytesAndAsciiColumn();
     hexDumpWrapsAtSixteenBytesAndRespectsTheLimit();
     csvFieldQuotesAndNeutralisesFormulas();
+    htmlEscapeNeutralisesMarkup();
     if (failures != 0) {
         return 1;
     }

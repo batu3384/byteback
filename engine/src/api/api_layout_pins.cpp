@@ -108,3 +108,15 @@ static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCR
               "bb_encryption_kind values changed");
 static_assert(sizeof(bb_audit_result) == 140, "bb_audit_result size changed");
 static_assert(offsetof(bb_audit_result, detail) == 12, "bb_audit_result.detail offset changed");
+
+static_assert(offsetof(bb_partition_info, type) == 4, "bb_partition_info.type offset changed");
+static_assert(offsetof(bb_partition_info, start_sector) == 72, "bb_partition_info.start_sector offset changed");
+static_assert(offsetof(bb_partition_info, label) == 88, "bb_partition_info.label offset changed");
+static_assert(sizeof(bb_partition_info) == 224, "bb_partition_info size changed");
+
+static_assert(offsetof(bb_drive_health_info, model) == 4, "bb_drive_health_info.model offset changed");
+static_assert(offsetof(bb_drive_health_info, health) == 132, "bb_drive_health_info.health offset changed");
+static_assert(offsetof(bb_drive_health_info, percentage_used) == 172, "bb_drive_health_info.percentage_used offset changed");
+static_assert(sizeof(bb_drive_health_info) == 176, "bb_drive_health_info size changed");
+
+static_assert(sizeof(bb_file_entry) > 0, "bb_content_match_cb entry type missing");

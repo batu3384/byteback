@@ -20,6 +20,7 @@
 #include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
 #include "fs/bitlocker_unlock.h"
+#include "search/content_search.h"
 #include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
 
@@ -1431,6 +1432,62 @@ int bb_detect_encryption(const char* source_id) {
     // BitLocker's volume header carries the OEM id "-FVE-FS-" at offset 3.
     if (std::memcmp(head + 3, "-FVE-FS-", 8) == 0) return BB_ENCRYPTION_BITLOCKER;
     return BB_ENCRYPTION_NONE;
+}
+
+int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
+                      bb_content_match_cb cb, void* user) {
+    if (!s || !query || !cb) {
+        setError("bb_content_search: null argument");
+        return -1;
+    }
+    const int state = s->state.load(std::memory_order_acquire);
+    if (state == bb_scan_session::StateCreated || state == bb_scan_session::StateRunning ||
+        state == bb_scan_session::StatePaused) {
+        setError("bb_content_search: finish the scan before searching its content");
+        return -1;
+    }
+    if (s->resetFailed.load()) {
+        setError("bb_content_search: results could not be reset; the scan stopped");
+        return -1;
+    }
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_content_search: invalid source id: " + s->sourceId);
+        return -1;
+    }
+    std::string err;
+    if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
+        setError("bb_content_search: " + err);
+        return -1;
+    }
+    byteback::DiskReader reader;
+    const bool opened = !target.imagePath.empty() ? reader.attachEvidenceImage(target.imagePath, &err)
+                                                   : reader.openDrive(driveIndex);
+    if (!opened) {
+        setError("bb_content_search: cannot open the source");
+        return -1;
+    }
+    // copyXtsFvekFrom carries the key and the LUKS payload offset together.
+    if (s->fvek) reader.copyXtsFvekFrom(*s->fvek);
+
+    byteback::ContentSearchOptions opts;
+    opts.useRegex = use_regex != 0;
+    int matches = 0;
+    const int status = byteback::runContentSearch(
+        s->store, reader, s->scanId, query, opts,
+        [&](const byteback::FileRecord& fr) {
+            bb_file_entry entry{};
+            entry.file_id = static_cast<uint64_t>(fr.id);
+            marshalEntry(entry, fr);
+            ++matches;
+            cb(&entry, user);
+        },
+        nullptr, nullptr);
+    if (status == byteback::kContentSearchComplete) return matches;
+    setError("bb_content_search: search stopped with status " + std::to_string(status));
+    return -1;
 }
 
 int bb_audit_verify(bb_scan_session* s, bb_audit_result* out) {

@@ -265,7 +265,8 @@ int runProductionQmlSmoke()
     const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
                                        QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
                                        QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
-                                       QStringLiteral("RecoveryPage.qml"), QStringLiteral("ExpertPage.qml")};
+                                       QStringLiteral("RecoveryPage.qml"), QStringLiteral("ExpertPage.qml"),
+                                       QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -337,6 +338,8 @@ Text {
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ExpertDrivePage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("ExpertResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertPage.qml"),
          {{QStringLiteral("scan"), scanArg},
           {QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
@@ -508,9 +511,33 @@ int runScanSmoke(const QString& imagePath)
         std::fprintf(stderr, "SMOKE_FAIL activity log did not verify\n");
         return 1;
     }
+    const QString reportPath = controller.writeReport(exportDir.path());
+    QFile report(reportPath);
+    if (reportPath.isEmpty() || !report.open(QIODevice::ReadOnly | QIODevice::Text) ||
+        !QString::fromUtf8(report.readAll()).contains(QStringLiteral("<table>"))) {
+        std::fprintf(stderr, "SMOKE_FAIL report did not write\n");
+        return 1;
+    }
     const qulonglong fileId = controller.resultsModel()->rowAt(0).value(QStringLiteral("fileId")).toULongLong();
     if (!controller.hexDump(fileId).startsWith(QStringLiteral("00000000  "))) {
         std::fprintf(stderr, "SMOKE_FAIL raw bytes view did not produce a dump\n");
+        return 1;
+    }
+
+    QEventLoop driveLoop;
+    QTimer driveTimeout;
+    driveTimeout.setSingleShot(true);
+    QObject::connect(&driveTimeout, &QTimer::timeout, &driveLoop, &QEventLoop::quit);
+    QObject::connect(&controller, &ScanController::driveInfoChanged, &driveLoop, [&controller, &driveLoop] {
+        if (!controller.driveInfoLoading()) {
+            driveLoop.quit();
+        }
+    });
+    controller.loadDriveInfo();
+    driveTimeout.start(20000);
+    driveLoop.exec();
+    if (controller.driveInfoLoading() || !controller.health().contains(QStringLiteral("error"))) {
+        std::fprintf(stderr, "SMOKE_FAIL drive details did not load for an image source\n");
         return 1;
     }
 

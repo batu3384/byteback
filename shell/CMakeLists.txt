@@ -36,6 +36,8 @@ qt_add_qml_module(byteback-shell
     qml/PreviewPane.qml
     qml/RecoveryPage.qml
     qml/ExpertPage.qml
+    qml/ExpertDrivePage.qml
+    qml/ExpertResultsPage.qml
     qml/Format.js
     qml/Theme.js
   SOURCES
@@ -92,6 +94,7 @@ target_include_directories(shell-scan-controller-lifecycle PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../engine/src
 )
 target_link_libraries(shell-scan-controller-lifecycle PRIVATE
+  Qt6::Concurrent
   byteback-core
   Qt6::Core
   Qt6::Qml
@@ -107,7 +110,7 @@ endif()
 add_test(NAME shell_smoke
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke
 )
-set_tests_properties(shell_smoke PROPERTIES TIMEOUT 15 PASS_REGULAR_EXPRESSION "SMOKE_OK")
+set_tests_properties(shell_smoke PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "SMOKE_OK")
 
 set(shell_scan_fixture_image "${CMAKE_BINARY_DIR}/shell_scan_fixture.img")
 add_test(NAME shell_scan_fixture

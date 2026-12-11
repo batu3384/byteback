@@ -109,6 +109,7 @@ set(CORE_SOURCES
   src/recovery/preview_reader.cpp
   src/recovery/process_util.cpp
   src/api/api_drives.cpp
+  src/api/api_expert.cpp
   src/api/api_scan.cpp
   src/api/api_recovery.cpp
   src/api/api_layout_pins.cpp

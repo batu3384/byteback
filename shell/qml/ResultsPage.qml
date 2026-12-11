@@ -181,6 +181,18 @@ Item {
                 row: page.selectedRow
             })
         }
+
+        Button {
+            text: "Drive details"
+            visible: settings.expertMode
+            onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: page.scan})
+        }
+
+        Button {
+            text: "Table view"
+            visible: settings.expertMode
+            onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertResultsPage.qml"), {scan: page.scan})
+        }
     }
 
     PreviewPane {

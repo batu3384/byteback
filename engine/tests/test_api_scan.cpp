@@ -2164,6 +2164,85 @@ TEST(ApiUnlock, WrongPassphraseIsRefusedAtStart) {
     EXPECT_EQ(probe.terminal.load(), 0) << "a refused unlock must not start a scan";
 }
 
+namespace {
+// Stamps a marker into a sector of the image. Carving reads raw sectors, so the
+// marker is found by the content search as text inside a carved file.
+std::string writeMarkerFixture(const std::string& stem, const std::string& marker) {
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    const size_t sector = 3000;
+    std::memcpy(disk.data() + (2048 + sector) * size_t{512}, png.data(), png.size());
+    std::memcpy(disk.data() + (2048 + sector) * size_t{512} + png.size(), marker.data(), marker.size());
+    return writeImage(disk, stem);
+}
+
+struct PartitionsSeen {
+    std::vector<bb_partition_info> parts;
+};
+void collectPartition(const bb_partition_info* part, void* user) {
+    static_cast<PartitionsSeen*>(user)->parts.push_back(*part);
+}
+} // namespace
+
+TEST(ApiExpert, ListsMbrPartitionsOfAnImage) {
+    const auto fatVol = byteback::testfix::buildFat16Volume();
+    const std::string path = writeImage(byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048),
+                                        "byteback_api_partitions");
+    PartitionsSeen seen;
+    ASSERT_EQ(bb_list_partitions(path.c_str(), collectPartition, &seen), 1) << bb_last_error();
+    ASSERT_EQ(seen.parts.size(), 1u);
+    EXPECT_EQ(seen.parts[0].index, 0);
+    EXPECT_EQ(seen.parts[0].start_sector, 2048u);
+    EXPECT_EQ(seen.parts[0].size_sectors, fatVol.size() / 512);
+    EXPECT_NE(std::string(seen.parts[0].type), "");
+    EXPECT_EQ(bb_list_partitions(nullptr, collectPartition, &seen), -1);
+}
+
+namespace {
+struct ContentHits {
+    std::vector<std::string> names;
+};
+void collectContentHit(const bb_file_entry* entry, void* user) {
+    static_cast<ContentHits*>(user)->names.push_back(entry->name);
+}
+} // namespace
+
+TEST(ApiExpert, ContentSearchFindsMarkerAfterScan) {
+    ApiScanTemp tmp("byteback_api_content");
+    tmp.imagePath = writeMarkerFixture("byteback_api_content", "ZEBRA-MARKER-7431");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    EXPECT_EQ(bb_content_search(session, "ZEBRA-MARKER-7431", 0, collectContentHit, nullptr), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("finish the scan"), std::string::npos) << bb_last_error();
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    ContentHits hits;
+    const int literal = bb_content_search(session, "zebra-marker-7431", 0, collectContentHit, &hits);
+    ASSERT_GE(literal, 1) << bb_last_error();
+    EXPECT_EQ(static_cast<size_t>(literal), hits.names.size());
+    const int regex = bb_content_search(session, "ZEBRA-MARKER-[0-9]+", 1, collectContentHit, &hits);
+    EXPECT_GE(regex, 1) << bb_last_error();
+    EXPECT_EQ(bb_content_search(session, "(a+)+b", 1, collectContentHit, &hits), -1);
+    EXPECT_EQ(bb_content_search(session, nullptr, 0, collectContentHit, &hits), -1);
+}
+
+TEST(ApiExpert, DriveHealthRefusesAnImage) {
+    const std::string path = writeImage(byteback::testfix::buildFat16Volume(), "byteback_api_health");
+    bb_drive_health_info info{};
+    EXPECT_EQ(bb_drive_health(path.c_str(), &info), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("SMART"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(bb_drive_health(nullptr, &info), -1);
+}
+
 TEST(ApiExpert, PrefixReturnsUndecodedFileBytes) {
     ApiScanTemp tmp("byteback_api_expert_prefix");
     tmp.imagePath = writeQueryFixture("byteback_api_expert_prefix");

@@ -12,4 +12,7 @@ QString formatHexDump(const QByteArray& bytes, int maxBytes);
 // is neutralised with an apostrophe so spreadsheets never run it.
 QString csvField(const QString& value);
 
+// Text for an HTML element or attribute: markup characters become entities.
+QString htmlEscape(const QString& value);
+
 #endif // BYTEBACK_EXPERT_FORMAT_H

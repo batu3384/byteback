@@ -269,6 +269,55 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
 int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
                     bb_file_entry* out, uint32_t* count, uint32_t* generation);
 
+/*
+ * Search the content of the files of a finished scan. The query is a literal
+ * (case-insensitive) or, with use_regex set, a regex the engine accepts. The
+ * matched files arrive through cb in discovery order, once per file, before
+ * this call returns. Returns the match count, or a negative error. A search
+ * is refused while the scan is still running or paused. The call is not
+ * cancellable: it returns when the whole walk has finished.
+ */
+typedef void (*bb_content_match_cb)(const bb_file_entry* entry, void* user);
+int bb_content_search(bb_scan_session*, const char* query, int use_regex,
+                      bb_content_match_cb cb, void* user);
+
+// disk layout and health (expert view)
+typedef struct {
+  int      index;        // 0-based position in the partition table
+  char     type[64];     // engine's description of the partition type
+  uint64_t start_sector; // 512-byte sectors from the start of the source
+  uint64_t size_sectors;
+  char     label[128];   // GPT partition name; empty when none
+  int      is_active;    // MBR boot flag
+} bb_partition_info;
+typedef void (*bb_partition_cb)(const bb_partition_info* part, void* user);
+
+/*
+ * Enumerate the partition table of a source (drive id or image path). cb runs
+ * on the calling thread, once per partition, before this call returns.
+ * Returns the partition count or a negative error.
+ */
+int bb_list_partitions(const char* source_id, bb_partition_cb cb, void* user);
+
+typedef struct {
+  int  valid;              // 1 when the drive reported SMART data
+  char model[128];
+  char health[16];         // "Good", "Warning" or "Bad"; empty when unknown
+  int  temperature_c;
+  int  power_on_hours;
+  int  reallocated_sectors;
+  int  pending_sectors;
+  int  is_ssd;             // 1 solid state, 0 rotational, -1 unknown
+  int  is_nvme;
+  int  percentage_used;    // NVMe endurance used in percent; -1 when not reported
+} bb_drive_health_info;
+
+/*
+ * SMART health of a physical drive. Images and non-Windows builds fail with a
+ * negative error. Returns 0 when the query ran (read out->valid).
+ */
+int bb_drive_health(const char* source_id, bb_drive_health_info* out);
+
 // encryption detection
 typedef enum {
   BB_ENCRYPTION_NONE     = 0, // no BitLocker or LUKS1 container at the start of the source

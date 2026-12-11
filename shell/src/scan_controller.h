@@ -40,6 +40,10 @@ class ScanController : public QObject
     Q_PROPERTY(QString recoveryError READ recoveryError NOTIFY recoveryChanged)
     Q_PROPERTY(QString recoveryFolder READ recoveryFolder NOTIFY recoveryChanged)
     Q_PROPERTY(RecoveryModel* recoveryResults READ recoveryResults CONSTANT)
+    Q_PROPERTY(QVariantList partitions READ partitions NOTIFY driveInfoChanged)
+    Q_PROPERTY(QString partitionError READ partitionError NOTIFY driveInfoChanged)
+    Q_PROPERTY(QVariantMap health READ health NOTIFY driveInfoChanged)
+    Q_PROPERTY(bool driveInfoLoading READ driveInfoLoading NOTIFY driveInfoChanged)
 
 public:
     enum State {
@@ -75,6 +79,11 @@ public:
     QString recoveryFolder() const;
     RecoveryModel* recoveryResults();
 
+    QVariantList partitions() const;
+    QString partitionError() const;
+    QVariantMap health() const;
+    bool driveInfoLoading() const;
+
     // Recovers every selected file into destination. Only one batch runs at a time.
     Q_INVOKABLE void startRecovery(const QString& destination);
 
@@ -83,9 +92,13 @@ public:
     Q_INVOKABLE QString hexDump(qulonglong fileId);
     Q_INVOKABLE QString verifyActivityLog();
     Q_INVOKABLE QString exportResultsCsv(const QString& folder);
+    Q_INVOKABLE QString writeReport(const QString& folder);
 
     // BB_ENCRYPTION_* for the start of a drive or image; negative when detection fails.
     Q_INVOKABLE int detectEncryption(const QString& driveId);
+
+    // Reads the partition table and SMART health of the scanned drive off the GUI thread.
+    Q_INVOKABLE void loadDriveInfo();
 
 public slots:
     // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS passphrase).
@@ -101,6 +114,7 @@ signals:
     void scanDbOnEvidenceChanged();
     void errorMessageChanged();
     void recoveryChanged();
+    void driveInfoChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -155,6 +169,12 @@ private:
     bool recoveryRunning_ = false;
     QString recoveryError_;
     QString recoveryFolder_;
+    QString driveId_;
+    QVariantList partitions_;
+    QString partitionError_;
+    QVariantMap health_;
+    bool driveInfoLoading_ = false;
+    int driveInfoGeneration_ = 0;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
     State state_ = Idle;
