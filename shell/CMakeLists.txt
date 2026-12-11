@@ -39,6 +39,10 @@ qt_add_qml_module(byteback-shell
     src/results_model.cpp
     src/scan_controller.h
     src/scan_controller.cpp
+    src/thumbnail_decoder.h
+    src/thumbnail_decoder.cpp
+    src/preview_provider.h
+    src/preview_provider.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -184,6 +188,25 @@ add_test(NAME shell_plain_language
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_plain_language.cmake
 )
 set_tests_properties(shell_plain_language PROPERTIES TIMEOUT 30)
+
+add_executable(shell-preview-decode
+  tests/preview_decode.cpp
+  src/thumbnail_decoder.cpp
+)
+target_include_directories(shell-preview-decode PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(shell-preview-decode PRIVATE
+  Qt6::Core
+  Qt6::Gui
+)
+add_test(NAME shell_preview_decode
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-preview-decode>
+)
+set_tests_properties(shell_preview_decode PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "THUMBNAIL_DECODE_OK"
+)
 
 add_executable(shell-ssd-gate
   tests/ssd_gate.cpp

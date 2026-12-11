@@ -13,10 +13,20 @@
 #include <memory>
 
 #include "drives_model.h"
+#include "preview_provider.h"
 #include "results_model.h"
 #include "scan_controller.h"
 
 namespace {
+
+// One gate for the process: the scan controller publishes the live session
+// through it, and the image provider reads previews through it.
+void installPreviewProvider(QQmlApplicationEngine& engine)
+{
+    static const auto gate = std::make_shared<byteback::shell::PreviewGate>();
+    ScanController::bindPreviewGate(gate);
+    engine.addImageProvider(QStringLiteral("preview"), new byteback::shell::PreviewImageProvider(gate));
+}
 
 bool firstDrivePayloadRoundTripped(const DrivesModel& model)
 {
@@ -235,6 +245,7 @@ void auditTextFormats(QObject* object, int expectedPlainTextFormat, int& textCou
 int runProductionQmlSmoke()
 {
     QQmlApplicationEngine engine;
+    installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
         std::fprintf(stderr, "SMOKE_FAIL production QML scene did not instantiate\n");
@@ -456,6 +467,7 @@ int main(int argc, char* argv[])
     }
 
     QQmlApplicationEngine engine;
+    installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
         return 1;

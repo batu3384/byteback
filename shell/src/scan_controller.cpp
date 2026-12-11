@@ -13,6 +13,7 @@
 // evidence-disk classification in Qt code.
 #include "api/api_common.h"
 #include "api/api_session.h"
+#include "preview_gate.h"
 
 namespace byteback::shell {
 
@@ -231,6 +232,10 @@ void ScanController::startScan(const QString& driveId, bool deep)
         return;
     }
 
+    if (previewGate_) {
+        std::unique_lock lock(previewGate_->mutex);
+        previewGate_->session = session_;
+    }
     terminalEventSeen_ = false;
     resultsModel_.setPageReader([session = session_](uint64_t afterFileId, uint32_t limit,
                                                     bb_file_entry* out, uint32_t* count,
@@ -442,13 +447,25 @@ void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& err
     }
 }
 
+std::shared_ptr<byteback::shell::PreviewGate> ScanController::previewGate_;
+
+void ScanController::bindPreviewGate(std::shared_ptr<byteback::shell::PreviewGate> gate)
+{
+    previewGate_ = std::move(gate);
+}
+
 void ScanController::destroySession()
 {
     if (session_ == nullptr) {
         return;
     }
-    // Unbind first: a page read after destroy would use a dangling session.
+    // Unbind first: a page or preview read after destroy would use a dangling
+    // session. The exclusive lock waits for every in-flight preview read.
     resultsModel_.setPageReader(nullptr);
+    if (previewGate_) {
+        std::unique_lock lock(previewGate_->mutex);
+        previewGate_->session = nullptr;
+    }
     bb_scan_destroy(session_);
     session_ = nullptr;
     scanDir_.reset();

@@ -16,6 +16,10 @@
 
 class QTemporaryDir;
 
+namespace byteback::shell {
+struct PreviewGate;
+}
+
 class ScanController : public QObject
 {
     Q_OBJECT
@@ -39,6 +43,10 @@ public:
 
     explicit ScanController(QObject* parent = nullptr);
     ~ScanController() override;
+
+    // Called once at startup, before QML loads. The session pointer is published
+    // through this gate so image previews read the live session safely.
+    static void bindPreviewGate(std::shared_ptr<byteback::shell::PreviewGate> gate);
 
     State state() const;
     double progress() const;
@@ -95,6 +103,8 @@ private:
     void setFilesFound(int filesFound);
     void setScanDbOnEvidence(bool onEvidence);
     void setErrorMessage(const QString& errorMessage);
+
+    static std::shared_ptr<byteback::shell::PreviewGate> previewGate_;
 
     ResultsModel resultsModel_;
     bb_scan_session* session_ = nullptr;
