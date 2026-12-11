@@ -1,0 +1,110 @@
+name: Release (Windows)
+
+# A pushed version tag (v1.0.0) builds, tests, packages and publishes the
+# release. A manual run builds the same artifacts without publishing anything.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package, without the leading v'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package Windows release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '${{ inputs.version }}' }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "version '$v' is not MAJOR.MINOR.PATCH" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          aqtversion: '==3.3.0'
+          cache: true
+
+      - name: Enable MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure and build shell (Release)
+        shell: pwsh
+        run: |
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+          cmake --build shell/build --config Release --parallel
+
+      - name: Shell tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          BYTEBACK_SMOKE_REQUIRE_DRIVES: '1'
+        run: ctest --test-dir shell/build -C Release --output-on-failure
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Stage portable folder and zip
+        shell: pwsh
+        run: pwsh -File scripts/package-windows.ps1 -Version '${{ steps.version.outputs.version }}' -QtBin "$env:QT_ROOT_DIR/bin"
+
+      - name: Smoke-test the staged application
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # Drop Qt from PATH, so the run uses only the DLLs staged next to the exe.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Qt\\' }) -join ';'
+          $exe = "dist/byteback-${{ steps.version.outputs.version }}-win64/byteback-shell.exe"
+          $out = & $exe --smoke 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "staged application failed its smoke test" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=${{ steps.version.outputs.version }}" installer\byteback.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -File -Include *.exe, *.zip | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteback-${{ steps.version.outputs.version }}-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS.txt `
+            --title "Byteback $env:GITHUB_REF_NAME" --generate-notes

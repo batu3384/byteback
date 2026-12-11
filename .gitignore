@@ -52,3 +52,6 @@ release/
 # Native test .dd residue (clone/roundtrip fixtures written to cwd)
 /*.dd
 /engine/*.dd
+
+# Release artifacts from scripts/package-windows.ps1
+/dist/
