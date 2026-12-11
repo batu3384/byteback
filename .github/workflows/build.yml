@@ -112,7 +112,7 @@ jobs:
 
       - name: Verify native artifact
         run: |
-          if (-Not (Test-Path native\build\Release\byteback_engine.node)) {
+          if (-Not (Test-Path engine\build\Release\byteback_engine.node)) {
             throw "byteback_engine.node was not produced"
           }
         shell: pwsh
