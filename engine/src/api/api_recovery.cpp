@@ -345,6 +345,7 @@ struct RecoverJob {
     int driveIndex = 0;
     std::vector<uint64_t> ids; // request-order echo for per-file results
     std::string volumePath; // evidence image path; empty for physical drives
+    std::shared_ptr<byteback::VirtualRaid> raid; // assembled RAID set, when the source is one
     std::shared_ptr<byteback::DiskReader> fvek; // unlocked key of an encrypted source, if any
 };
 
@@ -430,7 +431,7 @@ void recoverWorker(RecoverJob job) {
                 } else {
                     std::string err;
                     if (!byteback::bindReaderForRecord(reader, rec, job.driveIndex,
-                                                       nullptr, err, job.volumePath)) {
+                                                       job.raid, err, job.volumePath)) {
                         one.success = false;
                         one.error = err;
                     } else {
@@ -551,7 +552,7 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError("bb_recover_files: invalid source id: " + s->sourceId);
         return -1;
     }
@@ -658,6 +659,7 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
     job.driveIndex = driveIndex;
     job.volumePath = target.imagePath;
     job.fvek = s->fvek;
+    job.raid = s->raid;
 
     // One recovery batch at a time per session. The mutex serializes the
     // thread lifecycle against bb_scan_destroy's join; the flag is the
@@ -704,7 +706,7 @@ bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError(std::string(caller) + ": invalid source id: " + s->sourceId);
         return false;
     }
@@ -715,7 +717,7 @@ bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
     }
     rec = records[0];
     if (rec.residentData.empty() &&
-        !byteback::bindReaderForRecord(reader, rec, driveIndex, nullptr, err, target.imagePath)) {
+        !byteback::bindReaderForRecord(reader, rec, driveIndex, s->raid, err, target.imagePath)) {
         setError(std::string(caller) + ": " + err);
         return false;
     }

@@ -214,6 +214,9 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
 PhysicalMediaIdentity capturePhysicalMediaIdentity(int driveIndex, byteback::DiskReader* reader);
 bool physicalMediaIdentityMatches(const PhysicalMediaIdentity& original,
                                   const PhysicalMediaIdentity& current);
+// The session's source for reads: a RAID set resolves to the "raid" drive path with no drive index.
+bool resolveScanSource(const bb_scan_session& session, std::string& drivePath, byteback::ScanTarget& target,
+                       int& driveIndex);
 bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
                                 std::string& err);
 

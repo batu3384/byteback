@@ -875,7 +875,12 @@ namespace byteback::api {
 
 // Detects the layout of a RAID set's member images and builds the assembled volume.
 // Members must be image files in this release; a physical drive is refused.
-std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& memberList, std::string& err) {
+std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& sourceId, std::string& err) {
+    if (!isRaidSourceId(sourceId)) {
+        err = "not a RAID set: " + sourceId;
+        return nullptr;
+    }
+    const std::string memberList = sourceId.substr(sizeof(kRaidPrefix) - 1);
     std::vector<std::string> paths;
     for (size_t start = 0;;) {
         const size_t bar = memberList.find('|', start);
@@ -988,7 +993,7 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
             return nullptr;
         }
         std::string err;
-        s->raid = byteback::api::assembleRaidSet(s->sourceId.substr(sizeof(byteback::api::kRaidPrefix) - 1), err);
+        s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
         if (!s->raid) {
             setError("bb_scan_create: " + err);
             delete s;
@@ -1537,6 +1542,7 @@ int bb_detect_encryption(const char* source_id) {
 }
 
 int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
+                      int (*progress)(uint64_t current, uint64_t total, void* user),
                       bb_content_match_cb cb, void* user) {
     if (!s || !query || !cb) {
         setError("bb_content_search: null argument");
@@ -1555,7 +1561,7 @@ int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+    if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError("bb_content_search: invalid source id: " + s->sourceId);
         return -1;
     }
@@ -1565,8 +1571,15 @@ int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
         return -1;
     }
     byteback::DiskReader reader;
-    const bool opened = !target.imagePath.empty() ? reader.attachEvidenceImage(target.imagePath, &err)
-                                                   : reader.openDrive(driveIndex);
+    bool opened = false;
+    if (s->raid) {
+        reader.setRaidBackend(s->raid);
+        opened = true;
+    } else if (!target.imagePath.empty()) {
+        opened = reader.attachEvidenceImage(target.imagePath, &err);
+    } else {
+        opened = reader.openDrive(driveIndex);
+    }
     if (!opened) {
         setError("bb_content_search: cannot open the source");
         return -1;
@@ -1577,6 +1590,7 @@ int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
     byteback::ContentSearchOptions opts;
     opts.useRegex = use_regex != 0;
     int matches = 0;
+    std::atomic<bool> running{true};
     const int status = byteback::runContentSearch(
         s->store, reader, s->scanId, query, opts,
         [&](const byteback::FileRecord& fr) {
@@ -1586,8 +1600,15 @@ int bb_content_search(bb_scan_session* s, const char* query, int use_regex,
             ++matches;
             cb(&entry, user);
         },
-        nullptr, nullptr);
+        [&](uint64_t current, uint64_t total) {
+            if (progress && progress(current, total, user) == 0) running.store(false);
+        },
+        &running);
     if (status == byteback::kContentSearchComplete) return matches;
+    if (status == byteback::kContentSearchStopped) {
+        setError("bb_content_search: stopped");
+        return -2;
+    }
     setError("bb_content_search: search stopped with status " + std::to_string(status));
     return -1;
 }

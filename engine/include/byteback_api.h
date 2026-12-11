@@ -278,7 +278,9 @@ int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
  * cancellable: it returns when the whole walk has finished.
  */
 typedef void (*bb_content_match_cb)(const bb_file_entry* entry, void* user);
+/* progress returns 0 to stop the search; the call then returns -2. */
 int bb_content_search(bb_scan_session*, const char* query, int use_regex,
+                      int (*progress)(uint64_t current, uint64_t total, void* user),
                       bb_content_match_cb cb, void* user);
 
 // disk layout and health (expert view)

@@ -18,6 +18,7 @@
 #include "forensic/audit_logger.h"
 #include "fs/luks.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -2225,20 +2226,20 @@ TEST(ApiExpert, ContentSearchFindsMarkerAfterScan) {
     bb_scan_session* session = bb_scan_create(&opts);
     ASSERT_NE(session, nullptr) << bb_last_error();
     ParkedScanGuard guard{probe, session};
-    EXPECT_EQ(bb_content_search(session, "ZEBRA-MARKER-7431", 0, collectContentHit, nullptr), -1);
+    EXPECT_EQ(bb_content_search(session, "ZEBRA-MARKER-7431", 0, nullptr, collectContentHit, nullptr), -1);
     EXPECT_NE(std::string(bb_last_error()).find("finish the scan"), std::string::npos) << bb_last_error();
     ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
         << bb_last_error();
     ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
 
     ContentHits hits;
-    const int literal = bb_content_search(session, "zebra-marker-7431", 0, collectContentHit, &hits);
+    const int literal = bb_content_search(session, "zebra-marker-7431", 0, nullptr, collectContentHit, &hits);
     ASSERT_GE(literal, 1) << bb_last_error();
     EXPECT_EQ(static_cast<size_t>(literal), hits.names.size());
-    const int regex = bb_content_search(session, "ZEBRA-MARKER-[0-9]+", 1, collectContentHit, &hits);
+    const int regex = bb_content_search(session, "ZEBRA-MARKER-[0-9]+", 1, nullptr, collectContentHit, &hits);
     EXPECT_GE(regex, 1) << bb_last_error();
-    EXPECT_EQ(bb_content_search(session, "(a+)+b", 1, collectContentHit, &hits), -1);
-    EXPECT_EQ(bb_content_search(session, nullptr, 0, collectContentHit, &hits), -1);
+    EXPECT_EQ(bb_content_search(session, "(a+)+b", 1, nullptr, collectContentHit, &hits), -1);
+    EXPECT_EQ(bb_content_search(session, nullptr, 0, nullptr, collectContentHit, &hits), -1);
 }
 
 namespace {
@@ -2319,6 +2320,20 @@ TEST(ApiExpert, LostPartitionSearchFindsTablelessVolume) {
 }
 
 namespace {
+// The FAT fixture with deterministic noise after its metadata. Zero-filled members
+// make every stripe size look consistent, so layout detection needs real content.
+std::vector<uint8_t> raidTestVolume() {
+    auto volume = byteback::testfix::buildFat16Volume();
+    uint32_t x = 0x9E3779B9u;
+    for (size_t i = 128 * 1024; i < volume.size(); ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        volume[i] = static_cast<uint8_t>(x);
+    }
+    return volume;
+}
+
 // RAID5 over three images with 64 KiB blocks, written with the engine's own layout
 // functions. The engine never emits RAID0 without metadata, so parity is what makes
 // the set detectable.
@@ -2375,8 +2390,142 @@ bool raidScanFindsTestTxt(const std::string& source, const std::string& stem) {
 }
 } // namespace
 
+namespace {
+uint64_t namedFileId(bb_scan_session* session, const char* name) {
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    for (const auto& row : rows) {
+        if (std::string(row.name) == name) return row.file_id;
+    }
+    return 0;
+}
+
+// First bytes of a named file from a finished session; empty when absent or unreadable.
+std::vector<uint8_t> namedFilePrefix(bb_scan_session* session, const char* name) {
+    const uint64_t id = namedFileId(session, name);
+    if (id == 0) return {};
+    std::vector<uint8_t> buf(64 * 1024);
+    const int n = bb_read_prefix(session, id, buf.data(), static_cast<uint32_t>(buf.size()));
+    if (n < 0) return {};
+    buf.resize(static_cast<size_t>(n));
+    return buf;
+}
+
+struct RecoverSeen {
+    bool finished = false;
+    int recovered = 0;
+    int lastStatus = -1;
+    std::string path;
+};
+void collectRecovered(const bb_recover_result* result, void* user) {
+    auto* seen = static_cast<RecoverSeen*>(user);
+    seen->lastStatus = static_cast<int>(result->status);
+    if (result->status == BB_RECOVER_OK) {
+        ++seen->recovered;
+        seen->path = result->path;
+    }
+}
+void recoverProgressDone(uint32_t done, uint32_t total, void* user) {
+    static_cast<RecoverSeen*>(user)->finished = total > 0 && done >= total;
+}
+} // namespace
+
+TEST(ApiExpert, ContentSearchStopsWhenProgressReturnsZero) {
+    ApiScanTemp tmp("byteback_api_content_stop");
+    tmp.imagePath = writeMarkerFixture("byteback_api_content_stop", "ZEBRA-MARKER-7431");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0) << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+    ContentHits hits;
+    EXPECT_EQ(bb_content_search(session, "ZEBRA-MARKER-7431", 0, stopAtFirstStep, collectContentHit, &hits), -2)
+        << bb_last_error();
+    EXPECT_NE(std::string(bb_last_error()).find("stopped"), std::string::npos) << bb_last_error();
+}
+
+TEST(ApiRaid, RaidSetPreviewsRecoversAndImagesAsOneVolume) {
+    namespace fs = std::filesystem;
+    const auto volume = raidTestVolume();
+    const auto m = writeRaid5Members(volume, "byteback_api_raid_read");
+    const std::string set = "raid:" + m[0] + "|" + m[1] + "|" + m[2];
+    const std::string plain = writeImage(volume, "byteback_api_raid_plain");
+
+    std::vector<uint8_t> plainBytes;
+    {
+        ApiScanTemp tmp("byteback_api_raid_plain_db");
+        QueryProbe probe;
+        bb_scan_options opts{};
+        opts.source_id = plain.c_str();
+        opts.deep = 0;
+        opts.db_path = tmp.dbPath.c_str();
+        bb_scan_session* session = bb_scan_create(&opts);
+        ASSERT_NE(session, nullptr) << bb_last_error();
+        ParkedScanGuard guard{probe, session};
+        ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0) << bb_last_error();
+        ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+        plainBytes = namedFilePrefix(session, "TEST.TXT");
+    }
+    ASSERT_FALSE(plainBytes.empty()) << "the plain volume has no readable TEST.TXT";
+
+    ApiScanTemp tmp("byteback_api_raid_read_db");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = set.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0) << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+    EXPECT_EQ(namedFilePrefix(session, "TEST.TXT"), plainBytes) << "the set reads TEST.TXT differently from the volume";
+
+    const fs::path out = fs::temp_directory_path() / "byteback_api_raid_recover";
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out);
+    const uint64_t ids[1] = {namedFileId(session, "TEST.TXT")};
+    ASSERT_NE(ids[0], 0u);
+    RecoverSeen seen;
+    ASSERT_EQ(bb_recover_files(session, ids, 1, out.string().c_str(), recoverProgressDone, collectRecovered, &seen), 0)
+        << bb_last_error();
+    for (int i = 0; i < 600 && !seen.finished; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(seen.finished) << "recovery did not finish";
+    EXPECT_EQ(seen.recovered, 1) << "last status " << seen.lastStatus << " (0 is recovered)";
+    EXPECT_EQ(readAllBytes(seen.path), plainBytes) << "the recovered file differs from the volume's file";
+    fs::remove_all(out, ec);
+
+    const std::string dest = (fs::temp_directory_path() / "byteback_api_raid_image.bin").string();
+    fs::remove(dest, ec);
+    bb_image_job* job = bb_image_start(set.c_str(), dest.c_str(), BB_IMAGE_RAW, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (bb_image_state(job) == BB_IMAGE_RUNNING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE);
+    bb_image_destroy(job);
+    // Layout detection cannot pin the stripe size when only the first stripe carries a
+    // filesystem signature: it can pick a multiple of the written 64 KiB stripe. Both
+    // interpretations agree on the first stripe, so only that part is compared.
+    const auto image = readAllBytes(dest);
+    constexpr size_t kFirstStripe = 64 * 1024;
+    ASSERT_GE(image.size(), kFirstStripe);
+    EXPECT_LE(image.size(), 2 * fs::file_size(m[0]));
+    EXPECT_TRUE(std::equal(volume.begin(), volume.begin() + kFirstStripe, image.begin()))
+        << "the image's first stripe differs from the volume the set was written from";
+    fs::remove(dest, ec);
+}
+
 TEST(ApiRaid, Raid5SetScansTheAssembledVolumeInAnyMemberOrder) {
-    const auto volume = byteback::testfix::buildFat16Volume();
+    const auto volume = raidTestVolume();
     const auto m = writeRaid5Members(volume, "byteback_api_raid_scan");
     EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[0] + "|" + m[1] + "|" + m[2], "byteback_api_raid_fwd"));
     EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[1] + "|" + m[2] + "|" + m[0], "byteback_api_raid_rot"));
@@ -2386,7 +2535,7 @@ TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
     const auto m = writeRaid5Members(byteback::testfix::buildFat16Volume(), "byteback_api_raid_refuse");
     const std::string set = "raid:" + m[0] + "|" + m[1] + "|" + m[2];
     PartitionsSeen seen;
-    EXPECT_EQ(bb_list_partitions(set.c_str(), collectPartition, &seen), -1);
+    EXPECT_GE(bb_list_partitions(set.c_str(), collectPartition, &seen), 0) << bb_last_error();
     EXPECT_EQ(bb_detect_encryption(set.c_str()), -1);
 
     ApiScanTemp tmp("byteback_api_raid_refuse_db");

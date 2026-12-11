@@ -27,6 +27,7 @@ using byteback::api::setError;
 struct bb_image_job {
     std::atomic<int> state{BB_IMAGE_RUNNING};
     std::string md5; // written before state turns terminal
+    std::unique_ptr<byteback::DiskReader> reader; // assembled RAID source; the writer reads through it
     std::unique_ptr<byteback::DiskImager> imager;
 };
 
@@ -38,6 +39,16 @@ void copyText(char* dst, size_t cap, const std::string& src) {
 
 // Opens the source read-only. Returns false with the facade error set.
 bool openSource(const char* caller, const char* sourceId, byteback::DiskReader& reader) {
+    if (byteback::api::isRaidSourceId(sourceId)) {
+        std::string err;
+        const auto raid = byteback::api::assembleRaidSet(sourceId, err);
+        if (!raid) {
+            setError(std::string(caller) + ": " + err);
+            return false;
+        }
+        reader.setRaidBackend(raid);
+        return true;
+    }
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
@@ -125,6 +136,10 @@ int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out) 
             setError("bb_raid_detect: null member id");
             return -1;
         }
+        if (byteback::api::isRaidSourceId(source_ids[i])) {
+            setError("bb_raid_detect: members must be drives or images, not RAID sets");
+            return -1;
+        }
         owned.push_back(std::make_unique<byteback::DiskReader>());
         if (!openSource("bb_raid_detect", source_ids[i], *owned.back())) return -1;
         members.push_back(owned.back().get());
@@ -162,13 +177,15 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
         setError("bb_image_start: invalid argument");
         return nullptr;
     }
+    const bool raidSource = byteback::api::isRaidSourceId(source_id);
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
-    if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
+    if (!raidSource && !byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
         setError(std::string("bb_image_start: invalid source id: ") + source_id);
         return nullptr;
     }
+    if (raidSource) driveIndex = -1; // a RAID set is never a physical disk: no evidence-disk check applies
 
     std::error_code ec;
     const fs::path dest = byteback::utf8Path(dest_path);
@@ -202,15 +219,9 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
         break;
     }
 
-    byteback::DiskReader probe;
-    std::string err;
-    const bool opened = !target.imagePath.empty() ? probe.attachEvidenceImage(target.imagePath, &err)
-                                                   : probe.openDrive(driveIndex);
-    if (!opened) {
-        setError("bb_image_start: cannot open the source");
-        return nullptr;
-    }
-    const uint64_t sourceBytes = probe.getDiskSize();
+    auto sourceReader = std::make_unique<byteback::DiskReader>();
+    if (!openSource("bb_image_start", source_id, *sourceReader)) return nullptr;
+    const uint64_t sourceBytes = sourceReader->getDiskSize();
     const fs::space_info space = fs::space(dest.parent_path(), ec);
     // Conservative: an EWF image may be smaller than the source, but the full
     // size is required up front so a run never fails half way for lack of room.
@@ -223,9 +234,7 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
     auto job = std::make_unique<bb_image_job>();
     bb_image_job* raw = job.get();
     job->imager = std::make_unique<byteback::DiskImager>();
-    job->imager->startImaging(
-        target.imagePath.empty() ? driveIndex : -1, std::string(dest_path),
-        [raw, cb, user](uint64_t current, uint64_t total) {
+    const auto onProgress = [raw, cb, user](uint64_t current, uint64_t total) {
             if (cb) cb(current, total, user);
             if (total == 0) {
                 raw->state.store(BB_IMAGE_FAILED);
@@ -233,9 +242,16 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
                 raw->md5 = raw->imager->lastImageMd5();
                 raw->state.store(raw->imager->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE);
             }
-        },
-        format == BB_IMAGE_EWF ? byteback::ImageFormat::Ewf : byteback::ImageFormat::Raw,
-        byteback::EwfOptions(), target.imagePath);
+    };
+    const auto imageFormat = format == BB_IMAGE_EWF ? byteback::ImageFormat::Ewf : byteback::ImageFormat::Raw;
+    if (raidSource) {
+        job->reader = std::move(sourceReader);
+        job->imager->startImagingFromReader(*job->reader, std::string(dest_path), onProgress, imageFormat,
+                                            byteback::EwfOptions());
+    } else {
+        job->imager->startImaging(target.imagePath.empty() ? driveIndex : -1, std::string(dest_path), onProgress,
+                                  imageFormat, byteback::EwfOptions(), target.imagePath);
+    }
     return job.release();
 }
 
@@ -272,7 +288,7 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
     std::string drivePath;
     int driveIndex = 0;
     if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
-        setError(std::string("bb_drive_health: invalid source id: ") + source_id);
+        setError(std::string("bb_drive_health: not a physical drive: ") + source_id);
         return -1;
     }
     if (driveIndex < 0 || !target.imagePath.empty()) {
