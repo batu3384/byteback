@@ -183,6 +183,21 @@ ResultsModel::Load ResultsModel::loadPage(uint64_t afterFileId)
     return Load::Failed;
 }
 
+QVariantMap ResultsModel::rowAt(int row) const
+{
+    if (row < 0 || row >= rows_.size()) {
+        return {};
+    }
+    const Row& r = rows_.at(row);
+    return {
+        {QStringLiteral("fileId"), QVariant::fromValue(static_cast<qulonglong>(r.fileId))},
+        {QStringLiteral("name"), r.name},
+        {QStringLiteral("path"), r.path},
+        {QStringLiteral("sizeBytes"), QVariant::fromValue(static_cast<qulonglong>(r.sizeBytes))},
+        {QStringLiteral("confidenceTier"), r.confidenceTier},
+    };
+}
+
 int ResultsModel::generation() const
 {
     return static_cast<int>(generation_);

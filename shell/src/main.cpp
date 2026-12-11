@@ -259,7 +259,7 @@ int runProductionQmlSmoke()
     // the instantiated scene end to end.
     const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
                                        QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
-                                       QStringLiteral("ResultsPage.qml")};
+                                       QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -329,6 +329,12 @@ Text {
           {QStringLiteral("driveLabel"), QStringLiteral("probe")}, {QStringLiteral("isSsd"), -1}}},
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("PreviewPane.qml"),
+         {{QStringLiteral("row"), QVariantMap{{QStringLiteral("fileId"), 1},
+                                              {QStringLiteral("name"), QStringLiteral("probe")},
+                                              {QStringLiteral("path"), QStringLiteral("probe")},
+                                              {QStringLiteral("sizeBytes"), 0}}},
+          {QStringLiteral("generation"), 0}}},
     };
     for (const auto& [name, props] : pages) {
         QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/") + name));

@@ -16,7 +16,9 @@ namespace {
 
 // The engine preview prefix. bb_read_preview rejects smaller buffers.
 constexpr uint32_t kPreviewCapBytes = 64 * 1024;
-constexpr int kThumbnailEdge = 160;
+// Grid thumbnails ask for 160 px; the selection pane asks for up to 640 px.
+constexpr int kDefaultEdge = 160;
+constexpr int kMaxEdge = 640;
 const QString kNoPreview = QStringLiteral("No preview");
 
 class PreviewResponse : public QQuickImageResponse
@@ -89,8 +91,8 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
 
     bool idOk = false;
     const uint64_t fileId = id.section(QLatin1Char('/'), 0, 0).toULongLong(&idOk);
-    const int maxEdge = requestedSize.width() > 0 ? qMin(requestedSize.width(), kThumbnailEdge)
-                                                  : kThumbnailEdge;
+    const int requested = qMax(requestedSize.width(), requestedSize.height());
+    const int maxEdge = requested > 0 ? qMin(requested, kMaxEdge) : kDefaultEdge;
     const QString key = id + QLatin1Char('@') + QString::number(maxEdge);
 
     // The job is moved into the queued call, so its last reference (and its

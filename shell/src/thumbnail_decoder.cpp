@@ -54,10 +54,11 @@ bool ThumbnailCache::get(const QString& key, QImage& out)
 void ThumbnailCache::put(const QString& key, const QImage& image)
 {
     QMutexLocker lock(&mutex_);
-    cache_.insert(key, new QImage(image));
+    const auto cost = static_cast<int>(qMax<qsizetype>(1, image.sizeInBytes() / 1024));
+    cache_.insert(key, new QImage(image), cost);
 }
 
-int ThumbnailCache::size()
+int ThumbnailCache::count()
 {
     QMutexLocker lock(&mutex_);
     return static_cast<int>(cache_.count());

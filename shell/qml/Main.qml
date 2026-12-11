@@ -1,13 +1,18 @@
 import QtQuick
 import QtQuick.Controls
+import "Theme.js" as Theme
 
 ApplicationWindow {
     id: window
-    width: 760
-    height: 520
+    width: 880
+    height: 600
+    minimumWidth: 640
+    minimumHeight: 480
     visible: true
     title: "Byteback"
-    color: "#f3f3f3"
+    color: window.tokens.window
+
+    readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
     DrivesModel {
         id: drivesModel
@@ -17,8 +22,8 @@ ApplicationWindow {
         id: scanController
     }
 
-    // Pages offer Back only when no scan is running; while one runs, Cancel
-    // is the only exit.
+    // Each page is a plain step in one flow. A running scan keeps its page
+    // on screen; Cancel is the only way out of it.
     StackView {
         id: stack
         anchors.fill: parent

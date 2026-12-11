@@ -31,7 +31,9 @@ qt_add_qml_module(byteback-shell
     qml/ScanTypePage.qml
     qml/ScanningPage.qml
     qml/ResultsPage.qml
+    qml/PreviewPane.qml
     qml/Format.js
+    qml/Theme.js
   SOURCES
     src/drives_model.h
     src/drives_model.cpp

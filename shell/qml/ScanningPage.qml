@@ -1,9 +1,11 @@
 import QtQuick
 import QtQuick.Controls
+import "Theme.js" as Theme
 
 Item {
     id: page
     required property var scan
+    readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
     property bool cancelRequested: false
     readonly property bool active: page.scan.state === ScanController.Scanning ||
@@ -21,71 +23,71 @@ Item {
         return "Search stopped"
     }
 
-    Text {
-        id: scanTitle
+    Column {
+        id: status
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: 16
-        font.bold: true
-        font.pixelSize: 22
-        wrapMode: Text.WordWrap
-        textFormat: Text.PlainText
-        text: page.titleText() +
-              (page.scan.state === ScanController.Failed && page.scan.errorMessage.length > 0 ?
-                   ": " + page.scan.errorMessage : "")
-    }
+        anchors.margins: Theme.space.lg
+        spacing: Theme.space.sm
 
-    ProgressBar {
-        id: scanProgress
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: scanTitle.bottom
-        anchors.leftMargin: 16
-        anchors.rightMargin: 16
-        anchors.topMargin: 12
-        from: 0
-        to: 1
-        value: page.scan.progress
-    }
+        Text {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.title
+            font.bold: true
+            color: page.tokens.text
+            textFormat: Text.PlainText
+            text: page.titleText() +
+                  (page.scan.state === ScanController.Failed && page.scan.errorMessage.length > 0 ?
+                       ": " + page.scan.errorMessage : "")
+        }
 
-    Text {
-        id: scanCount
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: scanProgress.bottom
-        anchors.leftMargin: 16
-        anchors.rightMargin: 16
-        anchors.topMargin: 10
-        color: "#555555"
-        wrapMode: Text.WordWrap
-        textFormat: Text.PlainText
-        text: page.scan.filesFound + " files found so far"
-    }
+        ProgressBar {
+            width: parent.width
+            from: 0
+            to: 1
+            value: page.scan.progress
+        }
 
-    Text {
-        id: evidenceNotice
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: scanCount.bottom
-        anchors.leftMargin: 16
-        anchors.rightMargin: 16
-        anchors.topMargin: 6
-        height: visible ? implicitHeight : 0
-        visible: page.scan.scanDbOnEvidence
-        wrapMode: Text.WordWrap
-        color: "#a4262c"
-        textFormat: Text.PlainText
-        text: "Scan data is being saved on the drive being scanned, because no other drive is available. Saving can overwrite deleted files on that drive. Connect a second drive to avoid this."
+        Text {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.body
+            color: page.tokens.textMuted
+            textFormat: Text.PlainText
+            text: page.scan.filesFound + " files found so far"
+        }
+
+        Rectangle {
+            id: evidenceNotice
+            width: parent.width
+            visible: page.scan.scanDbOnEvidence
+            height: visible ? evidenceText.implicitHeight + Theme.space.md * 2 : 0
+            radius: Theme.radius.card
+            color: page.tokens.warningSurface
+
+            Text {
+                id: evidenceText
+                anchors.fill: parent
+                anchors.margins: Theme.space.md
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: page.tokens.warning
+                textFormat: Text.PlainText
+                text: "Scan data is being saved on the drive being scanned, because no other drive is available. Saving can overwrite deleted files on that drive. Connect a second drive to avoid this."
+            }
+        }
     }
 
     Text {
         anchors.centerIn: parent
-        width: parent.width - 32
+        width: parent.width - Theme.space.xl * 2
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
         visible: page.scan.filesFound === 0 && page.scan.state === ScanController.Completed
-        color: "#666666"
+        font.pixelSize: Theme.fontSize.body
+        color: page.tokens.textMuted
         textFormat: Text.PlainText
         text: "No recoverable files were found on this drive."
     }
@@ -93,9 +95,8 @@ Item {
     Row {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.rightMargin: 16
-        anchors.bottomMargin: 16
-        spacing: 8
+        anchors.margins: Theme.space.lg
+        spacing: Theme.space.sm
 
         Button {
             text: "Back to start"

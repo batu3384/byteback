@@ -95,17 +95,20 @@ void zeroEdgeIsNull()
     check(decodeThumbnail(encode(sample(16, 16), "png"), 0).isNull(), "zero edge yields no thumbnail");
 }
 
-void cacheEvictsLeastRecentlyUsed()
+// A 1 MB image costs 1024 KB, so the budget holds exactly kBudgetKilobytes / 1024 of them.
+void cacheEvictsLeastRecentlyUsedWithinByteBudget()
 {
     ThumbnailCache cache;
-    const QImage thumb = sample(8, 8);
-    for (int i = 0; i < ThumbnailCache::kCapacity + 44; ++i) {
-        cache.put(QStringLiteral("key-%1").arg(i), thumb);
+    const QImage big(1024, 256, QImage::Format_ARGB32_Premultiplied);
+    const int fits = ThumbnailCache::kBudgetKilobytes / 1024;
+    for (int i = 0; i < fits + 36; ++i) {
+        cache.put(QStringLiteral("key-%1").arg(i), big);
     }
-    check(cache.size() == ThumbnailCache::kCapacity, "cache holds at most its capacity");
+    check(cache.count() == fits, "cache holds exactly its byte budget");
     QImage out;
     check(!cache.get(QStringLiteral("key-0"), out), "oldest entry was evicted");
-    check(cache.get(QStringLiteral("key-299"), out) && out.width() == 8, "newest entry is served");
+    check(cache.get(QStringLiteral("key-%1").arg(fits + 35), out) && out.width() == 1024,
+          "newest entry is served");
 }
 
 } // namespace
@@ -119,7 +122,7 @@ int main()
     truncatedJpegIsBoundedOrNull();
     oversizedHeaderIsRejected();
     zeroEdgeIsNull();
-    cacheEvictsLeastRecentlyUsed();
+    cacheEvictsLeastRecentlyUsedWithinByteBudget();
     if (failures != 0) {
         return 1;
     }

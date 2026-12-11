@@ -179,6 +179,10 @@ void totalCountTracksStreamedBatchesWithoutRowCopies()
           static_cast<long long>(facade.cursors.size()));
 
     model.reload();
+    check(model.rowAt(0).value(QStringLiteral("fileId")).toULongLong() == 1 &&
+              model.rowAt(0).value(QStringLiteral("name")).isValid() &&
+              model.rowAt(model.rowCount()).isEmpty(),
+          "rowAt returns loaded fields and nothing past the page", model.rowCount());
     model.clearResults();
     check(model.totalCount() == 0 && model.rowCount() == 0 && model.pageIndex() == 0,
           "clear resets count, rows and the walk", model.totalCount());

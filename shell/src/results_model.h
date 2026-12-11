@@ -4,6 +4,7 @@
 #include <QAbstractListModel>
 #include <QHash>
 #include <QString>
+#include <QVariantMap>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
@@ -73,6 +74,9 @@ public:
     Q_INVOKABLE void reload();
     Q_INVOKABLE void nextPage();
     Q_INVOKABLE void prevPage();
+    // Fields of one loaded row for selection and the preview pane. Empty when
+    // the row is out of range.
+    Q_INVOKABLE QVariantMap rowAt(int row) const;
     int generation() const;
     int totalCount() const;
     bool loadFailed() const;
