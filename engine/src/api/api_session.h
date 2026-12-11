@@ -8,6 +8,7 @@
 
 #include "byteback_api.h"
 #include "byteback_db.h"
+#include "byteback_io.h"
 #include "scan_coordinator.h"
 #include "scan/dedup_index.h"
 #include "forensic/audit_logger.h"
@@ -45,6 +46,13 @@ struct bb_scan_session {
     std::string sourceId;
     bool deep = false;
     std::string dbPath;
+    // Unlock: the secret lives only until bb_scan_start unlocks the source.
+    // fvek is the unlocked reader; legs, recovery and previews copy its key.
+    int unlockKind = 0;
+    std::string unlockSecret;
+    std::shared_ptr<byteback::DiskReader> fvek;
+    int64_t unlockPayloadSector = -1; // LUKS payload start; -1 when not LUKS
+    uint64_t unlockSizeSectors = 0;
     std::atomic<bool> holdsScanSlot{false};
 
     byteback::MetadataStore store;

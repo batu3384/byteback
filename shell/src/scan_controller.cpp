@@ -18,6 +18,7 @@
 #include "api/api_session.h"
 #include "expert_format.h"
 #include "preview_gate.h"
+#include "unlock_policy.h"
 
 namespace byteback::shell {
 
@@ -144,7 +145,12 @@ QString ScanController::errorMessage() const
     return errorMessage_;
 }
 
-void ScanController::startScan(const QString& driveId, bool deep)
+int ScanController::detectEncryption(const QString& driveId)
+{
+    return bb_detect_encryption(driveId.toUtf8().constData());
+}
+
+void ScanController::startScan(const QString& driveId, bool deep, const QString& secret)
 {
     // A session cannot be replaced while a recovery batch still uses it.
     if (state_ == Scanning || state_ == Paused || recoveryRunning_) {
@@ -233,6 +239,19 @@ void ScanController::startScan(const QString& driveId, bool deep)
     options.deep = deep ? 1 : 0;
     deepScan_ = deep;
     options.db_path = dbPath.constData();
+    // A failed detection is not an encrypted source: the scan reports the real error.
+    const int detected = bb_detect_encryption(sourceId.constData());
+    const int unlock = unlockKindFor(detected < 0 ? BB_ENCRYPTION_NONE : detected, secret);
+    if (unlock < 0) {
+        scanDir_.reset();
+        setScanDbOnEvidence(false);
+        setErrorMessage(QStringLiteral("Enter the password to scan this encrypted drive."));
+        setState(Failed);
+        return;
+    }
+    const QByteArray secretBytes = secret.toUtf8();
+    options.unlock_kind = unlock;
+    options.unlock_secret = unlock != BB_UNLOCK_NONE ? secretBytes.constData() : nullptr;
 
     session_ = bb_scan_create(&options);
     if (session_ == nullptr) {

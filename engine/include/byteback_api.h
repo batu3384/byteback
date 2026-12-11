@@ -50,10 +50,20 @@ typedef void (*bb_drive_cb)(const bb_drive_info* drive, void* user);
 int bb_list_drives(bb_drive_cb cb, void* user); // returns count or negative error
 
 // scan lifecycle
+/* Unlock kinds for bb_scan_options.unlock_kind. */
+typedef enum {
+  BB_UNLOCK_NONE               = 0, // source is not encrypted (or is read as is)
+  BB_UNLOCK_BITLOCKER_PASSWORD = 1, // BitLocker user password
+  BB_UNLOCK_BITLOCKER_RECOVERY = 2, // BitLocker 48-digit recovery key
+  BB_UNLOCK_LUKS1              = 3  // LUKS1 passphrase, for a container at the start of the source
+} bb_unlock_kind;
+
 typedef struct {
-  const char* source_id;   // drive id or image path
-  int         deep;        // 0 = quick (metadata), 1 = deep (metadata + unallocated carve)
-  const char* db_path;     // scan database path
+  const char* source_id;     // drive id or image path
+  int         deep;          // 0 = quick (metadata), 1 = deep (metadata + unallocated carve)
+  const char* db_path;       // scan database path
+  int         unlock_kind;   // bb_unlock_kind; BB_UNLOCK_NONE for a plain source
+  const char* unlock_secret; // password or key for unlock_kind; NULL when none
 } bb_scan_options;
 
 typedef struct {
@@ -106,7 +116,9 @@ typedef void (*bb_scan_event_cb)(bb_scan_event_kind kind, const char* error, voi
 /*
  * Create a scan session.
  * The engine copies the option strings it needs; opts itself remains
- * caller-owned.
+ * caller-owned. For an encrypted source, unlock_kind and unlock_secret say how
+ * to unlock it. The unlock happens in bb_scan_start, and the secret is dropped
+ * once the source is unlocked.
  */
 bb_scan_session* bb_scan_create(const bb_scan_options* opts);
 
@@ -256,6 +268,20 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
  */
 int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
                     bb_file_entry* out, uint32_t* count, uint32_t* generation);
+
+// encryption detection
+typedef enum {
+  BB_ENCRYPTION_NONE     = 0, // no BitLocker or LUKS1 container at the start of the source
+  BB_ENCRYPTION_BITLOCKER = 1,
+  BB_ENCRYPTION_LUKS1    = 2
+} bb_encryption_kind;
+
+/*
+ * Detect a BitLocker or LUKS1 container at the start of a source (drive id or
+ * image path). Encrypted partitions behind a partition table are not detected
+ * here. Returns a bb_encryption_kind or a negative error.
+ */
+int bb_detect_encryption(const char* source_id);
 
 // preview
 typedef enum {

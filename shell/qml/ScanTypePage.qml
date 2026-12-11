@@ -8,15 +8,20 @@ Item {
     required property string driveId
     required property string driveLabel
     required property int isSsd
+    required property int encryption
     readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
 
     // An SSD, or a drive we cannot confirm is not one, needs an explicit
     // acknowledgement before any search starts.
     readonly property bool needsAcknowledgement: page.isSsd !== 0
     property bool acknowledged: !page.needsAcknowledgement
+    // An encrypted drive is read only after its password is given.
+    readonly property bool needsSecret: page.encryption > 0
+    readonly property bool canStart: page.acknowledged && (!page.needsSecret || secretField.text.length > 0)
 
     function startSearch(deep) {
-        page.scan.startScan(page.driveId, deep)
+        page.scan.startScan(page.driveId, deep, secretField.text)
+        secretField.text = ""
         page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
     }
 
@@ -48,10 +53,53 @@ Item {
     }
 
     Rectangle {
-        id: ssdNoticeCard
+        id: unlockCard
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: heading.bottom
+        anchors.leftMargin: Theme.space.lg
+        anchors.rightMargin: Theme.space.lg
+        anchors.topMargin: Theme.space.md
+        height: visible ? unlockColumn.implicitHeight + Theme.space.md * 2 : 0
+        visible: page.needsSecret
+        radius: Theme.radius.card
+        color: page.tokens.surface
+        border.width: 1
+        border.color: page.tokens.border
+
+        Column {
+            id: unlockColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Theme.space.md
+            spacing: Theme.space.sm
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: "This drive is encrypted. Enter its password to scan it."
+            }
+
+            TextField {
+                id: secretField
+                objectName: "secretField"
+                width: parent.width
+                echoMode: TextInput.Password
+                placeholderText: "Password or recovery key"
+                Accessible.name: "Password or recovery key"
+            }
+        }
+    }
+
+    Rectangle {
+        id: ssdNoticeCard
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: unlockCard.bottom
         anchors.leftMargin: Theme.space.lg
         anchors.rightMargin: Theme.space.lg
         anchors.topMargin: Theme.space.md
@@ -139,7 +187,7 @@ Item {
             anchors.rightMargin: Theme.space.md
             anchors.verticalCenter: parent.verticalCenter
             text: "Start quick search"
-            enabled: page.acknowledged
+            enabled: page.canStart
             onClicked: page.startSearch(false)
         }
     }
@@ -192,7 +240,7 @@ Item {
             anchors.rightMargin: Theme.space.md
             anchors.verticalCenter: parent.verticalCenter
             text: "Start deep search"
-            enabled: page.acknowledged
+            enabled: page.canStart
             onClicked: page.startSearch(true)
         }
     }

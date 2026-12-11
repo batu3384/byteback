@@ -50,7 +50,9 @@ static_assert(sizeof(bb_drive_info) == 536, "bb_drive_info size changed");
 static_assert(offsetof(bb_scan_options, source_id) == 0, "bb_scan_options.source_id offset changed");
 static_assert(offsetof(bb_scan_options, deep) == 8, "bb_scan_options.deep offset changed");
 static_assert(offsetof(bb_scan_options, db_path) == 16, "bb_scan_options.db_path offset changed");
-static_assert(sizeof(bb_scan_options) == 24, "bb_scan_options size changed");
+static_assert(offsetof(bb_scan_options, unlock_kind) == 24, "bb_scan_options.unlock_kind offset changed");
+static_assert(offsetof(bb_scan_options, unlock_secret) == 32, "bb_scan_options.unlock_secret offset changed");
+static_assert(sizeof(bb_scan_options) == 40, "bb_scan_options size changed");
 
 // bb_scan_progress
 static_assert(offsetof(bb_scan_progress, bytes_scanned) == 0, "bb_scan_progress.bytes_scanned offset changed");
@@ -99,5 +101,10 @@ static_assert(BB_PREVIEW_IMAGE == 1, "BB_PREVIEW_IMAGE value changed");
 static_assert(BB_PREVIEW_TEXT == 2, "BB_PREVIEW_TEXT value changed");
 static_assert(BB_PREVIEW_OTHER == 3, "BB_PREVIEW_OTHER value changed");
 
+static_assert(BB_UNLOCK_NONE == 0 && BB_UNLOCK_BITLOCKER_PASSWORD == 1 &&
+              BB_UNLOCK_BITLOCKER_RECOVERY == 2 && BB_UNLOCK_LUKS1 == 3,
+              "bb_unlock_kind values changed");
+static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCRYPTION_LUKS1 == 2,
+              "bb_encryption_kind values changed");
 static_assert(sizeof(bb_audit_result) == 140, "bb_audit_result size changed");
 static_assert(offsetof(bb_audit_result, detail) == 12, "bb_audit_result.detail offset changed");

@@ -146,10 +146,12 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(offsetof(bb_drive_info, is_system), 524u);
     EXPECT_EQ(offsetof(bb_drive_info, is_ssd), 528u);
 
-    EXPECT_EQ(sizeof(bb_scan_options), 24u);
+    EXPECT_EQ(sizeof(bb_scan_options), 40u);
     EXPECT_EQ(offsetof(bb_scan_options, source_id), 0u);
     EXPECT_EQ(offsetof(bb_scan_options, deep), 8u);
     EXPECT_EQ(offsetof(bb_scan_options, db_path), 16u);
+    EXPECT_EQ(offsetof(bb_scan_options, unlock_kind), 24u);
+    EXPECT_EQ(offsetof(bb_scan_options, unlock_secret), 32u);
 
     EXPECT_EQ(sizeof(bb_scan_progress), 24u);
     EXPECT_EQ(offsetof(bb_scan_progress, bytes_scanned), 0u);

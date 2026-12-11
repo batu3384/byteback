@@ -16,6 +16,7 @@
 // Chain verification pin: two writers on one physical log fork the hash
 // chain, which is only machine-checkable through VerifyAuditChainFile.
 #include "forensic/audit_logger.h"
+#include "fs/luks.h"
 // Progress handler for the retry-branch test (sqlite3_progress_handler).
 #include "sqlite3.h"
 
@@ -2108,6 +2109,59 @@ TEST(ApiPreview, UnknownIdAndSmallBufferAreErrors) {
     EXPECT_NE(std::string(bb_last_error()).find("not in scan results"), std::string::npos);
     EXPECT_EQ(bb_read_preview(session, 1, buf.data(), 1024, &info), -1);
     EXPECT_NE(std::string(bb_last_error()).find("smaller than the preview prefix"), std::string::npos);
+}
+
+TEST(ApiUnlock, LuksContainerScansWithThePassphrase) {
+    ApiScanTemp tmp("byteback_api_unlock_luks");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    for (const size_t sector : {size_t{3000}, size_t{3500}})
+        std::memcpy(fatVol.data() + sector * size_t{512}, png.data(), png.size());
+    tmp.imagePath = writeImage(byteback::wrapLuks1(fatVol, "correct horse"), "byteback_api_unlock_luks");
+    EXPECT_EQ(bb_detect_encryption(tmp.imagePath.c_str()), BB_ENCRYPTION_LUKS1);
+
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_LUKS1;
+    opts.unlock_secret = "correct horse";
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    bool sawPng = false;
+    for (const auto& row : rows) {
+        const std::string name(row.name);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) sawPng = true;
+    }
+    EXPECT_TRUE(sawPng) << "the decrypted payload was not scanned";
+}
+
+TEST(ApiUnlock, WrongPassphraseIsRefusedAtStart) {
+    ApiScanTemp tmp("byteback_api_unlock_wrong");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    tmp.imagePath = writeImage(byteback::wrapLuks1(fatVol, "correct horse"), "byteback_api_unlock_wrong");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_LUKS1;
+    opts.unlock_secret = "wrong horse";
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    EXPECT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("could not unlock"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(probe.terminal.load(), 0) << "a refused unlock must not start a scan";
 }
 
 TEST(ApiExpert, PrefixReturnsUndecodedFileBytes) {

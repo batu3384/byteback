@@ -19,6 +19,8 @@
 #include "scan/dedup_index.h"
 #include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
+#include "fs/bitlocker_unlock.h"
+#include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
 
 #include <atomic>
@@ -640,7 +642,56 @@ void scanFinished(bb_scan_session* s, int status) {
     releaseScanSlot(s);
 }
 
+// Opens the source and unlocks it with the session's secret. The unlocked reader
+// stays on the session for the legs, recovery and previews. Returns false, with
+// the facade error set, when the secret is wrong or the source does not match.
+bool unlockSession(bb_scan_session* s) {
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_scan_start: invalid source id: " + s->sourceId);
+        return false;
+    }
+    auto reader = std::make_shared<byteback::DiskReader>();
+    std::string err;
+    const bool opened = !target.imagePath.empty() ? reader->attachEvidenceImage(target.imagePath, &err)
+                                                   : reader->openDrive(driveIndex);
+    if (!opened) {
+        setError("bb_scan_start: cannot open the source to unlock it");
+        return false;
+    }
+    if (s->unlockKind == BB_UNLOCK_LUKS1) {
+        const byteback::LuksUnlockResult unlocked =
+            byteback::unlockLuks1WithPassword(*reader, s->unlockSecret, 0);
+        if (!unlocked.success || !byteback::applyLuksMasterKey(*reader, unlocked)) {
+            setError("bb_scan_start: could not unlock the volume: check the passphrase");
+            return false;
+        }
+        s->unlockPayloadSector = static_cast<int64_t>(unlocked.payloadOffsetBytes / 512);
+        s->unlockSizeSectors = (reader->getDiskSize() - unlocked.payloadOffsetBytes) / 512;
+    } else {
+        const byteback::BitLockerUnlockResult unlocked =
+            s->unlockKind == BB_UNLOCK_BITLOCKER_RECOVERY
+                ? byteback::unlockBitLockerWithRecoveryPassword(*reader, s->unlockSecret, 0)
+                : byteback::unlockBitLockerWithPassword(*reader, s->unlockSecret, 0);
+        if (!unlocked.success || !reader->setXtsFvek(unlocked.fvek.data(), unlocked.fvek.size())) {
+            setError("bb_scan_start: could not unlock the volume: check the password or recovery key");
+            return false;
+        }
+    }
+    s->fvek = std::move(reader);
+    s->unlockSecret.clear();
+    return true;
+}
+
 void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target) {
+    // A LUKS container is scanned as the partition its payload forms, so the
+    // filesystem walk starts at the payload and reads through the unlocked key.
+    if (s->unlockPayloadSector >= 0) {
+        target.partitionStartSector = s->unlockPayloadSector;
+        target.partitionSizeSectors = s->unlockSizeSectors;
+    }
     auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
     auto onProgress = [s](uint64_t cur, uint64_t total) { scanProgress(s, cur, total); };
     auto onFinished = [s](int status) { scanFinished(s, status); };
@@ -648,7 +699,7 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
         [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
     s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
                              onFileFound, onProgress, nullptr, nullptr, onFinished,
-                             nullptr, std::move(target), onCheckpoint);
+                             s->fvek.get(), std::move(target), onCheckpoint);
 }
 
 } // namespace
@@ -832,6 +883,18 @@ bb_scan_session* bb_scan_create(const bb_scan_options* opts) {
     s->sourceId = opts->source_id;
     s->deep = opts->deep != 0;
     s->dbPath = opts->db_path;
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_LUKS1) {
+        setError("bb_scan_create: unknown unlock kind");
+        delete s;
+        return nullptr;
+    }
+    s->unlockKind = opts->unlock_kind;
+    if (opts->unlock_secret) s->unlockSecret = opts->unlock_secret;
+    if (s->unlockKind != BB_UNLOCK_NONE && s->unlockSecret.empty()) {
+        setError("bb_scan_create: an unlock kind needs a secret");
+        delete s;
+        return nullptr;
+    }
     if (!s->store.open(s->dbPath)) {
         setError("bb_scan_create: cannot open scan database: " + s->dbPath);
         delete s;
@@ -909,6 +972,10 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
     int driveIndex = 0;
     if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
         setError("bb_scan_start: invalid source id: " + s->sourceId);
+        return -1;
+    }
+
+    if (s->unlockKind != BB_UNLOCK_NONE && !s->fvek && !unlockSession(s)) {
         return -1;
     }
 
@@ -1334,6 +1401,36 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
 
 const char* bb_last_error(void) {
     return byteback::api::errorSlot();
+}
+
+int bb_detect_encryption(const char* source_id) {
+    if (!source_id || source_id[0] == '\0') {
+        setError("bb_detect_encryption: source_id is empty");
+        return -1;
+    }
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
+        setError(std::string("bb_detect_encryption: invalid source id: ") + source_id);
+        return -1;
+    }
+    byteback::DiskReader reader;
+    const bool opened = !target.imagePath.empty() ? reader.attachEvidenceImage(target.imagePath)
+                                                   : reader.openDrive(driveIndex);
+    if (!opened) {
+        setError("bb_detect_encryption: cannot open the source");
+        return -1;
+    }
+    uint8_t head[512] = {};
+    if (!reader.readBytes(0, sizeof(head), head).success) {
+        setError("bb_detect_encryption: cannot read the start of the source");
+        return -1;
+    }
+    if (byteback::looksLikeLuks1(head, sizeof(head))) return BB_ENCRYPTION_LUKS1;
+    // BitLocker's volume header carries the OEM id "-FVE-FS-" at offset 3.
+    if (std::memcmp(head + 3, "-FVE-FS-", 8) == 0) return BB_ENCRYPTION_BITLOCKER;
+    return BB_ENCRYPTION_NONE;
 }
 
 int bb_audit_verify(bb_scan_session* s, bb_audit_result* out) {

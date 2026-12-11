@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(byteback_shell LANGUAGES CXX)
 
 # Local build:
-#   cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 -DBYTEBACK_STANDALONE=ON
+#   cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
 #   cmake --build shell/build --config Release
 #   ctest --test-dir shell/build -C Release --output-on-failure
 # Qt is dynamically linked. CI's Qt action prepends Qt's bin directory to PATH.
@@ -18,7 +18,6 @@ qt_standard_project_setup()
 qt_policy(SET QTP0001 NEW)
 qt_policy(SET QTP0004 NEW)
 
-set(BYTEBACK_STANDALONE ON CACHE BOOL "Build byteback-core without the node.js addon" FORCE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine ${CMAKE_BINARY_DIR}/engine-build)
 
 qt_add_executable(byteback-shell
@@ -54,6 +53,8 @@ qt_add_qml_module(byteback-shell
     src/recovery_model.cpp
     src/expert_format.h
     src/expert_format.cpp
+    src/unlock_policy.h
+    src/unlock_policy.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -82,6 +83,7 @@ add_executable(shell-scan-controller-lifecycle
   src/results_model.cpp
   src/recovery_model.cpp
   src/expert_format.cpp
+  src/unlock_policy.cpp
   src/scan_controller.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
@@ -238,6 +240,25 @@ add_test(NAME shell_expert_format
 set_tests_properties(shell_expert_format PROPERTIES
   TIMEOUT 30
   PASS_REGULAR_EXPRESSION "EXPERT_FORMAT_OK"
+)
+
+add_executable(shell-unlock-policy
+  tests/unlock_policy.cpp
+  src/unlock_policy.cpp
+)
+target_include_directories(shell-unlock-policy PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+)
+target_link_libraries(shell-unlock-policy PRIVATE
+  Qt6::Core
+)
+add_test(NAME shell_unlock_policy
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-unlock-policy>
+)
+set_tests_properties(shell_unlock_policy PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "UNLOCK_POLICY_OK"
 )
 
 add_executable(shell-ssd-gate

@@ -1,0 +1,72 @@
+#include <QString>
+
+#include <cstdio>
+
+#include "byteback_api.h"
+#include "unlock_policy.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char* name)
+{
+    if (!ok) {
+        std::fprintf(stderr, "UNLOCK_POLICY_FAIL %s\n", name);
+        ++failures;
+    }
+}
+
+void plainSourceNeedsNoSecret()
+{
+    check(unlockKindFor(BB_ENCRYPTION_NONE, QString()) == BB_UNLOCK_NONE, "plain source needs no secret");
+    check(unlockKindFor(BB_ENCRYPTION_NONE, QStringLiteral("ignored")) == BB_UNLOCK_NONE,
+          "a typed secret is ignored for a plain source");
+}
+
+void encryptedSourceNeedsASecret()
+{
+    check(unlockKindFor(BB_ENCRYPTION_LUKS1, QString()) == -1, "LUKS needs a passphrase");
+    check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("   ")) == -1,
+          "whitespace is not a secret");
+}
+
+void kindFollowsContainerAndSecretShape()
+{
+    check(unlockKindFor(BB_ENCRYPTION_LUKS1, QStringLiteral("passphrase")) == BB_UNLOCK_LUKS1,
+          "LUKS takes a passphrase");
+    check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("correct horse")) == BB_UNLOCK_BITLOCKER_PASSWORD,
+          "BitLocker takes a password");
+    check(unlockKindFor(BB_ENCRYPTION_BITLOCKER,
+                        QStringLiteral("111111-222222-333333-444444-555555-666666-777777-888888")) ==
+              BB_UNLOCK_BITLOCKER_RECOVERY,
+          "a 48-digit key is a recovery key");
+}
+
+void recoveryKeyShapeIsStrict()
+{
+    check(looksLikeRecoveryKey(QStringLiteral("111111-222222-333333-444444-555555-666666-777777-888888")),
+          "well-formed recovery key");
+    check(looksLikeRecoveryKey(QStringLiteral("  111111-222222-333333-444444-555555-666666-777777-888888 ")),
+          "surrounding spaces are tolerated");
+    check(!looksLikeRecoveryKey(QStringLiteral("111111-222222-333333-444444-555555-666666-777777")),
+          "seven groups are not a key");
+    check(!looksLikeRecoveryKey(QStringLiteral("11111a-222222-333333-444444-555555-666666-777777-888888")),
+          "letters are not a key");
+    check(!looksLikeRecoveryKey(QStringLiteral("correct horse")), "a passphrase is not a key");
+}
+
+} // namespace
+
+int main()
+{
+    plainSourceNeedsNoSecret();
+    encryptedSourceNeedsASecret();
+    kindFollowsContainerAndSecretShape();
+    recoveryKeyShapeIsStrict();
+    if (failures != 0) {
+        return 1;
+    }
+    std::printf("UNLOCK_POLICY_OK\n");
+    return 0;
+}

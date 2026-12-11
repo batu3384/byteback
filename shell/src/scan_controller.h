@@ -84,8 +84,12 @@ public:
     Q_INVOKABLE QString verifyActivityLog();
     Q_INVOKABLE QString exportResultsCsv(const QString& folder);
 
+    // BB_ENCRYPTION_* for the start of a drive or image; negative when detection fails.
+    Q_INVOKABLE int detectEncryption(const QString& driveId);
+
 public slots:
-    void startScan(const QString& driveId, bool deep = true);
+    // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS passphrase).
+    void startScan(const QString& driveId, bool deep = true, const QString& secret = QString());
     void cancel();
     void pause();
     void resume();

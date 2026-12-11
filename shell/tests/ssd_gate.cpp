@@ -35,6 +35,7 @@ std::unique_ptr<QObject> loadPage(QQmlEngine& engine, QObject& scan, int isSsd)
         {QStringLiteral("driveId"), QStringLiteral("probe")},
         {QStringLiteral("driveLabel"), QStringLiteral("probe")},
         {QStringLiteral("isSsd"), isSsd},
+        {QStringLiteral("encryption"), 0},
     };
     std::unique_ptr<QObject> page(component.createWithInitialProperties(props, engine.rootContext()));
     if (!page) {

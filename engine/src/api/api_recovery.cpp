@@ -345,6 +345,7 @@ struct RecoverJob {
     int driveIndex = 0;
     std::vector<uint64_t> ids; // request-order echo for per-file results
     std::string volumePath; // evidence image path; empty for physical drives
+    std::shared_ptr<byteback::DiskReader> fvek; // unlocked key of an encrypted source, if any
 };
 
 void fireProgress(const RecoverJob& job, uint32_t done, uint32_t total) {
@@ -433,6 +434,7 @@ void recoverWorker(RecoverJob job) {
                         one.success = false;
                         one.error = err;
                     } else {
+                        if (job.fvek) reader.copyXtsFvekFrom(*job.fvek);
                         one = engine.recoverFile(reader, rec, job.destDir);
                     }
                 }
@@ -655,6 +657,7 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
 
     job.driveIndex = driveIndex;
     job.volumePath = target.imagePath;
+    job.fvek = s->fvek;
 
     // One recovery batch at a time per session. The mutex serializes the
     // thread lifecycle against bb_scan_destroy's join; the flag is the
@@ -716,6 +719,7 @@ bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
         setError(std::string(caller) + ": " + err);
         return false;
     }
+    if (s->fvek) reader.copyXtsFvekFrom(*s->fvek);
     return true;
 }
 

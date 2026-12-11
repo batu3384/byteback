@@ -136,6 +136,7 @@ Item {
                     driveId: driveId,
                     driveLabel: label,
                     isSsd: isSsd,
+                    encryption: page.scan.detectEncryption(driveId),
                     scan: page.scan
                 })
             }

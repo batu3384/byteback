@@ -1,0 +1,26 @@
+#include "unlock_policy.h"
+
+#include "byteback_api.h"
+
+#include <QRegularExpression>
+
+int unlockKindFor(int encryption, const QString& secret)
+{
+    if (encryption == BB_ENCRYPTION_NONE) {
+        return BB_UNLOCK_NONE;
+    }
+    if (secret.trimmed().isEmpty()) {
+        return -1;
+    }
+    if (encryption == BB_ENCRYPTION_LUKS1) {
+        return BB_UNLOCK_LUKS1;
+    }
+    return looksLikeRecoveryKey(secret.trimmed()) ? BB_UNLOCK_BITLOCKER_RECOVERY
+                                                  : BB_UNLOCK_BITLOCKER_PASSWORD;
+}
+
+bool looksLikeRecoveryKey(const QString& secret)
+{
+    static const QRegularExpression pattern(QStringLiteral("^\\d{6}(-\\d{6}){7}$"));
+    return pattern.match(secret.trimmed()).hasMatch();
+}

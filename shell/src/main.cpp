@@ -231,7 +231,9 @@ void auditTextFormats(QObject* object, int expectedPlainTextFormat, int& textCou
     // shell's Main.qml text surface; descending into them would audit the
     // wrong boundary. QObject::inherits intentionally needs no private Qt
     // headers.
-    if (object->inherits("QQuickControl")) {
+    // Text inputs keep their placeholder in an internal text object. That object
+    // only ever shows our own static placeholder string, never user data.
+    if (object->inherits("QQuickControl") || object->inherits("QQuickTextInput")) {
         return;
     }
     const QObjectList children = object->children();
@@ -330,7 +332,8 @@ Text {
          {{QStringLiteral("drives"), QVariant::fromValue(&probeDrives)}, {QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ScanTypePage.qml"),
          {{QStringLiteral("scan"), scanArg}, {QStringLiteral("driveId"), QStringLiteral("probe")},
-          {QStringLiteral("driveLabel"), QStringLiteral("probe")}, {QStringLiteral("isSsd"), -1}}},
+          {QStringLiteral("driveLabel"), QStringLiteral("probe")}, {QStringLiteral("isSsd"), -1},
+          {QStringLiteral("encryption"), 0}}},
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
