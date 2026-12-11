@@ -44,9 +44,10 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
   A stopped image is not saved under its file name.
 - Lost-partition search: a signature scan of the whole source for partitions the
   table no longer lists. It can be stopped; a stopped search starts over next time.
-- RAID layout check of 2 to 16 member images or drives: reports the layout, stripe
-  size and member order. It does not assemble the volume, so a RAID set cannot be
-  scanned, recovered or imaged as one yet.
+- RAID layout check of 2 to 16 member images: reports the layout, stripe size and
+  member order. A RAID set whose layout is found can be scanned as one volume (member
+  images only). Recovery, previews and imaging of a RAID set are not built yet.
+  RAID 0 is never reported: the engine finds no RAID 0 layout without metadata.
 - Expert drive details: partition table of the scanned source and SMART health
   (Windows, physical drives), read off the GUI thread.
 - Expert results table: one page of results with selection, paging and the

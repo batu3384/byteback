@@ -51,7 +51,7 @@ Item {
             font.pixelSize: Theme.fontSize.caption
             color: page.tokens.textMuted
             textFormat: Text.PlainText
-            text: "Choose the images of every member disk (2 to 16, all the same size). The check reads the layout only; the volume is not assembled or scanned in this release."
+            text: "Choose the images of every member disk (2 to 16, all the same size). A RAID set can be scanned in this release; recovery, previews and imaging of a RAID set are not available yet."
         }
     }
 
@@ -114,6 +114,16 @@ Item {
             color: page.tokens.text
             textFormat: Text.PlainText
             text: "No RAID layout reached the confidence floor for these members."
+        }
+
+        Button {
+            text: "Scan this RAID set"
+            visible: page.report.valid === true
+            enabled: !page.tools.raidSearching && page.members.length >= 2
+            onClicked: {
+                page.scan.startScan("raid:" + page.members.join("|"), true)
+                page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
+            }
         }
 
         Rectangle {

@@ -32,8 +32,9 @@ this release.
 
 Not in version 1.0:
 
-- RAID assembly: the layout check reports a RAID set, but the volume cannot yet be
-  scanned, recovered or imaged as one (planned for a later release)
+- RAID recovery, previews and imaging: a RAID set can be scanned (member images
+  only), but its files cannot yet be recovered, previewed or imaged (planned for a
+  later release). RAID 0 sets are not detected without metadata.
 - Disk imaging, lost-partition search, content search, reports, drive details, the
   results table and the RAID layout check are in the current source and ship in
   the next release (not in 1.0.0)
