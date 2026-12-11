@@ -178,3 +178,22 @@ set_tests_properties(shell_results_paging PROPERTIES
   TIMEOUT 10
   PASS_REGULAR_EXPRESSION "RESULTS_PAGING_OK"
 )
+
+add_executable(shell-ssd-gate
+  tests/ssd_gate.cpp
+)
+target_compile_definitions(shell-ssd-gate PRIVATE
+  BYTEBACK_QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml"
+)
+target_link_libraries(shell-ssd-gate PRIVATE
+  Qt6::Qml
+  Qt6::Quick
+  Qt6::QuickControls2
+)
+add_test(NAME shell_ssd_gate
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-ssd-gate>
+)
+set_tests_properties(shell_ssd_gate PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "SSD_GATE_OK"
+)

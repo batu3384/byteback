@@ -8,6 +8,11 @@ Item {
     required property string driveLabel
     required property int isSsd
 
+    // An SSD, or a drive we cannot confirm is not one, needs an explicit
+    // acknowledgement before any search starts.
+    readonly property bool needsAcknowledgement: page.isSsd !== 0
+    property bool acknowledged: !page.needsAcknowledgement
+
     function startSearch(deep) {
         page.scan.startScan(page.driveId, deep)
         page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
@@ -39,11 +44,41 @@ Item {
         text: page.driveLabel
     }
 
+    Row {
+        id: ssdRow
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: subtitle.bottom
+        anchors.leftMargin: 16
+        anchors.rightMargin: 16
+        anchors.topMargin: 10
+        height: visible ? implicitHeight : 0
+        visible: page.needsAcknowledgement
+        spacing: 12
+
+        Text {
+            width: parent.width - (ackButton.visible ? ackButton.width + parent.spacing : 0)
+            objectName: "ssdNotice"
+            wrapMode: Text.WordWrap
+            color: "#8a5a00"
+            textFormat: Text.PlainText
+            text: "This drive is an SSD, or we could not confirm it is not. On SSDs, deleted files are often erased quickly and may not be recoverable. Recovery is still worth trying."
+        }
+
+        Button {
+            id: ackButton
+            objectName: "ssdAck"
+            visible: !page.acknowledged
+            text: "I understand, continue"
+            onClicked: page.acknowledged = true
+        }
+    }
+
     Rectangle {
         id: quickCard
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: subtitle.bottom
+        anchors.top: ssdRow.bottom
         anchors.leftMargin: 16
         anchors.rightMargin: 16
         anchors.topMargin: 16
@@ -77,10 +112,12 @@ Item {
 
         Button {
             id: quickButton
+            objectName: "quickStart"
             anchors.right: parent.right
             anchors.rightMargin: 14
             anchors.verticalCenter: parent.verticalCenter
             text: "Start quick search"
+            enabled: page.acknowledged
             onClicked: page.startSearch(false)
         }
     }
@@ -123,10 +160,12 @@ Item {
 
         Button {
             id: deepButton
+            objectName: "deepStart"
             anchors.right: parent.right
             anchors.rightMargin: 14
             anchors.verticalCenter: parent.verticalCenter
             text: "Start deep search"
+            enabled: page.acknowledged
             onClicked: page.startSearch(true)
         }
     }

@@ -76,7 +76,7 @@ Item {
         wrapMode: Text.WordWrap
         color: "#a4262c"
         textFormat: Text.PlainText
-        text: "No safer writable volume is available, so scan metadata is being written to the disk being scanned. This can overwrite deleted data."
+        text: "Scan data is being saved on the drive being scanned, because no other drive is available. Saving can overwrite deleted files on that drive. Connect a second drive to avoid this."
     }
 
     Text {
