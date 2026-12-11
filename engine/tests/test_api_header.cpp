@@ -135,7 +135,7 @@ TEST(ApiHeader, CompileTimeContractIsAvailableAtRuntime) {
 
 TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     // Runtime mirror of the compile-time pins in
-    // native/src/api/api_layout_pins.cpp: if any of these drifts, the C ABI
+    // engine/src/api/api_layout_pins.cpp: if any of these drifts, the C ABI
     // the Qt shell binds against has changed and the static_asserts there
     // must be revisited deliberately — never adjusted casually.
     EXPECT_EQ(sizeof(bb_drive_info), 536u); // 8-byte alignment from size_bytes

@@ -104,7 +104,7 @@ describe('isDiscoveryOnlySource', () => {
   })
 
   it('lists the same discovery sources native expects', () => {
-    // Mirrors native/include/scan/discovery_sources.h — fail loudly on drift.
+    // Mirrors engine/include/scan/discovery_sources.h — fail loudly on drift.
     const expected = [
       'apfs_container', 'apfs_volume', 'apfs_file', 'apfs_omap_deleted',
       'bitlocker_detect', 'bitlocker_fve', 'luks_detect', 'spaces_detect',

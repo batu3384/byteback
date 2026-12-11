@@ -1,8 +1,8 @@
 # Byteback — C++ static analysis policy
 # Run with:
-#   clang-tidy -p native/build <file>   (needs compile_commands.json)
+#   clang-tidy -p engine/build <file>   (needs compile_commands.json)
 # Generate compile_commands.json by configuring CMake with:
-#   cmake -S native -B native/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+#   cmake -S engine -B engine/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 #
 # Tuned to the existing codebase: Windows-first, C++17, header-heavy, N-API.
 # We start from a curated (not Google-everything) checks list so the policy is

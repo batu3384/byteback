@@ -6,7 +6,7 @@
 |---|---|---|
 | One renderer unit test file | `npx vitest run src/renderer/components/ResultsView` | seconds |
 | One main-process test file | `npx vitest run src/main/<file>` | seconds |
-| One native test suite | `ctest --test-dir native/build -C Release -R "<pattern>" --output-on-failure` | seconds |
+| One native test suite | `ctest --test-dir engine/build -C Release -R "<pattern>" --output-on-failure` | seconds |
 | One e2e spec | `npx playwright test e2e/<spec>.spec.ts` | ~10-60s |
 | Typecheck only | `npm run typecheck` | ~10s |
 | Configure Qt shell | `cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 -DBYTEBACK_STANDALONE=ON` | seconds |
@@ -50,7 +50,7 @@ Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
 
 - `test:native` reconfigures CMake every run — for repeated test-only
   iterations, build once then use `ctest` directly (table above).
-- Posix portability gate: `native/scripts/posix-syntax-check.sh` compiles all
+- Posix portability gate: `engine/scripts/posix-syntax-check.sh` compiles all
   platform-independent TUs with g++ `-fsyntax-only` on CI. `uint64_t` is
   `unsigned long` on Linux but `unsigned long long` on Windows — always use
   explicit template args in `std::min/max` when mixing with `ull` literals.

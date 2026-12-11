@@ -1,5 +1,5 @@
 const DISCOVERY_ONLY = new Set([
-  // Keep in sync with native/include/scan/discovery_sources.h (isDiscoverySourceName).
+  // Keep in sync with engine/include/scan/discovery_sources.h (isDiscoverySourceName).
   'apfs_container',
   'apfs_volume',
   'apfs_file',

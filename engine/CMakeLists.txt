@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Export compile_commands.json so clang-tidy / IDE tooling can resolve flags.
-# Configure with: cmake -S native -B native/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+# Configure with: cmake -S engine -B engine/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BYTEBACK_STANDALONE "Build byteback-core without node.js addon" OFF)
@@ -37,7 +37,7 @@ if(NOT BYTEBACK_STANDALONE)
   add_definitions(-DNAPI_VERSION=8)
 endif()
 
-# Vendored zlib 1.3.1 (native/third_party/zlib, license in zlib/README) — used
+# Vendored zlib 1.3.1 (engine/third_party/zlib, license in zlib/README) — used
 # by the EWF (E01) sectors-chunk compression (EwfWriter deflate / EwfReader
 # inflate). Linked into BOTH the engine and the test binary.
 set(ZLIB_SOURCES
@@ -185,9 +185,9 @@ endif()
 # Gated behind BYTEBACK_BUILD_TESTS so production builds and cmake-js (which does
 # not pass this flag) never download or compile the test tree. Enable locally
 # with:
-#   cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
-#   cmake --build native/build --config Release --target byteback_tests
-#   ctest --test-dir native/build --output-on-failure
+#   cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
+#   cmake --build engine/build --config Release --target byteback_tests
+#   ctest --test-dir engine/build --output-on-failure
 # ----------------------------------------------------------------------------
 option(BYTEBACK_BUILD_TESTS "Build the native GoogleTest suite" OFF)
 if(BYTEBACK_BUILD_TESTS)

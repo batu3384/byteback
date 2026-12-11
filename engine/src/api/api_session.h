@@ -4,7 +4,7 @@
 // (api_scan.cpp scan lifecycle, api_recovery.cpp recovery gate). Not
 // installed, not part of the public ABI — the public surface is
 // include/byteback_api.h. Must stay POSIX-compilable
-// (native/scripts/posix-syntax-check.sh).
+// (engine/scripts/posix-syntax-check.sh).
 
 #include "byteback_api.h"
 #include "byteback_db.h"

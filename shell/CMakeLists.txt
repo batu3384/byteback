@@ -16,7 +16,7 @@ qt_policy(SET QTP0001 NEW)
 qt_policy(SET QTP0004 NEW)
 
 set(BYTEBACK_STANDALONE ON CACHE BOOL "Build byteback-core without the node.js addon" FORCE)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../native ${CMAKE_BINARY_DIR}/native-build)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine ${CMAKE_BINARY_DIR}/engine-build)
 
 qt_add_executable(byteback-shell
   src/main.cpp
@@ -43,8 +43,8 @@ qt_add_qml_module(byteback-shell
 
 target_include_directories(byteback-shell PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/src
 )
 target_link_libraries(byteback-shell PRIVATE
   byteback-core
@@ -57,8 +57,8 @@ add_executable(shell-scan-fixture-writer
   tests/write_scan_fixture.cpp
 )
 target_include_directories(shell-scan-fixture-writer PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/tests
 )
 
 add_executable(shell-scan-controller-lifecycle
@@ -68,8 +68,8 @@ add_executable(shell-scan-controller-lifecycle
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/src
 )
 target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   byteback-core
@@ -165,7 +165,7 @@ add_executable(shell-results-paging
 )
 target_include_directories(shell-results-paging PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/../native/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
 )
 target_link_libraries(shell-results-paging PRIVATE
   Qt6::Core

@@ -33,7 +33,7 @@ Windows first; macOS follows once the Windows release is complete.
 
 ## Engine capabilities
 
-The C++17 recovery engine (see `native/`):
+The C++17 recovery engine (see `engine/`):
 
 - **Filesystems** — NTFS (MFT walk, ADS, USN journal, sparse, LZNT1), FAT12/16/32
   /exFAT, ext4, XFS, Btrfs (incl. deleted-file recovery via backup roots), HFS+,
@@ -57,7 +57,7 @@ The C++17 recovery engine (see `native/`):
 byteback/
 ├── .github/workflows/     # CI
 ├── docs/                  # architecture, specs, plans, field-test protocol
-├── native/                # C++17 recovery engine + GoogleTest suite
+├── engine/                # C++17 recovery engine + GoogleTest suite
 ├── shell/                 # Qt6/QML shell (in progress)
 ├── src/                   # transition-era Electron shell
 ├── e2e/                   # shell smoke tests
@@ -99,7 +99,7 @@ npm run dist           # NSIS x64 installer (release/)
 ```
 
 > `build:native` resets the test generator cache. Before `test:native`, configure
-> with `cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON`. Some tests
+> with `cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON`. Some tests
 > skip when optional fixtures are unset (e.g. `BYTEBACK_EWFINFO`).
 
 ## Documented limits (no false claims)

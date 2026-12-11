@@ -37,8 +37,8 @@ jobs:
         shell: bash
         run: |
           g++ --version
-          bash native/scripts/posix-syntax-check.verify.sh
-          bash native/scripts/posix-syntax-check.sh
+          bash engine/scripts/posix-syntax-check.verify.sh
+          bash engine/scripts/posix-syntax-check.sh
 
   build-qt-shell:
     name: Build (Qt shell)
@@ -104,7 +104,7 @@ jobs:
         shell: pwsh
 
       - name: Configure CMake
-        run: cmake -S native -B native/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+        run: cmake -S engine -B engine/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
         shell: pwsh
 
       - name: Build native engine
@@ -122,9 +122,9 @@ jobs:
 
       - name: Native unit tests
         run: |
-          cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
-          cmake --build native/build --config Release --target byteback_tests
-          ctest --test-dir native/build -C Release --output-on-failure
+          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
+          cmake --build engine/build --config Release --target byteback_tests
+          ctest --test-dir engine/build -C Release --output-on-failure
         shell: pwsh
 
       - name: E01 ewfinfo cross-check (optional)
@@ -132,7 +132,7 @@ jobs:
           $ewf = Get-Command ewfinfo -ErrorAction SilentlyContinue
           if ($ewf) {
             $env:BYTEBACK_EWFINFO = $ewf.Source
-            ctest --test-dir native/build -C Release -R "Ewf.OptionalEwfinfoCrossCheck" --output-on-failure
+            ctest --test-dir engine/build -C Release -R "Ewf.OptionalEwfinfoCrossCheck" --output-on-failure
           } else {
             Write-Host "ewfinfo not on PATH — skipping E01 cross-check"
           }
@@ -158,6 +158,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: byteback_engine-windows-x64
-          path: native/build/Release/byteback_engine.node
+          path: engine/build/Release/byteback_engine.node
           if-no-files-found: error
           retention-days: 14

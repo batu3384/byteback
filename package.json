@@ -4,7 +4,7 @@
   "description": "Byteback - free, open-source disk recovery",
   "main": "./out/main/main.js",
   "scripts": {
-    "build:native": "cmake-js compile -d native -O native/build --runtime electron --runtime-version 44.2.0 --arch x64",
+    "build:native": "cmake-js compile -d engine -O engine/build --runtime electron --runtime-version 44.2.0 --arch x64",
     "dev": "npm run build:native && electron-vite dev",
     "build": "npm run build:native && electron-vite build",
     "preview": "electron-vite preview",
@@ -14,7 +14,7 @@
     "verify:audit": "npm run audit:prod && npm audit --audit-level=critical && npm run typecheck && npm test",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:native": "cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON && cmake --build native/build --config Release --target byteback_tests && ctest --test-dir native/build -C Release --output-on-failure",
+    "test:native": "cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON && cmake --build engine/build --config Release --target byteback_tests && ctest --test-dir engine/build -C Release --output-on-failure",
     "test:e2e": "playwright test",
     "dist": "npm run build && electron-builder --win nsis --x64"
   },
@@ -51,13 +51,13 @@
     "asar": true,
     "asarUnpack": [
       "**/*.node",
-      "native/build/Release/**",
+      "engine/build/Release/**",
       "resources/signatures-extended.json",
       "resources/signatures-supplement.json"
     ],
     "files": [
       "out/**/*",
-      "native/build/Release/byteback_engine.node",
+      "engine/build/Release/byteback_engine.node",
       "resources/**/*",
       "package.json"
     ],

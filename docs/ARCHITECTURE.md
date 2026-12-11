@@ -26,7 +26,7 @@ window.api                 native-bridge.ts          |
 - All disk access uses `GENERIC_READ`. The engine does not write to source media
   (image output goes to files, not disks).
 
-## Native modules (`native/src/`)
+## Native modules (`engine/src/`)
 
 | Directory | Responsibility | Key files |
 |-----------|----------------|-----------|
@@ -44,7 +44,7 @@ window.api                 native-bridge.ts          |
 
 ## Correctness assurance
 
-Critical math is unit-tested (`native/tests/`; `ctest -C Release` on a typical
+Critical math is unit-tested (`engine/tests/`; `ctest -C Release` on a typical
 dev machine runs 960+ tests, with optional hardware/bench skips):
 
 - **MD5 / SHA-256** — RFC 1321 / RFC 6234 vectors, chain folding tests.
@@ -84,5 +84,5 @@ npm run dist           # NSIS installer (release/)
 Before `test:native`, configure tests:
 
 ```bash
-cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
+cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
 ```

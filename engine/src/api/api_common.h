@@ -2,7 +2,7 @@
 
 // Internal helpers shared by the facade translation units. Not installed,
 // not part of the public ABI — the public surface is include/byteback_api.h.
-// Must stay POSIX-compilable (native/scripts/posix-syntax-check.sh).
+// Must stay POSIX-compilable (engine/scripts/posix-syntax-check.sh).
 
 #include <cstddef>
 #include <cstdint>

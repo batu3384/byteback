@@ -40,7 +40,7 @@ npm run dist          # NSIS x64 installer → release/
 ```powershell
 npm run typecheck
 npm run test
-npm run test:native   # requires: cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
+npm run test:native   # requires: cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
 npm run test:e2e      # requires npm run build first
 ```
 

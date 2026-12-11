@@ -6,7 +6,7 @@
 
 ```powershell
 npm run build:native
-# expect: native/build/Release/byteback_engine.node
+# expect: engine/build/Release/byteback_engine.node
 ```
 
 Install VS 2022 Build Tools with C++ workload. CMake 3.20+ on PATH.
@@ -35,7 +35,7 @@ Expected: SSD TRIM makes deleted clusters unrecoverable. Confirm modal sets `all
 ## `test:native` — project file missing
 
 ```powershell
-cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
+cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
 npm run test:native
 ```
 

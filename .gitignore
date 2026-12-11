@@ -4,8 +4,8 @@ node_modules/
 out/
 dist/
 .vite/
-native/build/
-native/build-standalone-test/
+engine/build/
+engine/build-standalone-test/
 shell/build/
 # Vendored amalgamation (required for native build — do not ignore)
 *.node
@@ -51,4 +51,4 @@ release/
 
 # Native test .dd residue (clone/roundtrip fixtures written to cwd)
 /*.dd
-/native/*.dd
+/engine/*.dd

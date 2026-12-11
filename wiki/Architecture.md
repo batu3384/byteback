@@ -13,7 +13,7 @@ window.api           native-bridge.ts         ScanCoordinator, RecoveryEngine, â
 - Renderer never loads the native addon. `preload/index.ts` exposes an allowlisted API (`contextIsolation: true`, `sandbox: true`).
 - Source media: `GENERIC_READ` only. Writes go to user-selected files (recovery, imaging), not to evidence disks.
 
-## Native modules (`native/src/`)
+## Native modules (`engine/src/`)
 
 | Module | Role |
 |--------|------|
@@ -37,7 +37,7 @@ window.api           native-bridge.ts         ScanCoordinator, RecoveryEngine, â
 
 | Suite | Command |
 |-------|---------|
-| Native | `ctest -C Release` in `native/build` |
+| Native | `ctest -C Release` in `engine/build` |
 | TS unit | `npm run test` (Vitest) |
 | E2E | `npm run test:e2e` (Playwright + built `out/`) |
 

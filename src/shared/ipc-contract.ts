@@ -274,7 +274,7 @@ export interface NsrlStats {
   path: string
 }
 
-/** search-files IPC response — empty rows with error means native/DB failure, not zero hits. */
+/** search-files IPC response — empty rows with error means engine/DB failure, not zero hits. */
 export interface SearchFilesResult {
   rows: FileRecord[]
   error?: string

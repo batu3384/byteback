@@ -3,9 +3,9 @@
 // These mirror src/shared/entropy.test.ts on the TypeScript side so the two
 // implementations of the same algorithm (renderer and native engine) are kept
 // in lockstep. Run with:
-//   cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
-//   cmake --build native/build --config Release --target byteback_tests
-//   ctest --test-dir native/build --output-on-failure
+//   cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
+//   cmake --build engine/build --config Release --target byteback_tests
+//   ctest --test-dir engine/build --output-on-failure
 #include "math/entropy_calculator.h"
 
 #include <gtest/gtest.h>

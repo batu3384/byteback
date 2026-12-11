@@ -6,9 +6,9 @@
 // + the UTF-8 name.
 //
 // Run with:
-//   cmake -S native -B native/build -DBYTEBACK_BUILD_TESTS=ON
-//   cmake --build native/build --config Release --target byteback_tests
-//   ctest --test-dir native/build --output-on-failure
+//   cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
+//   cmake --build engine/build --config Release --target byteback_tests
+//   ctest --test-dir engine/build --output-on-failure
 #include "fs/ntfs_util.h"
 
 #include <gtest/gtest.h>

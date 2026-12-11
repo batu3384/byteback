@@ -394,7 +394,7 @@ describe('ResultsView CSV export (FAZ 1.3c)', () => {
     const [scanId, filter, header, labels, suggestedName] = exportCsv.mock.calls[0]!
     expect(scanId).toBe(5)
     expect((filter as { orderBy?: string }).orderBy).toBe('confidence_desc')
-    // Column set/order parity with the native writer (native/tests csvHeader()).
+    // Column set/order parity with the native writer (engine/tests csvHeader()).
     expect(header).toEqual(CSV_HEADER_TR)
     expect(labels).toEqual({ noFsDate: 'FS tarihi yok', noDate: '—' })
     expect(String(suggestedName).endsWith('.csv')).toBe(true)
