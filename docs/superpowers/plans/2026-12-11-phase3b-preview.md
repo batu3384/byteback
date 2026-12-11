@@ -14,7 +14,8 @@
 
 - Qt pinned at **6.8.3**. No new third-party dependencies.
 - Preview reads are bounded: `kPreviewMaxBytes` (64 KB) from the engine. No full-file reads for preview.
-- `bb_read_preview` takes no lifecycle lock (`lifecycleOpMu`, `lifecycleMu`) and no `resolveMu`. It uses its own reader per call, like recovery.
+- `bb_read_preview` takes no lifecycle lock (`lifecycleOpMu`, `lifecycleMu`). It resolves the id through the same `resolveIds` path as recovery (short `resolveMu` hold, generation-atomic), verifies physical media like recovery, and uses its own reader per call.
+- `bb_read_preview` never runs external tools: `readFilePreview(..., allowExternalTools=false)` skips the ffmpeg path (PATH lookup of an executable is a consumer security risk).
 - Generation rule: a file id from before a RESET is refused. A session with `resetFailed` set refuses every preview (same fail-closed rule as `bb_query_files`).
 - Every user-visible string renders with `textFormat: Text.PlainText`. Plain-language guard (`shell_plain_language`) must keep passing.
 - Image decode is hostile-input code: use `QImageReader` with an allocation limit and a size cap; a corrupt or truncated file must yield "no preview", never a crash.

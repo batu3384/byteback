@@ -2047,6 +2047,69 @@ TEST(ApiQuery, FailedResetServesNoPageAfterwards) {
         << bb_last_error();
 }
 
+void noopProgress(const bb_scan_progress*, void*) {}
+
+TEST(ApiPreview, CarvedPngPreviewsAsImageBytes) {
+    ApiScanTemp tmp("byteback_api_preview_image");
+    tmp.imagePath = writeQueryFixture("byteback_api_preview_image");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    uint64_t pngId = 0;
+    for (const auto& row : rows) {
+        const std::string name(row.name);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) pngId = row.file_id;
+    }
+    ASSERT_NE(pngId, 0u) << "carved PNG is not in the scan results";
+
+    std::vector<uint8_t> buf(64 * 1024);
+    bb_preview_info info{};
+    const int n = bb_read_preview(session, pngId, buf.data(), static_cast<uint32_t>(buf.size()), &info);
+    ASSERT_GT(n, 0) << bb_last_error();
+    EXPECT_EQ(info.kind, BB_PREVIEW_IMAGE);
+    EXPECT_STREQ(info.mime, "image/png");
+    ASSERT_GE(buf.size(), size_t{4});
+    EXPECT_EQ(buf[0], 0x89);
+    EXPECT_EQ(buf[1], 'P');
+    EXPECT_EQ(buf[2], 'N');
+    EXPECT_EQ(buf[3], 'G');
+}
+
+TEST(ApiPreview, UnknownIdAndSmallBufferAreErrors) {
+    ApiScanTemp tmp("byteback_api_preview_errors");
+    tmp.imagePath = writeQueryFixture("byteback_api_preview_errors");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<uint8_t> buf(64 * 1024);
+    bb_preview_info info{};
+    EXPECT_EQ(bb_read_preview(session, 999999, buf.data(), static_cast<uint32_t>(buf.size()), &info), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("not in scan results"), std::string::npos);
+    EXPECT_EQ(bb_read_preview(session, 1, buf.data(), 1024, &info), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("smaller than the preview prefix"), std::string::npos);
+}
+
 TEST(ApiQuery, NoScanDbReturnsErrorWithoutCreatingFile) {
     ApiScanTemp tmp("byteback_api_query_nodb");
     tmp.imagePath = writeQueryFixture("byteback_api_query_nodb");

@@ -63,11 +63,14 @@
 #include "byteback_recovery.h"
 #include "byteback_io.h"
 #include "recovery/path_util.h"
+#include "recovery/preview_reader.h"
 #include "forensic/audit_logger.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -675,4 +678,77 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
         }
     }
     return 0;
+}
+
+int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t cap,
+                    bb_preview_info* info) {
+    if (!s || !buf || !info) {
+        setError("bb_read_preview: null argument");
+        return -1;
+    }
+    if (cap < byteback::kPreviewMaxBytes) {
+        setError("bb_read_preview: buffer smaller than the preview prefix");
+        return -1;
+    }
+    std::memset(info, 0, sizeof(*info));
+    info->kind = BB_PREVIEW_NONE;
+    if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
+        setError("bb_read_preview: no scan has started on this session");
+        return -1;
+    }
+    if (s->resetFailed.load()) {
+        setError("bb_read_preview: results could not be reset; the scan stopped");
+        return -1;
+    }
+
+    std::vector<byteback::FileRecord> records;
+    uint64_t missing = 0;
+    if (!resolveIds(s, &file_id, 1, records, missing)) {
+        setError("bb_read_preview: file is not in scan results");
+        return -1;
+    }
+
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = 0;
+    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+        setError("bb_read_preview: invalid source id: " + s->sourceId);
+        return -1;
+    }
+    std::string err;
+    if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
+        setError("bb_read_preview: " + err);
+        return -1;
+    }
+
+    const byteback::FileRecord& rec = records[0];
+    byteback::DiskReader reader;
+    if (rec.residentData.empty() &&
+        !byteback::bindReaderForRecord(reader, rec, driveIndex, nullptr, err, target.imagePath)) {
+        setError("bb_read_preview: " + err);
+        return -1;
+    }
+    const byteback::FilePreviewResult preview =
+        byteback::readFilePreview(reader, rec, /*allowExternalTools=*/false);
+    if (!preview.success) {
+        setError("bb_read_preview: " + preview.error);
+        return -1;
+    }
+
+    std::snprintf(info->mime, sizeof(info->mime), "%s", preview.mime.c_str());
+    std::snprintf(info->note, sizeof(info->note), "%s", preview.note.c_str());
+    if (preview.kind == "image") {
+        info->kind = BB_PREVIEW_IMAGE;
+    } else if (preview.kind == "text") {
+        info->kind = BB_PREVIEW_TEXT;
+    } else if (preview.kind == "binary") {
+        info->kind = BB_PREVIEW_NONE;
+        return 0;
+    } else {
+        info->kind = BB_PREVIEW_OTHER;
+        return 0;
+    }
+    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(preview.data.size(), cap));
+    std::memcpy(buf, preview.data.data(), n);
+    return static_cast<int>(n);
 }

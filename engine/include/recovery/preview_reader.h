@@ -26,6 +26,7 @@ struct FilePreviewResult {
 bool readRecordPrefix(DiskReader& reader, const FileRecord& record, std::vector<uint8_t>& out,
                       size_t maxBytes = kPreviewMaxBytes);
 
-FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record);
+FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record,
+                                  bool allowExternalTools = true);
 
 } // namespace byteback

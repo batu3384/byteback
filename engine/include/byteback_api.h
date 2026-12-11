@@ -257,6 +257,33 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
 int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
                     bb_file_entry* out, uint32_t* count, uint32_t* generation);
 
+// preview
+typedef enum {
+  BB_PREVIEW_NONE  = 0, // no preview for this file type
+  BB_PREVIEW_IMAGE = 1, // bytes are an image container; the consumer decodes
+  BB_PREVIEW_TEXT  = 2, // bytes are text
+  BB_PREVIEW_OTHER = 3  // pdf, audio, video: a plain label, no bytes
+} bb_preview_kind;
+
+typedef struct {
+  bb_preview_kind kind;
+  char mime[64];        // empty when unknown
+  char note[256];       // plain-language detail, empty when none
+} bb_preview_info;
+
+/*
+ * Read the preview prefix of one file. Synchronous and read-only: the call
+ * takes no lifecycle lock, and it uses its own reader, so it can run while a
+ * scan or recovery is active. file_id must belong to the current results
+ * generation; a dead id, or any read after a failed RESET clear, fails.
+ * cap must be at least the engine preview prefix (64 KiB); a smaller buffer
+ * is an error, never a truncated result. Returns the byte count written into
+ * buf (0 for BB_PREVIEW_NONE and BB_PREVIEW_OTHER) or a negative error.
+ * External tools are never run from this call.
+ */
+int bb_read_preview(bb_scan_session*, uint64_t file_id, uint8_t* buf,
+                    uint32_t cap, bb_preview_info* info);
+
 // error strings
 /*
  * Return the most recent error string for the calling thread.

@@ -90,3 +90,11 @@ static_assert(BB_RECOVER_OK == 0, "BB_RECOVER_OK value changed");
 static_assert(BB_RECOVER_SOURCE_GONE == 1, "BB_RECOVER_SOURCE_GONE value changed");
 static_assert(BB_RECOVER_WRITE_FAILED == 2, "BB_RECOVER_WRITE_FAILED value changed");
 static_assert(BB_RECOVER_ABORTED == 3, "BB_RECOVER_ABORTED value changed");
+
+static_assert(sizeof(bb_preview_info) == 324, "bb_preview_info size changed");
+static_assert(offsetof(bb_preview_info, mime) == 4, "bb_preview_info.mime offset changed");
+static_assert(offsetof(bb_preview_info, note) == 68, "bb_preview_info.note offset changed");
+static_assert(BB_PREVIEW_NONE == 0, "BB_PREVIEW_NONE value changed");
+static_assert(BB_PREVIEW_IMAGE == 1, "BB_PREVIEW_IMAGE value changed");
+static_assert(BB_PREVIEW_TEXT == 2, "BB_PREVIEW_TEXT value changed");
+static_assert(BB_PREVIEW_OTHER == 3, "BB_PREVIEW_OTHER value changed");

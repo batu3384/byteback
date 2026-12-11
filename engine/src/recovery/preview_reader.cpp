@@ -651,7 +651,8 @@ bool readRecordPrefix(DiskReader& reader, const FileRecord& record, std::vector<
     return false;
 }
 
-FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record) {
+FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record,
+                                  bool allowExternalTools) {
     FilePreviewResult out;
     if (!readRecordPrefix(reader, record, out.data, kPreviewMaxBytes)) {
         out.error = "could not read preview bytes";
@@ -661,7 +662,7 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record) 
     classifyPreview(record, out.data.data(), out.data.size(), out.kind, out.mime);
     tryVideoFramePreview(reader, record, out);
 #ifdef _WIN32
-    if (out.kind != "image") tryFfmpegVideoFrame(reader, record, out);
+    if (allowExternalTools && out.kind != "image") tryFfmpegVideoFrame(reader, record, out);
 #else
     if (out.kind != "image" && isVideoRecord(record) && out.note.empty()) {
         out.note = "video.ffmpeg.windows_only";
