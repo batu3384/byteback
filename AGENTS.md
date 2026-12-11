@@ -12,6 +12,7 @@
 | Configure Qt shell | `cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 -DBYTEBACK_STANDALONE=ON` | seconds |
 | Build Qt shell | `cmake --build shell/build --config Release` | ~1-5 min |
 | Qt shell smoke | `ctest --test-dir shell/build -C Release` | seconds |
+| Qt shell copy and SSD gate | `ctest --test-dir shell/build -C Release -R "shell_plain_language\|shell_ssd_gate"` | seconds |
 | Pin e2e window geometry | `BYTEBACK_E2E_HEIGHT=420 npx playwright test ...` | reproduces small-screen clipping |
 
 Qt shell rows require Qt 6.8.3 at `C:/Qt/6.8.3/msvc2022_64` (see README requirements).

@@ -5,6 +5,24 @@ pre-1.0 during the consumer/Qt transition.
 
 ## [Unreleased]
 
+### Added (phase 3A simple flow, 2026-12-11)
+
+- Consumer page flow in the Qt shell: pick a drive, choose quick or deep
+  search in plain language, watch progress, then browse results. Expert
+  vocabulary is kept out of every user-visible string and checked in CI.
+- Paged results: one page of 500 rows is held at a time, with previous and
+  next navigation. Memory no longer grows with scan size.
+- SSD notice: drives that are SSDs, or cannot be confirmed as hard disks,
+  need one acknowledgement before a search starts.
+- Facade: `bb_query_files` reads scan results in keyset pages, and
+  `bb_drive_info.is_ssd` reports the drive class (unknown is never reported
+  as a hard disk; removable drives with a seek-penalty answer are unknown).
+
+### Fixed (phase 3A simple flow, 2026-12-11)
+
+- A failed RESET clear now fails closed: `bb_query_files` refuses every
+  page after it, so no rows of an uncleared generation are served.
+
 ### Added (phase 2 Qt shell, 2026-12-09)
 
 - Qt6/QML shell skeleton (`shell/`): Fluent-style window, live drive
