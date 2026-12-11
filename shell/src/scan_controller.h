@@ -114,6 +114,7 @@ public:
 
     // Finds files whose content contains query, off the GUI thread. Only one search runs at a time.
     Q_INVOKABLE void searchContent(const QString& query, bool useRegex);
+    Q_INVOKABLE void stopContentSearch();
     ExpertTools* tools();
     QString sourceId() const;
     QVariantList contentMatches() const;
@@ -201,6 +202,7 @@ private:
     bool contentSearching_ = false;
     int contentGeneration_ = 0;
     QFuture<ContentOutcome> contentFuture_;
+    std::shared_ptr<std::atomic<bool>> contentStop_;
     ExpertTools tools_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;

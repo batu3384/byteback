@@ -505,8 +505,10 @@ void ScanController::destroySession()
         std::unique_lock lock(previewGate_->mutex);
         previewGate_->session = nullptr;
     }
-    // A content search reads the session and the facade cannot cancel it, so
-    // destruction waits for it; closing the window during a search waits too.
+    // A content search reads the session, so destruction stops it and waits for it to end.
+    if (contentStop_) {
+        contentStop_->store(true);
+    }
     if (contentFuture_.isRunning()) {
         contentFuture_.waitForFinished();
     }
@@ -568,6 +570,16 @@ DriveInfo readDriveInfo(const QByteArray driveId)
 
 namespace {
 
+struct ContentCtx {
+    std::atomic<bool>* stop;
+    QVariantList matches;
+};
+
+int contentContinue(uint64_t, uint64_t, void* user)
+{
+    return static_cast<ContentCtx*>(user)->stop->load() ? 0 : 1;
+}
+
 void collectContentMatch(const bb_file_entry* entry, void* user)
 {
     QVariantMap row;
@@ -575,16 +587,23 @@ void collectContentMatch(const bb_file_entry* entry, void* user)
     row.insert(QStringLiteral("name"), QString::fromUtf8(entry->name));
     row.insert(QStringLiteral("path"), QString::fromUtf8(entry->path));
     row.insert(QStringLiteral("sizeBytes"), static_cast<qulonglong>(entry->size_bytes));
-    static_cast<QVariantList*>(user)->append(row);
+    static_cast<ContentCtx*>(user)->matches.append(row);
 }
 
 // Runs on a worker thread; bb_last_error is thread-local, so the error read here belongs to this search.
-ContentOutcome searchContentWorker(bb_scan_session* session, QByteArray query, bool useRegex)
+ContentOutcome searchContentWorker(bb_scan_session* session, QByteArray query, bool useRegex,
+                                   std::shared_ptr<std::atomic<bool>> stop)
 {
+    ContentCtx ctx{stop.get(), {}};
     ContentOutcome out;
-    if (bb_content_search(session, query.constData(), useRegex ? 1 : 0, collectContentMatch, &out.matches) < 0) {
+    const int n = bb_content_search(session, query.constData(), useRegex ? 1 : 0, contentContinue,
+                                    collectContentMatch, &ctx);
+    if (n == -2) {
+        out.error = QStringLiteral("Search stopped. Start it again to search the content.");
+    } else if (n < 0) {
         out.error = QString::fromUtf8(bb_last_error());
     }
+    out.matches = ctx.matches;
     return out;
 }
 
@@ -632,8 +651,16 @@ void ScanController::searchContent(const QString& query, bool useRegex)
         contentError_ = outcome.error;
         emit contentChanged();
     });
-    contentFuture_ = QtConcurrent::run(searchContentWorker, session_, query.toUtf8(), useRegex);
+    contentStop_ = std::make_shared<std::atomic<bool>>(false);
+    contentFuture_ = QtConcurrent::run(searchContentWorker, session_, query.toUtf8(), useRegex, contentStop_);
     watcher->setFuture(contentFuture_);
+}
+
+void ScanController::stopContentSearch()
+{
+    if (contentStop_) {
+        contentStop_->store(true);
+    }
 }
 
 void ScanController::loadDriveInfo()

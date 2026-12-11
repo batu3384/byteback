@@ -51,7 +51,7 @@ Item {
             font.pixelSize: Theme.fontSize.caption
             color: page.tokens.textMuted
             textFormat: Text.PlainText
-            text: "Choose the images of every member disk (2 to 16, all the same size). A RAID set can be scanned in this release; recovery, previews and imaging of a RAID set are not available yet."
+            text: "Choose the images of every member disk (2 to 16, all the same size). The stripe size is inferred from parity: check the report, and the recovered files, before trusting a set."
         }
     }
 

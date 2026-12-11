@@ -88,9 +88,9 @@ Item {
 
         Button {
             id: searchButton
-            text: "Search content"
-            enabled: !page.scan.contentSearching && contentQuery.text.trim().length > 0
-            onClicked: searchRow.runSearch()
+            text: page.scan.contentSearching ? "Stop search" : "Search content"
+            enabled: page.scan.contentSearching || contentQuery.text.trim().length > 0
+            onClicked: page.scan.contentSearching ? page.scan.stopContentSearch() : searchRow.runSearch()
         }
     }
 
