@@ -32,8 +32,9 @@ this release.
 
 Not in version 1.0:
 
-- Expert tools for disk imaging, RAID assembly, SMART health, content search,
-  and report generation (planned for a later release)
+- Disk imaging, RAID assembly, and lost-partition search (planned for a later release)
+- Content search and reports, drive details and the results table are in the
+  current source and ship in the next release (not in 1.0.0)
 - Encrypted partitions behind a partition table
 - macOS and Linux builds
 

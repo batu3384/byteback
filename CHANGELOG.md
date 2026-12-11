@@ -37,6 +37,17 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
 
 ## [Unreleased]
 
+### Added (expert view, after 1.0.0)
+
+- Expert drive details: partition table of the scanned source and SMART health
+  (Windows, physical drives), read off the GUI thread.
+- Expert results table: one page of results with selection, paging and the
+  file's path, size and confidence.
+- HTML report: the results of a finished scan and the state of the activity log.
+- Content search of a finished scan: a literal or regex match over the files,
+  run off the GUI thread. The search cannot be cancelled and closing the window
+  waits for it to finish.
+
 ### Added (phase 3A simple flow, 2026-12-11)
 
 - Consumer page flow in the Qt shell: pick a drive, choose quick or deep
