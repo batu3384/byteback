@@ -385,7 +385,7 @@ int runScanSmoke(const QString& imagePath)
         std::fprintf(stderr, "SMOKE_FAIL fixture scan produced %d files, expected 1\n", files);
         return 1;
     }
-    controller.resultsModel()->fetchMore(QModelIndex());
+    controller.resultsModel()->reload();
     if (files != controller.resultsModel()->rowCount()) {
         std::fprintf(stderr, "SMOKE_FAIL result count mismatch\n");
         return 1;

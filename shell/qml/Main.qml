@@ -215,7 +215,7 @@ ApplicationWindow {
             text: "No safer writable volume is available, so scan metadata is being written to the disk being scanned. This can overwrite deleted data."
         }
 
-        Text {
+        Row {
             id: loadErrorNotice
             anchors.left: parent.left
             anchors.right: parent.right
@@ -225,10 +225,18 @@ ApplicationWindow {
             anchors.topMargin: 4
             height: visible ? implicitHeight : 0
             visible: scanController.resultsModel.loadFailed
-            wrapMode: Text.WordWrap
-            color: "#a4262c"
-            textFormat: Text.PlainText
-            text: "Could not load the file list. Try the scan again."
+            spacing: 12
+
+            Text {
+                color: "#a4262c"
+                textFormat: Text.PlainText
+                text: "Could not load this page of files."
+            }
+
+            Button {
+                text: "Try again"
+                onClicked: scanController.resultsModel.reload()
+            }
         }
 
         ListView {
@@ -236,7 +244,7 @@ ApplicationWindow {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: loadErrorNotice.bottom
-            anchors.bottom: scanAction.top
+            anchors.bottom: pageBar.top
             anchors.leftMargin: 16
             anchors.rightMargin: 16
             anchors.topMargin: 10
@@ -245,15 +253,13 @@ ApplicationWindow {
             model: scanController.resultsModel
             spacing: 6
 
-            // ListView never calls canFetchMore or fetchMore, so the view asks
-            // for the next page: when empty, when it reaches its end, and as
-            // new batches arrive while it sits at the end.
-            onAtYEndChanged: if (atYEnd) scanController.resultsModel.loadNextPage()
+            // The first page follows the scan as batches arrive. Later pages
+            // load only when the user asks for them.
             Connections {
                 target: scanController
                 function onFilesFoundChanged() {
-                    if (resultsView.count === 0 || resultsView.atYEnd)
-                        scanController.resultsModel.loadNextPage()
+                    if (scanController.resultsModel.pageIndex === 0)
+                        scanController.resultsModel.reload()
                 }
             }
 
@@ -297,6 +303,33 @@ ApplicationWindow {
             textFormat: Text.PlainText
             text: scanController.state === ScanController.Completed ?
                       "No files found" : "Files will appear here as they are found"
+        }
+
+        Row {
+            id: pageBar
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 16
+            anchors.bottomMargin: 16
+            spacing: 8
+
+            Button {
+                text: "Previous page"
+                enabled: scanController.resultsModel.hasPrev
+                onClicked: scanController.resultsModel.prevPage()
+            }
+
+            Text {
+                color: "#555555"
+                textFormat: Text.PlainText
+                text: "Page " + (scanController.resultsModel.pageIndex + 1)
+            }
+
+            Button {
+                text: "Next page"
+                enabled: scanController.resultsModel.hasNext
+                onClicked: scanController.resultsModel.nextPage()
+            }
         }
 
         Button {

@@ -233,12 +233,19 @@ void armPauseAtFirstBatch(ScanController& controller, bool& pauseRequested)
     });
 }
 
-// The model reads a page only when asked, and nothing in these tests asks.
-void loadAllPages(ResultsModel& model)
+// The model holds one page at a time, so walk every page and count the rows.
+int countAllRows(ResultsModel& model)
 {
-    for (int i = 0; i < 100 && model.canFetchMore(QModelIndex()); ++i) {
-        model.fetchMore(QModelIndex());
+    int rows = 0;
+    model.reload();
+    for (int i = 0; i < 100; ++i) {
+        rows += model.rowCount();
+        if (!model.hasNext()) {
+            break;
+        }
+        model.nextPage();
     }
+    return rows;
 }
 
 bool started(const ScanController& controller)
@@ -340,8 +347,7 @@ int runPauseResumeReset(const QString& imagePath)
     const bool completed = pumpUntil([&] {
         return resumeRequested && controller.state() == ScanController::Completed;
     }, 30000);
-    loadAllPages(*controller.resultsModel());
-    const int rows = controller.resultsModel()->rowCount();
+    const int rows = countAllRows(*controller.resultsModel());
     const int generation = controller.resultsModel()->generation();
     if (!pauseRequested || !resumeRequested || !completed ||
         generation < 1 || rows != kExpectedFiles) {

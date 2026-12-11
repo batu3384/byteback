@@ -1,7 +1,7 @@
 #include "results_model.h"
 
+#include <algorithm>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -21,6 +21,7 @@ ResultsModel::Row rowFromEntry(const bb_file_entry& entry)
 
 ResultsModel::ResultsModel(QObject* parent)
     : QAbstractListModel(parent)
+    , buffer_(kPageSize + 1)
 {
 }
 
@@ -66,57 +67,6 @@ QHash<int, QByteArray> ResultsModel::roleNames() const
     };
 }
 
-bool ResultsModel::canFetchMore(const QModelIndex& parent) const
-{
-    return !parent.isValid() && pageReader_ && !loadFailed_ && rows_.size() < totalCount_;
-}
-
-void ResultsModel::fetchMore(const QModelIndex& parent)
-{
-    if (!canFetchMore(parent)) {
-        return;
-    }
-
-    uint64_t cursor = rows_.isEmpty() ? 0 : rows_.last().fileId;
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        std::vector<bb_file_entry> page(kPageSize);
-        uint32_t count = 0;
-        uint32_t generation = 0;
-        // A count past the buffer breaks the reader contract; treat it as a failed read.
-        if (pageReader_(cursor, kPageSize, page.data(), &count, &generation) != 0 ||
-            count > kPageSize) {
-            continue;
-        }
-
-        if (generation != generation_) {
-            // Rows of another generation carry ids that are invalid here.
-            // Drop what is loaded and walk again from the first row.
-            beginResetModel();
-            rows_.clear();
-            endResetModel();
-            generation_ = generation;
-            emit generationChanged();
-            cursor = 0;
-            continue;
-        }
-
-        // An empty page is not an error: a RESET that invalidates this
-        // generation may still be queued behind this read.
-        if (count > 0) {
-            const int first = rows_.size();
-            beginInsertRows(QModelIndex(), first, first + static_cast<int>(count) - 1);
-            for (uint32_t i = 0; i < count; ++i) {
-                rows_.push_back(rowFromEntry(page[i]));
-            }
-            endInsertRows();
-        }
-        return;
-    }
-
-    loadFailed_ = true;
-    emit loadFailedChanged();
-}
-
 void ResultsModel::setPageReader(PageReader reader)
 {
     pageReader_ = std::move(reader);
@@ -126,11 +76,6 @@ void ResultsModel::noteStreamed(int count)
 {
     totalCount_ += count;
     emit totalCountChanged();
-    // A failed read is retried on the next batch, not held for the whole scan.
-    if (loadFailed_) {
-        loadFailed_ = false;
-        emit loadFailedChanged();
-    }
 }
 
 void ResultsModel::clearResults()
@@ -138,6 +83,8 @@ void ResultsModel::clearResults()
     beginResetModel();
     rows_.clear();
     endResetModel();
+    cursors_ = {0};
+    hasNext_ = false;
     if (totalCount_ != 0) {
         totalCount_ = 0;
         emit totalCountChanged();
@@ -146,11 +93,94 @@ void ResultsModel::clearResults()
         loadFailed_ = false;
         emit loadFailedChanged();
     }
+    emit pageChanged();
 }
 
-void ResultsModel::loadNextPage()
+void ResultsModel::reload()
 {
-    fetchMore(QModelIndex());
+    loadPage(cursors_.last());
+    emit pageChanged();
+}
+
+void ResultsModel::nextPage()
+{
+    if (!hasNext_ || rows_.isEmpty()) {
+        return;
+    }
+    const uint64_t cursor = rows_.last().fileId;
+    if (loadPage(cursor) == Load::Loaded) {
+        cursors_.push_back(cursor);
+    }
+    emit pageChanged();
+}
+
+void ResultsModel::prevPage()
+{
+    if (cursors_.size() < 2) {
+        return;
+    }
+    if (loadPage(cursors_[cursors_.size() - 2]) == Load::Loaded) {
+        cursors_.pop_back();
+    }
+    emit pageChanged();
+}
+
+// Reads the page after afterFileId into rows_. Rows and paging state are set
+// before the model reset is announced, so a slot that re-enters navigation
+// sees a consistent page; re-entry is refused while a load is in progress.
+ResultsModel::Load ResultsModel::loadPage(uint64_t afterFileId)
+{
+    if (!pageReader_ || loading_) {
+        return Load::Failed;
+    }
+    struct Busy {
+        bool& flag;
+        explicit Busy(bool& f) : flag(f) { flag = true; }
+        ~Busy() { flag = false; }
+    } busy{loading_};
+
+    bool restarted = false;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        uint32_t count = 0;
+        uint32_t generation = 0;
+        // One extra row tells whether a next page exists without a second read.
+        if (pageReader_(afterFileId, kPageSize + 1, buffer_.data(), &count, &generation) != 0 ||
+            count > kPageSize + 1) {
+            continue;
+        }
+
+        if (generation != generation_) {
+            // Ids of another generation are invalid here. Drop the page and
+            // walk again from the first one.
+            beginResetModel();
+            rows_.clear();
+            endResetModel();
+            generation_ = generation;
+            emit generationChanged();
+            cursors_ = {0};
+            afterFileId = 0;
+            restarted = true;
+            continue;
+        }
+
+        const uint32_t shown = std::min(count, kPageSize);
+        beginResetModel();
+        rows_.clear();
+        for (uint32_t i = 0; i < shown; ++i) {
+            rows_.push_back(rowFromEntry(buffer_[i]));
+        }
+        hasNext_ = count > kPageSize;
+        endResetModel();
+        if (loadFailed_) {
+            loadFailed_ = false;
+            emit loadFailedChanged();
+        }
+        return restarted ? Load::Restarted : Load::Loaded;
+    }
+
+    loadFailed_ = true;
+    emit loadFailedChanged();
+    return Load::Failed;
 }
 
 int ResultsModel::generation() const
@@ -166,4 +196,24 @@ int ResultsModel::totalCount() const
 bool ResultsModel::loadFailed() const
 {
     return loadFailed_;
+}
+
+int ResultsModel::pageIndex() const
+{
+    return static_cast<int>(cursors_.size()) - 1;
+}
+
+bool ResultsModel::hasNext() const
+{
+    return hasNext_;
+}
+
+bool ResultsModel::hasPrev() const
+{
+    return cursors_.size() > 1;
+}
+
+int ResultsModel::pageSize() const
+{
+    return static_cast<int>(kPageSize);
 }

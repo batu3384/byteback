@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "byteback_api.h"
 
@@ -19,10 +20,14 @@ class ResultsModel : public QAbstractListModel
     Q_PROPERTY(int generation READ generation NOTIFY generationChanged)
     Q_PROPERTY(int totalCount READ totalCount NOTIFY totalCountChanged)
     Q_PROPERTY(bool loadFailed READ loadFailed NOTIFY loadFailedChanged)
+    Q_PROPERTY(int pageIndex READ pageIndex NOTIFY pageChanged)
+    Q_PROPERTY(bool hasNext READ hasNext NOTIFY pageChanged)
+    Q_PROPERTY(bool hasPrev READ hasPrev NOTIFY pageChanged)
+    Q_PROPERTY(int pageSize READ pageSize CONSTANT)
 
 public:
-    // Rows are read one page at a time, on request. This bounds the UI copy,
-    // not the result set: the scan database keeps every row.
+    // One page of rows is held at a time. The scan database keeps every row;
+    // this bounds only the UI copy, so memory does not grow with the scan.
     static constexpr uint32_t kPageSize = 500;
     // A failed read can be generation churn during a RESET. Retry it a
     // bounded number of times, then surface the failure.
@@ -58,32 +63,44 @@ public:
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    bool canFetchMore(const QModelIndex& parent) const override;
-    void fetchMore(const QModelIndex& parent) override;
-
     void setPageReader(PageReader reader);
     // Streamed batches advance the count only. Rows arrive when a page is read.
     void noteStreamed(int count);
-    // Drops loaded rows and the count. The generation is not touched here: it
-    // follows the facade, through the pages read after this call.
+    // Drops the loaded page and the count. The generation is not touched here:
+    // it follows the facade through the pages read after this call.
     void clearResults();
-    // ListView never calls canFetchMore or fetchMore, so QML requests pages here.
-    Q_INVOKABLE void loadNextPage();
+    // Navigation loads one page at a time. A failed load keeps the page on screen.
+    Q_INVOKABLE void reload();
+    Q_INVOKABLE void nextPage();
+    Q_INVOKABLE void prevPage();
     int generation() const;
     int totalCount() const;
     bool loadFailed() const;
+    int pageIndex() const;
+    bool hasNext() const;
+    bool hasPrev() const;
+    int pageSize() const;
 
 signals:
     void generationChanged();
     void totalCountChanged();
     void loadFailedChanged();
+    void pageChanged();
 
 private:
+    enum class Load { Loaded, Restarted, Failed };
+    Load loadPage(uint64_t afterFileId);
+
     QVector<Row> rows_;
+    // after_file_id of each page on the current walk; the last one is on screen.
+    QVector<uint64_t> cursors_ = {0};
+    std::vector<bb_file_entry> buffer_;
     PageReader pageReader_;
     uint32_t generation_ = 0;
     int totalCount_ = 0;
     bool loadFailed_ = false;
+    bool hasNext_ = false;
+    bool loading_ = false;
 };
 
 #endif // BYTEBACK_RESULTS_MODEL_H

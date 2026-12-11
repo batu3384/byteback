@@ -1,4 +1,5 @@
 #include <QAbstractItemModel>
+#include <QObject>
 
 #include <algorithm>
 #include <cstdio>
@@ -73,64 +74,94 @@ uint64_t fileIdAt(const ResultsModel& model, int row)
 
 constexpr int kPage = static_cast<int>(ResultsModel::kPageSize);
 
-// Rows are read only when a page is requested, and never exceed the pages read.
-void pagedModelLoadsOnlyRequestedPages()
+// One page is on screen at a time; next and previous walk the keyset cursors.
+void pageNavigationHoldsOnePage()
 {
     constexpr int kStreamed = 1300;
     FakeFacade facade;
     facade.ids = idRange(1, kStreamed);
     ResultsModel model;
     model.setPageReader(facade.reader());
-
     model.noteStreamed(kStreamed);
-    check(facade.cursors.empty(), "no read before a page is requested",
-          static_cast<long long>(facade.cursors.size()));
-    check(model.rowCount() == 0, "no rows before a page is requested", model.rowCount());
-    check(model.canFetchMore(QModelIndex()), "streamed rows are fetchable", 0);
+    check(facade.cursors.empty() && model.rowCount() == 0, "no read before a page is requested", 0);
 
-    for (int page = 1; page <= 3; ++page) {
-        model.fetchMore(QModelIndex());
-        check(facade.cursors.size() == static_cast<size_t>(page),
-              "one read per requested page", page);
-        check(model.rowCount() == std::min(page * kPage, kStreamed),
-              "loaded rows match requested pages", model.rowCount());
-        check(model.rowCount() <= page * kPage,
-              "loaded rows exceed fetched pages", page);
-    }
-    check(!model.canFetchMore(QModelIndex()), "every streamed row is loaded", model.rowCount());
+    model.reload();
+    check(model.rowCount() == kPage && model.pageIndex() == 0, "first page holds one page", model.rowCount());
+    check(model.hasNext() && !model.hasPrev(), "first page offers only next", 0);
+
+    model.nextPage();
+    check(model.rowCount() == kPage && fileIdAt(model, 0) == 501 && model.pageIndex() == 1,
+          "next loads the page after the last row", fileIdAt(model, 0));
+
+    model.nextPage();
+    check(model.rowCount() == kStreamed - 2 * kPage && fileIdAt(model, 0) == 1001 && !model.hasNext(),
+          "last page is partial and ends the walk", model.rowCount());
+
+    model.nextPage();
     check(facade.cursors == std::vector<uint64_t>{0, 500, 1000},
-          "keyset cursor advances from the last loaded id", 0);
-    check(fileIdAt(model, 0) == 1 && fileIdAt(model, kStreamed - 1) == kStreamed,
-          "loaded rows are the streamed ids in order", 0);
+          "next past the end reads nothing", static_cast<long long>(facade.cursors.size()));
+
+    model.prevPage();
+    check(model.pageIndex() == 1 && fileIdAt(model, 0) == 501 && model.hasNext(),
+          "previous returns to the page before", fileIdAt(model, 0));
+
+    model.prevPage();
+    check(model.pageIndex() == 0 && fileIdAt(model, 0) == 1 && !model.hasPrev(),
+          "previous from the second page reaches the first", fileIdAt(model, 0));
+
+    const size_t readsAtTop = facade.cursors.size();
+    model.prevPage();
+    check(facade.cursors.size() == readsAtTop, "previous at the top reads nothing", 0);
+}
+
+// Navigation is refused from inside a model reset, so a re-entrant call cannot
+// duplicate rows or move the walk.
+void reentrantNavigationFromModelResetIsRefused()
+{
+    FakeFacade facade;
+    facade.ids = idRange(1, 1300);
+    ResultsModel model;
+    model.setPageReader(facade.reader());
+    model.noteStreamed(1300);
+    bool fired = false;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, &model, [&] {
+        if (!fired) {
+            fired = true;
+            model.nextPage();
+        }
+    });
+    model.reload();
+    check(fired, "the reset slot ran", 0);
+    check(facade.cursors == std::vector<uint64_t>{0}, "re-entrant next read nothing",
+          static_cast<long long>(facade.cursors.size()));
+    check(model.rowCount() == kPage && model.pageIndex() == 0, "the page is unchanged", model.rowCount());
+    check(fileIdAt(model, 0) == 1 && fileIdAt(model, kPage - 1) == kPage,
+          "no duplicate rows after re-entry", fileIdAt(model, kPage - 1));
 }
 
 // A page from a newer generation is discarded; the walk restarts at id 0.
-void generationMismatchDiscardsAndRefetches()
+void generationMismatchRestartsFromFirstPage()
 {
     FakeFacade facade;
     facade.ids = idRange(1, 600);
     ResultsModel model;
     model.setPageReader(facade.reader());
     model.noteStreamed(600);
-    model.fetchMore(QModelIndex());
-    check(model.generation() == 0 && model.rowCount() == kPage,
-          "first page loads at generation 0", model.rowCount());
+    model.reload();
+    model.nextPage();
+    check(model.pageIndex() == 1 && model.generation() == 0, "second page at generation 0", model.pageIndex());
 
-    // The facade has reset, but the controller's clear is still queued.
+    // The facade has reset while the walk sat on page 1.
     facade.generation = 1;
     facade.ids = idRange(1001, 1600);
-    const size_t readsBefore = facade.cursors.size();
-    model.fetchMore(QModelIndex());
-
-    check(facade.cursors.size() == readsBefore + 2,
-          "mismatch costs exactly one extra read",
-          static_cast<long long>(facade.cursors.size() - readsBefore));
-    check(facade.cursors.size() > readsBefore + 1 && facade.cursors[readsBefore + 1] == 0,
-          "refetch starts at after_file_id 0", 0);
+    model.reload();
     check(model.generation() == 1, "model adopts the page generation", model.generation());
-    check(model.rowCount() == kPage, "only the new generation is held", model.rowCount());
+    check(model.pageIndex() == 0 && model.rowCount() == kPage,
+          "the walk restarts on the first page", model.pageIndex());
     check(fileIdAt(model, 0) == 1001 && fileIdAt(model, kPage - 1) == 1500,
           "no id from the discarded generation survives", fileIdAt(model, 0));
+    check(facade.cursors.size() >= 2 && facade.cursors[facade.cursors.size() - 1] == 0,
+          "the restart reads from after_file_id 0", 0);
 }
 
 // Streamed batches advance the count and make rows fetchable, with no row copies.
@@ -147,37 +178,35 @@ void totalCountTracksStreamedBatchesWithoutRowCopies()
     check(facade.cursors.empty(), "streamed batches cause no reads",
           static_cast<long long>(facade.cursors.size()));
 
+    model.reload();
     model.clearResults();
-    check(model.totalCount() == 0 && model.rowCount() == 0,
-          "clear resets count and rows", model.totalCount());
+    check(model.totalCount() == 0 && model.rowCount() == 0 && model.pageIndex() == 0,
+          "clear resets count, rows and the walk", model.totalCount());
 }
 
-// A failing read is retried a bounded number of times, then surfaced; never spins.
-void negativeReturnRetriesThenSurfacesError()
+// A failing read is retried a bounded number of times and then surfaced. The
+// page on screen stays put, and the next successful read clears the error.
+void failedLoadKeepsPageAndRecovers()
 {
-    FakeFacade stuck;
-    stuck.ids = idRange(1, 100);
-    stuck.failuresLeft = 100;
+    FakeFacade facade;
+    facade.ids = idRange(1, 1300);
     ResultsModel model;
-    model.setPageReader(stuck.reader());
-    model.noteStreamed(100);
-    model.fetchMore(QModelIndex());
-    check(stuck.cursors.size() == 3, "three attempts, then stop",
-          static_cast<long long>(stuck.cursors.size()));
-    check(model.rowCount() == 0, "a failed read loads no rows", model.rowCount());
-    check(model.loadFailed(), "the failure is surfaced", 0);
-    check(!model.canFetchMore(QModelIndex()), "a failed model stops asking for pages", 0);
-    model.fetchMore(QModelIndex());
-    check(stuck.cursors.size() == 3, "no read while in the error state",
-          static_cast<long long>(stuck.cursors.size()));
+    model.setPageReader(facade.reader());
+    model.noteStreamed(1300);
+    model.reload();
 
-    // The facade recovers; the next streamed batch re-arms the read.
-    stuck.failuresLeft = 0;
-    model.noteStreamed(1);
-    check(model.canFetchMore(QModelIndex()), "a new batch re-arms the read", 0);
-    model.fetchMore(QModelIndex());
-    check(model.rowCount() == 100 && !model.loadFailed(),
-          "the re-armed read loads rows", model.rowCount());
+    facade.failuresLeft = 100;
+    model.nextPage();
+    check(model.loadFailed(), "the failure is surfaced", 0);
+    check(model.pageIndex() == 0 && model.rowCount() == kPage && fileIdAt(model, 0) == 1,
+          "a failed next keeps the current page", model.pageIndex());
+    check(facade.cursors.size() == 4, "three attempts, then stop",
+          static_cast<long long>(facade.cursors.size()));
+
+    facade.failuresLeft = 0;
+    model.reload();
+    check(!model.loadFailed() && model.rowCount() == kPage,
+          "a successful read clears the error", model.rowCount());
 
     FakeFacade flaky;
     flaky.ids = idRange(1, 100);
@@ -185,7 +214,7 @@ void negativeReturnRetriesThenSurfacesError()
     ResultsModel recovered;
     recovered.setPageReader(flaky.reader());
     recovered.noteStreamed(100);
-    recovered.fetchMore(QModelIndex());
+    recovered.reload();
     check(flaky.cursors.size() == 2, "one transient failure is absorbed by a retry",
           static_cast<long long>(flaky.cursors.size()));
     check(recovered.rowCount() == 100 && !recovered.loadFailed(),
@@ -196,10 +225,11 @@ void negativeReturnRetriesThenSurfacesError()
 
 int main()
 {
-    pagedModelLoadsOnlyRequestedPages();
-    generationMismatchDiscardsAndRefetches();
+    pageNavigationHoldsOnePage();
+    reentrantNavigationFromModelResetIsRefused();
+    generationMismatchRestartsFromFirstPage();
     totalCountTracksStreamedBatchesWithoutRowCopies();
-    negativeReturnRetriesThenSurfacesError();
+    failedLoadKeepsPageAndRecovers();
     if (failures != 0) {
         return 1;
     }

@@ -90,7 +90,8 @@
 
 **Interfaces:**
 - Consumes: `bb_query_files` from Task 1.
-- Produces: `ResultsModel` implements `canFetchMore`/`fetchMore` with page size 500; `totalCount` is the facade-known count (advanced by streamed batches); rows are held only for loaded pages; a generation mismatch on a fetched page clears the model and refetches from `after_file_id=0`. `kMaxRows` is removed. Truncation notice removed from QML.
+- Produces: `ResultsModel` holds exactly one page (500 rows) and navigates with `nextPage()`, `prevPage()`, `reload()` (cursor stack of `after_file_id` values; `pageIndex`, `hasNext`, `hasPrev`). `totalCount` is the facade-known count (advanced by streamed batches). A generation mismatch restarts the walk from `after_file_id=0`. A failed read keeps the page on screen and sets `loadFailed`. `kMaxRows` is removed. Truncation notice removed from QML.
+- Deviation (round 1 review, F4/H1): infinite scroll with `canFetchMore`/`fetchMore` was replaced by page navigation. Held rows are bounded by construction, and re-entrant navigation is refused during a load.
 
 - [ ] **Step 1: Write failing tests** — `PagedModelLoadsOnlyRequestedPages` (memory bound: loaded row count never exceeds fetched pages), `GenerationMismatchDiscardsAndRefetches`, `TotalCountTracksStreamedBatchesWithoutRowCopies`.
 - [ ] **Step 2: Run, verify red.**
