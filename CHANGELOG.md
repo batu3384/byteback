@@ -3,6 +3,38 @@
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
 pre-1.0 during the consumer/Qt transition.
 
+## [1.0.0] - 2026-12-11
+
+First public release for Windows: a Qt 6 / QML application on the C++ recovery engine.
+
+### Added
+
+- Consumer flow: choose a drive, run a quick or deep search, watch files appear
+  as they are found, and browse them in pages.
+- Thumbnails for images and a preview pane for the selected file.
+- Recovery wizard: select files, choose an output folder, and see the outcome of
+  each file (recovered, data no longer on the drive, could not be saved, or stopped).
+- Pause and resume for deep searches.
+- Encrypted drives: a BitLocker password or recovery key, or a LUKS1 passphrase,
+  unlocks a container that starts at the beginning of a drive or image.
+- SSD notice before a search of an SSD, or of a drive that cannot be confirmed as a hard disk.
+- Expert mode: raw bytes of a file, a check of the tamper-evident activity log,
+  and a CSV export of every result.
+- Windows distribution: per-user installer (no administrator rights), portable zip,
+  and SHA-256 checksums for every artifact.
+
+### Changed
+
+- The Electron shell and the N-API bridge are removed. The Qt 6 / QML shell replaces them.
+
+### Known limitations
+
+- Encrypted partitions behind a partition table are not detected.
+- Expert imaging, RAID assembly, SMART health, content search and report generation
+  are not in this release.
+- The installer is not code-signed; SmartScreen warns on first run (see `docs/INSTALL-WINDOWS.md`).
+- macOS is not supported yet.
+
 ## [Unreleased]
 
 ### Added (phase 3A simple flow, 2026-12-11)

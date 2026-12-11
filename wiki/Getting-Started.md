@@ -1,55 +1,34 @@
 # Getting Started
 
-## Requirements
+## Use Byteback
 
-- Windows 10/11 x64
-- **Administrator** elevation (PhysicalDrive access)
-- Visual Studio 2022 Build Tools — “Desktop development with C++”
-- Node.js 20+
-- CMake 3.20+
-- [GitHub CLI](https://cli.github.com/) (optional, for wiki sync)
+1. Download the installer (or the portable zip) from the GitHub Releases page.
+2. Run it. SmartScreen may warn because the installer is not code-signed; see
+   the install guide in `docs/` for the steps.
+3. Choose the drive you lost files from.
+4. Choose a quick search (fast, lists what is still on the drive) or a deep
+   search (also looks for deleted files in free space, slower).
+5. Select the files you want, choose an output folder, and start recovery.
+   Each file reports whether it was recovered and why not if it was not.
 
-## Clone and identity
+Turn on **Expert mode** on the first screen for raw bytes, the activity log
+check and a CSV export.
 
-```powershell
-git clone https://github.com/batu3384/byteback.git
-cd byteback
-powershell -ExecutionPolicy Bypass -File scripts/setup-git-identity.ps1
-npm install
-```
+## Build from source
 
-Run `setup-git-identity.ps1` after every clone so commits attribute to your GitHub account (not a bot identity).
-
-## Development session
+Requirements: Windows 10/11, Visual Studio 2022 (MSVC), CMake 3.20+, Qt 6.8.3
+(MSVC 2022, 64-bit). `scripts/setup-qt.ps1` installs Qt to `C:\Qt\6.8.3\msvc2022_64`.
 
 ```powershell
-npm run dev
+cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
+cmake --build shell/build --config Release
+shell\build\Release\byteback-shell.exe
 ```
 
-Builds the native addon (`cmake-js`) and starts Electron with hot reload.
-
-## Production build
+Engine tests:
 
 ```powershell
-npm run build
-npm run dist          # NSIS x64 installer → release/
+cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
+cmake --build engine/build --config Release --target byteback_tests
+ctest --test-dir engine/build -C Release --output-on-failure
 ```
-
-## Verify
-
-```powershell
-npm run typecheck
-npm run test
-npm run test:native   # requires: cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
-npm run test:e2e      # requires npm run build first
-```
-
-## First scan workflow
-
-1. Launch as Administrator.
-2. **Dashboard** — pick a drive, choose scan profile (Quick / Deep / Full carve).
-3. On SSD + Deep/Full carve, confirm TRIM warning if shown.
-4. **Results** — recover via SQLite `fileId` + `scanId` (not raw sector runs from UI).
-5. **Imager** — pick allowlisted destination path, RAW or E01, verify MD5 panel.
-
-See [Architecture](Architecture.md) for engine boundaries and [Security](Security.md) for write paths.

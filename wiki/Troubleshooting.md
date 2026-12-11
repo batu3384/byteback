@@ -1,69 +1,38 @@
 # Troubleshooting
 
-## Native addon fails to load
+## Qt not found when configuring the shell
 
-**Symptoms:** `Native engine error` in UI; `byteback_engine.node` missing.
+Install Qt 6.8.3 (MSVC 2022, 64-bit) with `scripts/setup-qt.ps1`, then pass its
+location:
 
 ```powershell
-npm run build:native
-# expect: engine/build/Release/byteback_engine.node
+cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
 ```
 
-Install VS 2022 Build Tools with C++ workload. CMake 3.20+ on PATH.
+## The app does not start (missing Qt DLLs)
 
-## No drives listed
+Add Qt's `bin` directory to `PATH` for the session, or run the portable build
+from the release zip, which bundles the DLLs.
 
-**Symptoms:** Empty dashboard, “no physical drives” message.
+## The application shows no drives
 
-- Run Byteback **as Administrator**.
-- Check IPC error in DevTools console — native failure now throws instead of returning `[]`.
-- USB bridges and locked volumes may hide members.
+Click **Refresh**. If the list stays empty, connect a USB drive and refresh
+again. Drives that Windows will not describe are not listed.
 
-## Deep scan on SSD / TRIM warning
+## Recovery says the folder cannot be used
 
-**Symptoms:** Modal blocks Deep or Full carve.
+The output folder must exist, be writable, and be on a different drive from the
+one you are recovering from. Choose another folder.
 
-Expected: SSD TRIM makes deleted clusters unrecoverable. Confirm modal sets `allowSsdDeepScan: true` only when examiner accepts risk.
+## Previews are missing for some images
 
-## Recover fails “no data runs”
+Thumbnails use the image formats Qt ships with (JPEG, PNG, GIF, BMP, ICO, SVG).
+WebP and TIFF previews are not shown in this release.
 
-**Symptoms:** Small NTFS files fail recover.
+## Engine tests fail after a clean checkout
 
-- Ensure recover uses **Results** flow with valid `scanId` + `fileId`.
-- Resident `$DATA` requires parser `residentData` path (fixed AR20-003). Update to latest `main`.
-
-## `test:native` — project file missing
+Make sure the engine build tree is configured with tests:
 
 ```powershell
 cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
-npm run test:native
-```
-
-## E2E / Playwright skip
-
-Build first: `npm run build` → `out/main/main.js` must exist.
-
-## Git commits show bot name
-
-Run once per clone:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/setup-git-identity.ps1
-```
-
-## Wiki sync fails
-
-- `gh auth login` with `repo` scope
-- First publish: create any page on GitHub Wiki UI once, then run `scripts/sync-wiki.sh`
-- Windows: use Git Bash or WSL (script requires `bash`, `rsync`, `git`)
-
-## CI workflow push rejected
-
-```
-refusing to allow an OAuth App to create or update workflow ... without workflow scope
-```
-
-```powershell
-gh auth refresh -h github.com -s workflow
-git push
 ```

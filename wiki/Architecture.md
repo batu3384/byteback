@@ -1,44 +1,27 @@
 # Architecture
 
-## Layers
+Two layers meet at one C interface. See `docs/ARCHITECTURE.md` for the full
+description, threading rules and the recovery and expert paths.
 
 ```
-Renderer (React)     Main (Electron)        Native (byteback_engine.node)
-----------------     ---------------        ------------------------------
-components/*  ──►    ipc-handlers.ts  ──►   bridge_*.cpp
-window.api           native-bridge.ts         ScanCoordinator, RecoveryEngine, …
-                                              DiskReader (DeviceIoControl, READ)
+Qt 6.8 / QML shell (shell/)
+        |
+C facade (engine/include/byteback_api.h)
+        |
+Engine (engine/, byteback-core static library)
 ```
 
-- Renderer never loads the native addon. `preload/index.ts` exposes an allowlisted API (`contextIsolation: true`, `sandbox: true`).
-- Source media: `GENERIC_READ` only. Writes go to user-selected files (recovery, imaging), not to evidence disks.
-
-## Native modules (`engine/src/`)
-
-| Module | Role |
-|--------|------|
-| `io/` | Physical disk I/O, bad-sector telemetry |
-| `fs/` | NTFS, FAT/exFAT, ext4, ReFS, APFS/HFS parsers, RAID layout |
-| `carver/` | Aho–Corasick signatures, BGC gap carving |
-| `recovery/` | Sparse/LZNT1 extract, validation, preview |
-| `imager/` | RAW + E01 write/read |
-| `db/` | SQLite scan metadata |
-| `forensic/` | Hash-chained audit log, NSRL MD5 index |
-| `bridge/` | NAPI entry points split by concern |
-| `security/` | Wipe with device-path guards |
-
-## Metadata flow
-
-1. `ScanCoordinator` drives quick/deep/full_carve pipelines.
-2. Found files → `MetadataStore` (SQLite) with stable row IDs.
-3. Recover/preview IPC requires `scanId` + `fileId` — loads `runs` from DB, not renderer JSON.
+- **Engine:** filesystem parsers, carving, scan coordinator, recovery, scan
+  database (SQLite, WAL), audit log, preview reader.
+- **Facade:** a stable C ABI with an opaque session handle. Callbacks run on
+  engine threads; the shell marshals them to the GUI thread.
+- **Shell:** QML pages for the consumer flow, plus an expert view. Controllers
+  in C++ own the session and the models.
 
 ## Tests
 
-| Suite | Command |
-|-------|---------|
-| Native | `ctest -C Release` in `engine/build` |
-| TS unit | `npm run test` (Vitest) |
-| E2E | `npm run test:e2e` (Playwright + built `out/`) |
-
-Full module map: `docs/ARCHITECTURE.md` in the repository.
+| Layer | Command |
+|---|---|
+| Engine | `ctest --test-dir engine/build -C Release` |
+| Shell | `ctest --test-dir shell/build -C Release` |
+| POSIX syntax proof | `bash engine/scripts/posix-syntax-check.sh` (CI, Linux) |

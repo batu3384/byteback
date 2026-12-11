@@ -31,7 +31,7 @@
 ## Satır prosedürü şablonu
 
 1. Donanımı/bağla (kullanıcı) / imajı hazırla (icraacı).
-2. Uygulamayı başlat (`npm start`); Vaka Görünümü'nden kanıt yollarını kaydet.
+2. Uygulamayı başlat (`shell\build\Release\byteback-shell.exe`); Uzman modunu açıp sonuç listesinden kanıt yollarını CSV olarak kaydet.
 3. Senaryoyu koştur; faz progress, ETA, canlı liste davranışını gözle.
 4. İptal senaryosu: %40 civarı Durdur → <10sn'de durur mu? Resume çalışır mı?
 5. Rapor sayfası: audit zinciri doğrulaması + PDF üretimi.

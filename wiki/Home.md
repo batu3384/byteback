@@ -25,6 +25,6 @@ consumer app with a native Qt6 shell. Windows first, macOS after.
 | Area | State |
 |------|--------|
 | Native tests | 979 `ctest` cases green (few optional fixture skips) |
-| TypeScript | `tsc` + 500 Vitest green |
+| Qt shell | CTest suite, QML plain-language and SSD gates |
 | CI workflow | All three jobs green on `main` |
 | Direction | Consumer recovery pivot — Qt6 shell in progress (phase 1) |
