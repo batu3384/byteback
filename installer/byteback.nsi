@@ -1,6 +1,7 @@
 ; Per-user installer for Byteback. No administrator rights are needed, and
 ; everything goes under %LOCALAPPDATA%\Programs\Byteback.
 ; Build: makensis /DVERSION=1.0.0 installer\byteback.nsi   (run from the repository root)
+; NSIS resolves relative paths against this script's folder, hence the "..\dist" paths.
 
 !ifndef VERSION
   !error "Pass the release version: makensis /DVERSION=1.0.0 installer\byteback.nsi"
@@ -11,7 +12,7 @@
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Byteback"
 
 Name "${APP_NAME} ${VERSION}"
-OutFile "dist\byteback-${VERSION}-win64-setup.exe"
+OutFile "..\dist\byteback-${VERSION}-win64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Byteback"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
@@ -31,7 +32,7 @@ UninstPage instfiles
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File /r "dist\byteback-${VERSION}-win64\*"
+  File /r "..\dist\byteback-${VERSION}-win64\*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
