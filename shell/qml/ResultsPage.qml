@@ -15,6 +15,9 @@ Item {
     )
     property bool listViewMode: false
     property bool folderSidebarOpen: true
+    // Folders bulk-checked for recovery selection. Keys are folder paths; the
+    // flag only mirrors checkbox actions, not per-file manual deselection.
+    property var checkedFolders: ({})
     property bool filtersDrawerOpen: false
     property int currentRowIndex: -1
     property var currentFileId: 0
@@ -33,6 +36,7 @@ Item {
                                                page.scan.resultsModel.dateFrom > 0 ||
                                                page.scan.resultsModel.dateTo > 0 ||
                                                page.scan.resultsModel.includeDuplicates
+                                               || page.scan.resultsModel.extensionFilter.length > 0
 
     function selectRow(idx) {
         page.currentRowIndex = idx
@@ -116,6 +120,13 @@ Item {
         interval: 200
         repeat: false
         onTriggered: page.scan.resultsModel.searchQuery = searchBox.text
+    }
+
+    Timer {
+        id: extensionDebounce
+        interval: 300
+        repeat: false
+        onTriggered: page.scan.resultsModel.extensionFilter = extensionBox.text
     }
 
     Shortcut {
@@ -212,6 +223,15 @@ Item {
                     bgColor: page.tokens.surfaceElevated
                     fgColor: page.tokens.textMuted
                     borderColor: page.tokens.borderSubtle
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: page.scan.resultsModel.selectedCount > 0 && page.scan.selectedTotalBytes > 0
+                    font.pixelSize: Theme.fontSize.caption
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: Format.formatSize(page.scan.selectedTotalBytes)
                 }
 
                 AppButton {
@@ -580,6 +600,20 @@ Item {
                     onToggled: page.scan.resultsModel.includeDuplicates = checked
                 }
 
+                AppField {
+                    id: extensionBox
+                    tokens: page.tokens
+                    width: 132
+                    placeholderText: qsTr("jpg, png…")
+                    Accessible.name: qsTr("Filter by file extensions")
+                    text: page.scan.resultsModel.extensionFilter
+                    onTextEdited: extensionDebounce.restart()
+                    onAccepted: {
+                        extensionDebounce.stop()
+                        page.scan.resultsModel.extensionFilter = text
+                    }
+                }
+
                 AppButton {
                     tokens: page.tokens
                     compact: true
@@ -727,6 +761,7 @@ Item {
                 delegate: Rectangle {
                     required property var modelData
                     readonly property bool activeFolder: page.scan.resultsModel.folderPrefix === modelData.path
+                    readonly property bool folderChecked: page.checkedFolders[modelData.path] === true
                     width: folderList.width
                     height: 28
                     radius: Theme.radius.control
@@ -749,6 +784,40 @@ Item {
                         anchors.rightMargin: 8
                         spacing: 7
 
+                        Rectangle {
+                            width: 14
+                            height: 14
+                            anchors.verticalCenter: parent.verticalCenter
+                            radius: 3
+                            color: folderChecked ? page.tokens.accent : "transparent"
+                            border.width: 1.5
+                            border.color: folderChecked ? page.tokens.accent : page.tokens.textMuted
+
+                            Text {
+                                anchors.centerIn: parent
+                                visible: folderChecked
+                                text: "✓"
+                                font.pixelSize: 10
+                                font.bold: true
+                                color: page.tokens.onAccent
+                                textFormat: Text.PlainText
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                Accessible.name: qsTr("Select all files in this folder")
+                                onClicked: {
+                                    const next = !folderChecked;
+                                    page.scan.resultsModel.selectFolder(modelData.path, next);
+                                    const map = {};
+                                    for (const k in page.checkedFolders) map[k] = page.checkedFolders[k];
+                                    if (next) map[modelData.path] = true; else delete map[modelData.path];
+                                    page.checkedFolders = map;
+                                }
+                            }
+                        }
+
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "folder"
@@ -757,7 +826,7 @@ Item {
                         }
 
                         Text {
-                            width: parent.width - 22
+                            width: parent.width - 44
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideMiddle
                             font.pixelSize: Theme.fontSize.micro
@@ -771,6 +840,7 @@ Item {
                     MouseArea {
                         id: folderHover
                         anchors.fill: parent
+                        anchors.leftMargin: 28
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: page.scan.resultsModel.folderPrefix = activeFolder ? "" : modelData.path

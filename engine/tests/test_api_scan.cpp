@@ -2872,7 +2872,69 @@ TEST(ApiQuery, ExtendedQueryFiltersSortCountsAndIds) {
     ASSERT_EQ(idCount, 1u);
     EXPECT_EQ(ids[0], page[0].base.file_id);
 
+    // Extension filter: comma list, dot/case tolerant, excludes others.
+    // include_duplicates on so dup.jpg (carver_duplicate) is visible too.
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.include_duplicates = 1;
+    f.extensions = ".JPG, png";
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 3u) << "jpg files: photo_100%.jpg, carved_01.jpg, dup.jpg";
+    for (uint32_t i = 0; i < n; ++i) {
+        EXPECT_STREQ(page[i].extension, "jpg");
+    }
+
+    f.include_duplicates = 0;
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    EXPECT_EQ(n, 2u) << "duplicate hidden by default";
+
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.extensions = "pdf";
+    ASSERT_EQ(bb_count_files_ex(session, &f, &total, &gen), 0) << bb_last_error();
+    EXPECT_EQ(total, 1u);
+
+    // Selected-bytes sum over hand-picked ids: 5000 + 2000, foreign id skipped.
+    uint64_t picked[3] = {0, 0, UINT64_MAX};
+    uint64_t totalBytes = 0;
+    {
+        bb_file_filter all{};
+        all.status = BB_STATUS_ALL;
+        uint64_t allIds[8]{};
+        uint32_t allCount = 0;
+        ASSERT_EQ(bb_query_file_ids_ex(session, &all, allIds, 8, &allCount, &gen), 0) << bb_last_error();
+        ASSERT_GE(allCount, 2u);
+        // id order is size_desc here only by accident of the previous filter;
+        // collect sizes through the sum API instead of assuming an order.
+        picked[0] = allIds[0];
+        picked[1] = allIds[1];
+        ASSERT_EQ(bb_query_selected_bytes(session, picked, 3, &totalBytes, &gen), 0) << bb_last_error();
+        // Whatever the first two rows are, the foreign id must contribute 0.
+        uint64_t pairSum = 0;
+        ASSERT_EQ(bb_query_selected_bytes(session, picked, 2, &totalBytes, &gen), 0);
+        pairSum = totalBytes;
+        ASSERT_EQ(bb_query_selected_bytes(session, picked, 3, &totalBytes, &gen), 0);
+        EXPECT_EQ(totalBytes, pairSum) << "foreign id must be skipped";
+        EXPECT_GT(pairSum, 0u);
+    }
+
     bb_scan_destroy(session);
+}
+
+TEST(ApiScan, DestSpacePreflight) {
+    const std::string tmpRoot = std::filesystem::temp_directory_path().string();
+    uint64_t avail = 0;
+    ASSERT_EQ(bb_check_dest_space(tmpRoot.c_str(), &avail), 0) << bb_last_error();
+    EXPECT_GT(avail, 0u);
+
+    // A not-yet-created child resolves through its existing parent.
+    const std::string child = (std::filesystem::path(tmpRoot) / "bb_destspace_probe" / "deeper").string();
+    uint64_t availChild = 0;
+    ASSERT_EQ(bb_check_dest_space(child.c_str(), &availChild), 0) << bb_last_error();
+    EXPECT_GT(availChild, 0u);
+
+    EXPECT_EQ(bb_check_dest_space(nullptr, &avail), -1);
+    EXPECT_EQ(bb_check_dest_space("", &avail), -1);
 }
 
 TEST(ApiSessionOpen, ReopensCompletedAndInterruptedSessionsAndScansPartition) {

@@ -130,7 +130,8 @@ static_assert(std::is_trivially_copyable<bb_file_filter>::value &&
               "bb_file_filter ABI safety");
 static_assert(offsetof(bb_file_filter, include_duplicates) == 4, "bb_file_filter.include_duplicates offset changed");
 static_assert(offsetof(bb_file_filter, folder_prefix) == 64, "bb_file_filter.folder_prefix offset changed");
-static_assert(sizeof(bb_file_filter) == 72, "bb_file_filter size changed");
+static_assert(offsetof(bb_file_filter, extensions) == 72, "bb_file_filter.extensions offset changed");
+static_assert(sizeof(bb_file_filter) == 80, "bb_file_filter size changed");
 
 static_assert(std::is_trivially_copyable<bb_folder_entry>::value &&
               std::is_standard_layout<bb_folder_entry>::value,

@@ -363,6 +363,7 @@ typedef struct {
   int64_t     date_from;          // unix seconds; 0 = off
   int64_t     date_to;            // unix seconds; 0 = off
   const char* folder_prefix;      // NULL/"" = all; e.g. "/Users/Alice"
+  const char* extensions;       // NULL/"" = all; comma-separated list, e.g. "jpg,png" (case-insensitive, dots optional)
 } bb_file_filter;
 
 typedef struct {
@@ -409,6 +410,21 @@ int bb_query_category_counts(bb_scan_session*, bb_category_counts* out, uint32_t
 int bb_query_file_ids_ex(bb_scan_session*, const bb_file_filter* filter,
                          uint64_t* out, uint32_t max_count, uint32_t* count,
                          uint32_t* generation);
+
+/*
+ * Sums size_bytes over the given file ids of the current generation. Ids that
+ * are dead or foreign are silently skipped. Read-only.
+ */
+int bb_query_selected_bytes(bb_scan_session*, const uint64_t* ids, uint32_t count,
+                            uint64_t* total_bytes_out, uint32_t* generation);
+
+/*
+ * Free-space pre-flight for a recovery destination. Walks up to the nearest
+ * existing parent when folder does not exist yet. available_bytes_out receives
+ * the free bytes the current user may write. Returns 0 on success, -1 when the
+ * path is unusable.
+ */
+int bb_check_dest_space(const char* folder, uint64_t* available_bytes_out);
 
 typedef struct {
   char     path[512];

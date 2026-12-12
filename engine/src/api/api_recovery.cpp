@@ -84,6 +84,8 @@
 #define NOMINMAX // windows.h min/max macros break std::min/std::max
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <sys/statvfs.h>
 #endif
 
 namespace byteback::api {
@@ -659,6 +661,47 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
                      bb_recover_result_cb result_cb, void* user) {
     return bb_recover_files_ex(s, file_ids, count, dest_dir, nullptr, cb, result_cb, user);
 }
+
+int bb_check_dest_space(const char* folder, uint64_t* available_bytes_out) {
+    if (!folder || folder[0] == '\0' || !available_bytes_out) {
+        setError("bb_check_dest_space: invalid argument");
+        return -1;
+    }
+    // Walk up to the nearest existing parent: the destination folder itself
+    // often does not exist before recovery creates it.
+    std::filesystem::path probe;
+    {
+        const std::filesystem::path start = byteback::utf8Path(folder);
+        std::error_code ec;
+        probe = std::filesystem::weakly_canonical(start, ec);
+        if (ec || probe.empty()) probe = start;
+        while (!std::filesystem::exists(probe, ec) && probe.has_parent_path()) {
+            probe = probe.parent_path();
+        }
+    }
+    std::error_code existsEc;
+    if (!std::filesystem::exists(probe, existsEc)) {
+        setError("bb_check_dest_space: path does not exist");
+        return -1;
+    }
+#ifdef _WIN32
+    ULARGE_INTEGER avail{};
+    if (!GetDiskFreeSpaceExW(probe.c_str(), &avail, nullptr, nullptr)) {
+        setError("bb_check_dest_space: free space query failed");
+        return -1;
+    }
+    *available_bytes_out = static_cast<uint64_t>(avail.QuadPart);
+#else
+    struct statvfs st {};
+    if (statvfs(probe.c_str(), &st) != 0) {
+        setError("bb_check_dest_space: free space query failed");
+        return -1;
+    }
+    *available_bytes_out = static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
+#endif
+    return 0;
+}
+
 
 int bb_recover_files_ex(bb_scan_session* s, const uint64_t* file_ids, uint32_t count,
                         const char* dest_dir, const bb_recover_options* opts,

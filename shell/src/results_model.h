@@ -26,6 +26,7 @@ class ResultsModel : public QAbstractListModel
     Q_PROPERTY(bool hasPrev READ hasPrev NOTIFY pagingChanged)
     Q_PROPERTY(int pageSize READ pageSize CONSTANT)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
+    Q_PROPERTY(qulonglong selectedTotalBytes READ selectedTotalBytes NOTIFY selectionChanged)
     Q_PROPERTY(int filteredCount READ filteredCount NOTIFY filterChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY filterChanged)
     Q_PROPERTY(QString categoryFilter READ categoryFilter WRITE setCategoryFilter NOTIFY filterChanged)
@@ -37,6 +38,7 @@ class ResultsModel : public QAbstractListModel
     Q_PROPERTY(qint64 dateTo READ dateTo WRITE setDateTo NOTIFY filterChanged)
     Q_PROPERTY(bool includeDuplicates READ includeDuplicates WRITE setIncludeDuplicates NOTIFY filterChanged)
     Q_PROPERTY(QString folderPrefix READ folderPrefix WRITE setFolderPrefix NOTIFY filterChanged)
+    Q_PROPERTY(QString extensionFilter READ extensionFilter WRITE setExtensionFilter NOTIFY filterChanged)
     Q_PROPERTY(QVariantList folders READ folders NOTIFY foldersChanged)
     Q_PROPERTY(QVariantMap categoryCounts READ categoryCounts NOTIFY categoryCountsChanged)
 
@@ -94,6 +96,9 @@ public:
                                        uint32_t maxCount, uint32_t* count, uint32_t* generation)>;
     using FolderReader = std::function<int(bb_folder_entry* out, uint32_t maxCount,
                                            uint32_t* count, uint32_t* generation)>;
+    // Sums size_bytes for the given ids of the current generation.
+    using BytesReader = std::function<int(const uint64_t* ids, uint32_t count,
+                                          uint64_t* totalOut, uint32_t* generation)>;
 
     explicit ResultsModel(QObject* parent = nullptr);
 
@@ -102,6 +107,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setPageReader(PageReader reader);
+    void setBytesReader(BytesReader reader);
     void setExtendedReaders(ExPageReader exReader, CountReader countReader,
                             CategoryReader categoryReader, IdReader idReader,
                             FolderReader folderReader = nullptr);
@@ -125,16 +131,21 @@ public:
     Q_INVOKABLE int indexOfFileId(qulonglong fileId) const;
     Q_INVOKABLE void setPageSelected(bool selected);
     Q_INVOKABLE void selectAllMatching();
+    Q_INVOKABLE void selectFolder(const QString& folderPrefix, bool selected);
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void resetFilters();
     QVariantList selectedRows() const;
+    QVector<qulonglong> selectedIds() const;
     int selectedCount() const;
+    qulonglong selectedTotalBytes() const;
     void dropSelection();
     int generation() const;
     int totalCount() const;
     int filteredCount() const;
     QString searchQuery() const;
     void setSearchQuery(const QString& q);
+    QString extensionFilter() const;
+    void setExtensionFilter(const QString& e);
     QString categoryFilter() const;
     void setCategoryFilter(const QString& c);
     int statusFilter() const;
@@ -181,6 +192,9 @@ private:
     void applyFilterChange();
 
     QVector<Row> rows_;
+    BytesReader bytesReader_;
+    mutable qulonglong selectedBytesCache_ = 0;
+    mutable bool selectedBytesCacheValid_ = false;
     QHash<uint64_t, QString> selected_; // file id -> name, across pages
     // after_file_id of each page on the current walk; the last one is on screen.
     QVector<uint64_t> cursors_ = {0};
@@ -195,6 +209,7 @@ private:
     FolderReader folderReader_;
     QString searchQuery_;
     QString categoryFilter_;
+    QString extensionFilter_;
     int statusFilter_ = BB_STATUS_ALL;
     QString sortOrder_;
     uint64_t sizeMin_ = 0;

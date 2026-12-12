@@ -186,7 +186,7 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(static_cast<int>(BB_RECOVER_ABORTED), 3);
     EXPECT_EQ(static_cast<int>(BB_RECOVER_SKIPPED), 4);
     EXPECT_EQ(sizeof(bb_case_info), 1408u);
-    EXPECT_EQ(sizeof(bb_file_filter), 72u);
+    EXPECT_EQ(sizeof(bb_file_filter), 80u);
     EXPECT_EQ(sizeof(bb_folder_entry), 528u);
     EXPECT_EQ(sizeof(bb_timeline_event), 432u);
 

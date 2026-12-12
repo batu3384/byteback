@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
+import "Format.js" as Format
 import "Theme.js" as Theme
 
 Item {
@@ -18,6 +19,15 @@ Item {
                                      page.scan.recoveryDone === page.scan.recoveryTotal
     property string destination: ""
     property int savedConflictIndex: 0
+    readonly property bool destSpaceKnown: page.scan.destAvailableBytes > 0
+    readonly property bool destSpaceShort: page.destSpaceKnown && page.scan.selectedTotalBytes > 0 &&
+                                           page.scan.selectedTotalBytes > page.scan.destAvailableBytes
+
+    onDestinationChanged: {
+        if (page.scan && page.scan.updateDestSpace) {
+            page.scan.updateDestSpace(page.destination)
+        }
+    }
 
     Component.onCompleted: {
         if (page.scan && !page.scan.recoveryRunning && page.scan.resetRecovery) {
@@ -129,6 +139,49 @@ Item {
                         color: page.destination.length > 0 ? page.tokens.text : page.tokens.textMuted
                         textFormat: Text.PlainText
                         text: page.destination.length > 0 ? page.destination : qsTr("No folder chosen yet")
+                    }
+
+                    Column {
+                        width: parent.width
+                        spacing: 3
+                        visible: page.destination.length > 0 && page.destSpaceKnown
+
+                        Row {
+                            width: parent.width
+                            spacing: 6
+
+                            Text {
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.destSpaceShort ? page.tokens.danger : page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: page.scan.selectedTotalBytes > 0
+                                      ? (page.destSpaceShort
+                                         ? qsTr("Not enough space: %1 needed, %2 free")
+                                           .arg(Format.formatSize(page.scan.selectedTotalBytes))
+                                           .arg(Format.formatSize(page.scan.destAvailableBytes))
+                                         : qsTr("%1 needed · %2 free")
+                                           .arg(Format.formatSize(page.scan.selectedTotalBytes))
+                                           .arg(Format.formatSize(page.scan.destAvailableBytes)))
+                                      : qsTr("%1 free").arg(Format.formatSize(page.scan.destAvailableBytes))
+                            }
+                        }
+
+                        Rectangle {
+                            width: parent.width
+                            height: 5
+                            radius: 2.5
+                            color: page.tokens.surfaceElevated
+                            border.width: 1
+                            border.color: page.tokens.borderSubtle
+                            visible: page.scan.selectedTotalBytes > 0
+
+                            Rectangle {
+                                width: Math.min(1.0, page.scan.selectedTotalBytes / page.scan.destAvailableBytes) * parent.width
+                                height: parent.height
+                                radius: 2.5
+                                color: page.destSpaceShort ? page.tokens.danger : page.tokens.accent
+                            }
+                        }
                     }
                 }
 

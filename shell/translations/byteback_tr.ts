@@ -1325,113 +1325,128 @@
 <context>
     <name>RecoveryPage</name>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="30"/>
+        <location filename="../qml/RecoveryPage.qml" line="40"/>
         <source>Choose where to save the recovered files</source>
         <translation>Kurtarılan dosyaların kaydedileceği klasörü seçin</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="64"/>
+        <location filename="../qml/RecoveryPage.qml" line="74"/>
         <source>Recover files</source>
         <translation>Dosyaları kurtar</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="72"/>
+        <location filename="../qml/RecoveryPage.qml" line="82"/>
         <source>%1 files selected</source>
         <translation>%1 dosya seçildi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="121"/>
+        <location filename="../qml/RecoveryPage.qml" line="131"/>
         <source>Save recovered files to (choose a different drive)</source>
         <translation>Kurtarılan dosyaların kaydedileceği yer (farklı bir sürücü seçin)</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="131"/>
+        <location filename="../qml/RecoveryPage.qml" line="141"/>
         <source>No folder chosen yet</source>
         <translation>Henüz klasör seçilmedi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="141"/>
+        <location filename="../qml/RecoveryPage.qml" line="159"/>
+        <source>Not enough space: %1 needed, %2 free</source>
+        <translation>Yeterli alan yok: %1 gerekiyor, %2 boş</translation>
+    </message>
+    <message>
+        <location filename="../qml/RecoveryPage.qml" line="162"/>
+        <source>%1 needed · %2 free</source>
+        <translation>%1 gerekiyor · %2 boş</translation>
+    </message>
+    <message>
+        <location filename="../qml/RecoveryPage.qml" line="165"/>
+        <source>%1 free</source>
+        <translation>%1 boş</translation>
+    </message>
+    <message>
+        <location filename="../qml/RecoveryPage.qml" line="194"/>
         <source>Choose folder</source>
         <translation>Klasör seç</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="170"/>
+        <location filename="../qml/RecoveryPage.qml" line="223"/>
         <source>Keep original folder structure</source>
         <translation>Özgün klasör yapısını koru</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="179"/>
-        <location filename="../qml/RecoveryPage.qml" line="180"/>
+        <location filename="../qml/RecoveryPage.qml" line="232"/>
+        <location filename="../qml/RecoveryPage.qml" line="233"/>
         <source>Attempt repair on damaged photos and videos</source>
         <translation>HasarlÄ± fotoÄraf ve videolarÄ± onarmayÄ± dene</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="192"/>
+        <location filename="../qml/RecoveryPage.qml" line="245"/>
         <source>If a file already exists:</source>
         <translation>Aynı adda dosya varsa:</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="201"/>
+        <location filename="../qml/RecoveryPage.qml" line="254"/>
         <source>Rename new file</source>
         <translation>Yeni dosyayı yeniden adlandır</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="201"/>
+        <location filename="../qml/RecoveryPage.qml" line="254"/>
         <source>Skip existing</source>
         <translation>Var olanı atla</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="201"/>
+        <location filename="../qml/RecoveryPage.qml" line="254"/>
         <source>Replace existing</source>
         <translation>Var olanın üzerine yaz</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="202"/>
+        <location filename="../qml/RecoveryPage.qml" line="255"/>
         <source>Existing file handling</source>
         <translation>Var olan dosya işlemi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="216"/>
+        <location filename="../qml/RecoveryPage.qml" line="269"/>
         <source>Stop recovery</source>
         <translation>Kurtarmayı durdur</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="216"/>
+        <location filename="../qml/RecoveryPage.qml" line="269"/>
         <source>Start recovery</source>
         <translation>Kurtarmayı başlat</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="216"/>
+        <location filename="../qml/RecoveryPage.qml" line="269"/>
         <source>Recover again</source>
         <translation>Tekrar kurtar</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="242"/>
+        <location filename="../qml/RecoveryPage.qml" line="295"/>
         <source>Stopped</source>
         <translation>Durduruldu</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="249"/>
+        <location filename="../qml/RecoveryPage.qml" line="302"/>
         <source>%1 recovered</source>
         <translation>%1 kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="250"/>
+        <location filename="../qml/RecoveryPage.qml" line="303"/>
         <source>%1 of %2 processed</source>
         <translation>%1 / %2 işlendi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="257"/>
+        <location filename="../qml/RecoveryPage.qml" line="310"/>
         <source>%1 not recovered</source>
         <translation>%1 kurtarılamadı</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="383"/>
+        <location filename="../qml/RecoveryPage.qml" line="436"/>
         <source>Back to files</source>
         <translation>Dosyalara dön</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="393"/>
+        <location filename="../qml/RecoveryPage.qml" line="446"/>
         <source>Open folder</source>
         <translation>Klasörü aç</translation>
     </message>
@@ -1439,8 +1454,9 @@
 <context>
     <name>ResultsModel</name>
     <message>
-        <location filename="../src/results_model.cpp" line="373"/>
-        <location filename="../src/results_model.cpp" line="460"/>
+        <location filename="../src/results_model.cpp" line="377"/>
+        <location filename="../src/results_model.cpp" line="468"/>
+        <location filename="../src/results_model.cpp" line="542"/>
         <source>File #</source>
         <translation>Dosya #</translation>
     </message>
@@ -1448,321 +1464,336 @@
 <context>
     <name>ResultsPage</name>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="208"/>
+        <location filename="../qml/ResultsPage.qml" line="219"/>
         <source>%1 shown of %2 · %3 selected</source>
         <translation>%2 içinden %1 gösteriliyor · %3 seçili</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="288"/>
+        <location filename="../qml/ResultsPage.qml" line="308"/>
         <source>Folders</source>
         <translation>Klasörler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="353"/>
+        <location filename="../qml/ResultsPage.qml" line="373"/>
         <source>Select matching</source>
         <translation>Eşleşenleri seç</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="361"/>
+        <location filename="../qml/ResultsPage.qml" line="381"/>
         <source>Clear</source>
         <translation>Temizle</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="223"/>
+        <location filename="../qml/ResultsPage.qml" line="243"/>
         <source>Expert view</source>
         <translation>Uzman görünümü</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="237"/>
+        <location filename="../qml/ResultsPage.qml" line="257"/>
         <source>Drive details</source>
         <translation>Sürücü ayrıntıları</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="247"/>
+        <location filename="../qml/ResultsPage.qml" line="267"/>
         <source>Table view</source>
         <translation>Tablo görünümü</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="393"/>
+        <location filename="../qml/ResultsPage.qml" line="413"/>
         <source>All</source>
         <translation>Tümü</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="394"/>
+        <location filename="../qml/ResultsPage.qml" line="414"/>
         <source>Images</source>
         <translation>Görseller</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="395"/>
+        <location filename="../qml/ResultsPage.qml" line="415"/>
         <source>Documents</source>
         <translation>Belgeler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="396"/>
+        <location filename="../qml/ResultsPage.qml" line="416"/>
         <source>Video</source>
         <translation>Video</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="397"/>
+        <location filename="../qml/ResultsPage.qml" line="417"/>
         <source>Audio</source>
         <translation>Ses</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="398"/>
+        <location filename="../qml/ResultsPage.qml" line="418"/>
         <source>Archives</source>
         <translation>Arşivler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="399"/>
+        <location filename="../qml/ResultsPage.qml" line="419"/>
         <source>Other</source>
         <translation>Diğer</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="263"/>
+        <location filename="../qml/ResultsPage.qml" line="283"/>
         <source>Filter by name or folder…</source>
         <translation>Ad veya klasöre göre filtrele…</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="264"/>
+        <location filename="../qml/ResultsPage.qml" line="284"/>
         <source>Filter files by name or folder</source>
         <translation>Dosyaları ada veya klasöre göre süz</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="278"/>
+        <location filename="../qml/ResultsPage.qml" line="298"/>
         <source>Filters •</source>
         <translation>Filtreler •</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="278"/>
+        <location filename="../qml/ResultsPage.qml" line="298"/>
         <source>Filters</source>
         <translation>Filtreler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="493"/>
+        <location filename="../qml/ResultsPage.qml" line="513"/>
         <source>File state filter</source>
         <translation>Dosya durumu süzgeci</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="494"/>
+        <location filename="../qml/ResultsPage.qml" line="514"/>
         <source>All states</source>
         <translation>Tüm durumlar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="508"/>
+        <location filename="../qml/ResultsPage.qml" line="528"/>
         <source>File size filter</source>
         <translation>Dosya boyutu filtresi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="509"/>
+        <location filename="../qml/ResultsPage.qml" line="529"/>
         <source>All sizes</source>
         <translation>Tüm boyutlar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="509"/>
+        <location filename="../qml/ResultsPage.qml" line="529"/>
         <source>&lt; 1 MB</source>
         <translation>&lt; 1 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="509"/>
+        <location filename="../qml/ResultsPage.qml" line="529"/>
         <source>1–10 MB</source>
         <translation>1–10 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="509"/>
+        <location filename="../qml/ResultsPage.qml" line="529"/>
         <source>10–100 MB</source>
         <translation>10–100 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="509"/>
+        <location filename="../qml/ResultsPage.qml" line="529"/>
         <source>&gt; 100 MB</source>
         <translation>&gt; 100 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="538"/>
+        <location filename="../qml/ResultsPage.qml" line="558"/>
         <source>Modified date filter</source>
         <translation>Değiştirme tarihi filtresi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="539"/>
+        <location filename="../qml/ResultsPage.qml" line="559"/>
         <source>Any time</source>
         <translation>Herhangi bir zaman</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="539"/>
+        <location filename="../qml/ResultsPage.qml" line="559"/>
         <source>Last 7 days</source>
         <translation>Son 7 gün</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="539"/>
+        <location filename="../qml/ResultsPage.qml" line="559"/>
         <source>Last 30 days</source>
         <translation>Son 30 gün</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="539"/>
+        <location filename="../qml/ResultsPage.qml" line="559"/>
         <source>Last year</source>
         <translation>Son 1 yıl</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="565"/>
+        <location filename="../qml/ResultsPage.qml" line="585"/>
         <source>Sort order</source>
         <translation>Sıralama düzeni</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Default order</source>
         <translation>Varsayılan düzen</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Best chance</source>
         <translation>En iyi şans</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Largest first</source>
         <translation>Önce en büyük</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Smallest first</source>
         <translation>Önce en küçük</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Name A–Z</source>
         <translation>Ad A–Z</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="566"/>
+        <location filename="../qml/ResultsPage.qml" line="586"/>
         <source>Newest first</source>
         <translation>Önce en yeni</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="578"/>
+        <location filename="../qml/ResultsPage.qml" line="598"/>
         <source>Show duplicates</source>
         <translation>Kopyaları göster</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="588"/>
+        <location filename="../qml/ResultsPage.qml" line="607"/>
+        <source>jpg, png…</source>
+        <translation>jpg, png…</translation>
+    </message>
+    <message>
+        <location filename="../qml/ResultsPage.qml" line="608"/>
+        <source>Filter by file extensions</source>
+        <translation>Dosya uzantılarına göre süz</translation>
+    </message>
+    <message>
+        <location filename="../qml/ResultsPage.qml" line="622"/>
         <source>Reset filters</source>
         <translation>Filtreleri sıfırla</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="666"/>
+        <location filename="../qml/ResultsPage.qml" line="700"/>
         <source>FOLDERS</source>
         <translation>KLASÖRLER</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1151"/>
+        <location filename="../qml/ResultsPage.qml" line="809"/>
+        <source>Select all files in this folder</source>
+        <translation>Bu klasördeki tüm dosyaları seç</translation>
+    </message>
+    <message>
+        <location filename="../qml/ResultsPage.qml" line="1221"/>
         <source>Previous</source>
         <translation>Önceki</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1169"/>
+        <location filename="../qml/ResultsPage.qml" line="1239"/>
         <source>Next</source>
         <translation>Sonraki</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1187"/>
+        <location filename="../qml/ResultsPage.qml" line="1257"/>
         <source>Resume search</source>
         <translation>Aramaya devam et</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1199"/>
+        <location filename="../qml/ResultsPage.qml" line="1269"/>
         <source>Back to scan</source>
         <translation>Taramaya dön</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="45"/>
+        <location filename="../qml/ResultsPage.qml" line="49"/>
         <source>Good</source>
         <translation>İyi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="46"/>
+        <location filename="../qml/ResultsPage.qml" line="50"/>
         <source>Fair</source>
         <translation>Orta</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="47"/>
+        <location filename="../qml/ResultsPage.qml" line="51"/>
         <source>Low</source>
         <translation>Düşük</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="65"/>
-        <location filename="../qml/ResultsPage.qml" line="494"/>
+        <location filename="../qml/ResultsPage.qml" line="69"/>
+        <location filename="../qml/ResultsPage.qml" line="514"/>
         <source>Deleted</source>
         <translation>Silinmiş</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="65"/>
-        <location filename="../qml/ResultsPage.qml" line="494"/>
+        <location filename="../qml/ResultsPage.qml" line="69"/>
+        <location filename="../qml/ResultsPage.qml" line="514"/>
         <source>Existing</source>
         <translation>Mevcut</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="64"/>
-        <location filename="../qml/ResultsPage.qml" line="494"/>
+        <location filename="../qml/ResultsPage.qml" line="68"/>
+        <location filename="../qml/ResultsPage.qml" line="514"/>
         <source>Reconstructed</source>
         <translation>Yeniden oluşturulmuş</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="707"/>
+        <location filename="../qml/ResultsPage.qml" line="741"/>
         <source>All folders (%1)</source>
         <translation>Tüm klasörler (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="863"/>
+        <location filename="../qml/ResultsPage.qml" line="933"/>
         <source>FILE</source>
         <translation>DOSYA</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="943"/>
-        <location filename="../qml/ResultsPage.qml" line="1006"/>
+        <location filename="../qml/ResultsPage.qml" line="1013"/>
+        <location filename="../qml/ResultsPage.qml" line="1076"/>
         <source>Select %1</source>
         <translation>%1 seç</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1162"/>
+        <location filename="../qml/ResultsPage.qml" line="1232"/>
         <source>Page %1</source>
         <translation>Sayfa %1</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1212"/>
+        <location filename="../qml/ResultsPage.qml" line="1282"/>
         <source>Recover selected (%1)</source>
         <translation>Seçilenleri kurtar (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1213"/>
+        <location filename="../qml/ResultsPage.qml" line="1283"/>
         <source>Recover selected</source>
         <translation>Seçilenleri kurtar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1199"/>
+        <location filename="../qml/ResultsPage.qml" line="1269"/>
         <source>Back to start</source>
         <translation>Başa dön</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="623"/>
+        <location filename="../qml/ResultsPage.qml" line="657"/>
         <source>Could not load this page of files.</source>
         <translation>Bu dosya sayfası yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="630"/>
+        <location filename="../qml/ResultsPage.qml" line="664"/>
         <source>Try again</source>
         <translation>Tekrar dene</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1116"/>
+        <location filename="../qml/ResultsPage.qml" line="1186"/>
         <source>No recoverable files were found on this drive.</source>
         <translation>Bu sürücüde kurtarılabilir dosya bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1118"/>
+        <location filename="../qml/ResultsPage.qml" line="1188"/>
         <source>No files match the current filter.</source>
         <translation>Geçerli filtreye uyan dosya yok.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1119"/>
+        <location filename="../qml/ResultsPage.qml" line="1189"/>
         <source>Files will appear here as they are found.</source>
         <translation>Dosyalar bulundukça burada görünecek.</translation>
     </message>
@@ -1770,203 +1801,203 @@
 <context>
     <name>ScanController</name>
     <message>
-        <location filename="../src/scan_controller.cpp" line="486"/>
+        <location filename="../src/scan_controller.cpp" line="488"/>
         <source>No drive selected</source>
         <translation>Sürücü seçilmedi</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="537"/>
+        <location filename="../src/scan_controller.cpp" line="539"/>
         <source>Cannot verify where scan metadata would be written</source>
         <translation>Tarama verilerinin yazılacağı yer doğrulanamadı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="572"/>
+        <location filename="../src/scan_controller.cpp" line="574"/>
         <source>Cannot create scan metadata directory</source>
         <translation>Tarama veri klasörü oluşturulamadı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="609"/>
+        <location filename="../src/scan_controller.cpp" line="611"/>
         <source>Enter the password to scan this encrypted drive.</source>
         <translation>Bu şifreli sürücüyü taramak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="917"/>
+        <location filename="../src/scan_controller.cpp" line="924"/>
         <source>Scan failed</source>
         <translation>Tarama başarısız oldu</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1085"/>
+        <location filename="../src/scan_controller.cpp" line="1092"/>
         <source>Search stopped. Start it again to search the content.</source>
         <translation>Arama durduruldu. İçeriği aramak için yeniden başlatın.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1259"/>
+        <location filename="../src/scan_controller.cpp" line="1266"/>
         <source>Finish or stop the active operation before opening another session.</source>
         <translation>Başka bir oturum açmadan önce etkin işlemi tamamlayın veya durdurun.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1263"/>
+        <location filename="../src/scan_controller.cpp" line="1270"/>
         <source>Invalid session identifier.</source>
         <translation>Geçersiz oturum kimliği.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1271"/>
+        <location filename="../src/scan_controller.cpp" line="1278"/>
         <source>This saved session is missing or unreadable.</source>
         <translation>Bu kayıtlı oturum eksik veya okunamıyor.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1277"/>
+        <location filename="../src/scan_controller.cpp" line="1284"/>
         <source>This saved session metadata is incomplete.</source>
         <translation>Bu kayıtlı oturumun bilgileri eksik.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1291"/>
+        <location filename="../src/scan_controller.cpp" line="1298"/>
         <source>Enter the password to open this encrypted session.</source>
         <translation>Bu şifreli oturumu açmak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1488"/>
+        <location filename="../src/scan_controller.cpp" line="1495"/>
         <source>Not enough free space in the chosen folder. Free up space or pick another drive.</source>
         <translation>Seçilen klasörde yeterli boş alan yok. Yer açın veya başka bir sürücü seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1490"/>
+        <location filename="../src/scan_controller.cpp" line="1497"/>
         <source>The chosen folder could not be found. Pick an existing folder on another drive.</source>
         <translation>Seçilen klasör bulunamadı. Başka bir sürücüde var olan bir klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1493"/>
+        <location filename="../src/scan_controller.cpp" line="1500"/>
         <source>This folder is on the drive you are recovering from. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma yapılan sürücü üzerinde. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1495"/>
+        <location filename="../src/scan_controller.cpp" line="1502"/>
         <source>This folder cannot be used for recovery. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma için kullanılamaz. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1544"/>
+        <location filename="../src/scan_controller.cpp" line="1551"/>
         <source>Recovered</source>
         <translation>Kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1544"/>
+        <location filename="../src/scan_controller.cpp" line="1551"/>
         <source>Recovered (repaired)</source>
         <translation>KurtarÄ±ldÄ± (onarÄ±ldÄ±)</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1547"/>
+        <location filename="../src/scan_controller.cpp" line="1554"/>
         <source>Not recovered. The file&apos;s data is no longer on this drive.</source>
         <translation>Kurtarılamadı. Dosyanın verisi artık bu sürücüde değil.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1550"/>
+        <location filename="../src/scan_controller.cpp" line="1557"/>
         <source>Not recovered. The file could not be saved to this folder.</source>
         <translation>Kurtarılamadı. Dosya bu klasöre kaydedilemedi.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1553"/>
+        <location filename="../src/scan_controller.cpp" line="1560"/>
         <source>Skipped. A file with the same name already exists.</source>
         <translation>Atlandı. Aynı adlı bir dosya zaten var.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1556"/>
+        <location filename="../src/scan_controller.cpp" line="1563"/>
         <source>Not recovered. Recovery stopped. Any partial copy is incomplete.</source>
         <translation>Kurtarılamadı. Kurtarma durduruldu. Kısmi kopyalar eksiktir.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1603"/>
+        <location filename="../src/scan_controller.cpp" line="1610"/>
         <source>Could not read this file. %1</source>
         <translation>Bu dosya okunamadı. %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1613"/>
-        <location filename="../src/scan_controller.cpp" line="1637"/>
+        <location filename="../src/scan_controller.cpp" line="1620"/>
+        <location filename="../src/scan_controller.cpp" line="1644"/>
         <source>No scan session is active.</source>
         <translation>Etkin bir tarama oturumu yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1642"/>
+        <location filename="../src/scan_controller.cpp" line="1649"/>
         <source>No source drive or image is loaded.</source>
         <translation>Yüklü bir kaynak sürücü veya imaj yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1760"/>
+        <location filename="../src/scan_controller.cpp" line="1800"/>
         <source>Enter a hex or text pattern to search.</source>
         <translation>Aramak için bir onaltılık desen veya metin girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1772"/>
+        <location filename="../src/scan_controller.cpp" line="1812"/>
         <source>Enter an even number of valid hexadecimal characters (e.g. 89 50 4E 47).</source>
         <translation>Çift sayıda geçerli onaltılık karakter girin (örn. 89 50 4E 47).</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1778"/>
-        <location filename="../src/scan_controller.cpp" line="1785"/>
+        <location filename="../src/scan_controller.cpp" line="1818"/>
+        <location filename="../src/scan_controller.cpp" line="1825"/>
         <source>Pattern must be between 1 and 64 bytes.</source>
         <translation>Desen 1 ile 64 bayt arasında olmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1957"/>
+        <location filename="../src/scan_controller.cpp" line="1997"/>
         <source>Start a scan first; there is no activity log yet.</source>
         <translation>Önce bir tarama başlatın; henüz etkinlik günlüğü yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1964"/>
-        <location filename="../src/scan_controller.cpp" line="1999"/>
+        <location filename="../src/scan_controller.cpp" line="2004"/>
+        <location filename="../src/scan_controller.cpp" line="2039"/>
         <source>Activity log verified: %1 entries, no changes detected.</source>
         <translation>Etkinlik günlüğü doğrulandı: %1 kayıt, değişiklik saptanmadı.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1967"/>
-        <location filename="../src/scan_controller.cpp" line="2002"/>
+        <location filename="../src/scan_controller.cpp" line="2007"/>
+        <location filename="../src/scan_controller.cpp" line="2042"/>
         <source>Activity log check failed at line %1: %2</source>
         <translation>Etkinlik günlüğü denetimi %1. satırda başarısız: %2</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1971"/>
-        <location filename="../src/scan_controller.cpp" line="2006"/>
+        <location filename="../src/scan_controller.cpp" line="2011"/>
+        <location filename="../src/scan_controller.cpp" line="2046"/>
         <source>Activity log check failed: %1</source>
         <translation>Etkinlik günlüğü denetimi başarısız: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1980"/>
+        <location filename="../src/scan_controller.cpp" line="2020"/>
         <source>Checking activity log…</source>
         <translation>Etkinlik günlüğü denetleniyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2092"/>
+        <location filename="../src/scan_controller.cpp" line="2132"/>
         <source>Export failed. Choose a folder on a different drive and try again.</source>
         <translation>Dışa aktarma başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2099"/>
+        <location filename="../src/scan_controller.cpp" line="2139"/>
         <source>Exporting CSV…</source>
         <translation>CSV dışa aktarılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2110"/>
+        <location filename="../src/scan_controller.cpp" line="2150"/>
         <source>Export failed. Choose another folder and try again.</source>
         <translation>Dışa aktarma başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2111"/>
-        <location filename="../src/scan_controller.cpp" line="2266"/>
+        <location filename="../src/scan_controller.cpp" line="2151"/>
+        <location filename="../src/scan_controller.cpp" line="2306"/>
         <source>Saved %1</source>
         <translation>Kaydedildi: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2246"/>
+        <location filename="../src/scan_controller.cpp" line="2286"/>
         <source>Report failed. Choose a folder on a different drive and try again.</source>
         <translation>Rapor başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2253"/>
+        <location filename="../src/scan_controller.cpp" line="2293"/>
         <source>Writing report…</source>
         <translation>Rapor yazılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2265"/>
+        <location filename="../src/scan_controller.cpp" line="2305"/>
         <source>Report failed. Choose another folder and try again.</source>
         <translation>Rapor başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>

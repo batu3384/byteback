@@ -345,12 +345,113 @@ void extendedFiltersCategoryCountsAndBulkSelection()
     check(model.selectedCount() == 0, "clearSelection empties selection", model.selectedCount());
 }
 
+void folderMultiSelectTracksTotalBytes()
+{
+    // Two folders, three files. /DCIM has 100+300 bytes, /Docs has 200.
+    std::vector<bb_file_entry_ex> store(3);
+    auto fill = [](bb_file_entry_ex& e, uint64_t id, const char* name, const char* path,
+                   uint64_t size) {
+        e = {};
+        e.base.file_id = id;
+        std::snprintf(e.base.name, sizeof(e.base.name), "%s", name);
+        std::snprintf(e.base.path, sizeof(e.base.path), "%s", path);
+        e.base.size_bytes = size;
+    };
+    fill(store[0], 10, "a.jpg", "/DCIM/a.jpg", 100);
+    fill(store[1], 20, "b.pdf", "/Docs/b.pdf", 200);
+    fill(store[2], 30, "c.jpg", "/DCIM/c.jpg", 300);
+
+    auto matchesFolder = [&](const bb_file_filter* f) {
+        std::vector<bb_file_entry_ex> out;
+        for (const auto& e : store) {
+            if (f && f->folder_prefix && f->folder_prefix[0] != '\0') {
+                const std::string prefix = f->folder_prefix;
+                if (std::string(e.base.path).compare(0, prefix.size(), prefix) != 0) continue;
+            }
+            out.push_back(e);
+        }
+        return out;
+    };
+
+    ResultsModel model;
+    model.setExtendedReaders(
+        [&](const bb_file_filter* f, uint32_t offset, uint32_t limit, bb_file_entry_ex* out,
+            uint32_t* count, uint32_t* gen) {
+            const auto rows = matchesFolder(f);
+            uint32_t n = 0;
+            for (size_t i = offset; i < rows.size() && n < limit; ++i) out[n++] = rows[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* total, uint32_t* gen) {
+            *total = matchesFolder(f).size();
+            *gen = 0;
+            return 0;
+        },
+        [](bb_category_counts* out, uint32_t* gen) {
+            *out = {};
+            out->total = 3;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            const auto rows = matchesFolder(f);
+            uint32_t n = 0;
+            for (const auto& r : rows) {
+                if (n >= maxCount) break;
+                out[n++] = r.base.file_id;
+            }
+            *count = n;
+            *gen = 0;
+            return 0;
+        });
+    model.setBytesReader(
+        [&](const uint64_t* ids, uint32_t count, uint64_t* totalOut, uint32_t* gen) {
+            uint64_t total = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                for (const auto& e : store) {
+                    if (e.base.file_id == ids[i]) total += e.base.size_bytes;
+                }
+            }
+            *totalOut = total;
+            *gen = 0;
+            return 0;
+        });
+
+    model.reload();
+    check(model.selectedTotalBytes() == 0, "empty selection sums to zero", 0);
+
+    model.selectFolder(QStringLiteral("/DCIM"), true);
+    check(model.selectedCount() == 2, "selectFolder selects both DCIM files", model.selectedCount());
+    check(model.selectedTotalBytes() == 400, "DCIM selection sums 100+300 bytes",
+          static_cast<long long>(model.selectedTotalBytes()));
+
+    model.selectFolder(QStringLiteral("/Docs"), true);
+    check(model.selectedCount() == 3, "second folder adds to selection", model.selectedCount());
+    check(model.selectedTotalBytes() == 600, "all folders sum 600 bytes",
+          static_cast<long long>(model.selectedTotalBytes()));
+
+    model.selectFolder(QStringLiteral("/DCIM"), false);
+    check(model.selectedCount() == 1, "unchecking DCIM keeps Docs only", model.selectedCount());
+    check(model.selectedTotalBytes() == 200, "Docs alone sums 200 bytes",
+          static_cast<long long>(model.selectedTotalBytes()));
+
+    // Selecting the same folder twice must not duplicate.
+    model.selectFolder(QStringLiteral("/Docs"), true);
+    check(model.selectedCount() == 1, "re-selecting same folder is idempotent", model.selectedCount());
+
+    model.clearSelection();
+    check(model.selectedTotalBytes() == 0, "clearSelection resets the byte total", 0);
+}
+
 } // namespace
 
 int main()
 {
     selectionSurvivesPagesAndDiesWithItsGeneration();
     extendedFiltersCategoryCountsAndBulkSelection();
+    folderMultiSelectTracksTotalBytes();
     pageNavigationHoldsOnePage();
     reentrantNavigationFromModelResetIsRefused();
     generationMismatchRestartsFromFirstPage();

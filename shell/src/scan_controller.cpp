@@ -211,6 +211,8 @@ ScanController::ScanController(QObject* parent)
     : QObject(parent)
 {
     refreshSessions();
+    connect(&resultsModel_, &ResultsModel::selectionChanged,
+            this, &ScanController::selectedTotalBytesChanged);
 }
 
 ScanController::~ScanController()
@@ -677,6 +679,11 @@ void ScanController::bindSessionReaders()
         [session = session_](bb_folder_entry* out, uint32_t maxCount,
                              uint32_t* count, uint32_t* generation) {
             return bb_query_folders(session, out, maxCount, count, generation);
+        });
+    resultsModel_.setBytesReader(
+        [session = session_](const uint64_t* ids, uint32_t count,
+                             uint64_t* totalOut, uint32_t* generation) {
+            return bb_query_selected_bytes(session, ids, count, totalOut, generation);
         });
 }
 
@@ -1752,6 +1759,39 @@ void ScanController::decodeHexTemplateAsync(const QString& templateName)
             return QString::fromUtf8(json);
         });
     watcher->setFuture(fut);
+}
+
+qulonglong ScanController::selectedTotalBytes() const
+{
+    return resultsModel_.selectedTotalBytes();
+}
+
+qulonglong ScanController::destAvailableBytes() const
+{
+    return destAvailableBytes_;
+}
+
+
+void ScanController::updateDestSpace(const QString& folder)
+{
+    const QByteArray folderUtf8 = QDir::fromNativeSeparators(folder).toUtf8();
+    auto* watcher = new QFutureWatcher<qulonglong>(this);
+    connect(watcher, &QFutureWatcher<qulonglong>::finished, this, [this, watcher] {
+        const qulonglong avail = watcher->result();
+        watcher->deleteLater();
+        if (avail != destAvailableBytes_) {
+            destAvailableBytes_ = avail;
+            emit destAvailableBytesChanged();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([folderUtf8] {
+        uint64_t avail = 0;
+        if (folderUtf8.isEmpty() ||
+            bb_check_dest_space(folderUtf8.constData(), &avail) != 0) {
+            return static_cast<qulonglong>(0);
+        }
+        return static_cast<qulonglong>(avail);
+    }));
 }
 
 void ScanController::searchSourceHexAsync(const QString& query, bool isHex)

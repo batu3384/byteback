@@ -114,6 +114,7 @@ void ResultsModel::toggleSelected(int row)
         selected_.insert(r.fileId, r.name);
     }
     emit dataChanged(index(row, 0), index(row, 0), {SelectedRole});
+    selectedBytesCacheValid_ = false;
     emit selectionChanged();
 }
 
@@ -129,6 +130,7 @@ void ResultsModel::setPageSelected(bool selected)
     if (!rows_.isEmpty()) {
         emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
     }
+    selectedBytesCacheValid_ = false;
     emit selectionChanged();
 }
 
@@ -151,6 +153,7 @@ void ResultsModel::dropSelection()
 {
     if (!selected_.isEmpty()) {
         selected_.clear();
+        selectedBytesCacheValid_ = false;
         emit selectionChanged();
     }
 }
@@ -190,6 +193,7 @@ void ResultsModel::clearResults(bool clearFilters)
     categoryCounts_.clear();
     folders_.clear();
     folderPrefix_.clear();
+    extensionFilter_.clear();
     if (clearFilters) {
         searchQuery_.clear();
         categoryFilter_.clear();
@@ -378,6 +382,7 @@ void ResultsModel::selectFileId(qulonglong fileId, const QString& name)
             break;
         }
     }
+    selectedBytesCacheValid_ = false;
     emit selectionChanged();
 }
 
@@ -401,6 +406,7 @@ void ResultsModel::selectAllMatching()
     const QByteArray queryUtf8 = searchQuery_.trimmed().toUtf8();
     const QByteArray orderUtf8 = sortOrder_.toUtf8();
     const QByteArray folderUtf8 = folderPrefix_.trimmed().toUtf8();
+    const QByteArray extUtf8 = extensionFilter_.trimmed().toUtf8();
     bb_file_filter filter{};
     filter.status = statusFilter_;
     filter.include_duplicates = includeDuplicates_ ? 1 : 0;
@@ -412,6 +418,7 @@ void ResultsModel::selectAllMatching()
     filter.date_from = dateFrom_;
     filter.date_to = dateTo_;
     filter.folder_prefix = folderUtf8.isEmpty() ? nullptr : folderUtf8.constData();
+    filter.extensions = extUtf8.isEmpty() ? nullptr : extUtf8.constData();
 
     // When the matching set is moderate (<= 5000), fetch real filenames via
     // exPageReader_ so RecoveryPage never shows synthetic "File #N" names.
@@ -440,6 +447,7 @@ void ResultsModel::selectAllMatching()
         if (!rows_.isEmpty()) {
             emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
         }
+        selectedBytesCacheValid_ = false;
         emit selectionChanged();
         return;
     }
@@ -468,7 +476,98 @@ void ResultsModel::selectAllMatching()
     if (!rows_.isEmpty()) {
         emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
     }
+    selectedBytesCacheValid_ = false;
     emit selectionChanged();
+}
+
+void ResultsModel::setBytesReader(BytesReader reader)
+{
+    bytesReader_ = std::move(reader);
+}
+
+qulonglong ResultsModel::selectedTotalBytes() const
+{
+    if (selectedBytesCacheValid_) {
+        return selectedBytesCache_;
+    }
+    selectedBytesCacheValid_ = true;
+    selectedBytesCache_ = 0;
+    if (!bytesReader_ || selected_.isEmpty() || selected_.size() > 20000) {
+        // shortcut: over 20k ids the per-id sum can stall the UI; 0 reads as
+        // unknown and the view hides the size. Upgrade path: chunked async.
+        return selectedBytesCache_;
+    }
+    std::vector<uint64_t> ids;
+    ids.reserve(selected_.size());
+    for (auto it = selected_.constBegin(); it != selected_.constEnd(); ++it) {
+        ids.push_back(it.key());
+    }
+    uint64_t total = 0;
+    uint32_t generation = 0;
+    if (bytesReader_(ids.data(), static_cast<uint32_t>(ids.size()), &total, &generation) == 0 &&
+        generation == generation_) {
+        selectedBytesCache_ = total;
+    }
+    return selectedBytesCache_;
+}
+
+void ResultsModel::selectFolder(const QString& folderPrefix, bool selected)
+{
+    if (!idReader_ || folderPrefix.isEmpty()) {
+        return;
+    }
+    bb_file_filter filter{};
+    const QByteArray folderUtf8 = folderPrefix.toUtf8();
+    filter.status = BB_STATUS_ALL;
+    filter.include_duplicates = includeDuplicates_ ? 1 : 0;
+    filter.folder_prefix = folderUtf8.constData();
+
+    constexpr uint32_t kMaxSelect = 100000;
+    std::vector<uint64_t> ids(kMaxSelect);
+    uint32_t count = 0;
+    uint32_t generation = 0;
+    if (idReader_(&filter, ids.data(), kMaxSelect, &count, &generation) != 0) {
+        return;
+    }
+    if (generation != generation_) {
+        reload();
+        return;
+    }
+    if (count == 0) {
+        return;
+    }
+    if (selected) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!selected_.contains(ids[i])) {
+                selected_.insert(ids[i], tr("File #") + QString::number(ids[i]));
+            }
+        }
+        // Replace synthetic names with real ones wherever rows are loaded.
+        for (const Row& r : rows_) {
+            if (selected_.contains(r.fileId)) {
+                selected_.insert(r.fileId, r.name);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            selected_.remove(ids[i]);
+        }
+    }
+    if (!rows_.isEmpty()) {
+        emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
+    }
+    selectedBytesCacheValid_ = false;
+    emit selectionChanged();
+}
+
+QVector<qulonglong> ResultsModel::selectedIds() const
+{
+    QVector<qulonglong> out;
+    out.reserve(selected_.size());
+    for (auto it = selected_.constBegin(); it != selected_.constEnd(); ++it) {
+        out.append(it.key());
+    }
+    return out;
 }
 
 void ResultsModel::clearSelection()
@@ -480,6 +579,7 @@ void ResultsModel::clearSelection()
     if (!rows_.isEmpty()) {
         emit dataChanged(index(0, 0), index(rows_.size() - 1, 0), {SelectedRole});
     }
+    selectedBytesCacheValid_ = false;
     emit selectionChanged();
 }
 
@@ -495,6 +595,7 @@ void ResultsModel::resetFilters()
     dateTo_ = 0;
     includeDuplicates_ = false;
     folderPrefix_.clear();
+    extensionFilter_.clear();
     applyFilterChange();
 }
 
@@ -525,6 +626,7 @@ ResultsModel::Load ResultsModel::loadExtendedPage(int targetPage)
     const QByteArray queryUtf8 = searchQuery_.trimmed().toUtf8();
     const QByteArray orderUtf8 = sortOrder_.toUtf8();
     const QByteArray folderUtf8 = folderPrefix_.trimmed().toUtf8();
+    const QByteArray extUtf8 = extensionFilter_.trimmed().toUtf8();
     bb_file_filter filter{};
     filter.status = statusFilter_;
     filter.include_duplicates = includeDuplicates_ ? 1 : 0;
@@ -536,6 +638,7 @@ ResultsModel::Load ResultsModel::loadExtendedPage(int targetPage)
     filter.date_from = dateFrom_;
     filter.date_to = dateTo_;
     filter.folder_prefix = folderUtf8.isEmpty() ? nullptr : folderUtf8.constData();
+    filter.extensions = extUtf8.isEmpty() ? nullptr : extUtf8.constData();
 
     bool restarted = false;
     int page = std::max(0, targetPage);
@@ -647,6 +750,14 @@ void ResultsModel::setSearchQuery(const QString& q)
 {
     if (searchQuery_ == q) return;
     searchQuery_ = q;
+    applyFilterChange();
+}
+
+QString ResultsModel::extensionFilter() const { return extensionFilter_; }
+void ResultsModel::setExtensionFilter(const QString& e)
+{
+    if (extensionFilter_ == e) return;
+    extensionFilter_ = e;
     applyFilterChange();
 }
 

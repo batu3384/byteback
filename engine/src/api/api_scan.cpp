@@ -28,6 +28,8 @@
 #include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
 
+#include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -344,6 +346,31 @@ const char* whitelistedOrderSql(const char* key) {
     return "id ASC";
 }
 
+// Splits a comma-separated extension list into lowercase dotless tokens.
+// Shared by appendExFilterSql (placeholder count) and bindExFilter (values) —
+// both must iterate the exact same sequence.
+std::vector<std::string> splitExtensionTokens(const char* csv) {
+    std::vector<std::string> out;
+    if (!csv) return out;
+    std::string cur;
+    auto flush = [&]() {
+        while (!cur.empty() && cur.front() == '.') cur.erase(cur.begin());
+        std::string low;
+        for (unsigned char c : cur) {
+            if (!std::isspace(c)) low.push_back(static_cast<char>(std::tolower(c)));
+        }
+        if (!low.empty() && std::find(out.begin(), out.end(), low) == out.end()) {
+            out.push_back(low);
+        }
+        cur.clear();
+    };
+    for (const char* p = csv; *p != '\0'; ++p) {
+        if (*p == ',') flush(); else cur.push_back(*p);
+    }
+    flush();
+    return out;
+}
+
 void appendExFilterSql(std::string& sql, const bb_file_filter* f) {
     if (!f || f->include_duplicates == 0) {
         sql += " AND source != 'carver_duplicate'";
@@ -377,6 +404,14 @@ void appendExFilterSql(std::string& sql, const bb_file_filter* f) {
         sql += " AND (LTRIM(REPLACE(LOWER(path), '\\', '/'), '/') = ? "
                "OR LTRIM(REPLACE(LOWER(path), '\\', '/'), '/') LIKE ? ESCAPE '\\')";
     }
+    const auto extTokens = splitExtensionTokens(f->extensions);
+    if (!extTokens.empty()) {
+        sql += " AND LOWER(extension) IN (";
+        for (size_t i = 0; i < extTokens.size(); ++i) {
+            sql += (i == 0) ? "?" : ",?";
+        }
+        sql += ")";
+    }
 }
 
 void bindExFilter(sqlite3_stmt* stmt, int& bind, const bb_file_filter* f) {
@@ -404,6 +439,9 @@ void bindExFilter(sqlite3_stmt* stmt, int& bind, const bb_file_filter* f) {
         const std::string likePat = low.empty() ? std::string("%") : (escapeLikeLiteral(low) + "/%");
         sqlite3_bind_text(stmt, bind++, low.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, bind++, likePat.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    for (const auto& token : splitExtensionTokens(f->extensions)) {
+        sqlite3_bind_text(stmt, bind++, token.c_str(), -1, SQLITE_TRANSIENT);
     }
 }
 
@@ -2161,7 +2199,39 @@ int bb_query_file_ids_ex(bb_scan_session* s, const bb_file_filter* filter,
     });
 }
 
+int bb_query_selected_bytes(bb_scan_session* s, const uint64_t* ids, uint32_t count,
+                            uint64_t* total_bytes_out, uint32_t* generation) {
+    if ((!ids && count > 0) || !total_bytes_out) {
+        setError("bb_query_selected_bytes: null argument");
+        return -1;
+    }
+    *total_bytes_out = 0;
+    if (count == 0) return 0;
+    return runReadOnlyQuery(s, "bb_query_selected_bytes", generation, [&](sqlite3* db, int64_t scanId) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT size_bytes FROM files WHERE scan_id = ? AND id = ?;",
+                               -1, &stmt, nullptr) != SQLITE_OK) {
+            setError(std::string("bb_query_selected_bytes: ") + sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return false;
+        }
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            sqlite3_reset(stmt);
+            sqlite3_bind_int64(stmt, 1, scanId);
+            sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(ids[i]));
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                total += static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+            }
+        }
+        sqlite3_finalize(stmt);
+        *total_bytes_out = total;
+        return true;
+    });
+}
+
 int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_count,
+
                      uint32_t* count, uint32_t* generation) {
     if (!out || !count || max_count == 0) {
         setError("bb_query_folders: invalid argument");

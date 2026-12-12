@@ -88,6 +88,8 @@ class ScanController : public QObject
     Q_PROPERTY(bool textPreviewLoading READ textPreviewLoading NOTIFY textPreviewChanged)
     Q_PROPERTY(int pdfPageCount READ pdfPageCount NOTIFY pdfPageCountChanged)
     Q_PROPERTY(bool pdfPageCountLoading READ pdfPageCountLoading NOTIFY pdfPageCountChanged)
+    Q_PROPERTY(qulonglong selectedTotalBytes READ selectedTotalBytes NOTIFY selectedTotalBytesChanged)
+    Q_PROPERTY(qulonglong destAvailableBytes READ destAvailableBytes NOTIFY destAvailableBytesChanged)
     Q_PROPERTY(QVariantList timelineEvents READ timelineEvents NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(qulonglong scanBadSectorCount READ scanBadSectorCount NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(QVariantList scanBadSectorLbas READ scanBadSectorLbas NOTIFY forensicTelemetryChanged)
@@ -134,6 +136,8 @@ public:
     bool hexTemplateLoading() const;
     bool textPreviewLoading() const;
     int pdfPageCount() const;
+    qulonglong selectedTotalBytes() const;
+    qulonglong destAvailableBytes() const;
     bool pdfPageCountLoading() const;
     QVariantList timelineEvents() const;
     qulonglong scanBadSectorCount() const;
@@ -182,6 +186,7 @@ public:
                                       bool rawSource = false);
     Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
     Q_INVOKABLE void decodeHexTemplateAsync(const QString& templateName);
+    Q_INVOKABLE void updateDestSpace(const QString& folder);
     Q_INVOKABLE QString readTextPreview(qulonglong fileId);
     Q_INVOKABLE void loadTextPreviewAsync(qulonglong fileId);
     Q_INVOKABLE void loadPdfPageCountAsync(qulonglong fileId);
@@ -259,6 +264,8 @@ signals:
     void hexTemplateChanged();
     void textPreviewChanged();
     void pdfPageCountChanged();
+    void selectedTotalBytesChanged();
+    void destAvailableBytesChanged();
     void forensicTelemetryChanged();
 
 protected:
@@ -372,6 +379,7 @@ private:
     int pdfPageCount_ = 0;
     bool pdfPageCountLoading_ = false;
     int pdfPageCountGeneration_ = 0;
+    qulonglong destAvailableBytes_ = 0;
     QVariantList timelineEvents_;
     qulonglong scanBadSectorCount_ = 0;
     QVariantList scanBadSectorLbas_;
