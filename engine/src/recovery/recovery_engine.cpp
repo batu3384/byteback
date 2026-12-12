@@ -138,7 +138,7 @@ bool isDiscoveryOnlySource(const std::string& source) {
 }
 
 bool bindReaderForRecord(DiskReader& reader, const FileRecord& rec, int driveIndex,
-                         std::shared_ptr<VirtualRaid> raid, std::string& err,
+                         std::shared_ptr<VirtualVolume> raid, std::string& err,
                          const std::string& volumePath) {
     err.clear();
     const std::string vss = vssDevicePathFromRecord(rec);

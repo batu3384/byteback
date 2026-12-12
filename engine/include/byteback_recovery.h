@@ -10,7 +10,7 @@
 
 namespace byteback {
 
-class VirtualRaid;
+class VirtualVolume;
 
 struct RecoveryResult {
     bool success = false;
@@ -38,7 +38,7 @@ bool isDiscoveryOnlySource(const std::string& source);
 
 // Open VSS, RAID, volume device, evidence image, or PhysicalDrive. False = err set.
 bool bindReaderForRecord(DiskReader& reader, const FileRecord& rec, int driveIndex,
-                         std::shared_ptr<VirtualRaid> raid, std::string& err,
+                         std::shared_ptr<VirtualVolume> raid, std::string& err,
                          const std::string& volumePath = {});
 
 // Copy AES-XTS FVEK onto a recover reader. Skip VSS — Windows already presents plaintext.

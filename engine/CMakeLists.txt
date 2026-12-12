@@ -71,6 +71,7 @@ set(CORE_SOURCES
   src/fs/partition_scanner.cpp
   src/fs/lvm_parser.cpp
   src/fs/ldm_parser.cpp
+  src/fs/storage_spaces.cpp
   src/fs/iso9660_parser.cpp
   src/fs/udf_parser.cpp
   src/fs/unallocated_map.cpp
@@ -203,6 +204,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_metadata_store.cpp
     tests/test_partition_probe.cpp
     tests/test_lvm_parser.cpp
+    tests/test_storage_spaces.cpp
     tests/test_ldm_parser.cpp
     tests/test_iso9660_parser.cpp
     tests/test_udf_parser.cpp

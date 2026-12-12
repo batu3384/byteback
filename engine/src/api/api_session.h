@@ -56,7 +56,7 @@ struct bb_scan_session {
     std::string unlockSecret;
     std::shared_ptr<byteback::DiskReader> fvek;
     // RAID set assembled at create time from "raid:<image>|<image>..."; scanned as the "raid" drive path.
-    std::shared_ptr<byteback::VirtualRaid> raid;
+    std::shared_ptr<byteback::VirtualVolume> raid;
     int64_t unlockPayloadSector = -1; // LUKS payload start; -1 when not LUKS
     uint64_t unlockSizeSectors = 0;
     int64_t partitionStartSector = -1; // optional explicit partition scan start

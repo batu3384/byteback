@@ -15,7 +15,7 @@
 #include "util/utf8_sanitize.h"
 
 namespace byteback {
-class VirtualRaid;
+class VirtualVolume;
 }
 
 namespace byteback::api {
@@ -82,7 +82,7 @@ const char* destPolicyViolation(const std::string& canonicalDest);
 // A RAID set is the source id "raid:<image>|<image>|...". Only RAID-aware paths accept it.
 bool isRaidSourceId(const std::string& sourceId);
 // Detects the layout of the members and builds the assembled volume; err set on failure.
-std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& sourceId, std::string& err);
+std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sourceId, std::string& err);
 
 // ASCII-only lowercase. std::tolower with the default C locale is
 // locale-dependent in practice ('I'→'ı' under Turkish/Azeri locales), which

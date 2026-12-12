@@ -12,7 +12,7 @@
 
 namespace byteback {
 
-class VirtualRaid;
+class VirtualVolume;
 
 struct ContentSearchOptions {
     uint64_t chunkBytes = 256 * 1024;
@@ -78,7 +78,7 @@ int runContentSearch(MetadataStore& store, DiskReader& reader,
 
 class ContentSearchCoordinator {
 public:
-    void startSearch(MetadataStore& store, int driveIndex, std::shared_ptr<VirtualRaid> raid,
+    void startSearch(MetadataStore& store, int driveIndex, std::shared_ptr<VirtualVolume> raid,
                      int64_t scanId, const std::string& query,
                      const ContentSearchOptions& opts,
                      ContentMatchCallback onMatch,

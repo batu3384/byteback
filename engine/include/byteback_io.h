@@ -18,6 +18,16 @@ class VirtualRaid;
 class EwfReader;
 class ByteSource;
 
+// Read-only assembled volume presented as one byte stream (RAID, LVM, LDM,
+// Storage Spaces). The scan/recovery plumbing only ever needs these three.
+class VirtualVolume {
+public:
+    virtual ~VirtualVolume() = default;
+    virtual std::vector<uint8_t> read(size_t offset, size_t length) const = 0;
+    virtual uint64_t capacity() const = 0;
+    virtual std::string resumeKey() const = 0;
+};
+
 struct DriveInfo {
     int index;
     std::string model;
@@ -116,9 +126,9 @@ public:
 
     // When set, readSectors/getDiskSize serve the assembled RAID volume instead
     // of the opened physical drive. openDrive clears any prior backend.
-    void setRaidBackend(std::shared_ptr<VirtualRaid> raid);
+    void setRaidBackend(std::shared_ptr<VirtualVolume> raid);
     bool hasRaidBackend() const;
-    std::shared_ptr<VirtualRaid> raidBackend() const;
+    std::shared_ptr<VirtualVolume> raidBackend() const;
 
     // Read sectors from current drive
     // offset and size MUST be sector-aligned
@@ -362,7 +372,7 @@ private:
     uint32_t sectorSize_;
     int currentDriveIndex_ = -1;
     bool shareWrite_ = false;
-    std::shared_ptr<VirtualRaid> raidBackend_;
+    std::shared_ptr<VirtualVolume> raidBackend_;
     // A2: the source spec each backend was opened from — clone() re-opens it.
     std::string volumePath_;
     std::string rawFilePath_;

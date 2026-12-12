@@ -45,7 +45,7 @@ inline bool isRaidStripeSize(size_t n) {
 //            failure per mirrored pair
 //   JBOD   — concatenate member payloads in order (mdadm LINEAR). No stripe.
 //   RAID1E — 2-copy near (odd N typical): copies at consecutive slots.
-class VirtualRaid {
+class VirtualRaid : public VirtualVolume {
 public:
     VirtualRaid(RaidLevel level, const std::vector<int>& drive_indices, size_t block_size,
                 uint64_t data_offset_bytes = 0,
@@ -70,10 +70,10 @@ public:
 
     // Reads are read-only; write() always throws (forensic mode).
     void write(size_t offset, const std::vector<uint8_t>& data);
-    std::vector<uint8_t> read(size_t offset, size_t length) const;
+    std::vector<uint8_t> read(size_t offset, size_t length) const override;
 
     // Logical capacity of the assembled array in bytes.
-    uint64_t capacity() const;
+    uint64_t capacity() const override;
 
     void fail_disk(size_t disk_index);
     void reconstruct_disk(size_t disk_index);
@@ -86,7 +86,7 @@ public:
     // Imaging resume identity: level, stripe, offset, capacity, failed-disk
     // mask, member drive index + first 16 bytes. Same-size arrays no longer
     // collide on "raid:<capacity>" alone.
-    std::string resumeKey() const;
+    std::string resumeKey() const override;
 
 private:
     void initFromMembers(std::vector<std::shared_ptr<DiskReader>> members);

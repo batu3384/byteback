@@ -15,7 +15,7 @@
 
 namespace byteback {
 
-class VirtualRaid;
+class VirtualVolume;
 
 using ScanProgressCallback = std::function<void(uint64_t currentSector, uint64_t totalSectors)>;
 
@@ -163,7 +163,7 @@ public:
                    FileSystemParser::FileRecordCallback onFileFound,
                    ProgressCallback onProgress,
                    std::vector<uint64_t>* badSectorOut = nullptr,
-                   std::shared_ptr<VirtualRaid> raid = nullptr,
+                   std::shared_ptr<VirtualVolume> raid = nullptr,
                    FinishedCallback onFinished = nullptr,
                    const DiskReader* fvekSource = nullptr,
                    ScanTarget target = {},
@@ -180,7 +180,7 @@ private:
                     FileSystemParser::FileRecordCallback onFileFound,
                     ProgressCallback onProgress,
                     std::vector<uint64_t>* badSectorOut,
-                    std::shared_ptr<VirtualRaid> raid,
+                    std::shared_ptr<VirtualVolume> raid,
                     FinishedCallback onFinished,
                     const DiskReader* fvekSource,
                     ScanTarget target,

@@ -556,7 +556,7 @@ void ContentSearchCoordinator::stopSearch() {
 }
 
 void ContentSearchCoordinator::startSearch(MetadataStore& store, int driveIndex,
-                                           std::shared_ptr<VirtualRaid> raid,
+                                           std::shared_ptr<VirtualVolume> raid,
                                            int64_t scanId, const std::string& query,
                                            const ContentSearchOptions& opts,
                                            ContentMatchCallback onMatch,

@@ -985,7 +985,7 @@ void runQuickScan(DiskReader& reader,
                         offs.push_back((ph.logicalDiskStart + p.start) * sectorSize);
                         lens.push_back(p.size * sectorSize);
                     }
-                    std::shared_ptr<VirtualRaid> raid;
+                    std::shared_ptr<VirtualVolume> raid;
                     try {
                         raid = std::make_shared<VirtualRaid>(
                             RaidLevel::JBOD, std::move(members), 0, 0,
@@ -1796,7 +1796,7 @@ void ScanCoordinator::startScan(const std::string& drivePath, const std::string&
                                FileSystemParser::FileRecordCallback onFileFound,
                                ProgressCallback onProgress,
                                std::vector<uint64_t>* badSectorOut,
-                               std::shared_ptr<VirtualRaid> raid,
+                               std::shared_ptr<VirtualVolume> raid,
                                FinishedCallback onFinished,
                                const DiskReader* fvekSource,
                                ScanTarget target,
@@ -1819,7 +1819,7 @@ void ScanCoordinator::scanWorker(std::string drivePath, std::string scanType,
                                 FileSystemParser::FileRecordCallback onFileFound,
                                 ProgressCallback onProgress,
                                 std::vector<uint64_t>* badSectorOut,
-                                std::shared_ptr<VirtualRaid> raid,
+                                std::shared_ptr<VirtualVolume> raid,
                                 FinishedCallback onFinished,
                                 const DiskReader* fvekSource,
                                 ScanTarget target,

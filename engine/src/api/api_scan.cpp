@@ -24,6 +24,7 @@
 #include "fs/bitlocker_unlock.h"
 #include "fs/ldm_parser.h"
 #include "fs/lvm_parser.h"
+#include "fs/storage_spaces.h"
 #include "search/content_search.h"
 #include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
@@ -966,10 +967,12 @@ bool startsWithNoCase(const std::string& s, const char* prefix) {
 constexpr const char kRaidPrefix[] = "raid:";
 constexpr const char kLvmPrefix[] = "lvm:";
 constexpr const char kLdmPrefix[] = "ldm:";
+constexpr const char kSsPrefix[] = "ss:";
 bool isRaidSourceId(const std::string& sourceId) {
     return startsWithNoCase(sourceId, kRaidPrefix) ||
            startsWithNoCase(sourceId, kLvmPrefix) ||
-           startsWithNoCase(sourceId, kLdmPrefix);
+           startsWithNoCase(sourceId, kLdmPrefix) ||
+           startsWithNoCase(sourceId, kSsPrefix);
 }
 
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
@@ -1126,15 +1129,18 @@ static bool parseRaidLayout(std::string_view fields, size_t memberCount, bytebac
 
 // Detects the layout of a RAID set's member images and builds the assembled volume.
 // Members must be image files in this release; a physical drive is refused.
-std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& sourceId, std::string& err) {
+std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sourceId, std::string& err) {
     if (!isRaidSourceId(sourceId)) {
         err = "not a RAID/LVM/LDM set: " + sourceId;
         return nullptr;
     }
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
-    if (isLvm || isLdm) {
-        const size_t prefixLen = isLvm ? (sizeof(kLvmPrefix) - 1) : (sizeof(kLdmPrefix) - 1);
+    const bool isSs = startsWithNoCase(sourceId, kSsPrefix);
+    if (isLvm || isLdm || isSs) {
+        const size_t prefixLen = isLvm ? (sizeof(kLvmPrefix) - 1)
+                                 : isLdm ? (sizeof(kLdmPrefix) - 1)
+                                         : (sizeof(kSsPrefix) - 1);
         const std::string memberList = sourceId.substr(prefixLen);
         std::vector<std::string> paths;
         for (size_t start = 0;;) {
@@ -1144,8 +1150,11 @@ std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& source
             if (bar == std::string::npos) break;
             start = bar + 1;
         }
-        if (paths.empty() || paths.size() > 16) {
-            err = isLvm ? "LVM set requires 1 to 16 member images" : "LDM set requires 1 to 16 member images";
+        const size_t maxMembers = isSs ? 64 : 16;
+        if (paths.empty() || paths.size() > maxMembers) {
+            err = isLvm ? "LVM set requires 1 to 16 member images"
+                  : isLdm ? "LDM set requires 1 to 16 member images"
+                          : "a Storage Spaces set requires 1 to 64 member images";
             return nullptr;
         }
         for (const std::string& path : paths) {
@@ -1157,11 +1166,19 @@ std::shared_ptr<byteback::VirtualRaid> assembleRaidSet(const std::string& source
                 return nullptr;
             }
         }
-        auto vol = isLvm ? byteback::assembleLvmFromEvidencePaths(paths)
-                         : byteback::assembleLdmFromEvidencePaths(paths);
+        std::shared_ptr<byteback::VirtualVolume> vol;
+        std::string assembleErr;
+        if (isLvm) {
+            vol = byteback::assembleLvmFromEvidencePaths(paths);
+        } else if (isLdm) {
+            vol = byteback::assembleLdmFromEvidencePaths(paths);
+        } else {
+            vol = byteback::assembleStorageSpacesFromEvidencePaths(paths, assembleErr);
+        }
         if (!vol || vol->capacity() == 0) {
             err = isLvm ? "could not assemble an LVM2 logical volume from these members"
-                        : "could not assemble a Windows LDM volume from these members";
+                  : isLdm ? "could not assemble a Windows LDM volume from these members"
+                          : ("could not assemble the Storage Spaces pool: " + assembleErr);
             return nullptr;
         }
         return vol;

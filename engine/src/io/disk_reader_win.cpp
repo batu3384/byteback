@@ -299,7 +299,7 @@ void DiskReader::closeDriveUnlocked() {
     xtsUnitBytes_ = 0;
 }
 
-void DiskReader::setRaidBackend(std::shared_ptr<VirtualRaid> raid) {
+void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     raidBackend_ = std::move(raid);
     if (raidBackend_) {
@@ -318,7 +318,7 @@ bool DiskReader::hasRaidBackend() const {
     return static_cast<bool>(raidBackend_);
 }
 
-std::shared_ptr<VirtualRaid> DiskReader::raidBackend() const {
+std::shared_ptr<VirtualVolume> DiskReader::raidBackend() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
     return raidBackend_;
 }

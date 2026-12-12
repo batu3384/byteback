@@ -362,7 +362,7 @@ struct RecoverJob {
     int driveIndex = 0;
     std::vector<uint64_t> ids; // request-order echo for per-file results
     std::string volumePath; // evidence image path; empty for physical drives
-    std::shared_ptr<byteback::VirtualRaid> raid; // assembled RAID set, when the source is one
+    std::shared_ptr<byteback::VirtualVolume> raid; // assembled RAID set, when the source is one
     std::shared_ptr<byteback::DiskReader> fvek; // unlocked key of an encrypted source, if any
     bool preserveStructure = false;
     bool repairCorruptedMedia = false;
