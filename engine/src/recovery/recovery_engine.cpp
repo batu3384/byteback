@@ -789,11 +789,14 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             continue;
         }
 
-        // ZFS compressed block: the on-disk span is the compressed image, so
-        // logical-position streaming cannot work — inflate the whole block at
-        // once, then emit logical bytes. One blkptr is at most the pool's
+        // ZFS block (any codec): the whole on-disk span must be read
+        // in ONE request — on raidz volumes the stripe geometry of a read
+        // is derived from its length, so a totalBytes-truncated partial
+        // read would reconstruct the wrong columns. Inflate compressed
+        // blocks, pass uncompressed ones through, then clamp the WRITE to
+        // the file's logical size. One blkptr is at most the pool's
         // recordsize (<= 16 MiB), so the single allocation stays bounded.
-        if (run.zfsCodec == zfs::kCompLzjb || run.zfsCodec == zfs::kCompLz4) {
+        if (run.zfsCodec != 0) {
             const uint64_t physBytes = run.sectorCount * static_cast<uint64_t>(sectorSize);
             // compressed blocks decompress BEYOND their on-disk span, so the
             // logical size comes straight from the run, not payloadBytes.
@@ -804,11 +807,19 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
                           phys.data(), sectorSize, result.zeroFilled);
             std::vector<uint8_t> logical;
-            if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
-                                      static_cast<size_t>(logicalSize))) {
-                // inflation failed: emit zeros for the logical span rather
-                // than corrupt bytes — a partial file beats a lying one.
-                logical.assign(static_cast<size_t>(logicalSize), 0);
+            if (run.zfsCodec == zfs::kCompLzjb || run.zfsCodec == zfs::kCompLz4) {
+                if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
+                                          static_cast<size_t>(logicalSize))) {
+                    // inflation failed: emit zeros for the logical span rather
+                    // than corrupt bytes — a partial file beats a lying one.
+                    logical.assign(static_cast<size_t>(logicalSize), 0);
+                }
+            } else {
+                // uncompressed zfs block: physical image IS the logical bytes
+                logical.assign(phys.begin(), phys.begin() + static_cast<size_t>(
+                    std::min<uint64_t>(logicalSize, phys.size())));
+                if (logical.size() < logicalSize)
+                    logical.resize(static_cast<size_t>(logicalSize), 0);
             }
             size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, logical.size()));
             if (result.allZeros &&

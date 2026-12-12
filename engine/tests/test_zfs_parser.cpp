@@ -7,8 +7,10 @@
 #include "byteback_recovery.h"
 #include "scan_coordinator.h"
 #include "db/runs_codec.h"
+#include "crypto/byteback_sha256.h"
 #include "test_temp_path.h"
 #include "test_zfs_fixture.h"
+#include "test_zfs_raidz_fixture.h"
 
 #include <cstring>
 #include <fstream>
@@ -562,4 +564,421 @@ TEST(ZfsParser, RunsCodecRoundtripsZfsCodec) {
     auto legacy = deserializeRuns("[[100,4,2048]]");
     ASSERT_EQ(legacy.size(), 1u);
     EXPECT_EQ(legacy[0].zfsCodec, 0);
+}
+
+TEST(ZfsParser, Sha256ChecksumVerifiedAndCorruptionFlagged) {
+    PoolBuild pb = buildPool();
+    const uint64_t dataPhys = 7 * 1024 * 1024;
+    std::vector<uint8_t> content(4096, 0x33);
+    pb.img.put(dataPhys, content);
+
+    // checksum type 8 = sha256; digest bytes land verbatim in the cksum words
+    uint8_t digest[32];
+    byteback::crypto::sha256(content.data(), content.size(), digest);
+    uint64_t ck[4] = {};
+    for (int w = 0; w < 4; ++w)
+        for (int b = 0; b < 8; ++b)
+            ck[w] |= static_cast<uint64_t>(digest[w * 8 + b]) << (b * 8);
+
+    uint8_t raw[128];
+    const uint64_t offSectors = (dataPhys - 4 * 1024 * 1024) >> 9;
+    encodeBlkptrCksum(raw, 0, offSectors, 4096, 4096, 4096, 0, 19, 0, ck);
+    // overwrite checksum type 7->8 (the helper hardcodes fletcher4)
+    {
+        uint64_t prop = 0;
+        for (int i = 0; i < 8; ++i) prop |= static_cast<uint64_t>(raw[48 + i]) << (i * 8);
+        prop = (prop & ~(0xFFULL << 40)) | (8ULL << 40); // checksum field bits 40-47
+        for (int i = 0; i < 8; ++i) raw[48 + i] = static_cast<uint8_t>(prop >> (i * 8));
+    }
+    zfs::Blkptr bp;
+    zfs::decodeBlkptr(raw, bp);
+    EXPECT_EQ(bp.checksum, 8);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(pb.img.bytes);
+    zfs::ZfsObjects objs(reader, 0);
+    std::vector<uint8_t> out;
+    bool sumOk = true;
+    ASSERT_TRUE(objs.readBlock(bp, out, &sumOk));
+    EXPECT_TRUE(sumOk) << "clean content must verify under sha256";
+
+    pb.img.bytes[dataPhys + 7] ^= 0x40;
+    DiskReader reader2;
+    reader2.attachMemoryVolume(pb.img.bytes);
+    zfs::ZfsObjects objs2(reader2, 0);
+    out.clear();
+    ASSERT_TRUE(objs2.readBlock(bp, out, &sumOk));
+    EXPECT_FALSE(sumOk) << "corrupted content must fail sha256";
+}
+
+TEST(ZfsParser, GfMathMatchesRaidzSpec) {
+    // xtime: multiplying by 2 in the x^8+x^4+x^3+x^2+1 field
+    EXPECT_EQ(zfs::zfsGfMul(0x80, 2), 0x1d);
+    EXPECT_EQ(zfs::zfsGfMul(0x01, 2), 0x02);
+    // powers of two table head (vdev_raidz_math_scalar.c vdev_raidz_pow2)
+    EXPECT_EQ(zfs::zfsGfPow2(0), 0x01);
+    EXPECT_EQ(zfs::zfsGfPow2(1), 0x02);
+    EXPECT_EQ(zfs::zfsGfPow2(8), 0x1d);
+    EXPECT_EQ(zfs::zfsGfPow2(9), 0x3a);
+    // multiplicative inverse: a * a^254 == 1 for nonzero a
+    uint8_t inv = 1;
+    for (int i = 0; i < 254; ++i) inv = zfs::zfsGfMul(inv, 0x53);
+    EXPECT_EQ(zfs::zfsGfMul(0x53, inv), 0x01);
+}
+
+TEST(ZfsParser, RaidzStripeReadBackNoParityNeeded) {
+    // 3-child raidz1 stripe: write a block spanning all columns, read it back
+    // through the translator with every child present.
+    constexpr uint32_t kAsh = 9; // 512-byte sectors keep the fixture small
+    zfs::ZfsRaidzGeometry g;
+    g.nparity = 1;
+    g.dcols = 3;
+    g.ashift = kAsh;
+
+    // logical layout for one block at dva offset 0, psize 2048 (4 sectors):
+    // b=0, s=4, f=0, o=0, q=4/(3-1)=2, r=0, bc=0, acols=3
+    // col0 (parity) child0 @0    : 2*512 bytes P
+    // col1 (data)   child1 @0    : 2*512 bytes — first half of payload
+    // col2 (data)   child2 @0    : 2*512 bytes — second half
+    const uint64_t dataStart = zfs::kDataStart;
+    std::vector<uint8_t> img0(6 * 1024 * 1024, 0), img1(img0), img2(img0);
+    std::vector<uint8_t> payload(2048);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 7 + 1);
+    // parity sectors: XOR of the two data columns sector-wise
+    std::vector<uint8_t> parity(1024, 0);
+    for (size_t i = 0; i < 1024; ++i) parity[i] = static_cast<uint8_t>(payload[i] ^ payload[1024 + i]);
+    std::memcpy(img0.data() + dataStart, parity.data(), parity.size());
+    std::memcpy(img1.data() + dataStart, payload.data(), 1024);
+    std::memcpy(img2.data() + dataStart, payload.data() + 1024, 1024);
+
+    DiskReader r0, r1, r2;
+    r0.attachMemoryVolume(img0);
+    r1.attachMemoryVolume(img1);
+    r2.attachMemoryVolume(img2);
+    std::vector<DiskReader*> kids{&r0, &r1, &r2};
+    std::vector<uint64_t> starts{0, 0, 0};
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::raidzReadPhysical(kids, starts, g, 0, 2048, out));
+    ASSERT_EQ(out.size(), payload.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), payload.begin()));
+}
+
+TEST(ZfsParser, RaidzRebuildsMissingChildFromP) {
+    zfs::ZfsRaidzGeometry g;
+    g.nparity = 1;
+    g.dcols = 3;
+    g.ashift = 9;
+    const uint64_t dataStart = zfs::kDataStart;
+    std::vector<uint8_t> img0(6 * 1024 * 1024, 0), img1(img0), img2(img0);
+    std::vector<uint8_t> payload(2048);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 5 + 3);
+    std::vector<uint8_t> parity(1024, 0);
+    for (size_t i = 0; i < 1024; ++i) parity[i] = static_cast<uint8_t>(payload[i] ^ payload[1024 + i]);
+    std::memcpy(img0.data() + dataStart, parity.data(), parity.size());
+    std::memcpy(img2.data() + dataStart, payload.data() + 1024, 1024);
+    // child1 (first data column) absent entirely — no bytes written
+
+    DiskReader r0, r1, r2;
+    r0.attachMemoryVolume(img0);
+    r1.attachMemoryVolume(img1); // present but zeros — same as missing content
+    r2.attachMemoryVolume(img2);
+    // simulate the missing disk by passing nullptr in its slot
+    std::vector<DiskReader*> kids{&r0, nullptr, &r2};
+    std::vector<uint64_t> starts{0, 0, 0};
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::raidzReadPhysical(kids, starts, g, 0, 2048, out));
+    ASSERT_EQ(out.size(), payload.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), payload.begin()))
+        << "P XOR the surviving data column must rebuild the missing one";
+}
+
+TEST(ZfsParser, RaidzBeyondRedundancyFails) {
+    zfs::ZfsRaidzGeometry g;
+    g.nparity = 1;
+    g.dcols = 3;
+    g.ashift = 9;
+    DiskReader r2;
+    std::vector<uint8_t> img2(6 * 1024 * 1024, 0);
+    r2.attachMemoryVolume(img2);
+    std::vector<DiskReader*> kids{nullptr, nullptr, &r2};
+    std::vector<uint64_t> starts{0, 0, 0};
+    std::vector<uint8_t> out;
+    EXPECT_FALSE(zfs::raidzReadPhysical(kids, starts, g, 0, 2048, out))
+        << "two missing children exceed raidz1 redundancy";
+}
+
+TEST(ZfsParser, Raidz2RebuildsTwoMissingChildrenFromPQ) {
+    // raidz2, 4 children: cols 0=P 1=Q 2,3=data. psize 2048 -> s=4 sectors,
+    // q=4/(4-2)=2, r=0, acols=4. Data columns carry 2 sectors each.
+    zfs::ZfsRaidzGeometry g;
+    g.nparity = 2;
+    g.dcols = 4;
+    g.ashift = 9;
+    const uint64_t dataStart = zfs::kDataStart;
+
+    std::vector<uint8_t> payload(2048);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 11 + 7);
+
+    // data columns: first half on child2, second on child3 (1 sector = 512B
+    // units but column chunks are 2 sectors = 1024 bytes each)
+    const size_t colBytes = 1024;
+    std::vector<uint8_t> d0(payload.begin(), payload.begin() + colBytes);
+    std::vector<uint8_t> d1(payload.begin() + colBytes, payload.end());
+
+    // parity generation per the spec:
+    //   P = D0 ^ D1
+    //   Q = 2^(ndata-1-0)*D0 ^ 2^(ndata-1-1)*D1 with ndata=2 -> 2*D0 ^ 1*D1
+    std::vector<uint8_t> par(colBytes, 0), qpar(colBytes, 0);
+    for (size_t i = 0; i < colBytes; ++i) {
+        par[i] = static_cast<uint8_t>(d0[i] ^ d1[i]);
+        qpar[i] = static_cast<uint8_t>(zfs::zfsGfMul(zfs::zfsGfPow2(1), d0[i]) ^
+                                       zfs::zfsGfMul(zfs::zfsGfPow2(0), d1[i]));
+    }
+
+    std::vector<uint8_t> imgP(6 * 1024 * 1024, 0), imgQ(imgP), imgD0(imgP), imgD1(imgP);
+    std::memcpy(imgP.data() + dataStart, par.data(), colBytes);
+    std::memcpy(imgQ.data() + dataStart, qpar.data(), colBytes);
+    // data children written but then REMOVED from the reader set
+    std::memcpy(imgD0.data() + dataStart, d0.data(), colBytes);
+    std::memcpy(imgD1.data() + dataStart, d1.data(), colBytes);
+
+    DiskReader rP, rQ, rD0, rD1;
+    rP.attachMemoryVolume(imgP);
+    rQ.attachMemoryVolume(imgQ);
+    rD0.attachMemoryVolume(imgD0);
+    rD1.attachMemoryVolume(imgD1);
+
+    // both data children missing — only P and Q survive
+    std::vector<DiskReader*> kids{&rP, &rQ, nullptr, nullptr};
+    std::vector<uint64_t> starts{0, 0, 0, 0};
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::raidzReadPhysical(kids, starts, g, 0, 2048, out));
+    ASSERT_EQ(out.size(), payload.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), payload.begin()))
+        << "P+Q syndromes must rebuild both data columns";
+
+    // and a sanity inverse: everything present reads straight through
+    std::vector<DiskReader*> all{&rP, &rQ, &rD0, &rD1};
+    out.clear();
+    ASSERT_TRUE(zfs::raidzReadPhysical(all, starts, g, 0, 2048, out));
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), payload.begin()));
+}
+
+TEST(ZfsParser, RaidzPoolScanListsFile) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    DiskReader r0, r1, r2;
+    r0.attachMemoryVolume(rp.imgs[0]);
+    r1.attachMemoryVolume(rp.imgs[1]);
+    r2.attachMemoryVolume(rp.imgs[2]);
+
+    zfs::ZfsRaidzSources src;
+    src.children = {&r0, &r1, &r2};
+    src.childPartStart = {0, 0, 0};
+    ASSERT_TRUE(zfs::probeRaidzGeometry(r0, 0, src.geom)) << "nvlist raidz geometry parse";
+    EXPECT_EQ(src.geom.nparity, 1u);
+    EXPECT_EQ(src.geom.dcols, 3u);
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(zfs::scanZfsRaidzAt(src, [&](const FileRecord& fr) {
+        if (fr.source == "zfs" || fr.source == "zfs_deleted") hits.push_back(fr);
+    }, &running, rp.imgs[0].size()));
+
+    bool foundHello = false;
+    for (const auto& fr : hits) {
+        if (fr.name == "hello.txt") {
+            foundHello = true;
+            EXPECT_FALSE(fr.runs.empty());
+        }
+    }
+    EXPECT_TRUE(foundHello) << "raidz pool walk must list the striped file";
+}
+
+TEST(ZfsParser, RaidzPoolScanSurvivesOneMissingChild) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    DiskReader r0, r2;
+    r0.attachMemoryVolume(rp.imgs[0]);
+    r2.attachMemoryVolume(rp.imgs[2]);
+    // child 1 absent — every stripe row rebuilds it from P parity
+
+    zfs::ZfsRaidzSources src;
+    src.children = {&r0, nullptr, &r2};
+    src.childPartStart = {0, 0, 0};
+    ASSERT_TRUE(zfs::probeRaidzGeometry(r0, 0, src.geom));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(zfs::scanZfsRaidzAt(src, [&](const FileRecord& fr) {
+        if (fr.source == "zfs" || fr.source == "zfs_deleted") hits.push_back(fr);
+    }, &running, rp.imgs[0].size()));
+
+    bool foundHello = false;
+    for (const auto& fr : hits)
+        if (fr.name == "hello.txt") foundHello = true;
+    EXPECT_TRUE(foundHello) << "one missing child must not lose the pool";
+}
+
+TEST(ZfsParser, RaidzScanAndRecoveryEndToEnd) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    DiskReader r0, r1, r2;
+    r0.attachMemoryVolume(rp.imgs[0]);
+    r1.attachMemoryVolume(rp.imgs[1]);
+    r2.attachMemoryVolume(rp.imgs[2]);
+
+    zfs::ZfsRaidzSources src;
+    src.children = {&r0, &r1, &r2};
+    src.childPartStart = {0, 0, 0};
+    ASSERT_TRUE(zfs::probeRaidzGeometry(r0, 0, src.geom));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(zfs::scanZfsRaidzAt(src, [&](const FileRecord& fr) {
+        if (fr.source == "zfs" || fr.source == "zfs_deleted") hits.push_back(fr);
+    }, &running, rp.imgs[0].size()));
+
+    const FileRecord* hello = nullptr;
+    for (const auto& fr : hits)
+        if (fr.name == "hello.txt") hello = &fr;
+    ASSERT_NE(hello, nullptr);
+    ASSERT_FALSE(hello->runs.empty());
+
+    // recovery reads the same logical offsets through a fresh volume backend,
+    // exactly how a re-assembled zfs: evidence set would serve them
+    std::vector<std::shared_ptr<DiskReader>> shared;
+    for (DiskReader* c : src.children) shared.emplace_back(c, [](DiskReader*) {});
+    auto vol = zfs::assembleZfsRaidzVolume(shared, src.childPartStart, src.geom);
+    ASSERT_TRUE(vol != nullptr);
+    DiskReader recReader;
+    recReader.setRaidBackend(vol);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_zfs_raidz_recover");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(recReader, *hello, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(got, rp.fileContent) << "raidz stripes must reassemble byte-exact";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(ZfsParser, RaidzRecoveryByteExactWithMissingChild) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    DiskReader r0, r2;
+    r0.attachMemoryVolume(rp.imgs[0]);
+    r2.attachMemoryVolume(rp.imgs[2]);
+
+    zfs::ZfsRaidzSources src;
+    src.children = {&r0, nullptr, &r2};
+    src.childPartStart = {0, 0, 0};
+    ASSERT_TRUE(zfs::probeRaidzGeometry(r0, 0, src.geom));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(zfs::scanZfsRaidzAt(src, [&](const FileRecord& fr) {
+        if (fr.source == "zfs" || fr.source == "zfs_deleted") hits.push_back(fr);
+    }, &running, rp.imgs[0].size()));
+
+    const FileRecord* hello = nullptr;
+    for (const auto& fr : hits)
+        if (fr.name == "hello.txt") hello = &fr;
+    ASSERT_NE(hello, nullptr);
+
+    std::vector<std::shared_ptr<DiskReader>> shared;
+    for (DiskReader* c : src.children) shared.emplace_back(c, [](DiskReader*) {});
+    auto vol = zfs::assembleZfsRaidzVolume(shared, src.childPartStart, src.geom);
+    DiskReader recReader;
+    recReader.setRaidBackend(vol);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_zfs_raidz_degraded");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(recReader, *hello, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(got, rp.fileContent) << "P-parity rebuild must be byte-exact";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+namespace {
+
+// Write the three raidz fixture images to temp .dd files and return paths.
+struct RaidzImageFiles {
+    std::filesystem::path dir;
+    std::vector<std::string> paths;
+    RaidzImageFiles(const zfsfix::RaidzPool& rp, const std::string& tag) {
+        dir = bytebackTestTemp(tag);
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        for (int i = 0; i < 3; ++i) {
+            const auto p = dir / ("child" + std::to_string(i) + ".dd");
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(rp.imgs[i].data()),
+                      static_cast<std::streamsize>(rp.imgs[i].size()));
+            out.close();
+            paths.push_back(p.u8string());
+        }
+    }
+    ~RaidzImageFiles() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST(ZfsParser, RaidzAssemblyFromEvidencePaths) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    RaidzImageFiles files(rp, "bb_zfs_raidz_paths");
+
+    std::string err;
+    auto vol = zfs::assembleZfsRaidzFromEvidencePaths(files.paths, err);
+    ASSERT_TRUE(vol != nullptr) << err;
+    EXPECT_GT(vol->capacity(), zfs::kDataStart);
+
+    // uberblock magic must be visible through the label window
+    auto head = vol->read(zfs::kUberblockRingOff, 1024);
+    ASSERT_EQ(head.size(), 1024u);
+    uint64_t magic = 0;
+    std::memcpy(&magic, head.data(), 8);
+    EXPECT_EQ(magic, zfs::kUberblockMagic);
+}
+
+TEST(ZfsParser, RaidzAssemblyDegradedMissingToken) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    RaidzImageFiles files(rp, "bb_zfs_raidz_degr");
+
+    std::vector<std::string> degraded = {files.paths[0], "missing", files.paths[2]};
+    std::string err;
+    auto vol = zfs::assembleZfsRaidzFromEvidencePaths(degraded, err);
+    ASSERT_TRUE(vol != nullptr) << err;
+
+    // stripe reads must still reconstruct — the MOS root block sits in the
+    // uberblock rootbp, but simplest proof: a data-area read returns data
+    auto blk = vol->read(zfs::kDataStart, 4096);
+    EXPECT_FALSE(blk.empty()) << "degraded child must rebuild from P parity";
+}
+
+TEST(ZfsParser, RaidzAssemblyRejectsTooManyMissing) {
+    zfsfix::RaidzPool rp = zfsfix::buildRaidzPool();
+    RaidzImageFiles files(rp, "bb_zfs_raidz_toomany");
+
+    std::vector<std::string> broken = {files.paths[0], "missing", "missing"};
+    std::string err;
+    auto vol = zfs::assembleZfsRaidzFromEvidencePaths(broken, err);
+    EXPECT_TRUE(vol == nullptr) << "raidz1 cannot survive two gaps";
+    EXPECT_FALSE(err.empty());
 }

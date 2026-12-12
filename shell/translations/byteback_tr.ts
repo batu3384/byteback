@@ -1180,12 +1180,12 @@
         <translation>Tüm üye disklerin imajlarını seçin (2-16 adet, hepsi aynı boyutta). Yalnızca eşlik düzeni doğrulayamaz.</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="252"/>
+        <location filename="../qml/RaidPage.qml" line="264"/>
         <source>Choose member images</source>
         <translation>Üye imajlarını seç</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="322"/>
+        <location filename="../qml/RaidPage.qml" line="335"/>
         <source>%1 member(s): %2</source>
         <translation>%1 üye: %2</translation>
     </message>
@@ -1205,189 +1205,204 @@
         <translation>Havuzun Ã¼ye disk imajlarÄ±nÄ± seÃ§in (1-64). Eksik eÅlik veya ayna kopyalarÄ± mÃ¼mkÃ¼n olduÄunda yeniden oluÅturulur.</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="160"/>
+        <location filename="../qml/RaidPage.qml" line="161"/>
+        <source>Choose the member disk images in stripe order (2 to 32). Add missing disk slots for absent children — parity rebuilds them.</source>
+        <translation>Havuzun üye disk imajlarını şerit sırasıyla seçin (2-32). Eksik diskler için boş yuva ekleyin — eşlik onları yeniden kurar.</translation>
+    </message>
+    <message>
+        <location filename="../qml/RaidPage.qml" line="162"/>
         <source>Choose one or more member disk images (1 to 16) belonging to the logical volume group.</source>
         <translation>Mantıksal birim grubuna ait bir veya daha fazla üye disk imajı (1-16 adet) seçin.</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="172"/>
+        <location filename="../qml/RaidPage.qml" line="174"/>
         <source>RAID array</source>
         <translation>RAID dizisi</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="182"/>
+        <location filename="../qml/RaidPage.qml" line="184"/>
         <source>LVM2 volume</source>
         <translation>LVM2 birimi</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="192"/>
+        <location filename="../qml/RaidPage.qml" line="194"/>
         <source>Windows LDM</source>
         <translation>Windows LDM</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="202"/>
+        <location filename="../qml/RaidPage.qml" line="204"/>
         <source>Storage Spaces</source>
         <translation>Depolama AlanlarÄ±</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="262"/>
+        <location filename="../qml/RaidPage.qml" line="214"/>
+        <source>ZFS raidz pool</source>
+        <translation>ZFS raidz havuzu</translation>
+    </message>
+    <message>
+        <location filename="../qml/RaidPage.qml" line="274"/>
         <source>Add missing disk slot</source>
         <translation>Eksik disk yuvası ekle</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="280"/>
+        <location filename="../qml/RaidPage.qml" line="292"/>
         <source>Detect layout</source>
         <translation>Düzeni algıla</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="296"/>
+        <location filename="../qml/RaidPage.qml" line="308"/>
         <source>Scan LVM2 volume</source>
         <translation>LVM2 birimini tara</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="297"/>
+        <location filename="../qml/RaidPage.qml" line="309"/>
         <source>Scan Storage Spaces pool</source>
         <translation>Depolama AlanlarÄ± havuzunu tara</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="298"/>
+        <location filename="../qml/RaidPage.qml" line="310"/>
+        <source>Scan raidz pool</source>
+        <translation>Raidz havuzunu tara</translation>
+    </message>
+    <message>
+        <location filename="../qml/RaidPage.qml" line="311"/>
         <source>Scan Windows LDM</source>
         <translation>Windows LDM tara</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="323"/>
+        <location filename="../qml/RaidPage.qml" line="336"/>
         <source>No member images chosen</source>
         <translation>Üye imajı seçilmedi</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="344"/>
+        <location filename="../qml/RaidPage.qml" line="357"/>
         <source>No RAID layout reached the confidence floor for these members.</source>
         <translation>Bu üyeler için hiçbir RAID düzeni güven eşiğine ulaşmadı.</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="376"/>
+        <location filename="../qml/RaidPage.qml" line="389"/>
         <source>Detected layout: %1</source>
         <translation>Algılanan düzen: %1</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="381"/>
+        <location filename="../qml/RaidPage.qml" line="394"/>
         <source>Filesystem confirmed</source>
         <translation>Dosya sistemi doğrulandı</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="381"/>
+        <location filename="../qml/RaidPage.qml" line="394"/>
         <source>Needs verification</source>
         <translation>Doğrulama gerekiyor</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="392"/>
+        <location filename="../qml/RaidPage.qml" line="405"/>
         <source>Stripe size: %1 bytes  •  Confidence: %2</source>
         <translation>Şerit boyutu: %1 bayt  •  Güven: %2</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="417"/>
+        <location filename="../qml/RaidPage.qml" line="430"/>
         <source>Candidate stripe sizes:</source>
         <translation>Aday şerit boyutları:</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="446"/>
+        <location filename="../qml/RaidPage.qml" line="459"/>
         <source>Manual verification required. Suggested parameters: %1</source>
         <translation>Elle doğrulama gerekiyor. Önerilen parametreler: %1</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="475"/>
+        <location filename="../qml/RaidPage.qml" line="488"/>
         <source>Manual parameters &amp; live preview</source>
         <translation>Elle parametreler ve canlı önizleme</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="484"/>
+        <location filename="../qml/RaidPage.qml" line="497"/>
         <source>Level</source>
         <translation>Düzey</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="491"/>
+        <location filename="../qml/RaidPage.qml" line="504"/>
         <source>RAID level</source>
         <translation>RAID düzeyi</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="498"/>
-        <location filename="../qml/RaidPage.qml" line="505"/>
+        <location filename="../qml/RaidPage.qml" line="511"/>
+        <location filename="../qml/RaidPage.qml" line="518"/>
         <source>Stripe size</source>
         <translation>Şerit boyutu</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="512"/>
+        <location filename="../qml/RaidPage.qml" line="525"/>
         <source>Data offset (blocks)</source>
         <translation>Veri başlangıcı (blok)</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="518"/>
+        <location filename="../qml/RaidPage.qml" line="531"/>
         <source>Data offset in 512-byte blocks</source>
         <translation>512 baytlık blok cinsinden veri başlangıcı</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="525"/>
-        <location filename="../qml/RaidPage.qml" line="531"/>
+        <location filename="../qml/RaidPage.qml" line="538"/>
+        <location filename="../qml/RaidPage.qml" line="544"/>
         <source>Parity algorithm</source>
         <translation>Eşlik algoritması</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="538"/>
+        <location filename="../qml/RaidPage.qml" line="551"/>
         <source>Member order</source>
         <translation>Üye sırası</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="544"/>
+        <location filename="../qml/RaidPage.qml" line="557"/>
         <source>Zero-based member order</source>
         <translation>Sıfır tabanlı üye sırası</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="555"/>
+        <location filename="../qml/RaidPage.qml" line="568"/>
         <source>Manual RAID layout</source>
         <translation>Elle RAID düzeni</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="556"/>
+        <location filename="../qml/RaidPage.qml" line="569"/>
         <source>level=2;stripe=65536;offset=0;algorithm=0;order=0,1,2</source>
         <translation>level=2;stripe=65536;offset=0;algorithm=0;order=0,1,2</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="570"/>
+        <location filename="../qml/RaidPage.qml" line="583"/>
         <source>Fill suggested layout</source>
         <translation>Önerilen düzeni doldur</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="584"/>
+        <location filename="../qml/RaidPage.qml" line="597"/>
         <source>Preview start bytes</source>
         <translation>Başlangıç baytlarını önizle</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="607"/>
+        <location filename="../qml/RaidPage.qml" line="620"/>
         <source>Boot signature found</source>
         <translation>Önyükleme imzası bulundu</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="607"/>
+        <location filename="../qml/RaidPage.qml" line="620"/>
         <source>No known boot signature</source>
         <translation>Bilinen önyükleme imzası yok</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="660"/>
+        <location filename="../qml/RaidPage.qml" line="673"/>
         <source>I checked these settings against the original layout</source>
         <translation>Bu ayarları özgün düzenle karşılaştırıp doğruladım</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="668"/>
+        <location filename="../qml/RaidPage.qml" line="681"/>
         <source>Scan this RAID set</source>
         <translation>Bu RAID kümesini tara</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="403"/>
+        <location filename="../qml/RaidPage.qml" line="416"/>
         <source>Member order in the set: %1</source>
         <translation>Kümedeki üye sırası: %1</translation>
     </message>
     <message>
-        <location filename="../qml/RaidPage.qml" line="708"/>
+        <location filename="../qml/RaidPage.qml" line="721"/>
         <source>Back</source>
         <translation>Geri</translation>
     </message>

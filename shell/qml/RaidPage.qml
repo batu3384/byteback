@@ -157,7 +157,9 @@ Item {
                       ? qsTr("Choose the images of every member disk (2 to 16, all the same size). Parity alone cannot verify the layout.")
                       : page.volumeMode === 3
                         ? qsTr("Choose the member disk images of the pool (1 to 64). Missing parity or mirror copies are rebuilt when possible.")
-                        : qsTr("Choose one or more member disk images (1 to 16) belonging to the logical volume group.")
+                        : page.volumeMode === 4
+                          ? qsTr("Choose the member disk images in stripe order (2 to 32). Add missing disk slots for absent children — parity rebuilds them.")
+                          : qsTr("Choose one or more member disk images (1 to 16) belonging to the logical volume group.")
             }
         }
 
@@ -202,6 +204,16 @@ Item {
                 text: qsTr("Storage Spaces")
                 enabled: !page.tools.raidSearching
                 onClicked: page.volumeMode = 3
+            }
+
+            AppButton {
+                tokens: page.tokens
+                variant: page.volumeMode === 4 ? "pill" : "secondary"
+                checked: page.volumeMode === 4
+                iconName: "drive"
+                text: qsTr("ZFS raidz pool")
+                enabled: !page.tools.raidSearching
+                onClicked: page.volumeMode = 4
             }
         }
     }
@@ -255,12 +267,12 @@ Item {
                         }
 
                         AppButton {
-                            visible: page.volumeMode === 0
+                            visible: page.volumeMode === 0 || page.volumeMode === 4
                             tokens: page.tokens
                             variant: "secondary"
                             iconName: "plus"
                             text: qsTr("Add missing disk slot")
-                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < 16
+                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < (page.volumeMode === 4 ? 32 : 16)
                             onClicked: {
                                 var next = page.members.slice()
                                 next.push("missing")
@@ -295,10 +307,11 @@ Item {
                             iconName: "play"
                             text: page.volumeMode === 1 ? qsTr("Scan LVM2 volume")
                                 : page.volumeMode === 3 ? qsTr("Scan Storage Spaces pool")
+                                : page.volumeMode === 4 ? qsTr("Scan raidz pool")
                                 : qsTr("Scan Windows LDM")
-                            enabled: page.members.length >= 1 && page.members.length <= (page.volumeMode === 3 ? 64 : 16)
+                            enabled: page.members.length >= (page.volumeMode === 4 ? 2 : 1) && page.members.length <= (page.volumeMode === 3 ? 64 : page.volumeMode === 4 ? 32 : 16)
                             onClicked: {
-                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : "ldm:"
+                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : "ldm:"
                                 page.scan.startScan(prefix + page.members.join("|"), true)
                                 page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
                             }

@@ -4,6 +4,7 @@
 #include "fs/zfs_parser.h"
 #include "byteback_db.h"
 #include "byteback_io.h"
+#include "crypto/byteback_sha256.h"
 #include "lz4.h"
 
 #include <algorithm>
@@ -76,30 +77,47 @@ public:
         if (bp.embedded || bp.byteSwapped) return false;
         for (int d = 0; d < 3; ++d) {
             if (bp.dvaAsize[d] == 0) continue;
-            if (bp.dvaVdev[d] != 0) continue; // single-vdev scope
-            const uint64_t phys = partStart_ + kDataStart + (bp.dvaOffset[d] << 9);
+            if (bp.dvaVdev[d] != 0) continue; // single-vdev scope — raidz pools
+                                                // arrive through the volume backend
             const uint64_t psize = bp.psize;
             if (psize == 0 || psize > (128ull << 20)) continue;
-            std::vector<uint8_t> raw(static_cast<size_t>(psize));
-            if (!readComplete(reader_.readBytes(phys, static_cast<uint32_t>(psize), raw.data()), psize))
-                continue;
+            std::vector<uint8_t> raw;
+            {
+                const uint64_t phys = partStart_ + kDataStart + (bp.dvaOffset[d] << 9);
+                raw.resize(static_cast<size_t>(psize));
+                if (!readComplete(reader_.readBytes(phys, static_cast<uint32_t>(psize), raw.data()), psize))
+                    continue;
+            }
             bool sumOk = true;
-            // shortcut: fletcher4 verified; sha256-checksummed blocks are
-            // read unverified (pool default since forever is fletcher4).
             if (bp.checksum == kSumFletcher4 && bp.psize >= 8) {
                 uint64_t sum[4];
                 fletcher4(raw.data(), raw.size(), sum);
                 sumOk = sum[0] == bp.cksum[0] && sum[1] == bp.cksum[1] &&
                         sum[2] == bp.cksum[2] && sum[3] == bp.cksum[3];
-                if (!sumOk) {
-                    // a corrupt block must never be silently trusted, but a
-                    // second DVA copy may be clean — keep looking.
-                    if (d == 2 || bp.dvaAsize[d + 1] == 0) {
-                        // last copy: still surface the data, flagged
-                        if (checksumOk) *checksumOk = false;
-                    } else {
-                        continue;
+            } else if (bp.checksum == kSumSha256 && bp.psize >= 8) {
+                // zio_cksum carries the SHA-256 digest bytes verbatim in
+                // memory order, so compare byte-wise against the words.
+                uint8_t digest[32];
+                crypto::sha256(raw.data(), raw.size(), digest);
+                sumOk = true;
+                for (int w = 0; w < 4 && sumOk; ++w) {
+                    for (int b = 0; b < 8; ++b) {
+                        if (digest[w * 8 + b] !=
+                            static_cast<uint8_t>(bp.cksum[w] >> (b * 8))) {
+                            sumOk = false;
+                            break;
+                        }
                     }
+                }
+            }
+            if (!sumOk) {
+                // a corrupt block must never be silently trusted, but a
+                // second DVA copy may be clean — keep looking.
+                if (d == 2 || bp.dvaAsize[d + 1] == 0) {
+                    // last copy: still surface the data, flagged
+                    if (checksumOk) *checksumOk = false;
+                } else {
+                    continue;
                 }
             }
             if (bp.compress == kCompOff || bp.compress == kCompInherit || bp.compress == 0) {
@@ -708,20 +726,12 @@ bool zfsInflateBlock(uint8_t codec, const uint8_t* in, size_t inSize,
 // Confidence policy: live files start at 90; a bad checksum drops them to
 // 40 (data may be partial but never silently trusted), an unsupported codec
 // to 25, and deleted (older-TXG-only) entries cap at 55 since copy-on-write
-// may already have reused their blocks.
-bool scanZfsAt(DiskReader& reader, std::function<void(const FileRecord&)> callback,
-               std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
-               uint64_t partitionSizeBytes) {
-    if (!callback) return false;
-    if (partitionSizeBytes == 0) {
-        partitionSizeBytes = reader.getDiskSize() > partitionOffsetBytes
-                                 ? reader.getDiskSize() - partitionOffsetBytes
-                                 : 0;
-    }
-    ZfsWalkResult walk = walkZfsWithHistory(reader, partitionOffsetBytes, partitionSizeBytes);
-    if (!walk.ok) return false;
-
-    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+// may already have reused their blocks. Emission is shared between the
+// single-vdev and raidz scan paths.
+static bool emitZfsRecords(const ZfsWalkResult& walk, uint64_t partitionOffsetBytes,
+                           uint64_t partitionSizeBytes, uint32_t sectorSize,
+                           const std::function<void(const FileRecord&)>& callback,
+                           std::atomic<bool>* isRunning) {
     {
         FileRecord vol;
         vol.id = -1;
@@ -775,6 +785,46 @@ bool scanZfsAt(DiskReader& reader, std::function<void(const FileRecord&)> callba
         callback(fr);
     }
     return true;
+}
+
+bool scanZfsAt(DiskReader& reader, std::function<void(const FileRecord&)> callback,
+               std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
+               uint64_t partitionSizeBytes) {
+    if (!callback) return false;
+    if (partitionSizeBytes == 0) {
+        partitionSizeBytes = reader.getDiskSize() > partitionOffsetBytes
+                                 ? reader.getDiskSize() - partitionOffsetBytes
+                                 : 0;
+    }
+    ZfsWalkResult walk = walkZfsWithHistory(reader, partitionOffsetBytes, partitionSizeBytes);
+    if (!walk.ok) return false;
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    return emitZfsRecords(walk, partitionOffsetBytes, partitionSizeBytes, sectorSize,
+                          callback, isRunning);
+}
+
+bool scanZfsRaidzAt(const ZfsRaidzSources& src,
+                    std::function<void(const FileRecord&)> callback,
+                    std::atomic<bool>* isRunning, uint64_t partitionSizeBytes) {
+    if (!callback || src.children.empty() || !src.children[0]) return false;
+    // Assemble the pool as one synthetic vdev and run the UNMODIFIED
+    // single-vdev scan over it: stripe translation, parity rebuild,
+    // checksum verification and TXG history all ride the same code path,
+    // and recovery re-reads the same logical offsets through the backend.
+    // Wrap the caller-owned readers in non-owning shared_ptrs — the volume
+    // outlives neither this call nor the children it references.
+    std::vector<std::shared_ptr<DiskReader>> shared;
+    shared.reserve(src.children.size());
+    for (DiskReader* c : src.children)
+        shared.emplace_back(c, [](DiskReader*) {});
+    std::shared_ptr<VirtualVolume> vol =
+        assembleZfsRaidzVolume(shared, src.childPartStart, src.geom);
+    if (!vol) return false;
+    DiskReader reader;
+    reader.setRaidBackend(vol);
+    const uint64_t cap = vol->capacity();
+    return scanZfsAt(reader, callback, isRunning, 0,
+                     partitionSizeBytes ? std::min(partitionSizeBytes, cap) : cap);
 }
 
 } // namespace zfs

@@ -25,6 +25,7 @@
 #include "fs/ldm_parser.h"
 #include "fs/lvm_parser.h"
 #include "fs/storage_spaces.h"
+#include "fs/zfs_parser.h"
 #include "search/content_search.h"
 #include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
@@ -968,11 +969,13 @@ constexpr const char kRaidPrefix[] = "raid:";
 constexpr const char kLvmPrefix[] = "lvm:";
 constexpr const char kLdmPrefix[] = "ldm:";
 constexpr const char kSsPrefix[] = "ss:";
+constexpr const char kZfsPrefix[] = "zfs:";
 bool isRaidSourceId(const std::string& sourceId) {
     return startsWithNoCase(sourceId, kRaidPrefix) ||
            startsWithNoCase(sourceId, kLvmPrefix) ||
            startsWithNoCase(sourceId, kLdmPrefix) ||
-           startsWithNoCase(sourceId, kSsPrefix);
+           startsWithNoCase(sourceId, kSsPrefix) ||
+           startsWithNoCase(sourceId, kZfsPrefix);
 }
 
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
@@ -1137,27 +1140,34 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
     const bool isSs = startsWithNoCase(sourceId, kSsPrefix);
-    if (isLvm || isLdm || isSs) {
+    const bool isZfs = startsWithNoCase(sourceId, kZfsPrefix);
+    if (isLvm || isLdm || isSs || isZfs) {
         const size_t prefixLen = isLvm ? (sizeof(kLvmPrefix) - 1)
                                  : isLdm ? (sizeof(kLdmPrefix) - 1)
+                                 : isZfs ? (sizeof(kZfsPrefix) - 1)
                                          : (sizeof(kSsPrefix) - 1);
         const std::string memberList = sourceId.substr(prefixLen);
         std::vector<std::string> paths;
         for (size_t start = 0;;) {
             const size_t bar = memberList.find('|', start);
             const std::string item = memberList.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
-            if (!item.empty()) paths.push_back(item);
+            // zfs keeps positional gaps: the missing token marks a degraded
+            // raidz child and MUST keep its slot in the member list.
+            if (!item.empty() || isZfs) paths.push_back(item);
             if (bar == std::string::npos) break;
             start = bar + 1;
         }
-        const size_t maxMembers = isSs ? 64 : 16;
-        if (paths.empty() || paths.size() > maxMembers) {
+        const size_t maxMembers = isSs ? 64 : isZfs ? 32 : 16;
+        const size_t minMembers = isZfs ? 2 : 1;
+        if (paths.size() < minMembers || paths.size() > maxMembers) {
             err = isLvm ? "LVM set requires 1 to 16 member images"
                   : isLdm ? "LDM set requires 1 to 16 member images"
+                  : isZfs ? "a raidz set requires 2 to 32 member images"
                           : "a Storage Spaces set requires 1 to 64 member images";
             return nullptr;
         }
         for (const std::string& path : paths) {
+            if (isZfs && (path.empty() || path == "missing")) continue; // degraded slot
             byteback::ScanTarget target;
             std::string drivePath;
             int driveIndex = 0;
@@ -1172,12 +1182,15 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             vol = byteback::assembleLvmFromEvidencePaths(paths);
         } else if (isLdm) {
             vol = byteback::assembleLdmFromEvidencePaths(paths);
+        } else if (isZfs) {
+            vol = byteback::zfs::assembleZfsRaidzFromEvidencePaths(paths, assembleErr);
         } else {
             vol = byteback::assembleStorageSpacesFromEvidencePaths(paths, assembleErr);
         }
         if (!vol || vol->capacity() == 0) {
             err = isLvm ? "could not assemble an LVM2 logical volume from these members"
                   : isLdm ? "could not assemble a Windows LDM volume from these members"
+                  : isZfs ? ("could not assemble the raidz pool: " + assembleErr)
                           : ("could not assemble the Storage Spaces pool: " + assembleErr);
             return nullptr;
         }

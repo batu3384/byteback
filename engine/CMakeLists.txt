@@ -74,6 +74,7 @@ set(CORE_SOURCES
   src/fs/ldm_parser.cpp
   src/fs/storage_spaces.cpp
   src/fs/zfs_parser.cpp
+        src/fs/zfs_raidz.cpp
   third_party/lz4/lz4.c
   src/fs/iso9660_parser.cpp
   src/fs/udf_parser.cpp

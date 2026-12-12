@@ -16,12 +16,15 @@
 //  - micro-ZAP (ZBT_MICRO) and fat-ZAP (ZBT_HEADER + leaf chunks) directories
 //  - ZPL attributes through SA (system attributes) bonus buffer layouts
 //
-// shortcut: single-device vdevs and mirrors only (first readable copy); RAID-Z
-// variable-width stripes are a follow-up. gzip/zstd/zle compression, embedded
+// RAID-Z1/Z2 stripes are assembled through ZfsRaidzVolume (stripe translation
+// plus P/Q parity rebuild); mirrors serve the first readable copy. gzip/zstd/zle
+// compression, embedded
 // blkptrs, gang blocks, big-endian pools and native-encrypted datasets are
 // reported but not read.
 //
 // lzjb and lz4 decompression are implemented in-process.
+
+#include "byteback_io.h"
 
 #include <atomic>
 #include <cstdint>
@@ -171,6 +174,93 @@ ZfsWalkResult walkZfsWithHistory(DiskReader& reader, uint64_t partStart, uint64_
 // codec: 2=lzjb, 3=lz4. Exposed for the recovery-time run reader.
 bool zfsInflateBlock(uint8_t codec, const uint8_t* in, size_t inSize,
                      std::vector<uint8_t>& out, size_t outLogical);
+
+// ---- RAID-Z ---------------------------------------------------------------
+
+// Geometry of one raidz top-level vdev, parsed from the vdev label nvlist.
+struct ZfsRaidzGeometry {
+    uint32_t nparity = 0;  // 1..3; 0 = vdev is not raidz
+    uint32_t dcols = 0;    // number of children
+    uint32_t ashift = 9;   // sector shift of every child
+    uint64_t vdevId = 0;   // top-level vdev id the blkptr DVAs reference
+};
+
+// Parse the vdev_tree nvlist (raw XDR blob from the label) and fill `out`
+// for the first raidz vdev found. Returns false when the tree is mirror/
+// disk-only — in which case single-reader walking already covers the pool.
+bool parseRaidzGeometry(const std::vector<uint8_t>& vdevTreeNvlist,
+                        ZfsRaidzGeometry& out, std::string& err);
+
+// Read the physical (still compressed) image of one raidz block.
+// children[i] is the evidence reader for stripe column position i of the
+// geometry; a nullptr entry marks a missing child reconstructed from parity.
+// childPartStart[i] is the byte offset of the vdev inside each evidence
+// image (usually the partition start the label scan reported).
+// Returns false when more columns are missing than the parity level repairs.
+bool raidzReadPhysical(const std::vector<DiskReader*>& children,
+                       const std::vector<uint64_t>& childPartStart,
+                       const ZfsRaidzGeometry& g, uint64_t logicalOffSectors,
+                       uint64_t psizeBytes, std::vector<uint8_t>& out);
+
+// GF(2^8) helpers exposed for tests: multiplication by 2 uses the x^8+x^4+
+// x^3+x^2+1 primitive polynomial (reduction constant 0x1d).
+uint8_t zfsGfMul(uint8_t a, uint8_t b);
+uint8_t zfsGfPow2(unsigned exp);
+
+// Read the vdev label nvlist of a single child (pool config).
+bool readVdevLabelNvlist(DiskReader& reader, uint64_t partStart,
+                         std::vector<std::pair<std::string, NvValue>>& out,
+                         std::string& err);
+
+// Parse the raidz geometry straight off one child evidence reader.
+bool probeRaidzGeometry(DiskReader& reader, uint64_t partStart,
+                        ZfsRaidzGeometry& geom);
+
+// Multi-disk evidence set for a raidz pool: children in stripe order with
+// the byte offset of the vdev inside each image.
+struct ZfsRaidzSources {
+    std::vector<DiskReader*> children;
+    std::vector<uint64_t> childPartStart;
+    ZfsRaidzGeometry geom;
+};
+
+// Synthetic single-vdev view of a whole raidz pool. Label reads below
+// 4 MiB are served from the first present child; data reads are stripe-
+// translated (and parity-rebuilt when children are missing). Installing
+// it as a DiskReader raid backend lets the unmodified single-vdev walk,
+// checksum, TXG-history and recovery paths run over a raidz pool.
+class ZfsRaidzVolume : public VirtualVolume {
+public:
+    ZfsRaidzVolume(std::vector<std::shared_ptr<DiskReader>> children,
+                   std::vector<uint64_t> partStarts, const ZfsRaidzGeometry& geom);
+    std::vector<uint8_t> read(size_t offset, size_t length) const override;
+    uint64_t capacity() const override { return capacity_; }
+    std::string resumeKey() const override { return "zfs-raidz"; }
+
+private:
+    std::vector<std::shared_ptr<DiskReader>> children_; // owned; null = degraded
+    std::vector<DiskReader*> rawChildren_;              // view into children_
+    std::vector<uint64_t> partStarts_;
+    ZfsRaidzGeometry geom_;
+    uint64_t capacity_ = 0;
+};
+
+// Build the volume, or nullptr when the geometry is not raidz.
+std::shared_ptr<VirtualVolume> assembleZfsRaidzVolume(
+    std::vector<std::shared_ptr<DiskReader>> children,
+    std::vector<uint64_t> partStarts, const ZfsRaidzGeometry& geom);
+
+// Open pipe-separated evidence images as a raidz set, members in stripe
+// order with the "missing" token for degraded children. Returns nullptr
+// with err set when the geometry cannot be probed or too many children
+// are absent for the parity level.
+std::shared_ptr<VirtualVolume> assembleZfsRaidzFromEvidencePaths(
+    const std::vector<std::string>& paths, std::string& err);
+
+// RAID-Z scan-coordinator entry mirroring scanZfsAt.
+bool scanZfsRaidzAt(const ZfsRaidzSources& src,
+                    std::function<void(const FileRecord&)> callback,
+                    std::atomic<bool>* isRunning, uint64_t partitionSizeBytes);
 
 // Scan-coordinator entry: walk the pool and emit FileRecords (live and
 // older-TXG deleted). Callback shape matches FileSystemParser.

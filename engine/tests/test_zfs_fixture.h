@@ -253,3 +253,146 @@ inline std::vector<std::vector<uint8_t>> buildFatZapBlocks(
 
 } // namespace zfsfix
 } // namespace byteback
+
+// ---- XDR nvlist builder (fixture side) ---------------------------------------
+
+namespace byteback {
+namespace zfsfix {
+
+inline void be32w(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 24));
+    v.push_back(static_cast<uint8_t>(x >> 16));
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x));
+}
+
+inline std::vector<uint8_t> nvStart() {
+    std::vector<uint8_t> nv(16, 0);
+    nv[3] = 1; // encoding XDR
+    nv[7] = 1; // little endian payload
+    return nv;
+}
+
+inline void nvFinish(std::vector<uint8_t>& nv) {
+    for (int i = 0; i < 8; ++i) nv.push_back(0);
+}
+
+inline void nvPairRaw(std::vector<uint8_t>& nv, const std::string& name,
+                      uint32_t type, uint32_t nelem, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> body;
+    be32w(body, static_cast<uint32_t>(name.size() + 1));
+    body.insert(body.end(), name.begin(), name.end());
+    body.push_back(0);
+    while (body.size() % 4) body.push_back(0);
+    be32w(body, type);
+    be32w(body, nelem);
+    body.insert(body.end(), payload.begin(), payload.end());
+    be32w(nv, static_cast<uint32_t>(body.size() + 8)); // encSize: header + body
+    be32w(nv, static_cast<uint32_t>(body.size() + 8)); // decSize unused by parser
+    nv.insert(nv.end(), body.begin(), body.end());
+}
+
+inline void nvAddU64(std::vector<uint8_t>& nv, const std::string& name, uint64_t val) {
+    std::vector<uint8_t> payload;
+    be32w(payload, static_cast<uint32_t>(val >> 32));
+    be32w(payload, static_cast<uint32_t>(val));
+    nvPairRaw(nv, name, 8, 1, payload);
+}
+
+inline void nvAddStr(std::vector<uint8_t>& nv, const std::string& name, const std::string& val) {
+    std::vector<uint8_t> payload;
+    be32w(payload, static_cast<uint32_t>(val.size() + 1));
+    payload.insert(payload.end(), val.begin(), val.end());
+    payload.push_back(0);
+    while (payload.size() % 4) payload.push_back(0);
+    nvPairRaw(nv, name, 9, 1, payload);
+}
+
+inline void nvAddNvlist(std::vector<uint8_t>& nv, const std::string& name,
+                        const std::vector<uint8_t>& nested) {
+    nvPairRaw(nv, name, 19, 1, nested);
+}
+
+inline void nvAddArray(std::vector<uint8_t>& nv, const std::string& name,
+                       const std::vector<std::vector<uint8_t>>& elements) {
+    std::vector<uint8_t> payload;
+    for (const auto& e : elements) payload.insert(payload.end(), e.begin(), e.end());
+    nvPairRaw(nv, name, 20, static_cast<uint32_t>(elements.size()), payload);
+}
+
+// ---- raidz stripe writer (inverse of raidzReadPhysical) -----------------------
+
+// Write `bytes` (the physical compressed image of one block, psize) into the
+// stripe columns of the child images at the logical raidz offset, computing
+// XOR (P) and GF (Q) parity. Mirrors the reader's geometry math exactly.
+inline void raidzStripeWrite(std::vector<std::vector<uint8_t>>& imgs, uint32_t nparity,
+                             uint32_t dcols, uint32_t ashift, uint64_t partStart,
+                             uint64_t logicalOffSectors, const std::vector<uint8_t>& bytes) {
+    const uint64_t secSize = 1ULL << ashift;
+    const uint64_t byteOff = logicalOffSectors << 9;
+    const uint64_t b = byteOff >> ashift;
+    const uint64_t s = (bytes.size() + secSize - 1) / secSize;
+    const uint64_t f = b % dcols;
+    const uint64_t o = (b / dcols) << ashift;
+    const uint64_t q = s / (dcols - nparity);
+    const uint64_t r = s - q * (dcols - nparity);
+    const uint64_t bc = (r == 0 ? 0 : r + nparity);
+    const uint64_t acols = (q == 0) ? bc : dcols;
+
+    struct Col {
+        uint32_t child;
+        uint64_t byteOff;
+        uint64_t bytes;
+    };
+    std::vector<Col> cols(acols);
+    for (uint64_t c = 0; c < acols; ++c) {
+        uint64_t col = f + c;
+        uint64_t coff = o;
+        if (col >= dcols) {
+            col -= dcols;
+            coff += secSize;
+        }
+        cols[c].child = static_cast<uint32_t>(col);
+        cols[c].byteOff = coff;
+        cols[c].bytes = (c < bc ? (q + 1) : q) << ashift;
+    }
+    const bool swap01 = (nparity == 1) && ((byteOff >> 20) & 1);
+    if (swap01 && acols >= 2) std::swap(cols[0], cols[1]);
+
+    const uint64_t ndata = acols - nparity;
+    size_t maxCol = 0;
+    for (const auto& c : cols) maxCol = std::max<size_t>(maxCol, static_cast<size_t>(c.bytes));
+
+    // distribute payload across data columns in row order, zero-padding short
+    std::vector<std::vector<uint8_t>> cold(acols);
+    size_t pos = 0;
+    for (uint64_t c = nparity; c < acols; ++c) {
+        const size_t take = static_cast<size_t>(cols[c].bytes);
+        cold[c].assign(maxCol, 0);
+        const size_t avail = pos < bytes.size() ? std::min<size_t>(take, bytes.size() - pos) : 0;
+        if (avail) std::memcpy(cold[c].data(), bytes.data() + pos, avail);
+        pos += take;
+    }
+    // parity columns sized by the same formula
+    for (uint64_t c = 0; c < nparity; ++c) cold[c].assign(maxCol, 0);
+
+    // P = XOR of data columns; Q = sum of 2^(ndata-1-i) * D_i
+    for (uint64_t c = nparity; c < acols; ++c) {
+        const uint64_t di = c - nparity;
+        const uint8_t coef = zfs::zfsGfPow2(static_cast<unsigned>(ndata - 1 - di));
+        for (size_t i = 0; i < maxCol; ++i) {
+            cold[0][i] ^= cold[c][i];
+            if (nparity >= 2) cold[1][i] ^= zfs::zfsGfMul(coef, cold[c][i]);
+        }
+    }
+
+    for (uint64_t c = 0; c < acols; ++c) {
+        const uint64_t at = partStart + zfs::kDataStart + cols[c].byteOff;
+        auto& img = imgs[cols[c].child];
+        if (at + cols[c].bytes > img.size()) return; // fixture too small — bug
+        std::memcpy(img.data() + at, cold[c].data(), static_cast<size_t>(cols[c].bytes));
+    }
+}
+
+} // namespace zfsfix
+} // namespace byteback
