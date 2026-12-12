@@ -441,6 +441,13 @@ bool statesMatch(const crypto::Md5& live, const crypto::Md5State& sidecarState) 
 
 void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, ProgressCallback onProgress,
                             ImageFormat format, EwfOptions ewfOpts) {
+    // Multipass rescue replaces the sequential path for RAW when configured
+    // (bb_image_start_v2). EWF stays sequential: the format is stream-only
+    // and cannot patch out-of-order sectors.
+    if (format == ImageFormat::Raw && rescueModeEnabled_) {
+        imagingRunRescue(reader, destPath, onProgress);
+        return;
+    }
     badSectorReads_.store(0);
     lastImageMd5_.clear();
     lastImageSha256_.clear();

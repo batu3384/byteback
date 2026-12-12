@@ -186,3 +186,9 @@ static_assert(offsetof(bb_case_info, investigator) == 128, "bb_case_info.investi
 static_assert(offsetof(bb_case_info, agency) == 256, "bb_case_info.agency offset changed");
 static_assert(offsetof(bb_case_info, notes) == 384, "bb_case_info.notes offset changed");
 static_assert(sizeof(bb_case_info) == 1408, "bb_case_info size changed");
+
+static_assert(std::is_trivially_copyable<bb_image_options_v2>::value &&
+              std::is_standard_layout<bb_image_options_v2>::value,
+              "bb_image_options_v2 ABI safety");
+static_assert(offsetof(bb_image_options_v2, mapfile_path) == 20, "bb_image_options_v2.mapfile_path offset changed");
+static_assert(sizeof(bb_image_options_v2) == 1044, "bb_image_options_v2 size changed");

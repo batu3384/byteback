@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
 import "Theme.js" as Theme
+import "Format.js" as Format
 
 // Disk image of the scanned source. Technical terms are allowed on this page.
 Item {
@@ -202,6 +203,51 @@ Item {
                         enabled: !page.tools.imageRunning
                     }
 
+                    Column {
+                        width: parent.width
+                        spacing: 6
+                        visible: !formatBox.checked
+
+                        AppCheck {
+                            id: reverseBox
+                            tokens: page.tokens
+                            text: qsTr("Backward sweep (helps on some failing drives)")
+                            enabled: !page.tools.imageRunning
+                        }
+
+                        Row {
+                            spacing: 10
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                font.pixelSize: Theme.fontSize.body
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("Bad-sector retry passes:")
+                            }
+
+                            AppCombo {
+                                id: retryCombo
+                                tokens: page.tokens
+                                width: 90
+                                enabled: !page.tools.imageRunning
+                                model: ["0", "1", "2", "3"]
+                                currentIndex: 1
+                                Accessible.name: qsTr("Bad-sector retry passes")
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 420
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Extra passes over unreadable sectors at the end. A ddrescue-compatible .map file is written next to the image.")
+                            }
+                        }
+                    }
+
                     Rectangle {
                         width: parent.width
                         visible: page.partialExists
@@ -251,7 +297,8 @@ Item {
                             text: page.partialExists && resumeBox.checked ? qsTr("Resume image") : qsTr("Start image")
                             enabled: !page.tools.imageRunning && page.outputPath.length > 0 && page.effectiveSource.length > 0
                             onClicked: page.tools.startImage(page.effectiveSource, page.outputPath, formatBox.checked,
-                                                             page.partialExists ? resumeBox.checked : true)
+                                                             page.partialExists ? resumeBox.checked : true,
+                                                             reverseBox.checked, retryCombo.currentIndex)
                         }
 
                         AppButton {
@@ -307,6 +354,115 @@ Item {
                 value: page.tools.imageProgress
             }
 
+            // ddrescue-style sector heatmap: 256 buckets downsampled live
+            // from the rescue map. untried/good/working/bad per bucket.
+            Rectangle {
+                width: form.width
+                visible: page.tools.imageRunning && page.tools.imageHeatmap.length > 0
+                height: heatCol.implicitHeight + 24
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: heatCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 12
+                    spacing: 8
+
+                    Row {
+                        spacing: 10
+
+                        Text {
+                            font.pixelSize: Theme.fontSize.caption
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Rescue map")
+                        }
+
+                        Text {
+                            visible: page.tools.imagePhase.length > 0
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.accent
+                            textFormat: Text.PlainText
+                            text: qsTr("phase: %1").arg(page.tools.imagePhase)
+                        }
+
+                        Text {
+                            visible: page.tools.imageSpeedBps > 0
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: Format.formatSpeed(page.tools.imageSpeedBps)
+                        }
+                    }
+
+                    Grid {
+                        width: parent.width
+                        columns: 32
+                        spacing: 2
+
+                        Repeater {
+                            model: page.tools.imageHeatmap
+
+                            Rectangle {
+                                width: Math.max(6, Math.floor((heatCol.width - 31 * 2) / 32) - 2)
+                                height: width
+                                radius: 1
+                                // 0 untried, 1 good, 2 working, 3 bad
+                                color: modelData === 1 ? page.tokens.success
+                                     : modelData === 2 ? page.tokens.accent
+                                     : modelData === 3 ? page.tokens.danger
+                                     : page.tokens.surfaceMuted
+                            }
+                        }
+                    }
+
+                    Row {
+                        spacing: 14
+
+                        Repeater {
+                            model: [
+                                { label: qsTr("untried"), color: page.tokens.surfaceMuted },
+                                { label: qsTr("good"),    color: page.tokens.success },
+                                { label: qsTr("working"), color: page.tokens.accent },
+                                { label: qsTr("bad"),     color: page.tokens.danger }
+                            ]
+
+                            Row {
+                                spacing: 4
+
+                                Rectangle {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 8; height: 8
+                                    radius: 1
+                                    color: modelData.color
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: Theme.fontSize.micro
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: modelData.label
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Timer {
+                interval: 500
+                repeat: true
+                running: page.tools.imageRunning
+                onTriggered: page.tools.refreshImageHeatmap()
+            }
+
             Text {
                 width: form.width
                 visible: page.statusMessage.length > 0
@@ -318,6 +474,17 @@ Item {
                        : (page.tools.imageState === 1 ? page.tokens.success : page.tokens.text)
                 textFormat: Text.PlainText
                 text: page.statusMessage
+            }
+
+            Text {
+                width: form.width
+                visible: !formatBox.checked && page.tools.imageMapPath.length > 0 &&
+                         (page.tools.imageRunning || page.tools.imageState >= 0)
+                wrapMode: Text.WrapAnywhere
+                font.pixelSize: Theme.fontSize.caption
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: qsTr("Rescue mapfile: %1").arg(page.tools.imageMapPath)
             }
 
             // Digest Verification Card (MD5 + SHA-256)

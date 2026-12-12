@@ -7,6 +7,8 @@
 #include <thread>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace byteback {
 
@@ -82,6 +84,31 @@ private:
     std::string lastImageMd5_;
     std::string lastImageSha256_;
     std::atomic<bool> lastRunStopped_{false};
+
+    // ddrescue-class multipass rescue (RAW only). Configured before start;
+    // the worker snapshots state for the UI heatmap under mapMutex_.
+    bool rescueModeEnabled_ = false;
+    bool rescueReverse_ = false;
+    int rescueMaxRetries_ = 0;
+    std::string rescueMapPath_; // empty = <dest>.map
+    void imagingRunRescue(DiskReader& reader, const std::string& destPath, ProgressCallback onProgress);
+
+public:
+    struct RescueSnapshot {
+        int phase = 0;             // 0 none, 1 copy, 2 trim, 3 scrape, 4 retry
+        uint64_t speedBps = 0;
+        uint64_t finishedBytes = 0;
+        uint64_t totalBytes = 0;
+        // Downsampled domain: 0 untried, 1 good, 2 working, 3 bad.
+        std::vector<uint8_t> buckets;
+    };
+    // Thread-safe snapshot for the heatmap UI; false when no rescue is active.
+    bool rescueSnapshot(RescueSnapshot& out, uint32_t bucketCount);
+    void setRescueOptions(bool reversePass, int maxRetries, const std::string& mapPath);
+private:
+    mutable std::mutex rescueMutex_;
+    RescueSnapshot rescueLive_;
+    bool rescueActive_ = false;
 };
 
 } // namespace byteback

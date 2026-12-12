@@ -539,6 +539,39 @@ uint64_t bb_image_bad_sectors(const bb_image_job* job);
 void bb_image_destroy(bb_image_job* job);
 
 /*
+ * ddrescue-class multipass rescue imaging (RAW only; EWF stays sequential).
+ * max_retries: 0..3 passes over confirmed bad sectors. reverse_pass != 0
+ * sweeps backward. mapfile_path empty = "<dest>.map". The mapfile is GNU
+ * ddrescue-compatible: a rescue can be continued by either tool.
+ */
+typedef struct {
+  int      format;           // bb_image_format
+  int      allow_resume;     // 1 = resume from .map + .part when they agree
+  int      reverse_pass;     // 1 = backward sweep
+  int      max_retries;      // 0..3
+  int      read_timeout_ms;  // reserved; 0 = default
+  char     mapfile_path[1024]; // empty = "<dest>.map"
+} bb_image_options_v2;
+
+bb_image_job* bb_image_start_v2(const char* source_id, const char* dest_path,
+                                const bb_image_options_v2* opts,
+                                bb_image_progress_cb cb, void* user);
+
+/* Canonical bucket count for the UI heatmap. */
+#define BB_IMAGE_HEAT_BUCKETS 256
+
+/*
+ * Heatmap + phase snapshot for a running rescue. buckets_out receives
+ * bucket_count downsampled states (0 untried, 1 good, 2 working, 3 bad).
+ * phase_out receives "copying"/"trimming"/"scraping"/"retrying" (or "").
+ * Returns 0 when a rescue snapshot exists, -1 otherwise (sequential job,
+ * finished job, or bad argument).
+ */
+int bb_image_map_summary(bb_image_job* job, uint8_t* buckets_out, uint32_t bucket_count,
+                         char* phase_out, size_t phase_cap, uint64_t* speed_bps_out,
+                         uint64_t* finished_bytes_out, uint64_t* total_bytes_out);
+
+/*
  * Verify an Expert Witness (.E01) image file by recomputing its MD5 digest
  * across all segments. Sets *out_verified to 1 on match, 0 on mismatch/no digest.
  * Writes stored MD5 hex into md5_out when available. Returns 0 on check run, -1 on error.

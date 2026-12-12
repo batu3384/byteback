@@ -294,8 +294,9 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
     return bb_image_start_ex(source_id, dest_path, format, 1, cb, user);
 }
 
-bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, int format,
-                                int allow_resume, bb_image_progress_cb cb, void* user) {
+static bb_image_job* imageStartImpl(const char* source_id, const char* dest_path, int format,
+                                int allow_resume, bb_image_progress_cb cb, void* user,
+                                const bb_image_options_v2* v2) {
     namespace fs = std::filesystem;
     if (!source_id || source_id[0] == '\0' || !dest_path || dest_path[0] == '\0' ||
         (format != BB_IMAGE_RAW && format != BB_IMAGE_EWF)) {
@@ -369,6 +370,10 @@ bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, in
     bb_image_job* raw = job.get();
     job->imager = std::make_unique<byteback::DiskImager>();
     job->imager->setAllowResume(allow_resume != 0);
+    if (v2 != nullptr && format == BB_IMAGE_RAW) {
+        job->imager->setRescueOptions(v2->reverse_pass != 0, v2->max_retries,
+                                      v2->mapfile_path[0] != '\0' ? v2->mapfile_path : "");
+    }
     const auto onProgress = [raw, cb, user](uint64_t current, uint64_t total) {
             if (total == 0) {
                 raw->state.store(BB_IMAGE_FAILED, std::memory_order_release);
@@ -390,6 +395,51 @@ bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, in
                                   imageFormat, byteback::EwfOptions(), target.imagePath);
     }
     return job.release();
+}
+
+bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, int format,
+                                int allow_resume, bb_image_progress_cb cb, void* user) {
+    return imageStartImpl(source_id, dest_path, format, allow_resume, cb, user, nullptr);
+}
+
+bb_image_job* bb_image_start_v2(const char* source_id, const char* dest_path,
+                                const bb_image_options_v2* opts,
+                                bb_image_progress_cb cb, void* user) {
+    if (!opts) {
+        setError("bb_image_start_v2: null options");
+        return nullptr;
+    }
+    return imageStartImpl(source_id, dest_path, opts->format, opts->allow_resume, cb, user, opts);
+}
+
+int bb_image_map_summary(bb_image_job* job, uint8_t* buckets_out, uint32_t bucket_count,
+                         char* phase_out, size_t phase_cap, uint64_t* speed_bps_out,
+                         uint64_t* finished_bytes_out, uint64_t* total_bytes_out) {
+    if (!job || !job->imager || !buckets_out || bucket_count == 0) {
+        setError("bb_image_map_summary: invalid argument");
+        return -1;
+    }
+    byteback::DiskImager::RescueSnapshot snap;
+    if (!job->imager->rescueSnapshot(snap, bucket_count)) {
+        return -1; // sequential job or already finished: not an error state
+    }
+    std::memcpy(buckets_out, snap.buckets.data(),
+                std::min<size_t>(snap.buckets.size(), bucket_count));
+    if (phase_out && phase_cap > 0) {
+        const char* name = "";
+        switch (snap.phase) {
+        case 1: name = "copying"; break;
+        case 2: name = "trimming"; break;
+        case 3: name = "scraping"; break;
+        case 4: name = "retrying"; break;
+        default: break;
+        }
+        std::snprintf(phase_out, phase_cap, "%s", name);
+    }
+    if (speed_bps_out) *speed_bps_out = snap.speedBps;
+    if (finished_bytes_out) *finished_bytes_out = snap.finishedBytes;
+    if (total_bytes_out) *total_bytes_out = snap.totalBytes;
+    return 0;
 }
 
 void bb_image_stop(bb_image_job* job) {

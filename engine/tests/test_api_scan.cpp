@@ -2284,6 +2284,52 @@ TEST(ApiExpert, ImageCopiesASourceToANewFile) {
     fs::remove(dest, ec);
 }
 
+TEST(ApiExpert, ImageV2MultipassProducesByteExactImage) {
+    namespace fs = std::filesystem;
+    const auto fatVol = byteback::testfix::buildFat16Volume();
+    const std::string source = writeImage(fatVol, "byteback_api_image_v2_src");
+    const std::string dest = (fs::path(source).parent_path() / "byteback_api_image_v2_out.bin").string();
+    const std::string map = dest + ".map";
+    std::error_code ec;
+    fs::remove(dest, ec);
+    fs::remove(map, ec);
+    fs::remove(dest + ".part", ec);
+
+    bb_image_options_v2 opts{};
+    opts.format = BB_IMAGE_RAW;
+    opts.allow_resume = 1;
+    opts.reverse_pass = 0;
+    opts.max_retries = 1;
+    opts.read_timeout_ms = 0;
+    opts.mapfile_path[0] = '\0';
+
+    bb_image_job* job = bb_image_start_v2(source.c_str(), dest.c_str(), &opts, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (bb_image_state(job) == BB_IMAGE_RUNNING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE) << "multipass run did not complete";
+
+    char sha[80] = {};
+    EXPECT_EQ(bb_image_sha256(job, sha, sizeof(sha)), 64) << "completed multipass reports SHA-256";
+
+    // The heatmap summary is unavailable after completion (rescue ended).
+    uint8_t buckets[16] = {};
+    char phase[32] = {};
+    uint64_t speed = 0, fin = 0, tot = 0;
+    EXPECT_EQ(bb_image_map_summary(job, buckets, 16, phase, sizeof(phase), &speed, &fin, &tot), -1)
+        << "finished jobs expose no live snapshot";
+
+    bb_image_destroy(job);
+    EXPECT_EQ(readAllBytes(dest), readAllBytes(source)) << "multipass image not byte-identical";
+    EXPECT_TRUE(fs::exists(map)) << "ddrescue-compatible mapfile must persist";
+    EXPECT_FALSE(fs::exists(dest + ".part"));
+
+    fs::remove(dest, ec);
+    fs::remove(map, ec);
+}
+
 TEST(ApiExpert, ImageStopLeavesNoFinalFile) {
     namespace fs = std::filesystem;
     const auto fatVol = byteback::testfix::buildFat16Volume();

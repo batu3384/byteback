@@ -88,6 +88,37 @@ QString ExpertTools::imageSha256() const { return imageSha256_; }
 qulonglong ExpertTools::imageBadSectors() const { return imageBadSectors_; }
 QString ExpertTools::imageError() const { return imageError_; }
 bool ExpertTools::imageIsEwf() const { return imageIsEwf_; }
+QString ExpertTools::imagePhase() const { return imagePhase_; }
+qulonglong ExpertTools::imageSpeedBps() const { return imageSpeedBps_; }
+QVariantList ExpertTools::imageHeatmap() const { return imageHeatmap_; }
+QString ExpertTools::imageMapPath() const { return imageMapPath_; }
+
+void ExpertTools::refreshImageHeatmap()
+{
+    if (!imageJob_ || !imageRunning_) {
+        return;
+    }
+    uint8_t buckets[BB_IMAGE_HEAT_BUCKETS] = {};
+    char phase[32] = {};
+    uint64_t speed = 0, finished = 0, total = 0;
+    if (bb_image_map_summary(imageJob_, buckets, BB_IMAGE_HEAT_BUCKETS,
+                             phase, sizeof(phase), &speed, &finished, &total) != 0) {
+        return; // finished or sequential imaging exposes no snapshot
+    }
+    QVariantList heat;
+    heat.reserve(BB_IMAGE_HEAT_BUCKETS);
+    for (int i = 0; i < BB_IMAGE_HEAT_BUCKETS; ++i) {
+        heat.push_back(static_cast<int>(buckets[i]));
+    }
+    bool changed = false;
+    if (heat != imageHeatmap_) { imageHeatmap_ = heat; changed = true; }
+    const QString ph = QString::fromUtf8(phase);
+    if (ph != imagePhase_) { imagePhase_ = ph; changed = true; }
+    if (speed != imageSpeedBps_) { imageSpeedBps_ = speed; changed = true; }
+    if (changed) {
+        emit imageChanged();
+    }
+}
 QVariantMap ExpertTools::raidReport() const { return raidReport_; }
 bool ExpertTools::raidSearching() const { return raidSearching_; }
 QString ExpertTools::raidError() const { return raidError_; }
@@ -384,11 +415,15 @@ void ExpertTools::reportLostProgress(int generation, int percent)
 bool ExpertTools::hasPartialImage(const QString& destPath) const
 {
     if (destPath.trimmed().isEmpty()) return false;
-    return QFileInfo::exists(destPath + QStringLiteral(".part")) &&
-           QFileInfo::exists(destPath + QStringLiteral(".part.json"));
+    if (!QFileInfo::exists(destPath + QStringLiteral(".part"))) return false;
+    // Legacy sequential imaging drops a .part.json sidecar; the multipass
+    // machine keeps its ddrescue-compatible .map instead.
+    return QFileInfo::exists(destPath + QStringLiteral(".part.json")) ||
+           QFileInfo::exists(destPath + QStringLiteral(".map"));
 }
 
-void ExpertTools::startImage(const QString& sourceId, const QString& destPath, bool ewf, bool allowResume)
+void ExpertTools::startImage(const QString& sourceId, const QString& destPath, bool ewf,
+                             bool allowResume, bool reversePass, int maxRetries)
 {
     if (imageRunning_) {
         return;
@@ -399,10 +434,22 @@ void ExpertTools::startImage(const QString& sourceId, const QString& destPath, b
     imageContext_->generation = generation;
     const QByteArray source = sourceId.toUtf8();
     const QByteArray dest = destPath.toUtf8();
-    bb_image_job* started = bb_image_start_ex(source.constData(), dest.constData(),
-                                              ewf ? BB_IMAGE_EWF : BB_IMAGE_RAW,
-                                              allowResume ? 1 : 0,
-                                              &ExpertTools::imageProgress, imageContext_.get());
+    bb_image_job* started = nullptr;
+    if (ewf) {
+        // EWF is a streaming format: out-of-order rescue writes cannot be
+        // patched in, so the multipass machine is RAW-only.
+        started = bb_image_start_ex(source.constData(), dest.constData(), BB_IMAGE_EWF,
+                                    allowResume ? 1 : 0,
+                                    &ExpertTools::imageProgress, imageContext_.get());
+    } else {
+        bb_image_options_v2 opts{};
+        opts.format = BB_IMAGE_RAW;
+        opts.allow_resume = allowResume ? 1 : 0;
+        opts.reverse_pass = reversePass ? 1 : 0;
+        opts.max_retries = maxRetries;
+        started = bb_image_start_v2(source.constData(), dest.constData(), &opts,
+                                    &ExpertTools::imageProgress, imageContext_.get());
+    }
     if (!started) {
         imageContext_.reset();
         imageError_ = QString::fromUtf8(bb_last_error());
@@ -419,6 +466,10 @@ void ExpertTools::startImage(const QString& sourceId, const QString& destPath, b
     imageSha256_.clear();
     imageBadSectors_ = 0;
     imageError_.clear();
+    imagePhase_.clear();
+    imageSpeedBps_ = 0;
+    imageHeatmap_.clear();
+    imageMapPath_ = ewf ? QString() : destPath + QStringLiteral(".map");
     emit imageChanged();
 }
 

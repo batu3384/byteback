@@ -410,137 +410,192 @@
 <context>
     <name>ExpertImagePage</name>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="35"/>
+        <location filename="../qml/ExpertImagePage.qml" line="36"/>
         <source>Imaging %1 %</source>
         <translation>İmaj alınıyor %1 %</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="39"/>
+        <location filename="../qml/ExpertImagePage.qml" line="40"/>
         <source>Stopped. The image is incomplete and was not saved under its file name. Partial data stays in a .part file next to it.</source>
         <translation>Durduruldu. İmaj eksik kaldı ve dosya adıyla kaydedilmedi. Kısmi veri, yanındaki bir .part dosyasında kalır.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="78"/>
+        <location filename="../qml/ExpertImagePage.qml" line="79"/>
         <source>Choose the folder for the image</source>
         <translation>İmaj için klasör seçin</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="97"/>
+        <location filename="../qml/ExpertImagePage.qml" line="98"/>
         <source>Disk image</source>
         <translation>Disk imajı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="106"/>
+        <location filename="../qml/ExpertImagePage.qml" line="107"/>
         <source>Source: %1</source>
         <translation>Kaynak: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="37"/>
+        <location filename="../qml/ExpertImagePage.qml" line="38"/>
         <source>Image complete and verified.</source>
         <translation>İmaj tamamlandı ve doğrulandı.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="68"/>
+        <location filename="../qml/ExpertImagePage.qml" line="69"/>
         <source>Choose an .E01 image to verify</source>
         <translation>Doğrulanacak .E01 imajını seçin</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="69"/>
+        <location filename="../qml/ExpertImagePage.qml" line="70"/>
         <source>Expert Witness images (*.E01 *.e01)</source>
         <translation>Expert Witness imajları (*.E01 *.e01)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="115"/>
+        <location filename="../qml/ExpertImagePage.qml" line="116"/>
         <source>The source is read-only. Choose a folder on a different drive: an image written onto the source disk is refused.</source>
         <translation>Kaynak salt okunurdur. Farklı bir sürücüde klasör seçin: kaynak diske yazılacak bir imaj reddedilir.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="161"/>
+        <location filename="../qml/ExpertImagePage.qml" line="162"/>
         <source>Choose folder</source>
         <translation>Klasör seç</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="173"/>
+        <location filename="../qml/ExpertImagePage.qml" line="174"/>
         <source>No folder chosen</source>
         <translation>Klasör seçilmedi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="182"/>
+        <location filename="../qml/ExpertImagePage.qml" line="183"/>
         <source>byteback-image</source>
         <translation>byteback-imaj</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="183"/>
+        <location filename="../qml/ExpertImagePage.qml" line="184"/>
         <source>File name</source>
         <translation>Dosya adı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="185"/>
+        <location filename="../qml/ExpertImagePage.qml" line="186"/>
         <source>Image file name</source>
         <translation>İmaj dosyası adı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="195"/>
+        <location filename="../qml/ExpertImagePage.qml" line="196"/>
         <source>File name cannot contain path separators or &apos;..&apos;.</source>
         <translation>Dosya adı yol ayırıcıları veya &apos;..&apos; içeremez.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="201"/>
+        <location filename="../qml/ExpertImagePage.qml" line="202"/>
         <source>Expert Witness format (.E01, compressed with MD5 &amp; SHA-256 digests)</source>
         <translation>Expert Witness biçimi (.E01, MD5 ve SHA-256 özetleriyle sıkıştırılmış)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="229"/>
+        <location filename="../qml/ExpertImagePage.qml" line="214"/>
+        <source>Backward sweep (helps on some failing drives)</source>
+        <translation>Geriye doğru tarama (bazı arızalı disklere yardımcı olur)</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="226"/>
+        <source>Bad-sector retry passes:</source>
+        <translation>Hatalı sektör yeniden deneme geçişi:</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="236"/>
+        <source>Bad-sector retry passes</source>
+        <translation>Hatalı sektör yeniden deneme geçişleri</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="246"/>
+        <source>Extra passes over unreadable sectors at the end. A ddrescue-compatible .map file is written next to the image.</source>
+        <translation>Sonda okunamayan sektörler üzerinde ek geçişler. İmajn yanına ddrescue uyumlu bir .map dosyası yazılır.</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="275"/>
         <source>A partial .part image already exists at this destination.</source>
         <translation>Bu hedefte yarım kalmış bir .part imajı zaten var.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="237"/>
+        <location filename="../qml/ExpertImagePage.qml" line="283"/>
         <source>Resume from existing .part file (uncheck to start fresh)</source>
         <translation>Mevcut .part dosyasından devam et (sıfırdan başlamak için işareti kaldırın)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="270"/>
+        <location filename="../qml/ExpertImagePage.qml" line="317"/>
         <source>Verifying…</source>
         <translation>Doğrulanıyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="270"/>
+        <location filename="../qml/ExpertImagePage.qml" line="317"/>
         <source>Verify .E01 image</source>
         <translation>.E01 imajını doğrula</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="403"/>
+        <location filename="../qml/ExpertImagePage.qml" line="384"/>
+        <source>Rescue map</source>
+        <translation>Kurtarma haritası</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="392"/>
+        <source>phase: %1</source>
+        <translation>faz: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="430"/>
+        <source>untried</source>
+        <translation>denenmedi</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="431"/>
+        <source>good</source>
+        <translation>sağlam</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="432"/>
+        <source>working</source>
+        <translation>işleniyor</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="433"/>
+        <source>bad</source>
+        <translation>bozuk</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="487"/>
+        <source>Rescue mapfile: %1</source>
+        <translation>Kurtarma harita dosyası: %1</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertImagePage.qml" line="570"/>
         <source>Back to drives</source>
         <translation>Sürücülere dön</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="251"/>
+        <location filename="../qml/ExpertImagePage.qml" line="297"/>
         <source>Start image</source>
         <translation>İmajı başlat</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="251"/>
+        <location filename="../qml/ExpertImagePage.qml" line="297"/>
         <source>Resume image</source>
         <translation>İmaja devam et</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="261"/>
+        <location filename="../qml/ExpertImagePage.qml" line="308"/>
         <source>Stop</source>
         <translation>Durdur</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="283"/>
+        <location filename="../qml/ExpertImagePage.qml" line="330"/>
         <source>Bad sectors: %1</source>
         <translation>Bozuk kesimler: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="357"/>
+        <location filename="../qml/ExpertImagePage.qml" line="524"/>
         <source>Cryptographic digests</source>
         <translation>Kriptografik özetler</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertImagePage.qml" line="403"/>
+        <location filename="../qml/ExpertImagePage.qml" line="570"/>
         <source>Back to drive details</source>
         <translation>Sürücü ayrıntılarına dön</translation>
     </message>
@@ -825,32 +880,32 @@
 <context>
     <name>ExpertTools</name>
     <message>
-        <location filename="../src/expert_tools.cpp" line="151"/>
+        <location filename="../src/expert_tools.cpp" line="182"/>
         <source>Verifying E01 image digest…</source>
         <translation>E01 imaj özeti doğrulanıyor…</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="177"/>
+        <location filename="../src/expert_tools.cpp" line="208"/>
         <source>E01 verified (MD5: %1)</source>
         <translation>E01 doğrulandı (MD5: %1)</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="178"/>
+        <location filename="../src/expert_tools.cpp" line="209"/>
         <source>E01 image has no stored digest.</source>
         <translation>E01 imajında kayıtlı özet bulunmuyor.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="179"/>
+        <location filename="../src/expert_tools.cpp" line="210"/>
         <source>E01 verification failed (stored MD5: %1)</source>
         <translation>E01 doğrulaması başarısız (kayıtlı MD5: %1)</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="346"/>
+        <location filename="../src/expert_tools.cpp" line="377"/>
         <source>Search stopped. Start it again to search from the beginning.</source>
         <translation>Arama durduruldu. Baştan aramak için yeniden başlatın.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="476"/>
+        <location filename="../src/expert_tools.cpp" line="527"/>
         <source>The image could not be written. Check the destination and try again.</source>
         <translation>İmaj yazılamadı. Hedefi kontrol edip yeniden deneyin.</translation>
     </message>

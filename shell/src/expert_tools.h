@@ -51,6 +51,10 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString imageMd5 READ imageMd5 NOTIFY imageChanged)
     Q_PROPERTY(QString imageSha256 READ imageSha256 NOTIFY imageChanged)
     Q_PROPERTY(qulonglong imageBadSectors READ imageBadSectors NOTIFY imageChanged)
+    Q_PROPERTY(QString imagePhase READ imagePhase NOTIFY imageChanged)
+    Q_PROPERTY(qulonglong imageSpeedBps READ imageSpeedBps NOTIFY imageChanged)
+    Q_PROPERTY(QVariantList imageHeatmap READ imageHeatmap NOTIFY imageChanged)
+    Q_PROPERTY(QString imageMapPath READ imageMapPath NOTIFY imageChanged)
     Q_PROPERTY(QString imageError READ imageError NOTIFY imageChanged)
     Q_PROPERTY(bool imageIsEwf READ imageIsEwf NOTIFY imageChanged)
     // Report of the last RAID check: valid, level, levelIndex, members, stripeBytes,
@@ -81,6 +85,10 @@ public:
     QString imageSha256() const;
     qulonglong imageBadSectors() const;
     QString imageError() const;
+    QString imagePhase() const;
+    qulonglong imageSpeedBps() const;
+    QVariantList imageHeatmap() const;
+    QString imageMapPath() const;
     bool imageIsEwf() const;
     QVariantMap raidReport() const;
     bool raidSearching() const;
@@ -109,7 +117,9 @@ public:
 
     // Images the source to destPath (a new file). ewf selects the E01 format.
     Q_INVOKABLE void startImage(const QString& sourceId, const QString& destPath, bool ewf,
-                                bool allowResume = true);
+                                bool allowResume = true, bool reversePass = false, int maxRetries = 0);
+    // Polls the live rescue snapshot into the image heatmap properties.
+    Q_INVOKABLE void refreshImageHeatmap();
     Q_INVOKABLE bool hasPartialImage(const QString& destPath) const;
     Q_INVOKABLE void stopImage();
     Q_INVOKABLE void resetImageState();
@@ -147,6 +157,10 @@ private:
     QString imageMd5_;
     QString imageSha256_;
     qulonglong imageBadSectors_ = 0;
+    QString imagePhase_;
+    qulonglong imageSpeedBps_ = 0;
+    QVariantList imageHeatmap_;
+    QString imageMapPath_;
     QString imageError_;
     bool imageIsEwf_ = false;
     int imageGeneration_ = 0;

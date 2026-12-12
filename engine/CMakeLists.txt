@@ -83,6 +83,8 @@ set(CORE_SOURCES
   src/fs/xfs_parser.cpp
   src/fs/btrfs_parser.cpp
   src/imager/disk_imager.cpp
+  src/imager/rescue_mapfile.cpp
+  src/imager/disk_imager_rescue.cpp
   src/crypto/md5.cpp
   src/crypto/aes_xts.cpp
   src/crypto/aes_kwp.cpp
@@ -244,6 +246,8 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_aes_ccm.cpp
     tests/test_aes_kwp.cpp
     tests/test_disk_imager.cpp
+    tests/test_rescue_mapfile.cpp
+    tests/test_disk_imager_multipass.cpp
     tests/test_memory_pool.cpp
     tests/test_ntfs_thumbcache.cpp
     tests/test_structural_parsers.cpp
