@@ -776,3 +776,229 @@ TEST(VideoReconstructor, HevcFragmentedChainRebuildsAcrossClusters) {
     std::filesystem::remove(dbPath);
     std::filesystem::remove_all(destDir);
 }
+
+// --- reference profile harvesting -----------------------------------------
+
+namespace {
+
+// Assemble an intact movie whose moov carries the given profile, to act as
+// the reference sibling a harvester would find on the same volume.
+std::vector<uint8_t> buildIntactReferenceMovie(bool hevc) {
+    CodecProfile profile;
+    profile.codec = hevc ? CodecProfile::Hevc : CodecProfile::Avc;
+    profile.width = 1920;
+    profile.height = 1080;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000;
+    if (hevc) {
+        appendHevcNal(profile.spsPps, 32, 12, 0x41); // VPS
+        appendHevcNal(profile.spsPps, 33, 20, 0x42); // SPS
+        appendHevcNal(profile.spsPps, 34, 6, 0x43);  // PPS
+    } else {
+        appendNal(profile.spsPps, 0x67, 10, 0x42);
+        appendNal(profile.spsPps, 0x68, 4, 0x43);
+    }
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> f1;
+    if (hevc) { appendHevcNal(f1, 19, 400, 0x11); } else { f1 = buildAvcFrame(true, 400, 0x11); }
+    payload.insert(payload.end(), f1.begin(), f1.end());
+    VideoFrame vf;
+    vf.offset = 0;
+    vf.length = static_cast<uint32_t>(f1.size());
+    vf.keyframe = true;
+    VideoReconstructor rec;
+    return rec.assembleMovie(profile, {vf}, payload);
+}
+
+} // namespace
+
+TEST(VideoReconstructor, HarvestsAvcProfileFromIntactMovie) {
+    const auto movie = buildIntactReferenceMovie(false);
+    ASSERT_FALSE(movie.empty());
+    CodecProfile out;
+    ASSERT_TRUE(harvestReferenceProfile(movie.data(), movie.size(), out));
+    EXPECT_EQ(out.codec, CodecProfile::Avc);
+    EXPECT_EQ(out.width, 1920u);
+    EXPECT_EQ(out.height, 1080u);
+    EXPECT_EQ(out.timescale, 90000u);
+    // spsPps must round-trip as length-prefixed NALs.
+    ASSERT_FALSE(out.spsPps.empty());
+    EXPECT_EQ(out.spsPps[4] & 0x1F, 7); // first NAL is an SPS
+}
+
+TEST(VideoReconstructor, HarvestsHevcProfileFromIntactMovie) {
+    const auto movie = buildIntactReferenceMovie(true);
+    ASSERT_FALSE(movie.empty());
+    CodecProfile out;
+    ASSERT_TRUE(harvestReferenceProfile(movie.data(), movie.size(), out));
+    EXPECT_EQ(out.codec, CodecProfile::Hevc);
+    EXPECT_EQ(out.width, 1920u);
+    EXPECT_EQ(out.height, 1080u);
+    ASSERT_FALSE(out.spsPps.empty());
+    // First length-prefixed NAL must be a VPS (type 32).
+    EXPECT_EQ((out.spsPps[4] >> 1) & 0x3F, 32);
+}
+
+TEST(VideoReconstructor, AnalyzeFallsBackToReferenceWhenInlineParamsMissing) {
+    // Stream carries NO inline SPS/PPS — inline harvest alone must fail,
+    // a matching reference profile must rescue it.
+    std::vector<uint8_t> stream;
+    auto f1 = buildAvcFrame(true, 20000, 0x31);
+    auto f2 = buildAvcFrame(false, 300, 0x32);
+    stream.insert(stream.end(), f1.begin(), f1.end());
+    stream.insert(stream.end(), f2.begin(), f2.end());
+
+    EXPECT_FALSE(analyzeAvcMdatPayload(stream.data(), stream.size()).ok);
+
+    CodecProfile ref;
+    ref.codec = CodecProfile::Avc;
+    ref.width = 1920;
+    ref.height = 1080;
+    ref.timescale = 90000;
+    ref.frameDuration = 3000;
+    appendNal(ref.spsPps, 0x67, 10, 0x42);
+    appendNal(ref.spsPps, 0x68, 4, 0x43);
+    const auto out = analyzeAvcMdatPayload(stream.data(), stream.size(), &ref);
+    ASSERT_TRUE(out.ok);
+    EXPECT_EQ(out.width, 1920u);
+    EXPECT_EQ(out.height, 1080u);
+    // Mismatched codec reference must not be applied.
+    ref.codec = CodecProfile::Hevc;
+    EXPECT_FALSE(analyzeAvcMdatPayload(stream.data(), stream.size(), &ref).ok);
+}
+
+TEST(VideoReconstructor, HevcAnalyzeFallsBackToReferenceWhenInlineParamsMissing) {
+    std::vector<uint8_t> stream;
+    std::vector<uint8_t> f1, f2;
+    appendHevcNal(f1, 19, 20000, 0x35);
+    appendHevcNal(f2, 1, 300, 0x36);
+    stream.insert(stream.end(), f1.begin(), f1.end());
+    stream.insert(stream.end(), f2.begin(), f2.end());
+
+    EXPECT_FALSE(analyzeHevcMdatPayload(stream.data(), stream.size()).ok);
+
+    CodecProfile ref;
+    ref.codec = CodecProfile::Hevc;
+    ref.width = 3840;
+    ref.height = 2160;
+    ref.timescale = 90000;
+    ref.frameDuration = 3000;
+    appendHevcNal(ref.spsPps, 32, 12, 0x41);
+    appendHevcNal(ref.spsPps, 33, 20, 0x42);
+    appendHevcNal(ref.spsPps, 34, 6, 0x43);
+    const auto out = analyzeHevcMdatPayload(stream.data(), stream.size(), &ref);
+    ASSERT_TRUE(out.ok);
+    EXPECT_EQ(out.width, 3840u);
+    ref.codec = CodecProfile::Avc;
+    EXPECT_FALSE(analyzeHevcMdatPayload(stream.data(), stream.size(), &ref).ok);
+}
+
+TEST(VideoReconstructor, ReferenceSiblingKeysMoovlessStreamEndToEnd) {
+    // Camera reality: SPS/PPS live only in avcC inside moov, so a moov-less
+    // stream has NO inline parameters. An intact sibling from the same camera
+    // (its moov intact, confidence >= 90 carve) must key the reconstruction.
+    constexpr uint32_t kAlign = 32u * 1024u;
+
+    // 1) The intact sibling: one-frame movie carrying avcC in its moov.
+    CodecProfile refProfile;
+    refProfile.codec = CodecProfile::Avc;
+    refProfile.width = 1280;
+    refProfile.height = 720;
+    refProfile.timescale = 90000;
+    refProfile.frameDuration = 3000;
+    const auto sps = buildMinimalSps720p();
+    appendBe32t(refProfile.spsPps, static_cast<uint32_t>(sps.size()));
+    refProfile.spsPps.insert(refProfile.spsPps.end(), sps.begin(), sps.end());
+    appendNalt(refProfile.spsPps, 0x68, 4, 0x43);
+    std::vector<uint8_t> refPayload;
+    auto rf = buildAvcFrame(true, 300000, 0x77);
+    refPayload.insert(refPayload.end(), rf.begin(), rf.end());
+    VideoReconstructor rec0;
+    VideoFrame rvf;
+    rvf.offset = 0;
+    rvf.length = static_cast<uint32_t>(rf.size());
+    rvf.keyframe = true;
+    const auto sibling = rec0.assembleMovie(refProfile, {rvf}, refPayload);
+    ASSERT_FALSE(sibling.empty());
+
+    // 2) The orphaned stream: frames only, NO inline SPS/PPS anywhere.
+    std::vector<uint8_t> stream;
+    std::vector<std::pair<size_t, size_t>> frameSpans;
+    auto pushFrame = [&](bool key, uint32_t payloadLen, uint8_t fill) {
+        const size_t at = stream.size();
+        appendNalt(stream, key ? 0x65 : 0x41, payloadLen, fill);
+        frameSpans.emplace_back(at, stream.size() - at);
+    };
+    pushFrame(true, 20000, 0x11);
+    pushFrame(false, 300, 0x22);
+    pushFrame(true, 18000, 0x33);
+
+    // 3) Disk layout: orphaned ftyp+mdat+stream contiguous at 128 KiB; the
+    //    intact sibling at 512 KiB. Junk elsewhere.
+    // Zero fill: trailing zeros terminate the box walk cleanly (len 0),
+    // keeping the orphan carve bounded so the sibling scan hit survives.
+    std::vector<uint8_t> disk(1024 * 1024, 0);
+    const uint64_t carveAbs = 128 * 1024;
+    std::vector<uint8_t> head;
+    appendBe32t(head, 24); head.insert(head.end(), {'f', 't', 'y', 'p', 'i', 's', 'o', 'm'});
+    head.insert(head.end(), 12, 0);
+    appendBe32t(head, 100000); // contiguous camera allocation, no fragmentation here
+    head.insert(head.end(), {'m', 'd', 'a', 't'});
+    std::memcpy(disk.data() + carveAbs, head.data(), head.size());
+    std::memcpy(disk.data() + carveAbs + head.size(), stream.data(), stream.size());
+
+    const uint64_t siblingAbs = 512 * 1024;
+    std::memcpy(disk.data() + siblingAbs, sibling.data(), sibling.size());
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    byteback::MetadataStore store;
+    const auto dbPath = bytebackTestTemp("bb_video_ref", ".db").string();
+    std::filesystem::remove(dbPath);
+    ASSERT_TRUE(store.open(dbPath));
+    const int64_t scanId = store.createScan(0, "deep", reader.getDiskSize() / sectorSize);
+    ASSERT_GT(scanId, 0);
+
+    std::vector<byteback::FileRecord> found;
+    std::atomic<bool> running{true};
+    byteback::ScanBounds bounds;
+    byteback::ScanTarget target;
+    byteback::runDeepScan(reader, [&](const byteback::FileRecord& fr) {
+        if (!fr.name.empty()) {
+            found.push_back(fr);
+            store.insertFile(scanId, fr);
+        }
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr, bounds, target, nullptr);
+
+    const byteback::FileRecord* recon = nullptr;
+    for (const auto& fr : found) {
+        if (fr.reconstructed && fr.source == "video_reconstructed") { recon = &fr; break; }
+    }
+    ASSERT_NE(recon, nullptr) << "reference-harvested reconstruction not emitted";
+
+    const auto destDir = bytebackTestTemp("bb_video_ref_out").string();
+    std::filesystem::remove_all(destDir);
+    byteback::RecoveryEngine engine;
+    auto result = engine.recoverFile(reader, *recon, destDir);
+    ASSERT_TRUE(result.success) << result.error;
+
+    std::ifstream in(result.destPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::vector<uint8_t> movie((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_FALSE(movie.empty());
+
+    byteback::carver::VideoReconstructor rec;
+    ASSERT_EQ(frameSpans.size(), 3u);
+    for (size_t i = 0; i < frameSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), frameSpans[i].second) << "frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + frameSpans[i].first, bytes.size()), 0)
+            << "frame " << i << " payload mismatch";
+    }
+
+    std::filesystem::remove_all(destDir);
+    store.close();
+    std::filesystem::remove(dbPath);
+}

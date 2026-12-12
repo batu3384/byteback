@@ -87,11 +87,20 @@ struct ReconstructionOutcome {
 // Walk the length-prefixed AVC stream starting at an mdat payload, classify
 // frames, and — when at least one keyframe and inline SPS/PPS exist — emit
 // reconstruction parameters. Payload is expected to begin at the first NAL.
-ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size);
+ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size,
+                                                 const CodecProfile* ref = nullptr);
 
 // HEVC variants: length-prefixed H.265 access units (2-byte NAL header).
 AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal = false);
-ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size);
+ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size,
+                                                  const CodecProfile* ref = nullptr);
+
+// Extract a codec profile from an intact MP4/MOV sibling (moov walk:
+// trak -> mdia -> minf -> stbl -> stsd -> avc1/hvc1 -> avcC/hvcC, timescale
+// from mdhd). Cameras usually keep SPS/PPS only in avcC, so when moov is
+// lost a same-volume sibling profile is often the only correct key.
+// spsPps is converted to length-prefixed form matching inline harvest.
+bool harvestReferenceProfile(const uint8_t* data, size_t size, CodecProfile& out);
 
 
 // Locate the first mdat payload inside a carved video file buffer

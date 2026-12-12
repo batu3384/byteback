@@ -648,24 +648,31 @@ void appendFtypMediaSignatures(std::vector<FileSignature>& signatures) {
         {"F4V flash", ".f4v", "Video", "f4v ", 0x18, 4ULL << 30},
         {"CR3 Canon", ".cr3", "Image", "crx ", 0x18, 256u << 20},
     };
+    // ftyp length varies with the compatible-brand count (8 + 8 + 4*n).
+    // Cameras and muxers emit anywhere from 2 to 7 brands; matching only the
+    // row's canonical length misses real files (e.g. a 4-brand isom file has
+    // len 0x20). Emit every plausible length per brand — duplicates collapse
+    // in the dedup window and the bounded parse re-derives the true brand.
     for (const auto& r : rows) {
-        FileSignature s;
-        s.id = static_cast<int>(signatures.size());
-        s.format = r.fmt;
-        s.extension = r.ext;
-        s.category = r.cat;
-        s.maxSize = r.maxS;
-        s.header.resize(12);
-        s.header[0] = static_cast<uint8_t>((r.boxSize >> 24) & 0xFF);
-        s.header[1] = static_cast<uint8_t>((r.boxSize >> 16) & 0xFF);
-        s.header[2] = static_cast<uint8_t>((r.boxSize >> 8) & 0xFF);
-        s.header[3] = static_cast<uint8_t>(r.boxSize & 0xFF);
-        s.header[4] = 'f';
-        s.header[5] = 't';
-        s.header[6] = 'y';
-        s.header[7] = 'p';
-        for (int i = 0; i < 4; ++i) s.header[8 + i] = static_cast<uint8_t>(r.brand[i]);
-        signatures.push_back(s);
+        for (uint32_t boxLen = 0x18; boxLen <= 0x30; boxLen += 4) {
+            FileSignature s;
+            s.id = static_cast<int>(signatures.size());
+            s.format = r.fmt;
+            s.extension = r.ext;
+            s.category = r.cat;
+            s.maxSize = r.maxS;
+            s.header.resize(12);
+            s.header[0] = static_cast<uint8_t>((boxLen >> 24) & 0xFF);
+            s.header[1] = static_cast<uint8_t>((boxLen >> 16) & 0xFF);
+            s.header[2] = static_cast<uint8_t>((boxLen >> 8) & 0xFF);
+            s.header[3] = static_cast<uint8_t>(boxLen & 0xFF);
+            s.header[4] = 'f';
+            s.header[5] = 't';
+            s.header[6] = 'y';
+            s.header[7] = 'p';
+            for (int i = 0; i < 4; ++i) s.header[8 + i] = static_cast<uint8_t>(r.brand[i]);
+            signatures.push_back(s);
+        }
     }
 }
 

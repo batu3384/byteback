@@ -451,7 +451,7 @@ bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, u
     return false;
 }
 
-ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size) {
+ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size, const CodecProfile* ref) {
     ReconstructionOutcome out;
     if (!payload || size < 32) return out;
 
@@ -479,15 +479,26 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size)
         }
         off += 4 + len;
     }
-    if (!sawSps || !sawPps || frames.size() < 1) return out;
+    // Inline parameter sets are the exception in camera MP4s (they live in
+    // avcC inside moov). Without them a matching reference profile harvested
+    // from an intact sibling is the only correct key.
+    const bool inlineOk = sawSps && sawPps;
+    const bool useRef = !inlineOk && ref && ref->codec == CodecProfile::Avc && !ref->spsPps.empty();
+    if ((!inlineOk && !useRef) || frames.size() < 1) return out;
 
     CodecProfile profile;
     profile.codec = CodecProfile::Avc;
-    profile.timescale = 90000;
-    profile.frameDuration = 3000; // 30 fps default; refined by reference harvest later
-    profile.spsPps = spsPps;
-    // Width/height from the first SPS.
-    {
+    if (useRef) {
+        profile.timescale = ref->timescale;
+        profile.frameDuration = ref->frameDuration;
+        profile.spsPps = ref->spsPps;
+        profile.width = ref->width;
+        profile.height = ref->height;
+    } else {
+        profile.timescale = 90000;
+        profile.frameDuration = 3000; // 30 fps default
+        profile.spsPps = spsPps;
+        // Width/height from the first SPS.
         size_t spsOff = 4; // skip the length prefix of the first NAL
         if (spsPps.size() > 5) {
             uint32_t w = 0, h = 0;
@@ -529,7 +540,7 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size)
     json += ",\"height\":" + std::to_string(profile.height);
     json += ",\"timescale\":" + std::to_string(profile.timescale);
     json += ",\"frameDuration\":" + std::to_string(profile.frameDuration);
-    json += ",\"spsPpsHex\":\"" + hexEnc(spsPps) + "\"";
+    json += ",\"spsPpsHex\":\"" + hexEnc(profile.spsPps) + "\"";
     json += ",\"frames\":[";
     for (size_t i = 0; i < frames.size(); ++i) {
         if (i) json += ",";
@@ -676,8 +687,192 @@ int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip, bool h
     return static_cast<int>(walk.frames.size());
 }
 
+// --- reference profile harvesting -----------------------------------------
+//
+// Cameras almost never repeat SPS/PPS inside mdat: per ISO/IEC 14496-15 the
+// parameter sets live only in avcC/hvcC inside moov. When moov is lost, the
+// codec template of an intact sibling recorded by the same camera is the
+// correct key. The walk below descends moov/trak/mdia/minf/stbl/stsd and
+// converts avcC (ISO/IEC 14496-15 5.2.4.1) or hvcC (8.3.2.1) parameter sets
+// into the length-prefixed form the reconstructor already consumes.
+
+namespace {
+
+struct ChildBox {
+    size_t payload = 0;   // absolute offset of the payload inside data
+    uint64_t len = 0;     // payload length in bytes
+};
+
+// First child box of type `type` inside [begin,end). Returns false when absent.
+bool findChildBox(const uint8_t* data, size_t begin, size_t end, const char type[4], ChildBox& out) {
+    size_t pos = begin;
+    while (pos + 8 <= end) {
+        uint64_t boxLen = rdBe32(data + pos);
+        size_t hdr = 8;
+        if (boxLen == 1) {
+            if (pos + 16 > end) break;
+            boxLen = 0;
+            for (int i = 0; i < 8; ++i) boxLen = (boxLen << 8) | data[pos + 8 + i];
+            hdr = 16;
+        } else if (boxLen == 0) {
+            boxLen = end - pos;
+        }
+        if (boxLen < hdr || pos + boxLen > end) break;
+        if (std::memcmp(data + pos + 4, type, 4) == 0) {
+            out.payload = pos + hdr;
+            out.len = boxLen - hdr;
+            return true;
+        }
+        pos += static_cast<size_t>(boxLen);
+    }
+    return false;
+}
+
+void appendLenPrefixed(std::vector<uint8_t>& dst, const uint8_t* nal, size_t nalLen) {
+    dst.push_back(static_cast<uint8_t>((nalLen >> 24) & 0xFF));
+    dst.push_back(static_cast<uint8_t>((nalLen >> 16) & 0xFF));
+    dst.push_back(static_cast<uint8_t>((nalLen >> 8) & 0xFF));
+    dst.push_back(static_cast<uint8_t>(nalLen & 0xFF));
+    dst.insert(dst.end(), nal, nal + nalLen);
+}
+
+// avcC payload -> length-prefixed SPS+PPS concatenation.
+bool parseAvcC(const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
+    if (n < 7) return false;
+    size_t at = 5; // version, profile, compat, level, lengthSizeMinusOne
+    const uint8_t numSps = p[at++] & 0x1F;
+    bool sawSps = false, sawPps = false;
+    for (uint8_t i = 0; i < numSps; ++i) {
+        if (at + 2 > n) return false;
+        const uint16_t len = static_cast<uint16_t>((p[at] << 8) | p[at + 1]);
+        at += 2;
+        if (len == 0 || at + len > n) return false;
+        appendLenPrefixed(out, p + at, len);
+        sawSps = true;
+        at += len;
+    }
+    if (at + 1 > n) return false;
+    const uint8_t numPps = p[at++];
+    for (uint8_t i = 0; i < numPps; ++i) {
+        if (at + 2 > n) return false;
+        const uint16_t len = static_cast<uint16_t>((p[at] << 8) | p[at + 1]);
+        at += 2;
+        if (len == 0 || at + len > n) return false;
+        appendLenPrefixed(out, p + at, len);
+        sawPps = true;
+        at += len;
+    }
+    return sawSps && sawPps;
+}
+
+// hvcC payload -> length-prefixed VPS+SPS+PPS concatenation (array order).
+bool parseHvcC(const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
+    if (n < 23) return false;
+    size_t at = 22; // fixed decoder-configuration fields per ISO/IEC 14496-15
+    const uint8_t numArrays = p[at++];
+    bool sawVps = false, sawSps = false, sawPps = false;
+    for (uint8_t a = 0; a < numArrays; ++a) {
+        if (at + 3 > n) return false;
+        const uint8_t nalType = p[at++] & 0x3F;
+        const uint16_t numNalus = static_cast<uint16_t>((p[at] << 8) | p[at + 1]);
+        at += 2;
+        for (uint16_t i = 0; i < numNalus; ++i) {
+            if (at + 2 > n) return false;
+            const uint16_t len = static_cast<uint16_t>((p[at] << 8) | p[at + 1]);
+            at += 2;
+            if (len == 0 || at + len > n) return false;
+            appendLenPrefixed(out, p + at, len);
+            if (nalType == 32) sawVps = true;
+            if (nalType == 33) sawSps = true;
+            if (nalType == 34) sawPps = true;
+            at += len;
+        }
+    }
+    return sawVps && sawSps && sawPps;
+}
+
+} // namespace
+
+bool harvestReferenceProfile(const uint8_t* data, size_t size, CodecProfile& out) {
+    if (!data || size < 32) return false;
+    ChildBox moov;
+    if (!findChildBox(data, 0, size, "moov", moov)) return false;
+    const size_t moovEnd = moov.payload + static_cast<size_t>(moov.len);
+
+    // Every trak: pick the first one carrying avc1/hvc1/hev1 in its stsd.
+    size_t tpos = moov.payload;
+    while (tpos + 8 <= moovEnd) {
+        ChildBox trak;
+        if (!findChildBox(data, tpos, moovEnd, "trak", trak)) break;
+        const size_t trakEnd = trak.payload + static_cast<size_t>(trak.len);
+        tpos = trakEnd; // next sibling search starts past this trak
+
+        ChildBox mdia;
+        if (!findChildBox(data, trak.payload, trakEnd, "mdia", mdia)) continue;
+        const size_t mdiaEnd = mdia.payload + static_cast<size_t>(mdia.len);
+
+        uint32_t timescale = 0;
+        ChildBox mdhd;
+        if (findChildBox(data, mdia.payload, mdiaEnd, "mdhd", mdhd) && mdhd.len >= 24) {
+            const uint8_t ver = data[mdhd.payload];
+            const size_t tsOff = ver == 1 ? 20 : 12; // after version/flags + timestamps
+            if (tsOff + 4 <= mdhd.len) timescale = rdBe32(data + mdhd.payload + tsOff);
+        }
+
+        ChildBox minf, stbl, stsd;
+        if (!findChildBox(data, mdia.payload, mdiaEnd, "minf", minf)) continue;
+        const size_t minfEnd = minf.payload + static_cast<size_t>(minf.len);
+        if (!findChildBox(data, minf.payload, minfEnd, "stbl", stbl)) continue;
+        const size_t stblEnd = stbl.payload + static_cast<size_t>(stbl.len);
+        if (!findChildBox(data, stbl.payload, stblEnd, "stsd", stsd) || stsd.len < 16) continue;
+
+        // stsd payload: version/flags(4) + entry_count(4) + entries.
+        const size_t entriesAt = stsd.payload + 8;
+        const size_t entriesEnd = stsd.payload + static_cast<size_t>(stsd.len);
+        size_t ep = entriesAt;
+        while (ep + 8 <= entriesEnd) {
+            const uint32_t entryLen = rdBe32(data + ep);
+            if (entryLen < 8 || ep + entryLen > entriesEnd) break;
+            const bool isAvc = std::memcmp(data + ep + 4, "avc1", 4) == 0 ||
+                               std::memcmp(data + ep + 4, "avc3", 4) == 0;
+            const bool isHevc = std::memcmp(data + ep + 4, "hvc1", 4) == 0 ||
+                                std::memcmp(data + ep + 4, "hev1", 4) == 0;
+            if (!isAvc && !isHevc) { ep += entryLen; continue; }
+
+            // Visual sample entry: width/height 2-byte BE at fixed offsets
+            // (8 hdr + 6 res + 2 dref + 2 + 2 + 12 predef = width at +32).
+            if (entryLen < 86) break;
+            const uint32_t width = static_cast<uint32_t>((data[ep + 32] << 8) | data[ep + 33]);
+            const uint32_t height = static_cast<uint32_t>((data[ep + 34] << 8) | data[ep + 35]);
+
+            ChildBox cfg;
+            std::vector<uint8_t> params;
+            const size_t childAt = ep + 86;
+            const size_t entryEnd = ep + entryLen;
+            bool ok = false;
+            if (isAvc && findChildBox(data, childAt, entryEnd, "avcC", cfg)) {
+                ok = parseAvcC(data + cfg.payload, static_cast<size_t>(cfg.len), params);
+            } else if (isHevc && findChildBox(data, childAt, entryEnd, "hvcC", cfg)) {
+                ok = parseHvcC(data + cfg.payload, static_cast<size_t>(cfg.len), params);
+            }
+            if (ok && width > 0 && height > 0) {
+                out.codec = isAvc ? CodecProfile::Avc : CodecProfile::Hevc;
+                out.width = width;
+                out.height = height;
+                out.timescale = timescale > 0 ? timescale : 90000;
+                out.frameDuration = out.timescale / 30; // shortcut: assume 30 fps
+                out.spsPps = std::move(params);
+                return true;
+            }
+            ep += entryLen;
+        }
+    }
+    return false;
+}
+
+
 // HEVC variant of analyzeAvcMdatPayload: same shape, different NAL layout.
-ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size) {
+ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size, const CodecProfile* ref) {
     ReconstructionOutcome out;
     if (!payload || size < 32) return out;
 
@@ -701,15 +896,23 @@ ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size
         }
         off += 4 + len;
     }
-    if (!sawVps || !sawSps || !sawPps) return out;
+    const bool inlineOk = sawVps && sawSps && sawPps;
+    const bool useRef = !inlineOk && ref && ref->codec == CodecProfile::Hevc && !ref->spsPps.empty();
+    if ((!inlineOk && !useRef)) return out;
 
     CodecProfile profile;
     profile.codec = CodecProfile::Hevc;
-    profile.timescale = 90000;
-    profile.frameDuration = 3000;
-    profile.spsPps = paramNals;
-    // Width/height from the first SPS NAL (skip its 4-byte length prefix).
-    {
+    if (useRef) {
+        profile.timescale = ref->timescale;
+        profile.frameDuration = ref->frameDuration;
+        profile.spsPps = ref->spsPps;
+        profile.width = ref->width;
+        profile.height = ref->height;
+    } else {
+        profile.timescale = 90000;
+        profile.frameDuration = 3000;
+        profile.spsPps = paramNals;
+        // Width/height from the first SPS NAL (skip its 4-byte length prefix).
         size_t at = 0;
         while (at + 6 <= paramNals.size()) {
             const uint32_t len = rdBe32(paramNals.data() + at);
@@ -756,7 +959,7 @@ ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size
     json += ",\"height\":" + std::to_string(profile.height);
     json += ",\"timescale\":" + std::to_string(profile.timescale);
     json += ",\"frameDuration\":" + std::to_string(profile.frameDuration);
-    json += ",\"spsPpsHex\":\"" + hexEnc(paramNals) + "\"";
+    json += ",\"spsPpsHex\":\"" + hexEnc(profile.spsPps) + "\"";
     json += ",\"frames\":[";
     for (size_t i = 0; i < walk.frames.size(); ++i) {
         if (i) json += ",";

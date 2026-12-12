@@ -377,7 +377,8 @@ bool isVideoCarveCandidate(const FileRecord& fr) {
 // window, entropy-based re-sync.
 carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t streamAbsOff,
                                             const uint8_t* head, size_t headLen,
-                                            std::atomic<bool>* isRunning, bool hevc = false) {
+                                            std::atomic<bool>* isRunning, bool hevc = false,
+                                            const carver::CodecProfile* ref = nullptr) {
     carver::ReconstructionOutcome none;
     constexpr uint32_t kAlign = 32u * 1024u;
     constexpr uint64_t kWindow = 16ull << 20;
@@ -478,8 +479,8 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
 
     if (chunks.size() < 2) return none;
 
-    auto outcome = hevc ? carver::analyzeHevcMdatPayload(logical.data(), logical.size())
-                        : carver::analyzeAvcMdatPayload(logical.data(), logical.size());
+    auto outcome = hevc ? carver::analyzeHevcMdatPayload(logical.data(), logical.size(), ref)
+                        : carver::analyzeAvcMdatPayload(logical.data(), logical.size(), ref);
     if (!outcome.ok) return none;
     // Inject the physical chunk map into the persisted parameters; frames stay
     // logical-stream relative, recovery resolves them through the chunk table.
@@ -497,12 +498,48 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
 
 void runVideoReconstructionPass(DiskReader& reader,
                                 const std::vector<FileRecord>& candidates,
+                                const std::vector<FileRecord>& refCandidates,
                                 const FileSystemParser::FileRecordCallback& emit,
                                 std::atomic<bool>* isRunning) {
     using namespace byteback::carver;
     const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
     constexpr uint64_t kMaxAnalyze = 64ull << 20;
     int emitted = 0;
+
+    // Reference profile harvest: cameras store SPS/PPS only inside moov, so
+    // a moov-less stream usually has no inline parameters at all. Probe the
+    // head (faststart moov) and tail (regular moov) of intact sibling videos
+    // on the same volume and keep the first working AVC and HEVC template.
+    CodecProfile refAvcStore, refHevcStore;
+    const CodecProfile* refAvc = nullptr;
+    const CodecProfile* refHevc = nullptr;
+    for (const auto& rc : refCandidates) {
+        if (refAvc && refHevc) break;
+        if (isRunning && !(*isRunning)) break;
+        const uint64_t rcStart = rc.startSector * static_cast<uint64_t>(sectorSize) + rc.startByteOffset;
+        constexpr uint32_t kProbe = 384 * 1024;
+        CodecProfile p;
+        bool got = false;
+        {
+            std::vector<uint8_t> probe(kProbe);
+            const auto r = reader.readBytes(rcStart, kProbe, probe.data());
+            if (r.success && r.bytesRead > 4096) {
+                got = harvestReferenceProfile(probe.data(), r.bytesRead, p);
+            }
+        }
+        if (!got && rc.sizeBytes > kProbe) {
+            // Regular moov lives at the file tail; probe the last 384 KiB.
+            const uint64_t tailStart = rcStart + rc.sizeBytes - kProbe;
+            std::vector<uint8_t> probe(kProbe);
+            const auto r = reader.readBytes(tailStart, kProbe, probe.data());
+            if (r.success && r.bytesRead > 4096) {
+                got = harvestReferenceProfile(probe.data(), r.bytesRead, p);
+            }
+        }
+        if (!got) continue;
+        if (p.codec == CodecProfile::Avc && !refAvc) { refAvcStore = p; refAvc = &refAvcStore; }
+        if (p.codec == CodecProfile::Hevc && !refHevc) { refHevcStore = p; refHevc = &refHevcStore; }
+    }
     for (const auto& cand : candidates) {
         if (isRunning && !(*isRunning)) break;
         if (emitted >= 512) break;
@@ -516,11 +553,11 @@ void runVideoReconstructionPass(DiskReader& reader,
 
         uint64_t mdatOff = 0, mdatLen = 0;
         if (!locateMdatPayload(buf.data(), buf.size(), mdatOff, mdatLen)) continue;
-        auto outcome = carver::analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        auto outcome = carver::analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refAvc);
         if (!outcome.ok) {
             // HEVC streams (GoPro HERO11+, DJI, mirrorless H.265 modes) use a
             // 2-byte NAL header; the AVC walk finds no frames in them.
-            outcome = carver::analyzeHevcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+            outcome = carver::analyzeHevcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refHevc);
         }
         // Fragmented recordings: when the stream is cut mid-frame the tail
         // lives in later clusters. Chain wins when it finds more frames.
@@ -535,7 +572,8 @@ void runVideoReconstructionPass(DiskReader& reader,
             }
             auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
                                                  buf.data() + mdatOff, static_cast<size_t>(mdatLen),
-                                                 isRunning, hevcStream);
+                                                 isRunning, hevcStream,
+                                                 hevcStream ? refHevc : refAvc);
             if (chained.ok && chained.frameCount > outcome.frameCount) {
                 outcome = std::move(chained);
             }
@@ -1575,10 +1613,16 @@ void runDeepScan(DiskReader& reader,
     // 1B: observe carve-emitted video records for the post-carve
     // reconstruction pass. Bounded: only moov-less candidates are kept.
     std::vector<FileRecord> videoCandidates;
+    std::vector<FileRecord> videoReferences;
     auto userOnFileFound = onFileFound;
     decltype(onFileFound) observingCallback = [&](const FileRecord& fr) {
         if (videoCandidates.size() < 2048 && isVideoCarveCandidate(fr)) {
             videoCandidates.push_back(fr);
+        } else if (videoReferences.size() < 64 && fr.sizeBytes >= 256 * 1024 &&
+                   (fr.extension == "mp4" || fr.extension == "mov")) {
+            // Intact-looking sibling (filesystem record or confident carve):
+            // its moov may key the reconstruction of moov-less neighbours.
+            videoReferences.push_back(fr);
         }
         userOnFileFound(fr);
     };
@@ -1610,7 +1654,7 @@ void runDeepScan(DiskReader& reader,
                      unallocCarve, target.carveResumeSector,
                      unallocCarve ? &carveRanges : nullptr, target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
-    runVideoReconstructionPass(reader, videoCandidates, userOnFileFound, isRunning);
+    runVideoReconstructionPass(reader, videoCandidates, videoReferences, userOnFileFound, isRunning);
     if (unallocCarve) {
         emit(totalSectors);
     } else {
