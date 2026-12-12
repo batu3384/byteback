@@ -3,10 +3,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QIcon>
+#include <QLockFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QMetaType>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQuickStyle>
 #include <QTimer>
 #include <QUrl>
@@ -15,10 +19,15 @@
 #include <cstring>
 #include <memory>
 
+#include "app_version.h"
+#include "byteback_api.h"
+#include "diagnostics.h"
 #include "drives_model.h"
+#include "language_manager.h"
 #include "preview_provider.h"
 #include "results_model.h"
 #include "scan_controller.h"
+#include "ui_settings.h"
 
 namespace {
 
@@ -250,10 +259,18 @@ void auditTextFormats(QObject* object, int expectedPlainTextFormat, int& textCou
 int runProductionQmlSmoke()
 {
     QQmlApplicationEngine engine;
+    byteback::shell::UiSettings uiSettings;
+    engine.rootContext()->setContextProperty(QStringLiteral("uiSettings"), &uiSettings);
     installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
         std::fprintf(stderr, "SMOKE_FAIL production QML scene did not instantiate\n");
+        return 1;
+    }
+    if (QCoreApplication::applicationVersion().isEmpty() ||
+        !engine.rootObjects().first()->property("title").toString().contains(QCoreApplication::applicationVersion()) ||
+        QGuiApplication::windowIcon().isNull()) {
+        std::fprintf(stderr, "SMOKE_FAIL application version or icon missing\n");
         return 1;
     }
 
@@ -262,12 +279,15 @@ int runProductionQmlSmoke()
     // precise invariant for those lazy branches: every Text block must carry
     // PlainText explicitly. The runtime object-tree audit below still covers
     // the instantiated scene end to end.
-    const QStringList productionQml = {QStringLiteral("Main.qml"), QStringLiteral("DrivePage.qml"),
-                                       QStringLiteral("ScanTypePage.qml"), QStringLiteral("ScanningPage.qml"),
-                                       QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
-                                       QStringLiteral("RecoveryPage.qml"), QStringLiteral("ExpertPage.qml"),
-                                       QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml"),
-                                       QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml")};
+    const QStringList productionQml = {
+        QStringLiteral("Main.qml"), QStringLiteral("AppIcon.qml"), QStringLiteral("AppButton.qml"),
+        QStringLiteral("AppField.qml"), QStringLiteral("AppCombo.qml"), QStringLiteral("AppCheck.qml"),
+        QStringLiteral("AppSwitch.qml"), QStringLiteral("AppProgress.qml"), QStringLiteral("StatusBadge.qml"),
+        QStringLiteral("StepBar.qml"), QStringLiteral("DrivePage.qml"), QStringLiteral("ScanTypePage.qml"),
+        QStringLiteral("ScanningPage.qml"), QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
+        QStringLiteral("RecoveryPage.qml"), QStringLiteral("SessionsPage.qml"), QStringLiteral("ExpertPage.qml"),
+        QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml"),
+        QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -339,6 +359,7 @@ Text {
         {QStringLiteral("ScanningPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("RecoveryPage.qml"), {{QStringLiteral("scan"), scanArg}}},
+        {QStringLiteral("SessionsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertDrivePage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertResultsPage.qml"), {{QStringLiteral("scan"), scanArg}}},
         {QStringLiteral("ExpertImagePage.qml"), {{QStringLiteral("scan"), scanArg}}},
@@ -410,6 +431,13 @@ int runDriveSmoke()
         std::fprintf(stderr, "SMOKE_FAIL first row payload did not round-trip through the model\n");
         return 1;
     }
+    if (qgetenv("BYTEBACK_SMOKE_REQUIRE_PHYSICAL_READ") == "1") {
+        const QByteArray source = model.index(0, 0).data(DrivesModel::DriveIdRole).toString().toUtf8();
+        if (bb_detect_encryption(source.constData()) < 0) {
+            std::fprintf(stderr, "SMOKE_FAIL physical read: %s\n", bb_last_error());
+            return 1;
+        }
+    }
     if (runProductionQmlSmoke() != 0) {
         return 1;
     }
@@ -442,6 +470,10 @@ bool waitUntil(Done done, int ms)
 
 int runScanSmoke(const QString& imagePath)
 {
+    QTemporaryDir sessionsTemp;
+    if (sessionsTemp.isValid()) {
+        qputenv("BYTEBACK_SESSIONS_DIR", sessionsTemp.path().toUtf8());
+    }
     ScanController controller;
     controller.startScan(imagePath);
 
@@ -621,6 +653,9 @@ int main(int argc, char* argv[])
     // Settings (such as expert mode) are stored under this organisation and application.
     QCoreApplication::setOrganizationName(QStringLiteral("Byteback"));
     QCoreApplication::setApplicationName(QStringLiteral("Byteback"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(BYTEBACK_APP_VERSION));
+    QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/byteback/icon.ico")));
+    byteback::shell::recordDiagnostic(byteback::shell::DiagnosticEvent::Started);
 
     // Smoke proves facade linkage without loading QML. With no image argument
     // it exercises live drive enumeration; with an image path it exercises the
@@ -628,14 +663,39 @@ int main(int argc, char* argv[])
     // so ctest exercises the same offscreen startup path CI depends on.
     const QStringList arguments = QCoreApplication::arguments();
     const int smokeIndex = arguments.indexOf(QStringLiteral("--smoke"));
+    const QByteArray resourceDir = QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("resources")).toUtf8();
+    const int signatures = bb_set_resource_dir(resourceDir.constData());
+    ScanController::setSignaturesLoaded(signatures >= 0);
+    if (signatures < 0) {
+        byteback::shell::recordDiagnostic(byteback::shell::DiagnosticEvent::SignatureFilesUnavailable);
+        std::fprintf(stderr, "Byteback signature files could not be loaded\n");
+        if (smokeIndex >= 0) return 1;
+    }
     if (smokeIndex >= 0) {
+        std::printf("RESOURCE_SIGNATURES=%d\n", signatures);
         if (smokeIndex + 1 < arguments.size()) {
             return runScanSmoke(arguments.at(smokeIndex + 1));
         }
         return runDriveSmoke();
     }
 
+    const QString userTag = QString::fromUtf8(qgetenv("USERNAME").isEmpty() ? qgetenv("USER") : qgetenv("USERNAME"));
+    const QString lockName = userTag.isEmpty()
+        ? QStringLiteral("byteback-shell.lock")
+        : QStringLiteral("byteback-shell-%1.lock").arg(userTag);
+    QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                               .filePath(lockName));
+    instanceLock.setStaleLockTime(0);
+    if (!instanceLock.tryLock(100)) {
+        std::fprintf(stderr, "Byteback is already running.\n");
+        return 0;
+    }
+
     QQmlApplicationEngine engine;
+    byteback::shell::UiSettings uiSettings;
+    engine.rootContext()->setContextProperty(QStringLiteral("uiSettings"), &uiSettings);
+    byteback::shell::bindTranslationEngine(&engine);
     installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {

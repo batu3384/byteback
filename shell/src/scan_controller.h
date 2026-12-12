@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
@@ -38,9 +39,12 @@ class ScanController : public QObject
     Q_PROPERTY(int filesFound READ filesFound NOTIFY filesFoundChanged)
     Q_PROPERTY(ResultsModel* resultsModel READ resultsModel CONSTANT)
     Q_PROPERTY(bool scanDbOnEvidence READ scanDbOnEvidence NOTIFY scanDbOnEvidenceChanged)
-    Q_PROPERTY(bool deepScan READ deepScan NOTIFY stateChanged)
+    Q_PROPERTY(bool deepScan READ deepScan NOTIFY deepScanChanged)
+    Q_PROPERTY(bool openedSessionResumable READ openedSessionResumable NOTIFY stateChanged)
+    Q_PROPERTY(int sessionToken READ sessionToken NOTIFY sessionTokenChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
     Q_PROPERTY(bool recoveryRunning READ recoveryRunning NOTIFY recoveryChanged)
+    Q_PROPERTY(bool recoveryCancelled READ recoveryCancelled NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveryDone READ recoveryDone NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveryTotal READ recoveryTotal NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveredCount READ recoveredCount NOTIFY recoveryChanged)
@@ -52,10 +56,37 @@ class ScanController : public QObject
     Q_PROPERTY(QVariantMap health READ health NOTIFY driveInfoChanged)
     Q_PROPERTY(bool driveInfoLoading READ driveInfoLoading NOTIFY driveInfoChanged)
     Q_PROPERTY(ExpertTools* tools READ tools CONSTANT)
-    Q_PROPERTY(QString sourceId READ sourceId NOTIFY stateChanged)
+    Q_PROPERTY(QString sourceId READ sourceId NOTIFY sourceIdChanged)
     Q_PROPERTY(QVariantList contentMatches READ contentMatches NOTIFY contentChanged)
     Q_PROPERTY(bool contentSearching READ contentSearching NOTIFY contentChanged)
     Q_PROPERTY(QString contentError READ contentError NOTIFY contentChanged)
+    Q_PROPERTY(QVariantList recentSessions READ recentSessions NOTIFY recentSessionsChanged)
+    Q_PROPERTY(QVariantMap interruptedSession READ interruptedSession NOTIFY recentSessionsChanged)
+    Q_PROPERTY(QString language READ language NOTIFY languageChanged)
+    Q_PROPERTY(bool isElevated READ isElevated CONSTANT)
+    Q_PROPERTY(bool signaturesLoaded READ signaturesLoaded CONSTANT)
+    Q_PROPERTY(qulonglong bytesScanned READ bytesScanned NOTIFY progressChanged)
+    Q_PROPERTY(qulonglong bytesTotal READ bytesTotal NOTIFY progressChanged)
+    Q_PROPERTY(int scanElapsedSeconds READ scanElapsedSeconds NOTIFY progressChanged)
+    Q_PROPERTY(double scanRateBytesPerSec READ scanRateBytesPerSec NOTIFY progressChanged)
+    Q_PROPERTY(int contentProgress READ contentProgress NOTIFY contentChanged)
+    Q_PROPERTY(int probedEncryption READ probedEncryption NOTIFY encryptionProbeChanged)
+    Q_PROPERTY(bool encryptionProbing READ encryptionProbing NOTIFY encryptionProbeChanged)
+    Q_PROPERTY(bool expertBusy READ expertBusy NOTIFY expertBusyChanged)
+    Q_PROPERTY(QString expertStatusText READ expertStatusText NOTIFY expertBusyChanged)
+    Q_PROPERTY(bool expertStatusError READ expertStatusError NOTIFY expertBusyChanged)
+    Q_PROPERTY(bool hexLoading READ hexLoading NOTIFY hexChanged)
+    Q_PROPERTY(QString hexDumpText READ hexDumpText NOTIFY hexChanged)
+    Q_PROPERTY(qulonglong hexOffset READ hexOffset NOTIFY hexChanged)
+    Q_PROPERTY(int hexBytesRead READ hexBytesRead NOTIFY hexChanged)
+    Q_PROPERTY(double hexEntropy READ hexEntropy NOTIFY hexChanged)
+    Q_PROPERTY(QVariantList hexSearchHits READ hexSearchHits NOTIFY hexChanged)
+    Q_PROPERTY(QString hexError READ hexError NOTIFY hexChanged)
+    Q_PROPERTY(QString textPreview READ textPreview NOTIFY textPreviewChanged)
+    Q_PROPERTY(bool textPreviewLoading READ textPreviewLoading NOTIFY textPreviewChanged)
+    Q_PROPERTY(QVariantList timelineEvents READ timelineEvents NOTIFY forensicTelemetryChanged)
+    Q_PROPERTY(qulonglong scanBadSectorCount READ scanBadSectorCount NOTIFY forensicTelemetryChanged)
+    Q_PROPERTY(QVariantList scanBadSectorLbas READ scanBadSectorLbas NOTIFY forensicTelemetryChanged)
 
 public:
     enum State {
@@ -73,6 +104,32 @@ public:
     // Called once at startup, before QML loads. The session pointer is published
     // through this gate so image previews read the live session safely.
     static void bindPreviewGate(std::shared_ptr<byteback::shell::PreviewGate> gate);
+    static void setSignaturesLoaded(bool loaded);
+
+    bool isElevated() const;
+    bool signaturesLoaded() const;
+    qulonglong bytesScanned() const;
+    qulonglong bytesTotal() const;
+    int scanElapsedSeconds() const;
+    double scanRateBytesPerSec() const;
+    int contentProgress() const;
+    int probedEncryption() const;
+    bool encryptionProbing() const;
+    bool expertBusy() const;
+    QString expertStatusText() const;
+    bool expertStatusError() const;
+    bool hexLoading() const;
+    QString hexDumpText() const;
+    qulonglong hexOffset() const;
+    int hexBytesRead() const;
+    double hexEntropy() const;
+    QVariantList hexSearchHits() const;
+    QString hexError() const;
+    QString textPreview() const;
+    bool textPreviewLoading() const;
+    QVariantList timelineEvents() const;
+    qulonglong scanBadSectorCount() const;
+    QVariantList scanBadSectorLbas() const;
 
     State state() const;
     double progress() const;
@@ -82,8 +139,11 @@ public:
     // Pause and resume are offered for deep scans only: the engine rejects
     // resuming a quick scan.
     bool deepScan() const;
+    bool openedSessionResumable() const;
+    int sessionToken() const;
     QString errorMessage() const;
     bool recoveryRunning() const;
+    bool recoveryCancelled() const;
     int recoveryDone() const;
     int recoveryTotal() const;
     int recoveredCount() const;
@@ -97,20 +157,59 @@ public:
     bool driveInfoLoading() const;
 
     // Recovers every selected file into destination. Only one batch runs at a time.
-    Q_INVOKABLE void startRecovery(const QString& destination);
+    Q_INVOKABLE void startRecovery(const QString& destination, bool preserveStructure = false,
+                                   int conflictPolicy = 0);
+    Q_INVOKABLE void stopRecovery();
+    Q_INVOKABLE void resetRecovery();
+    Q_INVOKABLE QString localPath(const QUrl& url) const { return url.toLocalFile(); }
+    Q_INVOKABLE QUrl localFileUrl(const QString& path) const { return QUrl::fromLocalFile(path); }
+    Q_INVOKABLE QStringList imageNameFilters() const;
+    Q_INVOKABLE bool saveDiagnostics(const QUrl& destination) const;
 
     // Expert view: raw bytes of one result, the activity log check, and a CSV
     // export of every result. Each returns plain text for the view, or "" on failure.
     Q_INVOKABLE QString hexDump(qulonglong fileId);
+    Q_INVOKABLE QVariantMap hexPage(qulonglong fileId, qulonglong offset, int pageSize = 512);
+    Q_INVOKABLE void loadHexPageAsync(qulonglong fileId, qulonglong offset, int pageSize = 512,
+                                      bool rawSource = false);
+    Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
+    Q_INVOKABLE QString readTextPreview(qulonglong fileId);
+    Q_INVOKABLE void loadTextPreviewAsync(qulonglong fileId);
+    Q_INVOKABLE void refreshForensicTelemetry();
     Q_INVOKABLE QString verifyActivityLog();
+    Q_INVOKABLE void verifyActivityLogAsync();
     Q_INVOKABLE QString exportResultsCsv(const QString& folder);
-    Q_INVOKABLE QString writeReport(const QString& folder);
+    Q_INVOKABLE void exportResultsCsvAsync(const QString& folder);
+    Q_INVOKABLE QString writeReport(const QString& folder,
+                                    const QString& caseNumber = QString(),
+                                    const QString& investigator = QString(),
+                                    const QString& notes = QString());
+    Q_INVOKABLE void writeReportAsync(const QString& folder,
+                                      const QString& caseNumber = QString(),
+                                      const QString& investigator = QString(),
+                                      const QString& notes = QString());
+    Q_INVOKABLE QVariantMap loadCaseInfo() const;
 
     // BB_ENCRYPTION_* for the start of a drive or image; negative when detection fails.
     Q_INVOKABLE int detectEncryption(const QString& driveId);
+    Q_INVOKABLE int detectEncryptionAt(const QString& driveId, qulonglong offsetSectors);
+    Q_INVOKABLE void detectEncryptionAsync(const QString& driveId, qulonglong offsetSectors = 0);
 
     // Reads the partition table and SMART health of the scanned drive off the GUI thread.
     Q_INVOKABLE void loadDriveInfo();
+    Q_INVOKABLE void loadDriveInfoFor(const QString& sourceId);
+
+    // Saved scan sessions (browse, resume after pause/crash, delete).
+    Q_INVOKABLE void refreshSessions();
+    Q_INVOKABLE bool openSession(const QString& sessionId, bool resumeScan = false,
+                                 const QString& secret = QString());
+    Q_INVOKABLE bool resumeOpenedSession();
+    Q_INVOKABLE bool deleteSession(const QString& sessionId);
+    QVariantList recentSessions() const;
+    QVariantMap interruptedSession() const;
+    QString language() const;
+    Q_INVOKABLE void setLanguage(const QString& lang);
+    Q_INVOKABLE void toggleLanguage();
 
     // Finds files whose content contains query, off the GUI thread. Only one search runs at a time.
     Q_INVOKABLE void searchContent(const QString& query, bool useRegex);
@@ -123,13 +222,18 @@ public:
 
 public slots:
     // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS passphrase).
-    void startScan(const QString& driveId, bool deep = true, const QString& secret = QString());
+    void startScan(const QString& driveId, bool deep = true, const QString& secret = QString(),
+                   qint64 partitionStartSector = -1, qulonglong partitionSizeSectors = 0,
+                   const QString& label = QString());
     void cancel();
     void pause();
     void resume();
 
 signals:
     void stateChanged();
+    void sourceIdChanged();
+    void deepScanChanged();
+    void sessionTokenChanged();
     void progressChanged();
     void filesFoundChanged();
     void scanDbOnEvidenceChanged();
@@ -137,6 +241,13 @@ signals:
     void recoveryChanged();
     void driveInfoChanged();
     void contentChanged();
+    void recentSessionsChanged();
+    void languageChanged();
+    void encryptionProbeChanged();
+    void expertBusyChanged();
+    void hexChanged();
+    void textPreviewChanged();
+    void forensicTelemetryChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -171,6 +282,11 @@ private:
     void appendRecoveryResult(const QString& outcome, bool recovered);
     void finishRecoveryIfDone();
 
+private slots:
+    void reportContentProgress(int generation, int percent);
+
+private:
+
     void postFacadeMessage(FacadeMessage message);
     void destroySession();
     void setState(State state);
@@ -178,8 +294,15 @@ private:
     void setFilesFound(int filesFound);
     void setScanDbOnEvidence(bool onEvidence);
     void setErrorMessage(const QString& errorMessage);
+    void bindSessionReaders();
+    void writeSessionMeta(const QString& statusText);
+    QString canonicalCleanFolder(const QString& folder) const;
+    void waitBackgroundFutures();
+    void pauseScanClock();
+    void resumeScanClock();
 
     static std::shared_ptr<byteback::shell::PreviewGate> previewGate_;
+    static bool signaturesLoaded_;
 
     ResultsModel resultsModel_;
     RecoveryModel recoveryResults_;
@@ -189,6 +312,7 @@ private:
     int recoveryTotal_ = 0;
     int recoveredCount_ = 0;
     bool recoveryRunning_ = false;
+    bool recoveryCancelled_ = false;
     QString recoveryError_;
     QString recoveryFolder_;
     QString driveId_;
@@ -200,16 +324,60 @@ private:
     QVariantList contentMatches_;
     QString contentError_;
     bool contentSearching_ = false;
+    int contentProgress_ = 0;
     int contentGeneration_ = 0;
     QFuture<ContentOutcome> contentFuture_;
     std::shared_ptr<std::atomic<bool>> contentStop_;
+    int probedEncryption_ = 0;
+    bool encryptionProbing_ = false;
+    int encryptionProbeGeneration_ = 0;
+    bool expertBusy_ = false;
+    QString expertStatusText_;
+    bool expertStatusError_ = false;
+    int expertGeneration_ = 0;
+    QFuture<QString> expertFuture_;
+    bool hexLoading_ = false;
+    QString hexDumpText_;
+    qulonglong hexOffset_ = 0;
+    int hexBytesRead_ = 0;
+    double hexEntropy_ = 0.0;
+    QVariantList hexSearchHits_;
+    QString hexError_;
+    int hexGeneration_ = 0;
+    QVector<QFuture<QVariantMap>> pendingHexFutures_;
+    QVector<QFuture<int>> pendingEncFutures_;
+    QFuture<QString> textPreviewFuture_;
+    QString textPreview_;
+    bool textPreviewLoading_ = false;
+    int textPreviewGeneration_ = 0;
+    QVariantList timelineEvents_;
+    qulonglong scanBadSectorCount_ = 0;
+    QVariantList scanBadSectorLbas_;
+    qulonglong bytesScanned_ = 0;
+    qulonglong bytesTotal_ = 0;
+    qulonglong rateBaselineBytes_ = 0;
+    bool rateBaselineCaptured_ = false;
+    qint64 scanStartedMs_ = 0;
+    qint64 accumulatedScanMs_ = 0;
+    qint64 activeLegStartMs_ = 0;
+    double scanRateBytesPerSec_ = 0.0;
     ExpertTools tools_;
     bb_scan_session* session_ = nullptr;
     std::unique_ptr<QTemporaryDir> scanDir_;
+    QString currentSessionId_;
+    QString currentSessionDir_;
+    QString currentSessionLabel_;
+    qint64 currentPartitionStart_ = -1;
+    qulonglong currentPartitionSize_ = 0;
+    qint64 currentSessionCreatedAt_ = 0;
+    QVariantList recentSessions_;
+    QVariantMap interruptedSession_;
     State state_ = Idle;
     bool terminalEventSeen_ = false;
     bool scanDbOnEvidence_ = false;
     bool deepScan_ = true;
+    bool openedSessionResumable_ = false;
+    int sessionToken_ = 0;
     double progress_ = 0.0;
     int filesFound_ = 0;
     QString errorMessage_;

@@ -9,6 +9,8 @@
 
 #include "scan_controller.h"
 
+#include <QTemporaryDir>
+
 namespace {
 
 constexpr int kExpectedFiles = 2500;
@@ -401,11 +403,105 @@ int runMidScanTeardown(const QString& imagePath)
     return 0;
 }
 
+int runSessionsRoundTrip(const QString& imagePath)
+{
+    int expectedFiles = 0;
+    QString sessionId;
+    {
+        ScanController writer;
+        writer.startScan(imagePath, /*deep=*/false);
+        if (!started(writer)) {
+            std::fprintf(stderr, "SESSIONS_FAIL scan did not start\n");
+            return 1;
+        }
+        const bool completed = pumpUntil([&] {
+            return writer.state() == ScanController::Completed;
+        }, 30000);
+        if (!completed) {
+            std::fprintf(stderr, "SESSIONS_FAIL scan did not complete state=%d\n",
+                         static_cast<int>(writer.state()));
+            return 1;
+        }
+        expectedFiles = writer.resultsModel()->totalCount();
+        writer.refreshSessions();
+        const QVariantList saved = writer.recentSessions();
+        if (saved.isEmpty()) {
+            std::fprintf(stderr, "SESSIONS_FAIL no saved session recorded\n");
+            return 1;
+        }
+        sessionId = saved.first().toMap().value(QStringLiteral("id")).toString();
+        if (sessionId.isEmpty()) {
+            std::fprintf(stderr, "SESSIONS_FAIL empty session id\n");
+            return 1;
+        }
+    }
+
+    {
+        ScanController reader;
+        if (reader.openSession(QStringLiteral("../escape"), false) ||
+            reader.openSession(QStringLiteral("."), false) ||
+            reader.openSession(QStringLiteral(".."), false)) {
+            std::fprintf(stderr, "SESSIONS_FAIL path traversal open was not rejected\n");
+            return 1;
+        }
+        if (reader.deleteSession(QStringLiteral("..\\escape")) ||
+            reader.deleteSession(QStringLiteral(".")) ||
+            reader.deleteSession(QStringLiteral(".."))) {
+            std::fprintf(stderr, "SESSIONS_FAIL path traversal delete was not rejected\n");
+            return 1;
+        }
+        reader.resetRecovery();
+        if (reader.recoveryTotal() != 0 || reader.recoveredCount() != 0 || !reader.recoveryError().isEmpty()) {
+            std::fprintf(stderr, "SESSIONS_FAIL resetRecovery did not clear recovery state\n");
+            return 1;
+        }
+        reader.searchSourceHexAsync(QStringLiteral("ZZZZ"), true);
+        if (reader.hexError().isEmpty()) {
+            std::fprintf(stderr, "SESSIONS_FAIL invalid hex pattern was not rejected\n");
+            return 1;
+        }
+        if (!reader.openSession(sessionId, false)) {
+            std::fprintf(stderr, "SESSIONS_FAIL failed to reopen saved session %s: %s\n",
+                         qPrintable(sessionId), qPrintable(reader.errorMessage()));
+            return 1;
+        }
+        if (reader.resultsModel()->totalCount() != expectedFiles) {
+            std::fprintf(stderr, "SESSIONS_FAIL reopened file count mismatch got=%d expected=%d\n",
+                         reader.resultsModel()->totalCount(), expectedFiles);
+            return 1;
+        }
+        if (reader.deleteSession(sessionId)) {
+            std::fprintf(stderr, "SESSIONS_FAIL deleting active session should be refused\n");
+            return 1;
+        }
+    }
+
+    ScanController deleter;
+    if (!deleter.deleteSession(sessionId)) {
+        std::fprintf(stderr, "SESSIONS_FAIL deleteSession returned false\n");
+        return 1;
+    }
+    deleter.refreshSessions();
+    for (const QVariant& item : deleter.recentSessions()) {
+        if (item.toMap().value(QStringLiteral("id")).toString() == sessionId) {
+            std::fprintf(stderr, "SESSIONS_FAIL deleted session still listed\n");
+            return 1;
+        }
+    }
+
+    std::printf("SESSIONS_OK files=%d\n", expectedFiles);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     QCoreApplication app(argc, argv);
+    QTemporaryDir sessionsScratch;
+    if (sessionsScratch.isValid()) {
+        qputenv("BYTEBACK_SESSIONS_DIR", sessionsScratch.path().toUtf8());
+    }
     if (argc != 3) {
         std::fprintf(stderr, "usage: scan_controller_lifecycle <event-ordering|db-placement|pause-cancel|pause-resume-reset|teardown> <image>\n");
         return 2;
@@ -413,6 +509,27 @@ int main(int argc, char* argv[])
 
     const std::string mode = argv[1];
     const QString imagePath = QString::fromUtf8(argv[2]);
+    if (mode == "local-path") {
+        ScanController controller;
+        const QUrl unc(QStringLiteral("file://server/share/A%20B%23"));
+        const QString path = controller.localPath(unc);
+        if (path == QStringLiteral("//server/share/A B#") &&
+            controller.localFileUrl(path) == unc &&
+            controller.localPath(QUrl(QStringLiteral("https://server/share"))).isEmpty()) {
+            return 0;
+        }
+        std::fprintf(stderr, "file URL round trip failed: %s\n", qPrintable(path));
+        return 1;
+    }
+    if (mode == "diagnostics-export") {
+        ScanController controller;
+        QTemporaryDir dir;
+        if (!dir.isValid()) return 1;
+        const auto report = QUrl::fromLocalFile(dir.filePath(QStringLiteral("report.txt")));
+        const auto stream = QUrl::fromLocalFile(dir.filePath(QStringLiteral("report.txt:extra.txt")));
+        return controller.saveDiagnostics(report) && !controller.saveDiagnostics(report) &&
+               !controller.saveDiagnostics(stream) ? 0 : 1;
+    }
     if (mode == "event-ordering") {
         return runEventOrdering();
     }
@@ -427,6 +544,9 @@ int main(int argc, char* argv[])
     }
     if (mode == "teardown") {
         return runMidScanTeardown(imagePath);
+    }
+    if (mode == "sessions") {
+        return runSessionsRoundTrip(imagePath);
     }
     std::fprintf(stderr, "unknown mode: %s\n", mode.c_str());
     return 2;

@@ -1,0 +1,33 @@
+#include <windows.h>
+#include "app_version.h"
+
+#ifdef BYTEBACK_EMBED_ADMIN_MANIFEST
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+#endif
+
+101 ICON "../resources/icon.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION BYTEBACK_APP_VERSION_NUM
+ PRODUCTVERSION BYTEBACK_APP_VERSION_NUM
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Byteback data recovery"
+            VALUE "FileVersion", BYTEBACK_APP_VERSION
+            VALUE "OriginalFilename", "byteback-shell.exe"
+            VALUE "ProductName", "Byteback"
+            VALUE "ProductVersion", BYTEBACK_APP_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -5,93 +5,299 @@ import "Theme.js" as Theme
 
 Rectangle {
     id: pane
-    // Fields of the selected row (ResultsModel.rowAt), or an empty object.
     required property var row
     required property int generation
-    readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
-    readonly property bool hasSelection: pane.row.fileId !== undefined
+    property var scan: null
 
-    radius: Theme.radius.card
+    readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
+    readonly property var tokens: Theme.palette(
+        Theme.resolveDark(pane.activeThemeMode, Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+    )
+    readonly property bool hasSelection: pane.row && pane.row.fileId !== undefined
+
+    function isImageFile() {
+        if (!pane.hasSelection) return false
+        if (pane.row.category === "Image") return true
+        var e = (pane.row.extension || "").toLowerCase()
+        return e === "jpg" || e === "jpeg" || e === "png" || e === "gif" || e === "bmp" ||
+               e === "webp" || e === "tif" || e === "tiff" ||
+               e === "cr2" || e === "nef" || e === "arw" || e === "dng" ||
+               e === "orf" || e === "rw2" || e === "raf" || e === "cr3"
+    }
+
+    function isTextFile() {
+        if (!pane.hasSelection) return false
+        var e = (pane.row.extension || "").toLowerCase()
+        return e === "txt" || e === "log" || e === "csv" || e === "json" ||
+               e === "xml" || e === "md" || e === "ini" || e === "cfg" ||
+               e === "html" || e === "htm" || e === "js" || e === "py" || e === "cpp" || e === "h" ||
+               e === "docx" || e === "xlsx" || e === "pptx" || e === "odt" || e === "ods" || e === "odp"
+    }
+
+    function requestTextPreview() {
+        if (pane.hasSelection && !pane.showImage && pane.isTextFile() && pane.scan && pane.scan.loadTextPreviewAsync) {
+            pane.scan.loadTextPreviewAsync(pane.row.fileId)
+        }
+    }
+
+    readonly property bool showImage: pane.isImageFile()
+    readonly property bool showText: pane.hasSelection && !pane.showImage && pane.isTextFile()
+    readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
+    readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
+        ? pane.scan.textPreview
+        : ""
+
+    onRowChanged: pane.requestTextPreview()
+    Component.onCompleted: pane.requestTextPreview()
+
+    radius: Theme.radius.panel
     color: pane.tokens.surface
     border.width: 1
     border.color: pane.tokens.border
 
-    Text {
-        anchors.centerIn: parent
-        width: parent.width - Theme.space.lg * 2
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        visible: !pane.hasSelection
-        font.pixelSize: Theme.fontSize.body
-        color: pane.tokens.textMuted
-        textFormat: Text.PlainText
-        text: "Select a file to see its preview."
-    }
-
+    // Empty Inspector State
     Column {
-        anchors.fill: parent
-        anchors.margins: Theme.space.md
-        spacing: Theme.space.sm
-        visible: pane.hasSelection
+        anchors.centerIn: parent
+        width: parent.width - 36
+        visible: !pane.hasSelection
+        spacing: 10
 
         Rectangle {
-            width: parent.width
-            height: width
-            radius: Theme.radius.control
-            color: pane.tokens.placeholder
-            clip: true
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: 48
+            height: 48
+            radius: 12
+            color: pane.tokens.surfaceMuted
 
-            Image {
-                id: large
-                anchors.fill: parent
-                anchors.margins: Theme.space.xs
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
-                sourceSize.width: 640
-                sourceSize.height: 640
-                source: pane.hasSelection ? "image://preview/" + pane.row.fileId + "/" + pane.generation : ""
-                Accessible.role: Accessible.Graphic
-                Accessible.name: pane.hasSelection ? "Preview of " + pane.row.name : ""
-            }
-
-            Text {
+            AppIcon {
                 anchors.centerIn: parent
-                width: parent.width - Theme.space.md * 2
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                visible: large.status === Image.Error
-                font.pixelSize: Theme.fontSize.caption
+                name: "eye"
+                size: 22
                 color: pane.tokens.textMuted
-                textFormat: Text.PlainText
-                text: "No preview is available for this file."
             }
         }
 
         Text {
             width: parent.width
-            elide: Text.ElideMiddle
-            font.pixelSize: Theme.fontSize.heading
-            font.bold: true
-            color: pane.tokens.text
-            textFormat: Text.PlainText
-            text: pane.hasSelection ? pane.row.name : ""
-        }
-
-        Text {
-            width: parent.width
-            wrapMode: Text.WrapAnywhere
-            font.pixelSize: Theme.fontSize.caption
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.body
             color: pane.tokens.textMuted
             textFormat: Text.PlainText
-            text: pane.hasSelection ? pane.row.path : ""
+            text: qsTr("Select a file to see its preview.")
         }
+    }
 
-        Text {
+    Flickable {
+        anchors.fill: parent
+        anchors.margins: 14
+        visible: pane.hasSelection
+        clip: true
+        contentHeight: previewCol.implicitHeight + 8
+        ScrollBar.vertical: ScrollBar {}
+
+        Column {
+            id: previewCol
             width: parent.width
-            font.pixelSize: Theme.fontSize.caption
-            color: pane.tokens.textMuted
-            textFormat: Text.PlainText
-            text: pane.hasSelection ? Format.formatSize(pane.row.sizeBytes) : ""
+            spacing: 12
+
+            // Framed Preview Stage
+            Rectangle {
+                width: parent.width
+                height: Math.min(230, width)
+                radius: Theme.radius.card
+                color: pane.tokens.placeholder
+                border.width: 1
+                border.color: pane.tokens.borderSubtle
+                clip: true
+
+                Image {
+                    id: large
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
+                    sourceSize.width: 1024
+                    sourceSize.height: 1024
+                    visible: pane.showImage
+                    source: visible ? ("image://preview/" + pane.row.fileId + "/" + pane.generation + "/" + (pane.scan ? pane.scan.sessionToken : 0)) : ""
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
+                }
+
+                BusyIndicator {
+                    anchors.centerIn: parent
+                    running: (pane.showImage && large.status === Image.Loading) || pane.textLoading
+                    visible: running
+                }
+
+                Text {
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    visible: pane.showText && !pane.textLoading && pane.textSnippet.length > 0
+                    wrapMode: Text.WrapAnywhere
+                    elide: Text.ElideRight
+                    font.family: "Consolas"
+                    font.pixelSize: Theme.fontSize.micro
+                    color: pane.tokens.text
+                    textFormat: Text.PlainText
+                    text: pane.textSnippet
+                }
+
+                Column {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    spacing: 6
+                    visible: (pane.showImage && large.status === Image.Error) ||
+                             (!pane.showImage && !pane.textLoading && pane.textSnippet.length === 0)
+
+                    AppIcon {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        name: "file"
+                        size: 26
+                        color: pane.tokens.textMuted
+                    }
+
+                    Text {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("No preview is available for this file.")
+                    }
+                }
+            }
+
+            // Title & Badges
+            Text {
+                width: parent.width
+                elide: Text.ElideMiddle
+                font.pixelSize: 15
+                font.bold: true
+                color: pane.tokens.text
+                textFormat: Text.PlainText
+                text: pane.hasSelection ? pane.row.name : ""
+            }
+
+            Flow {
+                width: parent.width
+                spacing: 6
+
+                StatusBadge {
+                    text: pane.hasSelection
+                          ? (pane.row.confidenceTier === 2 ? qsTr("Good chance")
+                             : pane.row.confidenceTier === 1 ? qsTr("Fair chance") : qsTr("Low chance"))
+                          : ""
+                    bgColor: pane.hasSelection && pane.row.confidenceTier === 2 ? pane.tokens.successSurface
+                           : pane.hasSelection && pane.row.confidenceTier === 1 ? pane.tokens.warningSurface
+                           : pane.tokens.dangerSurface
+                    fgColor: pane.hasSelection && pane.row.confidenceTier === 2 ? pane.tokens.success
+                           : pane.hasSelection && pane.row.confidenceTier === 1 ? pane.tokens.warning
+                           : pane.tokens.danger
+                }
+
+                StatusBadge {
+                    text: pane.hasSelection
+                          ? (pane.row.reconstructed ? qsTr("Reconstructed")
+                             : (pane.row.status === 1 ? qsTr("Existing") : qsTr("Deleted")))
+                          : ""
+                    bgColor: pane.tokens.surfaceMuted
+                    fgColor: pane.tokens.textMuted
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: pane.tokens.borderSubtle
+            }
+
+            // Structured Metadata Inspector
+            Column {
+                width: parent.width
+                spacing: 8
+
+                Column {
+                    width: parent.width
+                    spacing: 2
+
+                    Text {
+                        font.pixelSize: 10
+                        font.bold: true
+                        font.letterSpacing: 0.5
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("SIZE")
+                    }
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.body
+                        font.weight: Font.DemiBold
+                        color: pane.tokens.text
+                        textFormat: Text.PlainText
+                        text: pane.hasSelection ? Format.formatSize(pane.row.sizeBytes) : ""
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 2
+
+                    Text {
+                        font.pixelSize: 10
+                        font.bold: true
+                        font.letterSpacing: 0.5
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("LOCATION")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WrapAnywhere
+                        font.pixelSize: Theme.fontSize.caption
+                        color: pane.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: pane.hasSelection ? pane.row.path : ""
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    visible: pane.hasSelection && ((pane.row.category && pane.row.category.length > 0) || (pane.row.modifiedAt && pane.row.modifiedAt > 0))
+                    spacing: 2
+
+                    Text {
+                        font.pixelSize: 10
+                        font.bold: true
+                        font.letterSpacing: 0.5
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("DETAILS")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: pane.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: {
+                            if (!pane.hasSelection) return ""
+                            var parts = []
+                            if (pane.row.category && pane.row.category.length > 0) parts.push(pane.row.category)
+                            if (pane.row.modifiedAt && pane.row.modifiedAt > 0) {
+                                parts.push(new Date(pane.row.modifiedAt * 1000).toLocaleDateString())
+                            }
+                            return parts.join(" · ")
+                        }
+                    }
+                }
+            }
         }
     }
 }

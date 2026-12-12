@@ -7,55 +7,103 @@ import "Theme.js" as Theme
 Item {
     id: page
     required property var scan
+    property string sourceOverride: ""
+    readonly property string navSection: "imaging"
+
+    readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
+    readonly property string effectiveSource: page.sourceOverride.length > 0 ? page.sourceOverride : page.scan.sourceId
     readonly property var tools: page.scan.tools
-    readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+    readonly property var tokens: Theme.palette(
+        Theme.resolveDark(page.activeThemeMode, Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+    )
     property string folder: ""
-    readonly property string fileName: nameField.text.trim()
-    readonly property string outputPath: page.folder.length > 0 && page.fileName.length > 0 ?
-        page.folder + "/" + page.fileName + (page.fileName.indexOf(".") >= 0 ? "" : (formatBox.checked ? ".E01" : ".img")) :
-        ""
+    property int partialRefreshTick: 0
+    readonly property string rawFileName: nameField.text.trim()
+    readonly property bool fileNameValid: page.rawFileName.length > 0 &&
+                                          page.rawFileName.indexOf("/") < 0 &&
+                                          page.rawFileName.indexOf("\\") < 0 &&
+                                          page.rawFileName.indexOf("..") < 0
+    readonly property string fileName: page.fileNameValid ? page.rawFileName : ""
+    readonly property string outputPath: page.folder.length > 0 && page.fileName.length > 0
+        ? page.folder + "/" + page.fileName + (page.fileName.indexOf(".") >= 0 ? "" : (formatBox.checked ? ".E01" : ".img"))
+        : ""
+    readonly property bool partialExists: (page.partialRefreshTick >= 0) && page.outputPath.length > 0 && !formatBox.checked && page.tools.hasPartialImage(page.outputPath)
     readonly property string statusMessage: {
         if (page.tools.imageError.length > 0)
             return page.tools.imageError
         if (page.tools.imageRunning)
-            return "Imaging " + page.tools.imageProgress + " %"
+            return qsTr("Imaging %1 %").arg(page.tools.imageProgress)
         if (page.tools.imageState === 1)
-            return "Image complete." + (page.tools.imageMd5.length > 0 ? " MD5 " + page.tools.imageMd5 : "")
+            return qsTr("Image complete and verified.")
         if (page.tools.imageState === 2)
-            return "Stopped. The image is incomplete and was not saved under its file name. Partial data stays in a .part file next to it."
+            return qsTr("Stopped. The image is incomplete and was not saved under its file name. Partial data stays in a .part file next to it.")
         return ""
+    }
+
+    Component.onCompleted: {
+        if (page.tools && !page.tools.imageRunning) {
+            page.tools.resetImageState()
+            if (page.tools.resetEwfVerify) page.tools.resetEwfVerify()
+        }
+    }
+
+    onEffectiveSourceChanged: {
+        if (page.tools && !page.tools.imageRunning) {
+            page.tools.resetImageState()
+            if (page.tools.resetEwfVerify) page.tools.resetEwfVerify()
+        }
+    }
+
+    Connections {
+        target: page.tools
+        function onImageChanged() {
+            if (!page.tools.imageRunning) {
+                page.partialRefreshTick += 1
+            }
+        }
+    }
+
+    FileDialog {
+        id: verifyEwfDialog
+        title: qsTr("Choose an .E01 image to verify")
+        nameFilters: [qsTr("Expert Witness images (*.E01 *.e01)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0) page.tools.verifyEwfImage(p)
+        }
     }
 
     FolderDialog {
         id: folderDialog
-        title: "Choose the folder for the image"
-        onAccepted: page.folder = decodeURIComponent(selectedFolder.toString().replace(/^file:\/\/\//, ""))
+        title: qsTr("Choose the folder for the image")
+        onAccepted: page.folder = page.scan.localPath(selectedFolder)
     }
 
     Column {
         id: heading
-        anchors.left: parent.left
-        anchors.right: parent.right
+        width: Math.min(parent.width - 56, 920)
+        anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
-        anchors.margins: Theme.space.lg
-        spacing: Theme.space.xs
+        anchors.topMargin: 24
+        spacing: 4
 
         Text {
             width: parent.width
-            font.pixelSize: Theme.fontSize.title
-            font.bold: true
+            font.pixelSize: 22
+            font.weight: Font.DemiBold
+            font.letterSpacing: -0.3
             color: page.tokens.text
             textFormat: Text.PlainText
-            text: "Disk image"
+            text: qsTr("Disk image")
         }
 
         Text {
             width: parent.width
-            wrapMode: Text.WordWrap
+            wrapMode: Text.WrapAnywhere
             font.pixelSize: Theme.fontSize.body
-            color: page.tokens.textMuted
+            color: page.tokens.textSecondary
             textFormat: Text.PlainText
-            text: "Source: " + page.scan.sourceId
+            text: qsTr("Source: %1").arg(page.effectiveSource)
         }
 
         Text {
@@ -64,102 +112,298 @@ Item {
             font.pixelSize: Theme.fontSize.caption
             color: page.tokens.textMuted
             textFormat: Text.PlainText
-            text: "The source is read only. Choose a folder on a different drive: an image written onto the source disk is refused."
+            text: qsTr("The source is read-only. Choose a folder on a different drive: an image written onto the source disk is refused.")
         }
     }
 
-    Column {
-        id: form
+    Flickable {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: heading.bottom
-        anchors.leftMargin: Theme.space.lg
-        anchors.rightMargin: Theme.space.lg
-        anchors.topMargin: Theme.space.md
-        spacing: Theme.space.sm
+        anchors.bottom: footerBar.top
+        anchors.topMargin: 14
+        anchors.bottomMargin: 8
+        clip: true
+        contentWidth: width
+        contentHeight: form.implicitHeight + 24
+        ScrollBar.vertical: ScrollBar {}
 
-        Row {
-            spacing: Theme.space.sm
+        Column {
+            id: form
+            width: Math.min(parent.width - 56, 920)
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 14
 
-            Button {
-                text: "Choose folder"
-                enabled: !page.tools.imageRunning
-                onClicked: folderDialog.open()
+            Rectangle {
+                width: parent.width
+                height: destCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: destCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 12
+
+                    Row {
+                        width: parent.width
+                        spacing: 12
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "folder"
+                            text: qsTr("Choose folder")
+                            enabled: !page.tools.imageRunning
+                            onClicked: folderDialog.open()
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(80, parent.width - 170)
+                            elide: Text.ElideMiddle
+                            font.pixelSize: Theme.fontSize.body
+                            color: page.folder.length > 0 ? page.tokens.text : page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: page.folder.length > 0 ? page.folder : qsTr("No folder chosen")
+                        }
+                    }
+
+                    AppField {
+                        id: nameField
+                        tokens: page.tokens
+                        iconName: "disc"
+                        width: parent.width
+                        text: qsTr("byteback-image")
+                        placeholderText: qsTr("File name")
+                        enabled: !page.tools.imageRunning
+                        Accessible.name: qsTr("Image file name")
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.rawFileName.length > 0 && !page.fileNameValid
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: qsTr("File name cannot contain path separators or '..'.")
+                    }
+
+                    AppCheck {
+                        id: formatBox
+                        tokens: page.tokens
+                        text: qsTr("Expert Witness format (.E01, compressed with MD5 & SHA-256 digests)")
+                        enabled: !page.tools.imageRunning
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        visible: page.partialExists
+                        height: resumeRow.implicitHeight + 20
+                        radius: Theme.radius.control
+                        color: page.tokens.warningSurface
+                        border.width: 1
+                        border.color: page.tokens.warningBorder
+
+                        Column {
+                            id: resumeRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 10
+                            spacing: 6
+
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSize.caption
+                                font.bold: true
+                                color: page.tokens.warning
+                                textFormat: Text.PlainText
+                                text: qsTr("A partial .part image already exists at this destination.")
+                            }
+
+                            AppCheck {
+                                id: resumeBox
+                                tokens: page.tokens
+                                checked: true
+                                enabled: !page.tools.imageRunning
+                                text: qsTr("Resume from existing .part file (uncheck to start fresh)")
+                            }
+                        }
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "primary"
+                            highlighted: true
+                            iconName: "play"
+                            text: page.partialExists && resumeBox.checked ? qsTr("Resume image") : qsTr("Start image")
+                            enabled: !page.tools.imageRunning && page.outputPath.length > 0 && page.effectiveSource.length > 0
+                            onClicked: page.tools.startImage(page.effectiveSource, page.outputPath, formatBox.checked,
+                                                             page.partialExists ? resumeBox.checked : true)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "danger"
+                            iconName: "stop"
+                            text: qsTr("Stop")
+                            enabled: page.tools.imageRunning
+                            onClicked: page.tools.stopImage()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "shield"
+                            text: page.tools.ewfVerifying ? qsTr("Verifying…") : qsTr("Verify .E01 image")
+                            enabled: !page.tools.imageRunning && !page.tools.ewfVerifying
+                            onClicked: {
+                                if (page.tools.imageState === 1 && page.tools.imageIsEwf && page.outputPath.length > 0) {
+                                    page.tools.verifyEwfImage(page.outputPath)
+                                } else {
+                                    verifyEwfDialog.open()
+                                }
+                            }
+                        }
+
+                        StatusBadge {
+                            visible: page.tools.imageRunning || page.tools.imageState >= 0
+                            text: qsTr("Bad sectors: %1").arg(page.tools.imageBadSectors)
+                            bgColor: page.tools.imageBadSectors > 0 ? page.tokens.warningSurface : page.tokens.surfaceMuted
+                            fgColor: page.tools.imageBadSectors > 0 ? page.tokens.warning : page.tokens.textMuted
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.tools.ewfVerifyMessage.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        font.bold: true
+                        color: page.tools.ewfVerifyOk ? page.tokens.success : page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.tools.ewfVerifyMessage
+                    }
+                }
+            }
+
+            AppProgress {
+                width: form.width
+                visible: page.tools.imageRunning
+                tokens: page.tokens
+                from: 0; to: 100
+                value: page.tools.imageProgress
             }
 
             Text {
-                anchors.verticalCenter: parent.verticalCenter
-                width: form.width - 160
-                elide: Text.ElideMiddle
+                width: form.width
+                visible: page.statusMessage.length > 0
+                wrapMode: Text.WordWrap
                 font.pixelSize: Theme.fontSize.body
-                color: page.tokens.text
+                font.bold: true
+                color: page.tools.imageError.length > 0
+                       ? page.tokens.danger
+                       : (page.tools.imageState === 1 ? page.tokens.success : page.tokens.text)
                 textFormat: Text.PlainText
-                text: page.folder.length > 0 ? page.folder : "No folder chosen"
-            }
-        }
-
-        TextField {
-            id: nameField
-            width: form.width
-            text: "byteback-image"
-            placeholderText: "File name"
-            enabled: !page.tools.imageRunning
-            Accessible.name: "Image file name"
-        }
-
-        CheckBox {
-            id: formatBox
-            text: "Expert Witness format (.E01, with an MD5 digest)"
-            enabled: !page.tools.imageRunning
-        }
-
-        Row {
-            spacing: Theme.space.sm
-
-            Button {
-                text: "Start image"
-                enabled: !page.tools.imageRunning && page.outputPath.length > 0 && page.scan.sourceId.length > 0
-                onClicked: page.tools.startImage(page.scan.sourceId, page.outputPath, formatBox.checked)
+                text: page.statusMessage
             }
 
-            Button {
-                text: "Stop"
-                enabled: page.tools.imageRunning
-                onClicked: page.tools.stopImage()
+            // Digest Verification Card (MD5 + SHA-256)
+            Rectangle {
+                width: form.width
+                visible: page.tools.imageState === 1 && (page.tools.imageMd5.length > 0 || page.tools.imageSha256.length > 0)
+                height: digestCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.successBorder
+
+                Column {
+                    id: digestCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 8
+
+                    Row {
+                        spacing: 8
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "shield"
+                            size: 18
+                            color: page.tokens.success
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.heading
+                            font.bold: true
+                            color: page.tokens.success
+                            textFormat: Text.PlainText
+                            text: qsTr("Cryptographic digests")
+                        }
+                    }
+
+                    TextEdit {
+                        width: parent.width
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.text
+                        textFormat: TextEdit.PlainText
+                        text: (page.tools.imageMd5.length > 0 ? "MD5:    " + page.tools.imageMd5 + "\n" : "") +
+                              (page.tools.imageSha256.length > 0 ? "SHA256: " + page.tools.imageSha256 : "")
+                    }
+                }
             }
-        }
-
-        ProgressBar {
-            width: form.width
-            visible: page.tools.imageRunning
-            from: 0
-            to: 100
-            value: page.tools.imageProgress
-        }
-
-        Text {
-            width: form.width
-            visible: page.statusMessage.length > 0
-            wrapMode: Text.WrapAnywhere
-            font.pixelSize: Theme.fontSize.body
-            font.bold: true
-            color: page.tools.imageError.length > 0 ? page.tokens.danger : page.tokens.text
-            textFormat: Text.PlainText
-            text: page.statusMessage
         }
     }
 
-    Row {
-        id: footer
+    Rectangle {
+        id: footerBar
         anchors.left: parent.left
+        anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.margins: Theme.space.lg
-        spacing: Theme.space.sm
+        height: 60
+        color: page.tokens.headerBg
 
-        Button {
-            text: "Back to drive details"
-            enabled: !page.tools.imageRunning
-            onClicked: page.StackView.view.pop()
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 1
+            color: page.tokens.borderSubtle
+        }
+
+        Row {
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.space.lg
+            anchors.verticalCenter: parent.verticalCenter
+
+            AppButton {
+                tokens: page.tokens
+                variant: "ghost"
+                iconName: "chevronLeft"
+                text: page.sourceOverride.length > 0 ? qsTr("Back to drives") : qsTr("Back to drive details")
+                enabled: !page.tools.imageRunning
+                onClicked: page.StackView.view.pop()
+            }
         }
     }
 }

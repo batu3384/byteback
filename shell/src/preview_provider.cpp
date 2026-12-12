@@ -14,11 +14,11 @@ namespace byteback::shell {
 
 namespace {
 
-// The engine preview prefix. bb_read_preview rejects smaller buffers.
-constexpr uint32_t kPreviewCapBytes = 64 * 1024;
-// Grid thumbnails ask for 160 px; the selection pane asks for up to 640 px.
+// Up to 4 MiB for full photo/RAW thumbnail previews (bb_read_preview requires >= 64 KiB).
+constexpr uint32_t kPreviewCapBytes = 4 * 1024 * 1024;
+// Grid thumbnails ask for 160 px; the selection pane asks for up to 1024 px.
 constexpr int kDefaultEdge = 160;
-constexpr int kMaxEdge = 640;
+constexpr int kMaxEdge = 1024;
 const QString kNoPreview = QStringLiteral("No preview");
 
 class PreviewResponse : public QQuickImageResponse
@@ -81,6 +81,7 @@ PreviewImageProvider::PreviewImageProvider(std::shared_ptr<PreviewGate> gate)
     , cache_(std::make_shared<ThumbnailCache>())
     , completer_(new QObject(this))
 {
+    pool_.setMaxThreadCount(4);
 }
 
 QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize)
@@ -93,12 +94,18 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
     const uint64_t fileId = id.section(QLatin1Char('/'), 0, 0).toULongLong(&idOk);
     const int requested = qMax(requestedSize.width(), requestedSize.height());
     const int maxEdge = requested > 0 ? qMin(requested, kMaxEdge) : kDefaultEdge;
-    const QString key = id + QLatin1Char('@') + QString::number(maxEdge);
+    uint64_t sessionToken = 0;
+    if (gate_) {
+        std::shared_lock lock(gate_->mutex);
+        sessionToken = gate_->sessionToken;
+    }
+    const QString key = QString::number(sessionToken) + QLatin1Char(':') + id +
+                        QLatin1Char('@') + QString::number(maxEdge);
 
     // The job is moved into the queued call, so its last reference (and its
     // QPointer) is released on the GUI thread, never on a worker.
-    QThreadPool::globalInstance()->start([job, key, fileId, idOk, maxEdge, gate = gate_,
-                                          cache = cache_, completer = completer_]() mutable {
+    pool_.start([job, key, fileId, idOk, maxEdge, gate = gate_,
+                 cache = cache_, completer = completer_]() mutable {
         QImage image;
         if (!idOk) {
             job->error = kNoPreview;

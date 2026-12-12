@@ -258,11 +258,99 @@ void selectionSurvivesPagesAndDiesWithItsGeneration()
     check(model.selectedCount() == 0, "clear drops the selection", model.selectedCount());
 }
 
+void extendedFiltersCategoryCountsAndBulkSelection()
+{
+    std::vector<bb_file_entry_ex> store(3);
+    store[0].base.file_id = 10;
+    std::snprintf(store[0].base.name, sizeof(store[0].base.name), "a.jpg");
+    std::snprintf(store[0].category, sizeof(store[0].category), "Image");
+    std::snprintf(store[0].source, sizeof(store[0].source), "carver_jpg");
+    store[0].status = 0;
+    store[0].confidence = 90;
+
+    store[1].base.file_id = 20;
+    std::snprintf(store[1].base.name, sizeof(store[1].base.name), "b.pdf");
+    std::snprintf(store[1].category, sizeof(store[1].category), "Document");
+    std::snprintf(store[1].source, sizeof(store[1].source), "ntfs_mft");
+    store[1].status = 1;
+    store[1].confidence = 85;
+
+    store[2].base.file_id = 30;
+    std::snprintf(store[2].base.name, sizeof(store[2].base.name), "c.jpg");
+    std::snprintf(store[2].category, sizeof(store[2].category), "Image");
+    std::snprintf(store[2].source, sizeof(store[2].source), "ntfs_mft");
+    store[2].status = 0;
+    store[2].confidence = 75;
+
+    auto matches = [&](const bb_file_filter* f) {
+        std::vector<bb_file_entry_ex> out;
+        for (const auto& e : store) {
+            if (f && f->category && f->category[0] != '\0' && std::strcmp(e.category, f->category) != 0)
+                continue;
+            if (f && f->status == BB_STATUS_RECONSTRUCTED && std::strncmp(e.source, "carver", 6) != 0)
+                continue;
+            out.push_back(e);
+        }
+        return out;
+    };
+
+    ResultsModel model;
+    model.setExtendedReaders(
+        [&](const bb_file_filter* f, uint32_t offset, uint32_t limit, bb_file_entry_ex* out,
+            uint32_t* count, uint32_t* gen) {
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (size_t i = offset; i < rows.size() && n < limit; ++i) out[n++] = rows[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* total, uint32_t* gen) {
+            *total = matches(f).size();
+            *gen = 0;
+            return 0;
+        },
+        [](bb_category_counts* out, uint32_t* gen) {
+            *out = {};
+            out->total = 3;
+            out->image = 2;
+            out->document = 1;
+            out->reconstructed_count = 1;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (const auto& r : rows) {
+                if (n >= maxCount) break;
+                out[n++] = r.base.file_id;
+            }
+            *count = n;
+            *gen = 0;
+            return 0;
+        });
+
+    model.reload();
+    check(model.filteredCount() == 3 && model.rowCount() == 3, "unfiltered ex load returns all 3", model.rowCount());
+    check(model.categoryCounts().value(QStringLiteral("image")).toULongLong() == 2, "image count exposed", 0);
+
+    model.setCategoryFilter(QStringLiteral("Image"));
+    check(model.filteredCount() == 2 && model.rowCount() == 2, "category filter narrows to 2 images", model.rowCount());
+    check(model.data(model.index(0, 0), ResultsModel::ReconstructedRole).toBool(), "reconstructed role set for carved", 0);
+
+    model.selectAllMatching();
+    check(model.selectedCount() == 2, "selectAllMatching selects filtered rows", model.selectedCount());
+    model.clearSelection();
+    check(model.selectedCount() == 0, "clearSelection empties selection", model.selectedCount());
+}
+
 } // namespace
 
 int main()
 {
     selectionSurvivesPagesAndDiesWithItsGeneration();
+    extendedFiltersCategoryCountsAndBulkSelection();
     pageNavigationHoldsOnePage();
     reentrantNavigationFromModelResetIsRefused();
     generationMismatchRestartsFromFirstPage();

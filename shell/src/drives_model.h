@@ -17,6 +17,7 @@ class DrivesModel : public QAbstractListModel
     Q_PROPERTY(bool enumerationComplete READ enumerationComplete NOTIFY enumerationCompleteChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorStringChanged)
     Q_PROPERTY(int nonSystemDriveCount READ nonSystemDriveCount NOTIFY nonSystemDriveCountChanged)
+    Q_PROPERTY(int count READ count NOTIFY enumerationCompleteChanged)
 
 public:
     enum Roles {
@@ -37,6 +38,7 @@ public:
     bool enumerationComplete() const;
     QString errorString() const;
     int nonSystemDriveCount() const;
+    int count() const { return static_cast<int>(rows_.size()); }
 
     Q_INVOKABLE void refresh();
 

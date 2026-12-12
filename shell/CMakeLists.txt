@@ -1,11 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
-project(byteback_shell LANGUAGES CXX)
+set(BYTEBACK_VERSION "1.1.0" CACHE STRING "Byteback product version (MAJOR.MINOR.PATCH)")
+if(NOT BYTEBACK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  message(FATAL_ERROR "BYTEBACK_VERSION must be MAJOR.MINOR.PATCH")
+endif()
+project(byteback_shell VERSION "${BYTEBACK_VERSION}" LANGUAGES CXX)
 
 # Local build:
 #   cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
 #   cmake --build shell/build --config Release
 #   ctest --test-dir shell/build -C Release --output-on-failure
 # Qt is dynamically linked. CI's Qt action prepends Qt's bin directory to PATH.
+# Run tests from an elevated terminal, or configure -DBYTEBACK_REQUIRE_ADMIN=OFF
+# locally for image-only development. Release builds must keep it enabled.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,19 +28,79 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine ${CMAKE_BINARY_DIR}/engin
 
 qt_add_executable(byteback-shell
   src/main.cpp
+  src/diagnostics.cpp
+  src/language_manager.cpp
+  src/ui_settings.h
 )
+
+find_program(QT_LRELEASE NAMES lrelease HINTS "${Qt6_DIR}/../../../bin")
+if(NOT QT_LRELEASE)
+  message(FATAL_ERROR "Qt lrelease not found; required to compile Turkish translations")
+endif()
+set(BYTEBACK_TR_QM "${CMAKE_CURRENT_BINARY_DIR}/byteback_tr.qm")
+add_custom_command(
+  OUTPUT "${BYTEBACK_TR_QM}"
+  COMMAND "${QT_LRELEASE}" "${CMAKE_CURRENT_SOURCE_DIR}/translations/byteback_tr.ts" -qm "${BYTEBACK_TR_QM}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/translations/byteback_tr.ts"
+  VERBATIM
+)
+qt_add_resources(byteback-shell "i18n"
+  PREFIX "/i18n"
+  BASE "${CMAKE_CURRENT_BINARY_DIR}"
+  FILES "${BYTEBACK_TR_QM}"
+)
+
+option(BYTEBACK_REQUIRE_ADMIN "Require elevation for the Windows app; disable only for image-only development" ON)
+configure_file(app_version.h.in app_version.h @ONLY)
+target_include_directories(byteback-shell PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(WIN32)
+  enable_language(RC)
+  target_sources(byteback-shell PRIVATE app.rc)
+  if(BYTEBACK_REQUIRE_ADMIN)
+    set_property(SOURCE app.rc APPEND PROPERTY COMPILE_DEFINITIONS BYTEBACK_EMBED_ADMIN_MANIFEST)
+    if(MSVC)
+      target_link_options(byteback-shell PRIVATE /MANIFEST:NO)
+    endif()
+  endif()
+endif()
+
+qt_add_resources(byteback-shell "brand"
+  PREFIX "/byteback"
+  BASE "${CMAKE_CURRENT_SOURCE_DIR}/../resources"
+  FILES "${CMAKE_CURRENT_SOURCE_DIR}/../resources/icon.ico"
+)
+
+set(signature_dir "${CMAKE_CURRENT_SOURCE_DIR}/../resources")
+add_custom_target(shell-signatures
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/resources"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${signature_dir}/signatures-extended.json" "${signature_dir}/signatures-supplement.json"
+    "$<TARGET_FILE_DIR:byteback-shell>/resources"
+  VERBATIM
+)
+add_dependencies(byteback-shell shell-signatures)
 
 qt_add_qml_module(byteback-shell
   URI Byteback
   VERSION 1.0
   QML_FILES
     qml/Main.qml
+    qml/AppIcon.qml
+    qml/AppButton.qml
+    qml/AppField.qml
+    qml/AppCombo.qml
+    qml/AppCheck.qml
+    qml/AppSwitch.qml
+    qml/AppProgress.qml
+    qml/StatusBadge.qml
+    qml/StepBar.qml
     qml/DrivePage.qml
     qml/ScanTypePage.qml
     qml/ScanningPage.qml
     qml/ResultsPage.qml
     qml/PreviewPane.qml
     qml/RecoveryPage.qml
+    qml/SessionsPage.qml
     qml/ExpertPage.qml
     qml/ExpertDrivePage.qml
     qml/ExpertResultsPage.qml
@@ -75,6 +141,9 @@ target_link_libraries(byteback-shell PRIVATE
   Qt6::QuickControls2
   Qt6::QuickDialogs2
 )
+if(WIN32)
+  target_link_libraries(byteback-shell PRIVATE dwmapi)
+endif()
 
 add_executable(shell-scan-fixture-writer
   tests/write_scan_fixture.cpp
@@ -86,6 +155,8 @@ target_include_directories(shell-scan-fixture-writer PRIVATE
 
 add_executable(shell-scan-controller-lifecycle
   tests/scan_controller_lifecycle.cpp
+  src/diagnostics.cpp
+  src/language_manager.cpp
   src/results_model.cpp
   src/recovery_model.cpp
   src/expert_format.cpp
@@ -112,6 +183,18 @@ if(WIN32)
   # without depending on the developer machine's global PATH.
   list(APPEND shell_smoke_env "PATH=$<TARGET_FILE_DIR:Qt6::Core>")
 endif()
+add_executable(shell-diagnostics tests/diagnostics.cpp src/diagnostics.cpp)
+target_include_directories(shell-diagnostics PRIVATE src)
+target_link_libraries(shell-diagnostics PRIVATE Qt6::Core)
+add_test(NAME shell_diagnostics
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-diagnostics>
+)
+add_test(NAME shell_diagnostics_export
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-scan-controller-lifecycle> diagnostics-export unused
+)
+add_test(NAME shell_local_path
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-scan-controller-lifecycle> local-path unused
+)
 add_test(NAME shell_smoke
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke
 )
@@ -148,7 +231,7 @@ set_tests_properties(shell_scan_lifecycle_fixture PROPERTIES
   TIMEOUT 10
   FIXTURES_SETUP shell_scan_lifecycle_image
 )
-foreach(scan_lifecycle_case IN ITEMS event-ordering db-placement pause-cancel pause-resume-reset teardown)
+foreach(scan_lifecycle_case IN ITEMS event-ordering db-placement pause-cancel pause-resume-reset teardown sessions)
   string(REPLACE "-" "_" scan_lifecycle_name "${scan_lifecycle_case}")
   add_test(NAME shell_scan_${scan_lifecycle_name}
     COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env}
@@ -180,6 +263,11 @@ set_tests_properties(shell_scan_teardown PROPERTIES
   PASS_REGULAR_EXPRESSION "TEARDOWN_OK"
   FIXTURES_REQUIRED shell_scan_lifecycle_image
 )
+set_tests_properties(shell_scan_sessions PROPERTIES
+  TIMEOUT 35
+  PASS_REGULAR_EXPRESSION "SESSIONS_OK"
+  FIXTURES_REQUIRED shell_scan_lifecycle_image
+)
 add_test(NAME shell_scan_lifecycle_fixture_cleanup
   COMMAND ${CMAKE_COMMAND} -E rm -f ${shell_scan_lifecycle_image}
 )
@@ -209,6 +297,7 @@ set_tests_properties(shell_results_paging PROPERTIES
 
 add_test(NAME shell_plain_language
   COMMAND ${CMAKE_COMMAND} -DQML_DIR=${CMAKE_CURRENT_SOURCE_DIR}/qml
+          -DTS_FILE=${CMAKE_CURRENT_SOURCE_DIR}/translations/byteback_tr.ts
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_plain_language.cmake
 )
 set_tests_properties(shell_plain_language PROPERTIES TIMEOUT 30)
@@ -287,3 +376,10 @@ set_tests_properties(shell_ssd_gate PROPERTIES
   TIMEOUT 30
   PASS_REGULAR_EXPRESSION "SSD_GATE_OK"
 )
+
+add_executable(shell-i18n tests/i18n.cpp)
+target_link_libraries(shell-i18n PRIVATE Qt6::Core)
+add_test(NAME shell_i18n
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-i18n> "${BYTEBACK_TR_QM}"
+)
+set_tests_properties(shell_i18n PROPERTIES TIMEOUT 30)

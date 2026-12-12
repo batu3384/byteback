@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QQuickAsyncImageProvider>
 #include <QString>
+#include <QThreadPool>
 
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,7 @@ public:
 private:
     std::shared_ptr<PreviewGate> gate_;
     std::shared_ptr<ThumbnailCache> cache_;
+    QThreadPool pool_;
     QObject* completer_ = nullptr; // GUI-thread receiver of worker results
 };
 

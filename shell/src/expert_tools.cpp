@@ -1,11 +1,15 @@
 #include "expert_tools.h"
 
 #include "byteback_api.h"
+#include "expert_format.h"
 
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QMetaObject>
 #include <QVariantMap>
 #include <QtConcurrent>
+
+#include <vector>
 
 namespace {
 
@@ -14,6 +18,7 @@ struct LostCtx {
     ExpertTools* self;
     int generation;
     std::atomic<bool>* stop;
+    std::atomic<int> lastPct{-1};
     QVariantList partitions;
 };
 
@@ -42,6 +47,8 @@ void collectLost(const bb_partition_info* part, void* user)
 struct ImageContext {
     ExpertTools* self;
     int generation;
+    std::atomic<bb_image_job*> job{nullptr};
+    std::atomic<int> lastPct{-1};
 };
 
 ExpertTools::ExpertTools(QObject* parent) : QObject(parent) {}
@@ -57,6 +64,12 @@ ExpertTools::~ExpertTools()
     if (raidFuture_.isRunning()) {
         raidFuture_.waitForFinished();
     }
+    if (raidPreviewFuture_.isRunning()) {
+        raidPreviewFuture_.waitForFinished();
+    }
+    if (ewfVerifyFuture_.isRunning()) {
+        ewfVerifyFuture_.waitForFinished();
+    }
     if (imageJob_) {
         bb_image_destroy(imageJob_);
         imageJob_ = nullptr;
@@ -71,10 +84,103 @@ bool ExpertTools::imageRunning() const { return imageRunning_; }
 int ExpertTools::imageState() const { return imageState_; }
 int ExpertTools::imageProgress() const { return imageProgress_; }
 QString ExpertTools::imageMd5() const { return imageMd5_; }
+QString ExpertTools::imageSha256() const { return imageSha256_; }
+qulonglong ExpertTools::imageBadSectors() const { return imageBadSectors_; }
 QString ExpertTools::imageError() const { return imageError_; }
+bool ExpertTools::imageIsEwf() const { return imageIsEwf_; }
 QVariantMap ExpertTools::raidReport() const { return raidReport_; }
 bool ExpertTools::raidSearching() const { return raidSearching_; }
 QString ExpertTools::raidError() const { return raidError_; }
+bool ExpertTools::raidPreviewLoading() const { return raidPreviewLoading_; }
+QString ExpertTools::raidPreviewText() const { return raidPreviewText_; }
+bool ExpertTools::raidPreviewFsConfirmed() const { return raidPreviewFsConfirmed_; }
+QString ExpertTools::raidPreviewError() const { return raidPreviewError_; }
+bool ExpertTools::ewfVerifying() const { return ewfVerifying_; }
+bool ExpertTools::ewfVerifyOk() const { return ewfVerifyOk_; }
+QString ExpertTools::ewfVerifyMessage() const { return ewfVerifyMessage_; }
+
+void ExpertTools::resetRaidPreview()
+{
+    ++raidPreviewGeneration_;
+    raidPreviewLoading_ = false;
+    raidPreviewText_.clear();
+    raidPreviewFsConfirmed_ = false;
+    raidPreviewError_.clear();
+    emit raidPreviewChanged();
+}
+
+void ExpertTools::resetLostPartitions()
+{
+    if (lostSearching_) return;
+    ++lostGeneration_;
+    lostPartitions_.clear();
+    lostProgress_ = 0;
+    lostError_.clear();
+    emit lostChanged();
+}
+
+void ExpertTools::resetImageState()
+{
+    if (imageRunning_) return;
+    ++imageGeneration_;
+    imageState_ = -1;
+    imageProgress_ = 0;
+    imageMd5_.clear();
+    imageSha256_.clear();
+    imageBadSectors_ = 0;
+    imageError_.clear();
+    imageIsEwf_ = false;
+    emit imageChanged();
+}
+
+void ExpertTools::resetEwfVerify()
+{
+    if (ewfVerifying_) return;
+    ++ewfVerifyGeneration_;
+    ewfVerifyOk_ = false;
+    ewfVerifyMessage_.clear();
+    emit ewfVerifyChanged();
+}
+
+void ExpertTools::verifyEwfImage(const QString& path)
+{
+    if (ewfVerifying_ || path.trimmed().isEmpty()) return;
+    const int generation = ++ewfVerifyGeneration_;
+    ewfVerifying_ = true;
+    ewfVerifyOk_ = false;
+    ewfVerifyMessage_ = tr("Verifying E01 image digest…");
+    emit ewfVerifyChanged();
+
+    const QByteArray pUtf8 = path.toUtf8();
+    auto* watcher = new QFutureWatcher<EwfVerifyOutcome>(this);
+    connect(watcher, &QFutureWatcher<EwfVerifyOutcome>::finished, this, [this, watcher, generation] {
+        const EwfVerifyOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (generation != ewfVerifyGeneration_) return;
+        ewfVerifying_ = false;
+        ewfVerifyOk_ = out.ok;
+        ewfVerifyMessage_ = out.message;
+        emit ewfVerifyChanged();
+    });
+    ewfVerifyFuture_ = QtConcurrent::run([pUtf8] {
+        EwfVerifyOutcome out;
+        char md5[80] = {};
+        int verified = 0;
+        if (bb_ewf_verify(pUtf8.constData(), md5, sizeof(md5), &verified) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+            return out;
+        }
+        out.ok = (verified != 0);
+        const QString digest = QString::fromLatin1(md5);
+        out.message = out.ok
+            ? tr("E01 verified (MD5: %1)").arg(digest)
+            : (digest.isEmpty() ? tr("E01 image has no stored digest.")
+                                : tr("E01 verification failed (stored MD5: %1)").arg(digest));
+        return out;
+    });
+    watcher->setFuture(ewfVerifyFuture_);
+}
 
 void ExpertTools::detectRaid(const QStringList& sources)
 {
@@ -109,25 +215,100 @@ void ExpertTools::detectRaid(const QStringList& sources)
         for (const QByteArray& id : ids) {
             members.push_back(id.constData());
         }
-        bb_raid_info info{};
-        if (bb_raid_detect(members.data(), static_cast<int>(members.size()), &info) != 0) {
+        bb_raid_layout_report layout{};
+        if (bb_raid_detect_ex(members.data(), static_cast<int>(members.size()), &layout) != 0) {
             outcome.error = QString::fromUtf8(bb_last_error());
             return outcome;
         }
+        const auto& info = layout.best;
         QVariantList order;
+        QStringList zeroBasedOrder;
         for (int i = 0; i < info.member_count; ++i) {
             order.append(info.member_order[i] + 1);
+            zeroBasedOrder.append(QString::number(info.member_order[i]));
         }
+        QStringList stripeCandidates;
+        QVariantList stripeCandidateValues;
+        for (int i = 0; i < layout.stripe_candidate_count; ++i) {
+            stripeCandidates.append(QString::number(layout.stripe_candidates[i]));
+            stripeCandidateValues.append(static_cast<qulonglong>(layout.stripe_candidates[i]));
+        }
+        outcome.report.insert(QStringLiteral("manualRequired"), layout.manual_required != 0);
+        outcome.report.insert(QStringLiteral("stripeCandidates"), stripeCandidates.join(QStringLiteral(", ")));
+        outcome.report.insert(QStringLiteral("stripeCandidateValues"), stripeCandidateValues);
+        outcome.report.insert(QStringLiteral("suggestedLayout"),
+            QStringLiteral("level=%1;stripe=%2;offset=%3;algorithm=%4;order=%5")
+                .arg(info.level).arg(info.block_bytes).arg(info.data_offset_sectors)
+                .arg(layout.algorithm).arg(zeroBasedOrder.join(QLatin1Char(','))));
         outcome.report.insert(QStringLiteral("valid"), info.valid != 0);
         outcome.report.insert(QStringLiteral("level"), info.valid != 0 ? raidLevelName(info.level) : QString());
+        outcome.report.insert(QStringLiteral("levelIndex"), info.level);
+        outcome.report.insert(QStringLiteral("algorithm"), layout.algorithm);
+        outcome.report.insert(QStringLiteral("dataOffsetSectors"), static_cast<qulonglong>(info.data_offset_sectors));
         outcome.report.insert(QStringLiteral("members"), info.member_count);
         outcome.report.insert(QStringLiteral("filesystemConfirmed"), info.filesystem_confirmed != 0);
         outcome.report.insert(QStringLiteral("stripeBytes"), static_cast<qulonglong>(info.block_bytes));
         outcome.report.insert(QStringLiteral("confidence"), info.confidence);
         outcome.report.insert(QStringLiteral("memberOrder"), order);
+        outcome.report.insert(QStringLiteral("zeroOrder"), zeroBasedOrder.join(QLatin1Char(',')));
         return outcome;
     });
     watcher->setFuture(raidFuture_);
+}
+
+void ExpertTools::previewRaidCandidate(const QStringList& sources, int level,
+                                       qulonglong stripeBytes, qulonglong offsetSectors,
+                                       int algorithm, const QVariantList& order,
+                                       qulonglong readOffset)
+{
+    if (sources.size() < 2 || sources.size() > 16) {
+        return;
+    }
+    const int generation = ++raidPreviewGeneration_;
+    raidPreviewLoading_ = true;
+    raidPreviewError_.clear();
+    emit raidPreviewChanged();
+
+    QList<QByteArray> ids;
+    for (const QString& source : sources) ids.append(source.toUtf8());
+    std::vector<int> ord;
+    for (const QVariant& v : order) ord.push_back(v.toInt());
+    if (static_cast<int>(ord.size()) != ids.size()) {
+        ord.clear();
+        for (int i = 0; i < ids.size(); ++i) ord.push_back(i);
+    }
+
+    auto* watcher = new QFutureWatcher<RaidPreviewOutcome>(this);
+    connect(watcher, &QFutureWatcher<RaidPreviewOutcome>::finished, this, [this, watcher, generation] {
+        const RaidPreviewOutcome outcome = watcher->result();
+        watcher->deleteLater();
+        if (generation != raidPreviewGeneration_) return;
+        raidPreviewLoading_ = false;
+        raidPreviewText_ = outcome.hexText;
+        raidPreviewFsConfirmed_ = outcome.fsConfirmed;
+        raidPreviewError_ = outcome.error;
+        emit raidPreviewChanged();
+    });
+    raidPreviewFuture_ = QtConcurrent::run([ids, level, stripeBytes, offsetSectors, algorithm, ord, readOffset] {
+        RaidPreviewOutcome out;
+        std::vector<const char*> members;
+        for (const QByteArray& id : ids) members.push_back(id.constData());
+        QByteArray buf(512, Qt::Uninitialized);
+        uint32_t got = 0;
+        int fsOk = 0;
+        if (bb_raid_preview_candidate(members.data(), static_cast<int>(members.size()),
+                                      level, stripeBytes, offsetSectors, algorithm, ord.data(),
+                                      readOffset, static_cast<uint32_t>(buf.size()),
+                                      reinterpret_cast<uint8_t*>(buf.data()), &got, &fsOk) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+            return out;
+        }
+        buf.truncate(static_cast<qsizetype>(got));
+        out.hexText = formatHexDump(buf, 512);
+        out.fsConfirmed = (fsOk != 0);
+        return out;
+    });
+    watcher->setFuture(raidPreviewFuture_);
 }
 
 void ExpertTools::findLostPartitions(const QString& sourceId)
@@ -157,12 +338,12 @@ void ExpertTools::findLostPartitions(const QString& sourceId)
         emit lostChanged();
     });
     lostFuture_ = QtConcurrent::run([this, source, generation] {
-        LostCtx ctx{this, generation, &lostStop_, {}};
+        LostCtx ctx{this, generation, &lostStop_, {-1}, {}};
         LostOutcome outcome;
         const int found = bb_find_lost_partitions(source.constData(), 0, &ExpertTools::lostContinue,
                                                   &collectLost, &ctx);
         if (found == -2) {
-            outcome.error = QStringLiteral("Search stopped. Start it again to search from the beginning.");
+            outcome.error = tr("Search stopped. Start it again to search from the beginning.");
         } else if (found < 0) {
             outcome.error = QString::fromUtf8(bb_last_error());
         }
@@ -180,12 +361,14 @@ void ExpertTools::stopLostSearch()
 int ExpertTools::lostContinue(uint64_t current, uint64_t total, void* user)
 {
     auto* ctx = static_cast<LostCtx*>(user);
-    const int percent = total ? static_cast<int>(current * 100 / total) : 0;
-    ExpertTools* self = ctx->self;
-    const int generation = ctx->generation;
-    QMetaObject::invokeMethod(self, [self, generation, percent] {
-        self->reportLostProgress(generation, percent);
-    }, Qt::QueuedConnection);
+    const int percent = total ? static_cast<int>(std::min<uint64_t>(100, current * 100 / total)) : 0;
+    if (ctx->lastPct.exchange(percent) != percent) {
+        ExpertTools* self = ctx->self;
+        const int generation = ctx->generation;
+        QMetaObject::invokeMethod(self, [self, generation, percent] {
+            self->reportLostProgress(generation, percent);
+        }, Qt::QueuedConnection);
+    }
     return ctx->stop->load() ? 0 : 1;
 }
 
@@ -198,27 +381,43 @@ void ExpertTools::reportLostProgress(int generation, int percent)
     emit lostChanged();
 }
 
-void ExpertTools::startImage(const QString& sourceId, const QString& destPath, bool ewf)
+bool ExpertTools::hasPartialImage(const QString& destPath) const
+{
+    if (destPath.trimmed().isEmpty()) return false;
+    return QFileInfo::exists(destPath + QStringLiteral(".part")) &&
+           QFileInfo::exists(destPath + QStringLiteral(".part.json"));
+}
+
+void ExpertTools::startImage(const QString& sourceId, const QString& destPath, bool ewf, bool allowResume)
 {
     if (imageRunning_) {
         return;
     }
     const int generation = ++imageGeneration_;
-    imageContext_ = std::make_unique<ImageContext>(ImageContext{this, generation});
+    imageContext_ = std::make_unique<ImageContext>();
+    imageContext_->self = this;
+    imageContext_->generation = generation;
     const QByteArray source = sourceId.toUtf8();
     const QByteArray dest = destPath.toUtf8();
-    imageJob_ = bb_image_start(source.constData(), dest.constData(), ewf ? BB_IMAGE_EWF : BB_IMAGE_RAW,
-                               &ExpertTools::imageProgress, imageContext_.get());
-    if (!imageJob_) {
+    bb_image_job* started = bb_image_start_ex(source.constData(), dest.constData(),
+                                              ewf ? BB_IMAGE_EWF : BB_IMAGE_RAW,
+                                              allowResume ? 1 : 0,
+                                              &ExpertTools::imageProgress, imageContext_.get());
+    if (!started) {
         imageContext_.reset();
         imageError_ = QString::fromUtf8(bb_last_error());
         emit imageChanged();
         return;
     }
+    imageJob_ = started;
+    imageContext_->job.store(started, std::memory_order_release);
     imageRunning_ = true;
+    imageIsEwf_ = ewf;
     imageState_ = -1;
     imageProgress_ = 0;
     imageMd5_.clear();
+    imageSha256_.clear();
+    imageBadSectors_ = 0;
     imageError_.clear();
     emit imageChanged();
 }
@@ -235,18 +434,24 @@ void ExpertTools::imageProgress(uint64_t current, uint64_t total, void* user)
     auto* ctx = static_cast<ImageContext*>(user);
     // The engine reports (0, 0) when the run fails and (total, total) when it ends.
     const bool terminal = total == 0 || current == total;
-    const int percent = total ? static_cast<int>(current * 100 / total) : 0;
+    const int percent = total ? static_cast<int>(std::min<uint64_t>(100, current * 100 / total)) : 0;
+    if (!terminal && ctx->lastPct.exchange(percent) == percent) {
+        return;
+    }
     ExpertTools* self = ctx->self;
     const int generation = ctx->generation;
-    QMetaObject::invokeMethod(self, [self, generation, percent, terminal] {
+    bb_image_job* job = ctx->job.load(std::memory_order_acquire);
+    const qulonglong bad = (job && !terminal) ? bb_image_bad_sectors(job) : 0;
+    QMetaObject::invokeMethod(self, [self, generation, percent, terminal, bad] {
         if (generation != self->imageGeneration_) {
             return;
         }
         self->imageProgress_ = percent;
-        if (terminal) {
-            self->finishImage(generation);
-        } else {
+        if (!terminal) {
+            self->imageBadSectors_ = bad;
             emit self->imageChanged();
+        } else {
+            self->finishImage(generation);
         }
     }, Qt::QueuedConnection);
 }
@@ -258,12 +463,17 @@ void ExpertTools::finishImage(int generation)
     }
     // The writer has reported its end state, so joining it here returns at once.
     imageState_ = bb_image_state(imageJob_);
+    imageBadSectors_ = bb_image_bad_sectors(imageJob_);
     char md5[80] = {};
     if (bb_image_md5(imageJob_, md5, sizeof(md5)) > 0) {
         imageMd5_ = QString::fromLatin1(md5);
     }
+    char sha[128] = {};
+    if (bb_image_sha256(imageJob_, sha, sizeof(sha)) > 0) {
+        imageSha256_ = QString::fromLatin1(sha);
+    }
     if (imageState_ == BB_IMAGE_FAILED) {
-        imageError_ = QStringLiteral("The image could not be written. Check the destination and try again.");
+        imageError_ = tr("The image could not be written. Check the destination and try again.");
     }
     if (imageState_ == BB_IMAGE_COMPLETE) {
         imageProgress_ = 100;

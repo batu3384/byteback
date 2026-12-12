@@ -1,18 +1,105 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import "Theme.js" as Theme
 
 ApplicationWindow {
     id: window
-    width: 880
-    height: 600
-    minimumWidth: 640
-    minimumHeight: 480
+    width: 1240
+    height: 780
+    minimumWidth: 760
+    minimumHeight: 540
     visible: true
-    title: "Byteback"
-    color: window.tokens.window
+    title: "Byteback " + Qt.application.version
+    color: window.tokens.frame
 
-    readonly property var tokens: Theme.palette(Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
+    readonly property string themeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
+    readonly property bool expertMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.expertMode : false
+    readonly property bool compactRail: window.width < 900
+    readonly property bool isDark: Theme.resolveDark(
+        window.themeMode,
+        Qt.styleHints.colorScheme === Qt.ColorScheme.Dark
+    )
+    readonly property var tokens: Theme.palette(window.isDark)
+    readonly property bool scanActive: scanController.state === ScanController.Scanning ||
+                                       scanController.state === ScanController.Paused
+    readonly property bool operationActive: scanActive ||
+                                            scanController.recoveryRunning ||
+                                            scanController.tools.imageRunning ||
+                                            scanController.tools.raidSearching
+    readonly property bool hasSource: (scanController.sourceId || "").length > 0
+    property string activeSection: "drives"
+    property bool forceClose: false
+
+    onClosing: function(close) {
+        if (window.operationActive && !window.forceClose) {
+            close.accepted = false
+            closeConfirmPopup.open()
+        }
+    }
+
+    function syncChrome() {
+        if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.syncWindowChrome) {
+            uiSettings.syncWindowChrome(window, window.isDark)
+        }
+    }
+
+    Component.onCompleted: syncChrome()
+    onIsDarkChanged: syncChrome()
+    onVisibleChanged: if (visible) syncChrome()
+
+    function setTheme(mode) {
+        if (typeof uiSettings !== "undefined" && uiSettings) {
+            uiSettings.themeMode = mode
+        }
+    }
+
+    function openImagePath(local) {
+        if (!local || local.length === 0) return
+        var parts = local.replace(/\\/g, "/").split("/")
+        var name = parts[parts.length - 1] || local
+        window.activeSection = "drives"
+        stack.pop(null)
+        stack.push(Qt.resolvedUrl("ScanTypePage.qml"), {
+            driveId: local,
+            driveLabel: name,
+            isSsd: 0,
+            encryption: 0,
+            scan: scanController
+        })
+    }
+
+    function navigateDrives() {
+        if (window.operationActive) return
+        window.activeSection = "drives"
+        stack.pop(null)
+    }
+
+    function navigateSessions() {
+        if (window.operationActive || window.activeSection === "sessions") return
+        window.activeSection = "sessions"
+        stack.pop(null)
+        stack.push(Qt.resolvedUrl("SessionsPage.qml"), {scan: scanController})
+    }
+
+    function navigateRaid() {
+        if (window.operationActive || window.activeSection === "raid") return
+        window.activeSection = "raid"
+        stack.pop(null)
+        stack.push(Qt.resolvedUrl("RaidPage.qml"), {scan: scanController})
+    }
+
+    function navigateExpertDrive() {
+        if (window.operationActive || !window.hasSource || window.activeSection === "driveDetails") return
+        window.activeSection = "driveDetails"
+        stack.push(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
+    }
+
+    function navigateExpertImage() {
+        if (window.operationActive || !window.hasSource || window.activeSection === "imaging") return
+        window.activeSection = "imaging"
+        stack.push(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
+    }
 
     DrivesModel {
         id: drivesModel
@@ -22,14 +109,983 @@ ApplicationWindow {
         id: scanController
     }
 
-    // Each page is a plain step in one flow. A running scan keeps its page
-    // on screen; Cancel is the only way out of it.
-    StackView {
-        id: stack
-        anchors.fill: parent
-        initialItem: DrivePage {
-            drives: drivesModel
-            scan: scanController
+    FileDialog {
+        id: globalImageDialog
+        title: qsTr("Choose a disk image to search")
+        nameFilters: scanController.imageNameFilters()
+        onAccepted: window.openImagePath(scanController.localPath(selectedFile))
+    }
+
+    // Recessed Left Navigation Rail (Linear / macOS Sequoia proportion)
+    Item {
+        id: sidebar
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: window.compactRail ? 62 : 244
+        z: 10
+
+        Behavior on width { NumberAnimation { duration: Theme.anim.normal; easing.type: Easing.OutCubic } }
+
+        // Minimalist Monochrome Brand Lockup
+        Item {
+            id: brandArea
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 58
+
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: window.compactRail ? 17 : 18
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+
+                Rectangle {
+                    width: 28
+                    height: 28
+                    radius: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: window.tokens.primaryBg
+
+                    AppIcon {
+                        anchors.centerIn: parent
+                        name: "brand"
+                        size: 16
+                        strokeWidth: 2.1
+                        color: window.tokens.primaryFg
+                    }
+                }
+
+                Text {
+                    visible: !window.compactRail
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 15
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: -0.2
+                    color: window.tokens.text
+                    textFormat: Text.PlainText
+                    text: "Byteback"
+                }
+            }
         }
+
+        // Navigation Items
+        Flickable {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: brandArea.bottom
+            anchors.bottom: sidebarFooter.top
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            anchors.topMargin: 2
+            anchors.bottomMargin: 8
+            clip: true
+            contentHeight: navColumn.implicitHeight
+
+            Column {
+                id: navColumn
+                width: parent.width
+                spacing: 2
+
+                Text {
+                    visible: !window.compactRail
+                    width: parent.width
+                    leftPadding: 10
+                    topPadding: 4
+                    bottomPadding: 6
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.7
+                    color: window.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("RECOVERY")
+                }
+
+                // Drives
+                Rectangle {
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "drives" ? window.tokens.surfaceActive
+                         : navDrivesHover.hovered ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Drives")
+                    ToolTip.visible: window.compactRail && navDrivesHover.hovered
+                    ToolTip.text: qsTr("Drives")
+
+                    Rectangle {
+                        visible: window.activeSection === "drives"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "drive"
+                            size: 16
+                            color: window.activeSection === "drives" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 46)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "drives" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "drives" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Drives")
+                        }
+
+                        Text {
+                            visible: !window.compactRail && drivesModel.enumerationComplete
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.micro
+                            font.weight: Font.Medium
+                            color: window.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: String(drivesModel.count)
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navDrivesHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: window.navigateDrives()
+                    }
+                }
+
+                // Open Disk Image
+                Rectangle {
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: navImgHover.hovered ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Open disk image")
+                    ToolTip.visible: window.compactRail && navImgHover.hovered
+                    ToolTip.text: qsTr("Open disk image")
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "disc"
+                            size: 16
+                            color: window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 30)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            color: window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Open disk image")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navImgHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: globalImageDialog.open()
+                    }
+                }
+
+                // Recent Sessions
+                Rectangle {
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "sessions" ? window.tokens.surfaceActive
+                         : navSessHover.hovered ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Recent sessions")
+                    ToolTip.visible: window.compactRail && navSessHover.hovered
+                    ToolTip.text: qsTr("Recent sessions")
+
+                    Rectangle {
+                        visible: window.activeSection === "sessions"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "clock"
+                            size: 16
+                            color: window.activeSection === "sessions" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 46)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "sessions" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "sessions" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Recent sessions")
+                        }
+
+                        Text {
+                            visible: !window.compactRail && scanController.recentSessions.length > 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.micro
+                            font.weight: Font.Medium
+                            color: window.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: String(scanController.recentSessions.length)
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navSessHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: window.navigateSessions()
+                    }
+                }
+
+                // Expert Tools Section
+                Item {
+                    visible: window.expertMode
+                    width: parent.width
+                    height: 14
+                }
+
+                Text {
+                    visible: window.expertMode && !window.compactRail
+                    width: parent.width
+                    leftPadding: 10
+                    bottomPadding: 6
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.7
+                    color: window.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("EXPERT TOOLS")
+                }
+
+                // RAID & Volumes
+                Rectangle {
+                    visible: window.expertMode
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "raid" ? window.tokens.surfaceActive
+                         : navRaidHover.hovered ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("RAID & Volumes")
+                    ToolTip.visible: window.compactRail && navRaidHover.hovered
+                    ToolTip.text: qsTr("RAID & Volumes")
+
+                    Rectangle {
+                        visible: window.activeSection === "raid"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "layers"
+                            size: 16
+                            color: window.activeSection === "raid" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 30)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "raid" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "raid" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("RAID & Volumes")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navRaidHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: window.navigateRaid()
+                    }
+                }
+
+                // Drive Details (active source)
+                Rectangle {
+                    visible: window.expertMode
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "driveDetails" ? window.tokens.surfaceActive
+                         : (window.hasSource && !window.operationActive && navHealthHover.hovered) ? window.tokens.surfaceHover : "transparent"
+                    opacity: (window.hasSource && !window.operationActive) ? 1.0 : 0.38
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Drive details")
+                    ToolTip.visible: window.compactRail && navHealthHover.hovered
+                    ToolTip.text: qsTr("Drive details")
+
+                    Rectangle {
+                        visible: window.activeSection === "driveDetails"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "activity"
+                            size: 16
+                            color: window.activeSection === "driveDetails" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 30)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "driveDetails" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "driveDetails" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Drive details")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navHealthHover
+                        cursorShape: (window.hasSource && !window.operationActive) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    }
+                    TapHandler {
+                        enabled: window.hasSource && !window.operationActive
+                        onTapped: window.navigateExpertDrive()
+                    }
+                }
+
+                // Create Disk Image (active source)
+                Rectangle {
+                    visible: window.expertMode
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "imaging" ? window.tokens.surfaceActive
+                         : (window.hasSource && !window.operationActive && navImagingHover.hovered) ? window.tokens.surfaceHover : "transparent"
+                    opacity: (window.hasSource && !window.operationActive) ? 1.0 : 0.38
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Create disk image")
+                    ToolTip.visible: window.compactRail && navImagingHover.hovered
+                    ToolTip.text: qsTr("Create disk image")
+
+                    Rectangle {
+                        visible: window.activeSection === "imaging"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "copy"
+                            size: 16
+                            color: window.activeSection === "imaging" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 30)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "imaging" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "imaging" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Create disk image")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navImagingHover
+                        cursorShape: (window.hasSource && !window.operationActive) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    }
+                    TapHandler {
+                        enabled: window.hasSource && !window.operationActive
+                        onTapped: window.navigateExpertImage()
+                    }
+                }
+
+                // Live Scan Mini Telemetry Card (only while scanning)
+                Item {
+                    visible: window.scanActive && !window.compactRail
+                    width: parent.width
+                    height: 12
+                }
+
+                Rectangle {
+                    visible: window.scanActive && !window.compactRail
+                    width: parent.width
+                    height: visible ? liveScanCol.implicitHeight + 20 : 0
+                    radius: Theme.radius.card
+                    color: window.tokens.surface
+                    border.width: 1
+                    border.color: window.tokens.border
+
+                    Column {
+                        id: liveScanCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 10
+                        spacing: 6
+
+                        Row {
+                            width: parent.width
+                            spacing: 6
+
+                            Rectangle {
+                                width: 7
+                                height: 7
+                                radius: 4
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: scanController.state === ScanController.Paused
+                                       ? window.tokens.warning : window.tokens.accent
+                            }
+
+                            Text {
+                                width: parent.width - 46
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.micro
+                                font.weight: Font.DemiBold
+                                color: window.tokens.text
+                                textFormat: Text.PlainText
+                                text: scanController.state === ScanController.Paused
+                                      ? qsTr("Search paused") : qsTr("Searching…")
+                            }
+
+                            Text {
+                                font.pixelSize: Theme.fontSize.micro
+                                font.weight: Font.DemiBold
+                                color: window.tokens.accent
+                                textFormat: Text.PlainText
+                                text: Math.round(scanController.progress * 100) + "%"
+                            }
+                        }
+
+                        AppProgress {
+                            width: parent.width
+                            tokens: window.tokens
+                            value: scanController.progress
+                            barHeight: 4
+                            indeterminate: scanController.state === ScanController.Scanning && scanController.progress <= 0
+                        }
+
+                        Text {
+                            width: parent.width
+                            font.pixelSize: Theme.fontSize.micro
+                            color: window.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("%1 files found").arg(scanController.filesFound)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sidebar Utility Footer
+        Column {
+            id: sidebarFooter
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            anchors.bottomMargin: 12
+            spacing: 10
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: window.tokens.borderSubtle
+            }
+
+            // Expert Mode Toggle
+            Item {
+                width: parent.width
+                height: 28
+
+                AppSwitch {
+                    id: expertSwitch
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    tokens: window.tokens
+                    text: window.compactRail ? "" : qsTr("Expert mode")
+                    checked: window.expertMode
+                    Accessible.name: qsTr("Expert mode")
+                    onToggled: if (typeof uiSettings !== "undefined" && uiSettings) uiSettings.expertMode = checked
+                }
+            }
+
+            // Sleek 3-Way Segmented Theme Switcher
+            Rectangle {
+                visible: !window.compactRail
+                width: parent.width
+                height: 30
+                radius: Theme.radius.control
+                color: window.tokens.surfaceMuted
+                border.width: 1
+                border.color: window.tokens.borderSubtle
+
+                Row {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    spacing: 2
+
+                    Repeater {
+                        model: [
+                            { mode: "system", icon: "monitor", label: qsTr("Auto") },
+                            { mode: "dark",   icon: "moon",    label: qsTr("Dark") },
+                            { mode: "light",  icon: "sun",     label: qsTr("Light") }
+                        ]
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            readonly property bool active: window.themeMode === modelData.mode
+                            width: (parent.width - 4) / 3
+                            height: parent.height
+                            radius: 5
+                            color: active ? window.tokens.surface : (tHover.hovered ? window.tokens.surfaceHover : "transparent")
+                            border.width: active ? 1 : 0
+                            border.color: window.tokens.border
+
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 3
+
+                                AppIcon {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    name: modelData.icon
+                                    size: 11
+                                    color: active ? window.tokens.text : window.tokens.textMuted
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 11
+                                    font.weight: active ? Font.DemiBold : Font.Normal
+                                    color: active ? window.tokens.text : window.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: modelData.label
+                                }
+                            }
+
+                            HoverHandler {
+                                id: tHover
+                                cursorShape: Qt.PointingHandCursor
+                            }
+                            TapHandler {
+                                onTapped: window.setTheme(modelData.mode)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact Theme Cycle (when rail is collapsed)
+            AppButton {
+                visible: window.compactRail
+                width: parent.width
+                compact: true
+                variant: "ghost"
+                tokens: window.tokens
+                iconName: window.themeMode === "dark" ? "moon" : (window.themeMode === "light" ? "sun" : "monitor")
+                Accessible.name: qsTr("Switch colour theme between Auto, Dark, and Light")
+                onClicked: {
+                    if (window.themeMode === "system") window.setTheme("dark")
+                    else if (window.themeMode === "dark") window.setTheme("light")
+                    else window.setTheme("system")
+                }
+            }
+
+            // Compact About Icon (when rail is collapsed)
+            AppButton {
+                visible: window.compactRail
+                width: parent.width
+                compact: true
+                variant: "ghost"
+                tokens: window.tokens
+                iconName: "info"
+                Accessible.name: qsTr("About")
+                onClicked: aboutDialog.open()
+            }
+
+            // Language + About + Version Row
+            Row {
+                width: parent.width
+                spacing: 6
+
+                AppButton {
+                    width: window.compactRail ? parent.width : 58
+                    compact: true
+                    variant: "secondary"
+                    tokens: window.tokens
+                    iconName: window.compactRail ? "" : "globe"
+                    text: scanController.language === "tr" ? "TR" : "EN"
+                    Accessible.name: qsTr("Switch language between Turkish and English")
+                    onClicked: scanController.toggleLanguage()
+                }
+
+                AppButton {
+                    visible: !window.compactRail
+                    width: parent.width - 102
+                    compact: true
+                    variant: "ghost"
+                    tokens: window.tokens
+                    iconName: "info"
+                    text: qsTr("About")
+                    onClicked: aboutDialog.open()
+                }
+
+                Text {
+                    visible: !window.compactRail
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 11
+                    color: window.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: "v" + Qt.application.version
+                }
+            }
+        }
+    }
+
+    // Inset Rounded Workspace Sheet (Linear / macOS Studio Craft)
+    Rectangle {
+        id: workspaceSheet
+        anchors.left: sidebar.right
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.topMargin: 8
+        anchors.rightMargin: 8
+        anchors.bottomMargin: 8
+        radius: Theme.radius.panel
+        color: window.tokens.window
+        border.width: 1
+        border.color: window.tokens.border
+        clip: true
+
+        StackView {
+            id: stack
+            anchors.fill: parent
+
+            onCurrentItemChanged: {
+                if (currentItem && currentItem.navSection !== undefined) {
+                    window.activeSection = currentItem.navSection
+                } else if (depth === 1) {
+                    window.activeSection = "drives"
+                }
+            }
+
+            pushEnter: Transition {
+                PropertyAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.anim.normal; easing.type: Easing.OutCubic }
+            }
+            pushExit: Transition {
+                PropertyAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.anim.fast }
+            }
+            popEnter: Transition {
+                PropertyAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.anim.normal; easing.type: Easing.OutCubic }
+            }
+            popExit: Transition {
+                PropertyAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.anim.fast }
+            }
+
+            initialItem: DrivePage {
+                drives: drivesModel
+                scan: scanController
+            }
+        }
+    }
+
+    // About & Diagnostics Modal
+    Popup {
+        id: aboutDialog
+        property string exportStatus: ""
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Theme.space.lg * 2, 430)
+        modal: true
+        focus: true
+        padding: 24
+
+        Overlay.modal: Rectangle {
+            color: window.tokens.scrim
+        }
+
+        background: Rectangle {
+            radius: Theme.radius.panel
+            color: window.tokens.surface
+            border.width: 1
+            border.color: window.tokens.borderStrong
+        }
+
+        contentItem: Column {
+            spacing: Theme.space.md
+
+            Row {
+                spacing: 12
+
+                Rectangle {
+                    width: 36
+                    height: 36
+                    radius: 9
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: window.tokens.primaryBg
+
+                    AppIcon {
+                        anchors.centerIn: parent
+                        name: "brand"
+                        size: 20
+                        strokeWidth: 2.0
+                        color: window.tokens.primaryFg
+                    }
+                }
+
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+
+                    Text {
+                        color: window.tokens.text
+                        font.pixelSize: 16
+                        font.weight: Font.DemiBold
+                        textFormat: Text.PlainText
+                        text: "Byteback " + Qt.application.version
+                    }
+
+                    Text {
+                        color: window.tokens.textMuted
+                        font.pixelSize: Theme.fontSize.caption
+                        textFormat: Text.PlainText
+                        text: qsTr("Read-only data recovery")
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: window.tokens.borderSubtle
+            }
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: window.tokens.textSecondary
+                textFormat: Text.PlainText
+                text: qsTr("Free and open-source recovery. See the LICENSE file included with Byteback for the MIT License.")
+            }
+
+            Text {
+                width: parent.width
+                visible: text.length > 0
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.caption
+                font.weight: Font.Medium
+                color: window.tokens.accent
+                textFormat: Text.PlainText
+                text: aboutDialog.exportStatus
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: Theme.space.sm
+
+                AppButton {
+                    tokens: window.tokens
+                    variant: "secondary"
+                    iconName: "download"
+                    text: qsTr("Save diagnostics")
+                    onClicked: {
+                        aboutDialog.exportStatus = ""
+                        diagnosticsFile.open()
+                    }
+                }
+
+                AppButton {
+                    tokens: window.tokens
+                    variant: "primary"
+                    text: qsTr("Close")
+                    onClicked: aboutDialog.close()
+                }
+            }
+        }
+    }
+
+    // Close Confirmation Modal (when scan, recovery, or imaging is still running)
+    Popup {
+        id: closeConfirmPopup
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Theme.space.lg * 2, 420)
+        modal: true
+        focus: true
+        padding: 24
+
+        Overlay.modal: Rectangle {
+            color: window.tokens.scrim
+        }
+
+        background: Rectangle {
+            radius: Theme.radius.panel
+            color: window.tokens.surface
+            border.width: 1
+            border.color: window.tokens.borderStrong
+        }
+
+        contentItem: Column {
+            spacing: Theme.space.md
+
+            Row {
+                spacing: 10
+
+                AppIcon {
+                    anchors.verticalCenter: parent.verticalCenter
+                    name: "alert"
+                    size: 20
+                    color: window.tokens.warning
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                    color: window.tokens.text
+                    textFormat: Text.PlainText
+                    text: qsTr("Operation still running")
+                }
+            }
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: window.tokens.textSecondary
+                textFormat: Text.PlainText
+                text: qsTr("Closing Byteback now will stop the active operation. Are you sure you want to exit?")
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: Theme.space.sm
+
+                AppButton {
+                    tokens: window.tokens
+                    variant: "secondary"
+                    text: qsTr("Keep running")
+                    onClicked: closeConfirmPopup.close()
+                }
+
+                AppButton {
+                    tokens: window.tokens
+                    variant: "danger"
+                    text: qsTr("Stop and exit")
+                    onClicked: {
+                        if (window.scanActive) scanController.cancel()
+                        if (scanController.recoveryRunning) scanController.stopRecovery()
+                        if (scanController.tools.imageRunning) scanController.tools.stopImage()
+                        window.forceClose = true
+                        closeConfirmPopup.close()
+                        window.close()
+                    }
+                }
+            }
+        }
+    }
+
+    FileDialog {
+        id: diagnosticsFile
+        title: qsTr("Save diagnostics to a new file")
+        fileMode: FileDialog.SaveFile
+        nameFilters: [qsTr("Text files (*.txt)")]
+        defaultSuffix: "txt"
+        onAccepted: aboutDialog.exportStatus = scanController.saveDiagnostics(selectedFile)
+            ? qsTr("Diagnostics saved.")
+            : qsTr("Could not save diagnostics. Choose a new text file on a different drive.")
     }
 }

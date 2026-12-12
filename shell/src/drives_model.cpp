@@ -1,9 +1,9 @@
 #include "drives_model.h"
 
-#include <QDebug>
 #include <QtConcurrent/QtConcurrent>
 
 #include "byteback_api.h"
+#include "diagnostics.h"
 
 DrivesModel::DrivesModel(QObject* parent)
     : QAbstractListModel(parent)
@@ -89,7 +89,7 @@ void DrivesModel::applyEnumerationResult(const EnumerationResult& result)
         emit nonSystemDriveCountChanged();
     }
     if (!errorString_.isEmpty()) {
-        qWarning().noquote() << "Drive enumeration failed:" << errorString_;
+        byteback::shell::recordDiagnostic(byteback::shell::DiagnosticEvent::DriveListFailed);
     }
     emit errorStringChanged();
     emit enumerationCompleteChanged();
