@@ -1,34 +1,29 @@
 # Getting Started
 
-## Use Byteback
+## Use Byteback (Windows 10/11, 64-bit)
 
-1. Download the installer (or the portable zip) from the GitHub Releases page.
-2. Run it. SmartScreen may warn because the installer is not code-signed; see
-   the install guide in `docs/` for the steps.
-3. Choose the drive you lost files from.
-4. Choose a quick search (fast, lists what is still on the drive) or a deep
-   search (also looks for deleted files in free space, slower).
-5. Select the files you want, choose an output folder, and start recovery.
-   Each file reports whether it was recovered and why not if it was not.
+1. Download `byteback-<version>-win64-setup.exe` (or `byteback-<version>-win64-portable.zip`) and `SHA256SUMS.txt` from GitHub Releases.
+2. Verify the SHA-256 checksum (`Get-FileHash .\byteback-1.1.0-win64-setup.exe -Algorithm SHA256`).
+3. Run Byteback. Because releases are currently unsigned, SmartScreen may warn on first run — see [docs/INSTALL-WINDOWS.md](../docs/INSTALL-WINDOWS.md).
+4. Pick a physical drive or drag-and-drop a disk image (`.img`, `.dd`, `.raw`, `.e01`, `.vhd`, `.vhdx`, `.vmdk`, `.vdi`, `.qcow2`, `.dmg`).
+5. Choose **Quick search** (checks filesystem metadata fast) or **Deep search** (also scans free space by file type; supports pause & resume).
+6. Filter, preview, and select the files you want, pick a destination folder on a **different drive**, and click **Start recovery**.
 
-Turn on **Expert mode** on the first screen for raw bytes, the activity log
-check and a CSV export.
+Toggle **Expert mode** in the left sidebar for raw hex inspection, RAID/LVM2/LDM volume assembly, disk imaging, SMART health, USN journal timeline, content search, CSV export, and HTML forensic reports.
 
-## Build from source
+## Build from Source
 
-Requirements: Windows 10/11, Visual Studio 2022 (MSVC), CMake 3.20+, Qt 6.8.3
-(MSVC 2022, 64-bit). `scripts/setup-qt.ps1` installs Qt to `C:\Qt\6.8.3\msvc2022_64`.
+Requirements: Windows 10/11 (x64), Visual Studio 2022 (MSVC), CMake 3.20+, Qt 6.8.3 (`msvc2022_64`). Run `scripts/setup-qt.ps1` to install Qt 6.8.3 to `C:\Qt\6.8.3\msvc2022_64`.
 
 ```powershell
+# Build & test Qt shell
 cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64
-cmake --build shell/build --config Release
+cmake --build shell/build --config Release --parallel 4
+ctest --test-dir shell/build -C Release --output-on-failure
 shell\build\Release\byteback-shell.exe
-```
 
-Engine tests:
-
-```powershell
+# Build & test engine (1,064 GoogleTest cases)
 cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
-cmake --build engine/build --config Release --target byteback_tests
-ctest --test-dir engine/build -C Release --output-on-failure
+cmake --build engine/build --config Release --target byteback_tests --parallel 4
+ctest --test-dir engine/build -C Release -j 8 --output-on-failure
 ```

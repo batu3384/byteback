@@ -1,71 +1,51 @@
 # Byteback — Agent & Developer Guide
 
-## Dev loop
+## Dev Loop
 
 | Goal | Command | Cost |
 |---|---|---|
 | Configure Qt shell | `cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64` | seconds |
-| Build Qt shell | `cmake --build shell/build --config Release` | ~1-5 min |
-| Qt shell tests | `ctest --test-dir shell/build -C Release --output-on-failure` | ~1 min |
+| Build Qt shell | `cmake --build shell/build --config Release --parallel 4` | ~1–3 min |
+| Qt shell tests (22 tests) | `ctest --test-dir shell/build -C Release --output-on-failure` | ~10 sec |
 | One shell test | `ctest --test-dir shell/build -C Release -R "<pattern>" --output-on-failure` | seconds |
-| Copy and SSD gate only | `ctest --test-dir shell/build -C Release -R "shell_plain_language\|shell_ssd_gate"` | seconds |
+| Copy, i18n, and SSD gates | `ctest --test-dir shell/build -C Release -R "shell_plain_language\|shell_ssd_gate\|shell_i18n"` | seconds |
+| Update Turkish `.ts` | `C:/Qt/6.8.3/msvc2022_64/bin/lupdate.exe shell/src shell/qml -ts shell/translations/byteback_tr.ts -no-obsolete` | seconds |
 | Configure engine tests | `cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON` | seconds |
-| Build engine tests | `cmake --build engine/build --config Release --target byteback_tests` | ~5 min first time |
+| Build engine tests | `cmake --build engine/build --config Release --target byteback_tests --parallel 4` | ~2–4 min first time |
+| Full engine suite (1,064 tests) | `ctest --test-dir engine/build -C Release -j 8 --output-on-failure` | ~75 sec |
 | One engine suite | `ctest --test-dir engine/build -C Release -R "<pattern>" --output-on-failure` | seconds |
 
-The full gate (engine suite, shell suite, POSIX syntax proof) is CI's job.
-Locally run it once before pushing a finished chunk, not after every edit.
+Qt 6.8.3 is the pinned toolchain. `scripts/setup-qt.ps1` installs it to `C:\Qt\6.8.3\msvc2022_64`. Qt ships Release imports only as `RelWithDebInfo`, so `shell/CMakeLists.txt` maps Release to it (`CMAKE_MAP_IMPORTED_CONFIG_RELEASE`).
 
-Qt 6.8.3 is the pinned toolchain. `scripts/setup-qt.ps1` installs it to
-`C:\Qt\6.8.3\msvc2022_64`. Qt ships Release imports only as RelWithDebInfo, so
-`shell/CMakeLists.txt` maps Release to it (`CMAKE_MAP_IMPORTED_CONFIG_RELEASE`).
+## Build Heat & Defender Exclusions (Windows)
 
-## Build heat on laptops
-
-`cmake --build` uses all cores by default. Cap parallelism when thermals matter:
-
-```powershell
-cmake --build engine/build --config Release --parallel 4
-```
-
-## Windows Defender (the hidden build killer)
-
-Real-time scanning inspects every object file during builds. Excluding the
-repository typically saves 30-50% build time, at the cost of that folder no
-longer being scanned. Run once in an **admin** PowerShell:
+Cap parallelism on laptops with `--parallel 4`. Excluding the repository from Windows Defender real-time scanning saves 30–50% build time (run once in an **admin** PowerShell):
 
 ```powershell
 Add-MpPreference -ExclusionPath "C:\Users\Batuhan\Desktop\byteback"
-# verify:
-Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
 ```
 
-## Engine notes
+## Engine Invariants
 
-- The engine is a static library (`byteback-core`) plus the C facade
-  `engine/include/byteback_api.h`. The shell links it directly.
-- POSIX portability gate: `engine/scripts/posix-syntax-check.sh` compiles all
-  platform-independent TUs with g++ `-fsyntax-only` on CI. `uint64_t` is
-  `unsigned long` on Linux but `unsigned long long` on Windows — always use
-  explicit template args in `std::min/max` when mixing with `ull` literals.
-- Btrfs/APFS/ext4 fixtures must copy the real on-disk layout (kernel headers /
-  specs), never invented assumptions.
-- Facade ABI changes: every public struct or enum change updates
-  `engine/src/api/api_layout_pins.cpp` in the same commit.
+- The engine builds as a static library (`byteback-core`) plus the C facade `engine/include/byteback_api.h`. The shell links it directly.
+- **POSIX portability gate:** `engine/scripts/posix-syntax-check.sh` compiles all platform-independent TUs with `g++ -fsyntax-only` on Linux CI. `uint64_t` is `unsigned long` on Linux but `unsigned long long` on Windows — always use explicit template arguments (`std::min<uint64_t>`, `std::max<size_t>`) when mixing with `ull` literals.
+- **Real on-disk specs only:** NTFS, ext4, XFS, Btrfs, APFS, HFS+, BitLocker, LUKS, VHD/VHDX/VMDK/QCOW2/DMG, and RAID fixtures must follow real kernel headers/specifications, never invented layouts.
+- **Facade ABI stability:** Every public struct or enum change in `engine/include/byteback_api.h` must update `engine/src/api/api_layout_pins.cpp` and `engine/tests/test_api_header.cpp` in the same commit.
+- **No non-recursive mutex re-entry:** `DiskReader::closeDriveUnlocked()` runs with `ioMutex_` held; never call locking wrappers (e.g. `clearXtsFvek()`) from `*Unlocked()` helpers.
 
-## Shell notes
+## Shell Invariants
 
-- Consumer copy in QML must never show expert vocabulary. The check
-  `shell_plain_language` enforces it; `Expert*.qml` is the one exempt family.
-- Every user-visible `Text` sets `textFormat: Text.PlainText`. The production
-  smoke audits this on the live object tree and in the QML source.
-- Colours come from `shell/qml/Theme.js` tokens only. Text pairs meet 4.5:1.
-- Settings (expert mode) use `QtCore.Settings` under organisation and
-  application name `Byteback`.
+- **Plain-language gate (`shell_plain_language`):** Consumer copy in QML/JS (all files except `Expert*.qml`) and consumer strings in `shell/translations/byteback_tr.ts` must never contain expert jargon (`mft`, `sector`, `carve`, `carving`, `fvek`, `e01`, `nsrl`, `audit`, `hash`, `lba`, `checkpoint`, `hex`, `unallocated`, `fragment`).
+- **Plain-text enforcement (`shell_smoke`):** Every user-visible `Text { ... }` across all 22 production QML files must declare `textFormat: Text.PlainText` directly inside the `Text` block.
+- **Zero unfinished translations (`shell_i18n`):** Run `lupdate` after adding or changing `qsTr`/`tr` strings and translate 100% of entries in `shell/translations/byteback_tr.ts` (`0` `type="unfinished"`).
+- **Theme & settings:** Colors come solely from `shell/qml/Theme.js` tokens (QML `#AARRGGBB` alpha-first format; text pairs meet WCAG AA 4.5:1). Persistent UI settings (`themeMode`, `expertMode`) live in the shared reactive C++ `UiSettings` (`shell/src/ui_settings.h`) exposed as `uiSettings` — always guard `typeof uiSettings !== "undefined" && uiSettings` in standalone-tested pages (`ScanTypePage.qml`).
+- **Standalone SSD gate (`shell_ssd_gate`):** Preserve `objectName`s `quickStart`, `deepStart`, `ssdNotice`, `ssdAck` (inheriting `Button`), and `secretField` in `shell/qml/ScanTypePage.qml`.
 
-## Repo hygiene
+## Repo Hygiene & Planning
 
-- `engine/build/`, `shell/build/` are gitignored build trees; they can be
-  deleted and regenerated at any time.
-- Never commit disk images, test residue, or tool attribution in commit messages.
-- Design specs and plans live in `docs/superpowers/` and are kept as records.
+- `engine/build/`, `shell/build/`, and `dist/` are gitignored and regenerable.
+- Never commit disk images, test residue (`.E01`, `.dd`, `.db`, `.sqlite`, `.log`), or AI/tool attribution in commit messages.
+- Architectural plans:
+  - v1.1.0 audit & completion ledger: [PLAN.md](PLAN.md)
+  - v1.2–v2.0 competitor-parity engineering roadmap: [docs/COMPETITOR_PARITY_ROADMAP.md](docs/COMPETITOR_PARITY_ROADMAP.md)
+  - Design specs: [docs/superpowers/specs/](docs/superpowers/specs/)

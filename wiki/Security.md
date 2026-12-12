@@ -1,31 +1,28 @@
 # Security
 
-## Threat model (summary)
+For the full engineering threat model and sanitizer instructions, see [docs/dev/SECURITY-MODEL.md](../docs/dev/SECURITY-MODEL.md).
 
-| Boundary | Risk | Mitigation |
-|----------|------|------------|
-| Renderer ↔ Main (IPC) | Privilege abuse, forged recover targets | `contextIsolation`, allowlisted preload; recover DB-only IDs |
-| Main ↔ Native | Memory corruption, arbitrary disk read | Native in main process only; bounded `readSectors` |
-| HTTP image URL | SSRF to internal networks | `httpUrlHostAllowed` blocks private/link-local hosts |
-| Imaging destination | Write to unintended path | Main-process allowlist (`allowed-image-dest.json`) |
-| NSRL path | Path injection | Main-process file dialog only |
-| PhysicalDrive wipe | Destructive write | Serial match + typed confirm + OS dialog; serialized with scan |
+## Privilege & package boundary
+
+- Packaged Windows builds (`1.1.0+`) embed a `requireAdministrator` manifest so Byteback can perform read-only raw physical disk access.
+- The machine-wide NSIS installer installs exclusively into `%ProgramFiles%\Byteback` with a protected administrator-owned ACL (read-only for standard users) and refuses custom or pre-existing directories.
+- All file previews and image thumbnails are decoded in-process by internal C++/Qt decoders with strict size and recursion limits; no external tools are launched.
+- The production shell links `byteback-core` directly without the legacy Electron shell, shredder, or external-process utilities.
 
 ## Engine read/write policy
 
-- **Read:** evidence disks via `GENERIC_READ`. May use `FILE_SHARE_WRITE` fallback when volume locked — not a write grant; use hardware write blockers for court copies.
-- **Write:** only to user-chosen directories (recover, image) or explicit wipe flows. Engine does not format or patch source volumes during scan.
+- **Read:** evidence disks and disk images are opened read-only (`GENERIC_READ`). `FILE_SHARE_WRITE` fallback may allow other processes to keep existing handles on a live volume — it never grants Byteback write access; use hardware write blockers for forensic acquisitions.
+- **Write:** only to user-chosen directories (recovery, disk imaging, CSV/HTML reports) after canonical-path verification rejecting the scanned evidence disk, protected OS folders, and network paths.
+- **Local sessions:** saved scan databases and SHA-256 chained audit logs live under `%LOCALAPPDATA%\Byteback\sessions` (30-day retention, user-deletable). Unlock passphrases/keys are never persisted to disk.
 
 ## Documented product limits (not vulnerabilities)
 
-- BitLocker: FVEK hex, **0x0800 recovery password**, or **0x2000 user password** (Windows) — no TPM-only / startup-key bypass.
-- APFS: partial container walk — not full snapshot parse.
-- VSS: quick-scan shadow-copy enumeration — not full snapshot mount workflow.
-- SSD TRIM: deep carve after TRIM is physically unreliable — UI warns.
-- SSD / file wipe ≠ NIST 800-88 sanitization.
+- **BitLocker:** FVEK hex, **0x0800 recovery password**, or **0x2000 user password** — no TPM-only / startup-key bypass.
+- **APFS:** B-tree and checkpoint walk with partial extent recovery — full snapshot mount is not shipped.
+- **VSS:** shadow-copy enumeration for NTFS scans — not a full snapshot mount workflow.
+- **SSD TRIM:** deep carving after TRIM is physically unreliable — the UI displays an explicit notice before scanning SSDs or unconfirmed drives.
+- **RAID5/6 parity-only guesses:** candidate layouts without metadata require manual verification and preview before scanning.
 
 ## Reporting
 
-Private repository: open a maintainer-confidential channel or GitHub Security Advisory when enabled. Do not commit secrets, FVEK keys, or customer disk images.
-
-Audit trail: SHA-256 chained log at `<userData>/byteback.db.audit.log`.
+Report suspected security issues privately via GitHub Security Advisories or a maintainer-confidential channel. Do not attach live FVEK keys, passphrases, or sensitive disk images to public issues.

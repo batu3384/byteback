@@ -3,6 +3,26 @@
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
 pre-1.0 during the consumer/Qt transition.
 
+## [1.1.0] - 2026-12-12
+
+Major consumer UI redesign, engine performance optimization, and full expert/forensic suite release for Windows.
+
+### Added
+
+- **Studio-grade Qt 6 / QML interface:** recessed left navigation rail with Carbon Studio (Dark) and Swiss Alabaster (Light) palettes + native Windows 11 DWM titlebar sync, shared reactive `UiSettings`, EN/TR hot-switch (`446/446` strings + `qtbase_tr.qm`), responsive compact rail with tooltips and close-confirmation guard for running operations, one-click **Restart as admin** relaunch, encrypted-session password prompt on Drives page, collapsible **Explorer Folder Tree** (`bb_query_folders`), debounced search & keyboard shortcuts (`Ctrl+F`, `Ctrl+A`, `Esc`), size/date/duplicates filters, async text & Office (`DOCX/XLSX/PPTX/ODT/ODS/ODP`) + Camera RAW/TIFF embedded-JPEG preview (up to 4 MiB / 1024px), session-isolated thumbnail caching, and per-file recovery re-run & stopped state badges.
+- **Saved sessions & crash recovery:** scans persist under `%LOCALAPPDATA%\Byteback\sessions` (30-day retention) with strict session-ID allowlist, symlink-safe delete, browse, reopen, encrypted-session unlock, and crash-orphaned scan reclamation via `bb_scan_open_ex`.
+- **Multi-disk volume builder:** RAID 0/1/5/6/10/JBOD/1E controls with degraded `"missing"` disk slot reconstruction, live boot-signature preview (`bb_raid_preview_candidate`), plus 1..16-disk LVM2 (`lvm:`) and Windows LDM (`ldm:`) logical volume assembly.
+- **Expert hex inspector & forensic telemetry:** asynchronous selected-file and raw-source hex viewer (`bb_read_source_range`), validated hex/ASCII pattern search (`bb_hex_search_source`), Shannon entropy indicator (`bb_calc_entropy`), scan bad-sector LBA map (`bb_scan_bad_sectors`), and NTFS USN journal timeline (`bb_query_timeline`).
+- **Disk imaging & forensic reporting:** `.part` resume/start-fresh control (`bb_image_start_ex`), `.E01` MD5 digest verification (`bb_ewf_verify`), dual MD5 + SHA-256 digests (`bb_image_sha256`, `bb_recover_file_hashes`), persistent case metadata (`bb_case_info_get`/`set`) preserving agency, exclusive `NewOnly` CSV/HTML report exports, and direct selection of content-search matches.
+- **Full Turkish & English localization:** 100% translated (`446/446`) UI and controller messages with plain-language vocabulary enforcement for both English QML and Turkish consumer translations.
+
+### Performance & Engine Hardening
+
+- **Virtual disk streaming & security:** fixed-size/dynamic VHD/VHDX streaming block readers (lifting the 64 MiB RAM cap), strict integer-overflow and allocation bounds across VHD/VHDX/VMDK/VDI/QCOW2/DMG, and safe UTF-8 / canonical path checks.
+- **Real-world filesystem & crypto fixes:** real MS-BITLOCKER 8×6 base-11 salted `PasswordKeyData` recovery key derivation (`0x100000` rounds) + volatile key scrubbing, LUKS1 keyslot XTS sector-0 tweak fix, NTFS `SectorIntervalSet` (eliminating OOM on large drives) + safe data-run decoding, Btrfs real 160B `btrfs_inode_item` / `+176` `bytenr` / `256 GiB` backup SB + inline extent recovery, ext4 `EXT4_INLINE_DATA_FL` + 64-bit GDT/dirent bounds, APFS spec offsets + depth/underflow guards, FAT12 cross-sector & FAT12/16 subdir walk, ReFS recursion guard, and 4Kn-safe LDM/LVM bounds.
+- **Carver structural size parsers:** revived 18 exact structural size-bounding parsers (OLE2 `.doc/.xls/.ppt/.msg`, RAR4/RAR5, GZIP via zlib, BZ2, XZ, ZSTD, PSD/PSB, PE `.exe/.dll`, ELF, PCAP, PCAPNG, EVTX, AIFF, MIDI, WOFF/WOFF2, FLV, ASF/WMV), tightened `.db` SQLite dispatch, synced renamed subtype extensions, and fixed BGC mid-sector offset math.
+- **End-to-end engineering audit fixes (engine & shell):** fixed NTFS LZNT1 compression-unit framing & multi-chunk capacity underflow, `USN_RECORD_V3`, `$ATTRIBUTE_LIST` multi-record `$DATA` merge, batched unallocated INDX scan, ext4 root inode 2 / 128 MiB extents / 64-bit block bitmap, exFAT `NoFatChain` & Allocation Bitmap, XFS `agblklog + inopblog` inode addressing & non-power-of-2 `FsbToByteOffset`, Btrfs `DUP`/`RAID1` chunk translation, APFS volume OMAP + catalog B-tree walk, HFS+/HFSX B-tree header & TN1150 offsets, EXIF-thumbnail JPEG carve guard, ISOBMFF brand extension preservation, `DedupIndex` resume sorting & `clear()`, FTS5 `fts.files_fts MATCH ?`, `exportCsv` lock release, RAID-1E odd×odd capacity & RAID-6 double-disk reconstruction, BitLocker detached-tag AES-CCM & 12-byte `FVE_DATUM_KEY`, VMDK `GD_AT_END`/zero-grain, QCOW2 zero/compressed clusters, DMG `DataOffset`, VHDX `state==7` bitmap, Win32 `OVERLAPPED` IOCTLs, NVMe SMART `FIELD_OFFSET`/`512000` TBW, `openSession(false)` browse-mode deadlock, Results folder sidebar keys, RAID 5 parity selector order, and cross-session thumbnail cache isolation.
+
 ## [1.0.0] - 2026-12-11
 
 First public release for Windows: a Qt 6 / QML application on the C++ recovery engine.
@@ -44,11 +64,10 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
   A stopped image is not saved under its file name.
 - Lost-partition search: a signature scan of the whole source for partitions the
   table no longer lists. It can be stopped; a stopped search starts over next time.
-- RAID sets of member images: the layout is detected, then the set can be scanned,
-  previewed, recovered, imaged and searched as one volume. The stripe size is
-  inferred from parity; when only the first stripe carries a filesystem signature
-  the largest consistent size can be chosen, so the report and recovered files must
-  be checked. RAID 0 is detected only when it carries metadata.
+- RAID sets of member images can be scanned, previewed, recovered, imaged and
+  searched as one volume. RAID5/6 guesses based on parity are not opened
+  automatically. The report shows candidate stripe sizes; enter verified
+  settings manually. Manual settings also support RAID0 without metadata.
 - Lost-partition search and the expert partition table also work on a RAID set.
 - Expert drive details: partition table of the scanned source and SMART health
   (Windows, physical drives), read off the GUI thread.
