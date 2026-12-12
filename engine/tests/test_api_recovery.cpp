@@ -1195,3 +1195,125 @@ TEST(ApiRecovery, PreserveStructureAndConflictPolicies) {
 
     bb_scan_destroy(session);
 }
+
+TEST(ApiRecovery, RepairFlagProducesSidecarAndBitExactDefault) {
+    namespace fs = std::filesystem;
+    ApiRecoveryTemp tmp("byteback_api_rec_repair");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_repair");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    fs::create_directories(tmp.destDir);
+
+    // Resident truncated JPEG: valid structure, missing FF D9.
+    std::vector<uint8_t> jpeg = {
+        0xFF, 0xD8,                         // SOI
+        0xFF, 0xDB, 0x00, 0x03, 0x00,       // DQT (minimal)
+        0xFF, 0xC0, 0x00, 0x0B, 0x08,       // SOF0 len 11, precision 8
+        0x00, 0x08, 0x00, 0x08,             // 8x8
+        0x01, 0x01, 0x11, 0x00,             // 1 component
+        0xFF, 0xDA, 0x00, 0x02,             // SOS len 2
+    };
+    for (int i = 0; i < 20; ++i) jpeg.push_back(0x11); // scan bytes, NO EOI
+
+    byteback::FileRecord rec;
+    rec.name = "photo.jpg";
+    rec.extension = "jpg";
+    rec.category = "Image";
+    rec.source = "ntfs_mft";
+    rec.status = 0;
+    rec.confidence = 95;
+    rec.residentData = jpeg;
+    rec.sizeBytes = static_cast<int64_t>(jpeg.size());
+    const int64_t recId = session->store.insertFile(session->scanId, rec);
+    ASSERT_GT(recId, 0);
+
+    struct Seen {
+        std::atomic<bool> done{false};
+        bb_recover_status status = BB_RECOVER_WRITE_FAILED;
+        int repaired = -1;
+        std::string outPath;
+    };
+    auto runOne = [&](const bb_recover_options& ropts, Seen& seen) {
+        const uint64_t ids[] = {static_cast<uint64_t>(recId)};
+        auto prog = [](uint32_t d, uint32_t t, void* u) {
+            if (d >= t) static_cast<Seen*>(u)->done.store(true);
+        };
+        auto res = [](const bb_recover_result* r, void* u) {
+            auto* b = static_cast<Seen*>(u);
+            b->status = r->status;
+            b->repaired = r->repaired;
+            b->outPath = r->path;
+        };
+        ASSERT_EQ(bb_recover_files_ex(session, ids, 1, tmp.destDir.c_str(), &ropts, prog, res, &seen), 0)
+            << bb_last_error();
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!seen.done.load() && std::chrono::steady_clock::now() < dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_TRUE(seen.done.load());
+    };
+
+    // 1. Opted in: repaired flag set, sidecar exists and ends with FF D9,
+    //    primary output stays bit-exact with the source bytes.
+    {
+        Seen seen;
+        bb_recover_options ropts{0, BB_CONFLICT_RENAME, 1};
+        runOne(ropts, seen);
+        ASSERT_EQ(seen.status, BB_RECOVER_OK);
+        EXPECT_EQ(seen.repaired, 1) << "result must flag the sidecar";
+        ASSERT_FALSE(seen.outPath.empty());
+        const fs::path primary(seen.outPath);
+        std::ifstream pin(primary, std::ios::binary);
+        const std::vector<uint8_t> primaryBytes((std::istreambuf_iterator<char>(pin)), {});
+        ASSERT_EQ(primaryBytes.size(), jpeg.size());
+        EXPECT_EQ(std::memcmp(primaryBytes.data(), jpeg.data(), jpeg.size()), 0)
+            << "primary output must stay bit-exact even when repair is enabled";
+
+        // Find the sidecar next to the primary.
+        const std::string stem = primary.stem().string();
+        bool found = false;
+        for (const auto& e : fs::directory_iterator(primary.parent_path())) {
+            if (e.path().stem().string().find("_repaired") != std::string::npos) {
+                std::ifstream rin(e.path(), std::ios::binary);
+                const std::vector<uint8_t> rb((std::istreambuf_iterator<char>(rin)), {});
+                ASSERT_GE(rb.size(), 2u);
+                EXPECT_EQ(rb[rb.size() - 2], 0xFF);
+                EXPECT_EQ(rb.back(), 0xD9);
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found) << "no _repaired sidecar written";
+    }
+
+    // 2. Default (flag 0): no repair, no sidecar.
+    {
+        ApiRecoveryTemp tmp2("byteback_api_rec_norepair");
+        fs::create_directories(tmp2.destDir);
+        Seen seen;
+        bb_recover_options ropts{0, BB_CONFLICT_RENAME, 0};
+        const uint64_t ids[] = {static_cast<uint64_t>(recId)};
+        auto prog = [](uint32_t d, uint32_t t, void* u) {
+            if (d >= t) static_cast<Seen*>(u)->done.store(true);
+        };
+        auto res = [](const bb_recover_result* r, void* u) {
+            auto* b = static_cast<Seen*>(u);
+            b->status = r->status;
+            b->repaired = r->repaired;
+            b->outPath = r->path;
+        };
+        ASSERT_EQ(bb_recover_files_ex(session, ids, 1, tmp2.destDir.c_str(), &ropts, prog, res, &seen), 0)
+            << bb_last_error();
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!seen.done.load() && std::chrono::steady_clock::now() < dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_TRUE(seen.done.load());
+        ASSERT_EQ(seen.status, BB_RECOVER_OK);
+        EXPECT_EQ(seen.repaired, 0);
+        bool sidecar = false;
+        for (const auto& e : fs::directory_iterator(tmp2.destDir)) {
+            if (e.path().stem().string().find("_repaired") != std::string::npos) sidecar = true;
+        }
+        EXPECT_FALSE(sidecar) << "sidecar must never appear without the opt-in";
+    }
+
+    bb_scan_destroy(session);
+}

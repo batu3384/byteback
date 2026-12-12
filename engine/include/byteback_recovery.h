@@ -60,18 +60,21 @@ public:
     // Recover a single file from disk using its data runs (cluster chain)
     RecoveryResult recoverFile(DiskReader& reader, const FileRecord& record, 
                                const std::string& destDir, ProgressCallback onProgress = nullptr,
-                               std::atomic<bool>* isRunning = nullptr);
+                               std::atomic<bool>* isRunning = nullptr,
+                               bool repairEnabled = false);
 
     // Recover a carved file (contiguous sectors, no cluster chain)
     RecoveryResult recoverCarvedFile(DiskReader& reader, const FileRecord& record,
                                      const std::string& destDir, ProgressCallback onProgress = nullptr,
-                                     std::atomic<bool>* isRunning = nullptr);
+                                     std::atomic<bool>* isRunning = nullptr,
+                                     bool repairEnabled = false);
 
     BatchRecoverySummary recoverFilesBatch(DiskReader& reader,
                                            const std::vector<FileRecord>& records,
                                            const std::string& destDir,
                                            ProgressCallback onProgress = nullptr,
-                                           std::atomic<bool>* isRunning = nullptr);
+                                           std::atomic<bool>* isRunning = nullptr,
+                                           bool repairEnabled = false);
 };
 
 } // namespace byteback

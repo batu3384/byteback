@@ -1323,72 +1323,78 @@
         <translation>Özgün klasör yapısını koru</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="182"/>
+        <location filename="../qml/RecoveryPage.qml" line="179"/>
+        <location filename="../qml/RecoveryPage.qml" line="180"/>
+        <source>Attempt repair on damaged photos and videos</source>
+        <translation>HasarlÄ± fotoÄraf ve videolarÄ± onarmayÄ± dene</translation>
+    </message>
+    <message>
+        <location filename="../qml/RecoveryPage.qml" line="192"/>
         <source>If a file already exists:</source>
         <translation>Aynı adda dosya varsa:</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="191"/>
+        <location filename="../qml/RecoveryPage.qml" line="201"/>
         <source>Rename new file</source>
         <translation>Yeni dosyayı yeniden adlandır</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="191"/>
+        <location filename="../qml/RecoveryPage.qml" line="201"/>
         <source>Skip existing</source>
         <translation>Var olanı atla</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="191"/>
+        <location filename="../qml/RecoveryPage.qml" line="201"/>
         <source>Replace existing</source>
         <translation>Var olanın üzerine yaz</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="192"/>
+        <location filename="../qml/RecoveryPage.qml" line="202"/>
         <source>Existing file handling</source>
         <translation>Var olan dosya işlemi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="206"/>
+        <location filename="../qml/RecoveryPage.qml" line="216"/>
         <source>Stop recovery</source>
         <translation>Kurtarmayı durdur</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="206"/>
+        <location filename="../qml/RecoveryPage.qml" line="216"/>
         <source>Start recovery</source>
         <translation>Kurtarmayı başlat</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="206"/>
+        <location filename="../qml/RecoveryPage.qml" line="216"/>
         <source>Recover again</source>
         <translation>Tekrar kurtar</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="232"/>
+        <location filename="../qml/RecoveryPage.qml" line="242"/>
         <source>Stopped</source>
         <translation>Durduruldu</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="239"/>
+        <location filename="../qml/RecoveryPage.qml" line="249"/>
         <source>%1 recovered</source>
         <translation>%1 kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="240"/>
+        <location filename="../qml/RecoveryPage.qml" line="250"/>
         <source>%1 of %2 processed</source>
         <translation>%1 / %2 işlendi</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="247"/>
+        <location filename="../qml/RecoveryPage.qml" line="257"/>
         <source>%1 not recovered</source>
         <translation>%1 kurtarılamadı</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="373"/>
+        <location filename="../qml/RecoveryPage.qml" line="383"/>
         <source>Back to files</source>
         <translation>Dosyalara dön</translation>
     </message>
     <message>
-        <location filename="../qml/RecoveryPage.qml" line="383"/>
+        <location filename="../qml/RecoveryPage.qml" line="393"/>
         <source>Open folder</source>
         <translation>Klasörü aç</translation>
     </message>
@@ -1782,143 +1788,148 @@
         <translation>Bu şifreli oturumu açmak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1478"/>
+        <location filename="../src/scan_controller.cpp" line="1479"/>
         <source>Not enough free space in the chosen folder. Free up space or pick another drive.</source>
         <translation>Seçilen klasörde yeterli boş alan yok. Yer açın veya başka bir sürücü seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1480"/>
+        <location filename="../src/scan_controller.cpp" line="1481"/>
         <source>The chosen folder could not be found. Pick an existing folder on another drive.</source>
         <translation>Seçilen klasör bulunamadı. Başka bir sürücüde var olan bir klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1483"/>
+        <location filename="../src/scan_controller.cpp" line="1484"/>
         <source>This folder is on the drive you are recovering from. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma yapılan sürücü üzerinde. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1485"/>
+        <location filename="../src/scan_controller.cpp" line="1486"/>
         <source>This folder cannot be used for recovery. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma için kullanılamaz. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1534"/>
+        <location filename="../src/scan_controller.cpp" line="1535"/>
         <source>Recovered</source>
         <translation>Kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1537"/>
+        <location filename="../src/scan_controller.cpp" line="1535"/>
+        <source>Recovered (repaired)</source>
+        <translation>KurtarÄ±ldÄ± (onarÄ±ldÄ±)</translation>
+    </message>
+    <message>
+        <location filename="../src/scan_controller.cpp" line="1538"/>
         <source>Not recovered. The file&apos;s data is no longer on this drive.</source>
         <translation>Kurtarılamadı. Dosyanın verisi artık bu sürücüde değil.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1540"/>
+        <location filename="../src/scan_controller.cpp" line="1541"/>
         <source>Not recovered. The file could not be saved to this folder.</source>
         <translation>Kurtarılamadı. Dosya bu klasöre kaydedilemedi.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1543"/>
+        <location filename="../src/scan_controller.cpp" line="1544"/>
         <source>Skipped. A file with the same name already exists.</source>
         <translation>Atlandı. Aynı adlı bir dosya zaten var.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1546"/>
+        <location filename="../src/scan_controller.cpp" line="1547"/>
         <source>Not recovered. Recovery stopped. Any partial copy is incomplete.</source>
         <translation>Kurtarılamadı. Kurtarma durduruldu. Kısmi kopyalar eksiktir.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1593"/>
+        <location filename="../src/scan_controller.cpp" line="1594"/>
         <source>Could not read this file. %1</source>
         <translation>Bu dosya okunamadı. %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1603"/>
-        <location filename="../src/scan_controller.cpp" line="1627"/>
+        <location filename="../src/scan_controller.cpp" line="1604"/>
+        <location filename="../src/scan_controller.cpp" line="1628"/>
         <source>No scan session is active.</source>
         <translation>Etkin bir tarama oturumu yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1632"/>
+        <location filename="../src/scan_controller.cpp" line="1633"/>
         <source>No source drive or image is loaded.</source>
         <translation>Yüklü bir kaynak sürücü veya imaj yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1695"/>
+        <location filename="../src/scan_controller.cpp" line="1696"/>
         <source>Enter a hex or text pattern to search.</source>
         <translation>Aramak için bir onaltılık desen veya metin girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1707"/>
+        <location filename="../src/scan_controller.cpp" line="1708"/>
         <source>Enter an even number of valid hexadecimal characters (e.g. 89 50 4E 47).</source>
         <translation>Çift sayıda geçerli onaltılık karakter girin (örn. 89 50 4E 47).</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1713"/>
-        <location filename="../src/scan_controller.cpp" line="1720"/>
+        <location filename="../src/scan_controller.cpp" line="1714"/>
+        <location filename="../src/scan_controller.cpp" line="1721"/>
         <source>Pattern must be between 1 and 64 bytes.</source>
         <translation>Desen 1 ile 64 bayt arasında olmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1859"/>
+        <location filename="../src/scan_controller.cpp" line="1860"/>
         <source>Start a scan first; there is no activity log yet.</source>
         <translation>Önce bir tarama başlatın; henüz etkinlik günlüğü yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1866"/>
-        <location filename="../src/scan_controller.cpp" line="1901"/>
+        <location filename="../src/scan_controller.cpp" line="1867"/>
+        <location filename="../src/scan_controller.cpp" line="1902"/>
         <source>Activity log verified: %1 entries, no changes detected.</source>
         <translation>Etkinlik günlüğü doğrulandı: %1 kayıt, değişiklik saptanmadı.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1869"/>
-        <location filename="../src/scan_controller.cpp" line="1904"/>
+        <location filename="../src/scan_controller.cpp" line="1870"/>
+        <location filename="../src/scan_controller.cpp" line="1905"/>
         <source>Activity log check failed at line %1: %2</source>
         <translation>Etkinlik günlüğü denetimi %1. satırda başarısız: %2</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1873"/>
-        <location filename="../src/scan_controller.cpp" line="1908"/>
+        <location filename="../src/scan_controller.cpp" line="1874"/>
+        <location filename="../src/scan_controller.cpp" line="1909"/>
         <source>Activity log check failed: %1</source>
         <translation>Etkinlik günlüğü denetimi başarısız: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1882"/>
+        <location filename="../src/scan_controller.cpp" line="1883"/>
         <source>Checking activity log…</source>
         <translation>Etkinlik günlüğü denetleniyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1994"/>
+        <location filename="../src/scan_controller.cpp" line="1995"/>
         <source>Export failed. Choose a folder on a different drive and try again.</source>
         <translation>Dışa aktarma başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2001"/>
+        <location filename="../src/scan_controller.cpp" line="2002"/>
         <source>Exporting CSV…</source>
         <translation>CSV dışa aktarılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2012"/>
+        <location filename="../src/scan_controller.cpp" line="2013"/>
         <source>Export failed. Choose another folder and try again.</source>
         <translation>Dışa aktarma başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2013"/>
-        <location filename="../src/scan_controller.cpp" line="2168"/>
+        <location filename="../src/scan_controller.cpp" line="2014"/>
+        <location filename="../src/scan_controller.cpp" line="2169"/>
         <source>Saved %1</source>
         <translation>Kaydedildi: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2148"/>
+        <location filename="../src/scan_controller.cpp" line="2149"/>
         <source>Report failed. Choose a folder on a different drive and try again.</source>
         <translation>Rapor başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2155"/>
+        <location filename="../src/scan_controller.cpp" line="2156"/>
         <source>Writing report…</source>
         <translation>Rapor yazılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2167"/>
+        <location filename="../src/scan_controller.cpp" line="2168"/>
         <source>Report failed. Choose another folder and try again.</source>
         <translation>Rapor başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>

@@ -363,6 +363,7 @@ struct RecoverJob {
     std::shared_ptr<byteback::VirtualRaid> raid; // assembled RAID set, when the source is one
     std::shared_ptr<byteback::DiskReader> fvek; // unlocked key of an encrypted source, if any
     bool preserveStructure = false;
+    bool repairCorruptedMedia = false;
     bb_conflict_policy conflictPolicy = BB_CONFLICT_RENAME;
 };
 
@@ -421,13 +422,14 @@ void fireProgress(const RecoverJob& job, uint32_t done, uint32_t total) {
 }
 
 void fireResult(const RecoverJob& job, size_t index, bb_recover_status status,
-                const std::string& path, const std::string& error) {
+                const std::string& path, const std::string& error, int repaired = 0) {
     if (!job.resultCb) return;
     bb_recover_result r{};
     r.file_id = index < job.ids.size() ? job.ids[index] : 0;
     r.status = status;
     byteback::api::copyTruncated(r.path, sizeof(r.path), path);
     byteback::api::copyTruncated(r.error, sizeof(r.error), error);
+    r.repaired = repaired;
     try {
         job.resultCb(&r, job.user);
     } catch (...) {
@@ -523,7 +525,7 @@ void recoverWorker(RecoverJob job) {
                     if (readyToWrite) {
                         if (!rec.residentData.empty()) {
                             byteback::DiskReader unusedReader;
-                            one = engine.recoverFile(unusedReader, rec, targetDir, nullptr, &running);
+                            one = engine.recoverFile(unusedReader, rec, targetDir, nullptr, &running, job.repairCorruptedMedia);
                         } else if (!byteback::vssDevicePathFromRecord(rec).empty()) {
                             byteback::DiskReader vssReader;
                             std::string err;
@@ -532,7 +534,7 @@ void recoverWorker(RecoverJob job) {
                                 one.success = false;
                                 one.error = err;
                             } else {
-                                one = engine.recoverFile(vssReader, rec, targetDir, nullptr, &running);
+                                one = engine.recoverFile(vssReader, rec, targetDir, nullptr, &running, job.repairCorruptedMedia);
                             }
                         } else {
                             if (!sharedBound) {
@@ -546,7 +548,7 @@ void recoverWorker(RecoverJob job) {
                                 one.success = false;
                                 one.error = sharedBindErr;
                             } else {
-                                one = engine.recoverFile(sharedReader, rec, targetDir, nullptr, &running);
+                                one = engine.recoverFile(sharedReader, rec, targetDir, nullptr, &running, job.repairCorruptedMedia);
                             }
                         }
                     }
@@ -588,7 +590,7 @@ void recoverWorker(RecoverJob job) {
             // Per-file outcome: a dead source or failed write is visible in
             // the ABI now instead of hiding inside the progress count.
             if (byteback::countsAsRecovered(one)) {
-                fireResult(job, index, BB_RECOVER_OK, one.destPath, "");
+                fireResult(job, index, BB_RECOVER_OK, one.destPath, "", one.repairedPath.empty() ? 0 : 1);
             } else if (one.cancelled) {
                 fireResult(job, index, BB_RECOVER_ABORTED, "", one.error);
             } else if (one.success) {
@@ -795,6 +797,7 @@ int bb_recover_files_ex(bb_scan_session* s, const uint64_t* file_ids, uint32_t c
     job.raid = s->raid;
     if (opts) {
         job.preserveStructure = opts->preserve_structure != 0;
+        job.repairCorruptedMedia = opts->repair_corrupted_media != 0;
         job.conflictPolicy = static_cast<bb_conflict_policy>(opts->conflict_policy);
     }
 

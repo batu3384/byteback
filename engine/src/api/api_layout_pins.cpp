@@ -74,7 +74,8 @@ static_assert(offsetof(bb_recover_result, file_id) == 0, "bb_recover_result.file
 static_assert(offsetof(bb_recover_result, status) == 8, "bb_recover_result.status offset changed");
 static_assert(offsetof(bb_recover_result, path) == 12, "bb_recover_result.path offset changed");
 static_assert(offsetof(bb_recover_result, error) == 1036, "bb_recover_result.error offset changed");
-static_assert(sizeof(bb_recover_result) == 1296, "bb_recover_result size changed");
+static_assert(offsetof(bb_recover_result, repaired) == 1292, "bb_recover_result.repaired offset changed");
+static_assert(sizeof(bb_recover_result) == 1296, "bb_recover_result size changed"); // repaired fills the old tail padding
 
 // Enum representation: both enums cross the ABI (inside bb_recover_result
 // and as the bb_scan_event_cb parameter), so their underlying size is part
@@ -122,7 +123,7 @@ static_assert(sizeof(bb_raid_layout_report) == 248, "bb_raid_layout_report size 
 static_assert(std::is_trivially_copyable<bb_recover_options>::value &&
               std::is_standard_layout<bb_recover_options>::value,
               "bb_recover_options ABI safety");
-static_assert(sizeof(bb_recover_options) == 8, "bb_recover_options size changed");
+static_assert(sizeof(bb_recover_options) == 12, "bb_recover_options size changed");
 
 static_assert(std::is_trivially_copyable<bb_file_filter>::value &&
               std::is_standard_layout<bb_file_filter>::value,

@@ -1437,7 +1437,7 @@ void ScanController::toggleLanguage()
 }
 
 void ScanController::startRecovery(const QString& destination, bool preserveStructure,
-                                   int conflictPolicy)
+                                   int conflictPolicy, bool repairMedia)
 {
     if (session_ == nullptr || recoveryRunning_ || destination.trimmed().isEmpty()) {
         return;
@@ -1465,6 +1465,7 @@ void ScanController::startRecovery(const QString& destination, bool preserveStru
     const QByteArray folder = destination.toUtf8();
     bb_recover_options ropts{};
     ropts.preserve_structure = preserveStructure ? 1 : 0;
+    ropts.repair_corrupted_media = repairMedia ? 1 : 0;
     ropts.conflict_policy = (conflictPolicy >= BB_CONFLICT_RENAME &&
                              conflictPolicy <= BB_CONFLICT_OVERWRITE)
                                 ? conflictPolicy
@@ -1531,7 +1532,7 @@ void ScanController::recoveryResultCallback(const bb_recover_result* result, voi
     QString outcome;
     switch (result->status) {
     case BB_RECOVER_OK:
-        outcome = tr("Recovered");
+        outcome = result->repaired ? tr("Recovered (repaired)") : tr("Recovered");
         break;
     case BB_RECOVER_SOURCE_GONE:
         outcome = tr("Not recovered. The file's data is no longer on this drive.");

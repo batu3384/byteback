@@ -171,6 +171,16 @@ Item {
                     onToggled: if (!page.running && page.scan.resetRecovery) page.scan.resetRecovery()
                 }
 
+                AppCheck {
+                    id: repairMedia
+                    tokens: page.tokens
+                    checked: false
+                    enabled: !page.running
+                    text: qsTr("Attempt repair on damaged photos and videos")
+                    Accessible.name: qsTr("Attempt repair on damaged photos and videos")
+                    onToggled: if (!page.running && page.scan.resetRecovery) page.scan.resetRecovery()
+                }
+
                 Row {
                     spacing: 8
 
@@ -207,7 +217,7 @@ Item {
                     enabled: page.running || (page.destination.length > 0 &&
                              page.scan.resultsModel.selectedCount > 0)
                     onClicked: page.running ? page.scan.stopRecovery()
-                                            : page.scan.startRecovery(page.destination, preserveFolders.checked, conflictPolicy.currentIndex)
+                                            : page.scan.startRecovery(page.destination, preserveFolders.checked, conflictPolicy.currentIndex, repairMedia.checked)
                 }
             }
         }

@@ -4,6 +4,7 @@
 #include "fs/refs_integrity.h"
 #include "carver/file_validators.h"
 #include "carver/structural_parsers.h"
+#include "recovery/media_repair.h"
 #include "byteback_io.h"
 #include <algorithm>
 #include <cctype>
@@ -185,22 +186,38 @@ bool writeRepairedSidecar(RecoveryResult& result, const std::vector<uint8_t>& bu
     return true;
 }
 
-void maybeAppendJpegEoiOnDisk(RecoveryResult& result, const FileRecord& record) {
+// Read the whole recovered file, run the phase-1C repair pass and, when the
+// pass produced a repaired byte stream, write it as a _repaired sidecar.
+// destPath always keeps the recovered bytes (forensic default).
+void repairWith(RecoveryResult& result, const FileRecord& record,
+                const char* extA, const char* extB,
+                repair::RepairOutcome (*fn)(const uint8_t*, size_t)) {
     const std::string ext = extensionFromRecord(record);
-    if (ext != "jpg" && ext != "jpeg") return;
+    if (ext != extA && (!extB || ext != extB)) return;
     if (result.destPath.empty()) return;
     std::ifstream in(utf8Path(result.destPath), std::ios::binary | std::ios::ate);
     if (!in) return;
     const std::streamoff sz = in.tellg();
-    if (sz <= 0 || sz > static_cast<std::streamoff>(16 << 20)) return;
+    // shortcut: 128 MiB cap keeps repair memory transient for one file;
+    // larger media is left bit-exact even when the user opted in.
+    if (sz <= 0 || sz > static_cast<std::streamoff>(128 << 20)) return;
     const size_t n = static_cast<size_t>(sz);
     in.seekg(0);
     std::vector<uint8_t> buf(n);
     in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
     if (static_cast<size_t>(in.gcount()) != n) return;
     in.close();
-    if (!carver::appendMissingJpegEoi(buf)) return;
-    writeRepairedSidecar(result, buf);
+    repair::RepairOutcome outcome = fn(buf.data(), buf.size());
+    if (!outcome.repaired || outcome.data.empty()) return;
+    writeRepairedSidecar(result, outcome.data);
+}
+
+void maybeRepairJpegOnDisk(RecoveryResult& result, const FileRecord& record) {
+    repairWith(result, record, "jpg", "jpeg", &repair::repairJpeg);
+}
+
+void maybeRepairPngOnDisk(RecoveryResult& result, const FileRecord& record) {
+    repairWith(result, record, "png", nullptr, &repair::repairPng);
 }
 
 void maybeRebuildPdfXrefOnDisk(RecoveryResult& result, const FileRecord& record) {
@@ -241,12 +258,16 @@ void maybeRebuildZipDirectoryOnDisk(RecoveryResult& result, const FileRecord& re
     writeRepairedSidecar(result, buf);
 }
 
-void applyPostRecoveryValidation(RecoveryResult& result, const FileRecord& record) {
+void applyPostRecoveryValidation(RecoveryResult& result, const FileRecord& record,
+                                    bool repairEnabled) {
     if (!result.success || result.destPath.empty()) return;
 
-    maybeAppendJpegEoiOnDisk(result, record);
-    maybeRebuildPdfXrefOnDisk(result, record);
-    maybeRebuildZipDirectoryOnDisk(result, record);
+    if (repairEnabled) {
+        maybeRepairJpegOnDisk(result, record);
+        maybeRepairPngOnDisk(result, record);
+        maybeRebuildPdfXrefOnDisk(result, record);
+        maybeRebuildZipDirectoryOnDisk(result, record);
+    }
 
     checkSizeConsistency(result, record);
 

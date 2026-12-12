@@ -237,6 +237,12 @@ typedef enum {
 typedef struct {
   int preserve_structure; // 0 = flat in dest_dir, 1 = recreate sanitized relative directories
   int conflict_policy;    // bb_conflict_policy
+  // 0 = bit-for-bit forensic output (default): recovered bytes are never
+  // rewritten. Non-zero = opt in to best-effort media repair: truncated or
+  // stripped JPEG/PNG (and damaged PDF/ZIP containers) may produce an
+  // additional "_repaired" sidecar file next to the output; the primary
+  // output is untouched either way and bb_recover_result.repaired flags it.
+  int repair_corrupted_media;
 } bb_recover_options;
 
 /*
@@ -250,6 +256,10 @@ typedef struct {
   bb_recover_status status;
   char             path[1024];
   char             error[256];
+  // Non-zero when recovery produced a "_repaired" sidecar beside path
+  // (only possible when repair_corrupted_media was opted in). The primary
+  // output at path always keeps the recovered bytes untouched.
+  int              repaired;
 } bb_recover_result;
 typedef void (*bb_recover_result_cb)(const bb_recover_result* result, void* user);
 typedef void (*bb_recover_progress_cb)(uint32_t done, uint32_t total, void* user);

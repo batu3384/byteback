@@ -158,7 +158,7 @@ public:
 
     // Recovers every selected file into destination. Only one batch runs at a time.
     Q_INVOKABLE void startRecovery(const QString& destination, bool preserveStructure = false,
-                                   int conflictPolicy = 0);
+                                   int conflictPolicy = 0, bool repairMedia = false);
     Q_INVOKABLE void stopRecovery();
     Q_INVOKABLE void resetRecovery();
     Q_INVOKABLE QString localPath(const QUrl& url) const { return url.toLocalFile(); }

@@ -42,11 +42,25 @@ std::vector<uint8_t> minimalJpegBytes() {
     jpeg.push_back(0x00);
     jpeg.push_back(0x03);
     jpeg.push_back(0x00);
+    // SOF0: 8x8 single-component — repair passes require a frame header.
+    jpeg.push_back(0xFF);
+    jpeg.push_back(0xC0);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x0B);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x11);
+    jpeg.push_back(0x00);
     jpeg.push_back(0xFF);
     jpeg.push_back(0xDA);
     jpeg.push_back(0x00);
     jpeg.push_back(0x02);
-    for (int i = 0; i < 20; ++i) jpeg.push_back(0x00);
+    for (int i = 0; i < 20; ++i) jpeg.push_back(0x11);
     jpeg.push_back(0xFF);
     jpeg.push_back(0xD9);
     return jpeg;
@@ -95,7 +109,7 @@ TEST_F(RecoveryEngineTest, TruncatedJpegRecoverAppendsEoi) {
     rec.source = "carver";
 
     RecoveryEngine engine;
-    auto result = engine.recoverFile(reader, rec, dest_);
+    auto result = engine.recoverFile(reader, rec, dest_, nullptr, nullptr, true);
     EXPECT_TRUE(result.success) << result.error;
     ASSERT_FALSE(result.destPath.empty());
     std::ifstream in(result.destPath, std::ios::binary);
@@ -110,6 +124,36 @@ TEST_F(RecoveryEngineTest, TruncatedJpegRecoverAppendsEoi) {
     EXPECT_EQ(repaired[repaired.size() - 2], 0xFF);
     EXPECT_EQ(repaired.back(), 0xD9);
     EXPECT_GE(result.validationScore, 90);
+}
+
+TEST_F(RecoveryEngineTest, TruncatedJpegBitExactWhenRepairDisabled) {
+    // Honesty invariant: without the opt-in flag the recovered bytes are
+    // written exactly as read and no _repaired sidecar appears.
+    auto jpeg = minimalJpegBytes();
+    jpeg.resize(jpeg.size() - 2); // drop EOI: repairable shape
+
+    std::vector<uint8_t> img(512 * 4, 0);
+    std::memcpy(img.data() + 512, jpeg.data(), jpeg.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+
+    FileRecord rec;
+    rec.name = "photo.jpg";
+    rec.sizeBytes = jpeg.size();
+    rec.startSector = 1;
+    rec.source = "carver";
+
+    RecoveryEngine engine;
+    auto result = engine.recoverFile(reader, rec, dest_); // no repair flag
+    ASSERT_FALSE(result.destPath.empty());
+    EXPECT_TRUE(result.repairedPath.empty())
+        << "repair must never run without the explicit opt-in";
+    std::ifstream in(result.destPath, std::ios::binary);
+    std::vector<uint8_t> out((std::istreambuf_iterator<char>(in)), {});
+    ASSERT_EQ(out.size(), jpeg.size());
+    EXPECT_EQ(std::memcmp(out.data(), jpeg.data(), jpeg.size()), 0)
+        << "destPath bytes must match the source bit-for-bit";
 }
 
 TEST_F(RecoveryEngineTest, TruncatedPdfRecoverRebuildsXref) {
@@ -130,7 +174,7 @@ TEST_F(RecoveryEngineTest, TruncatedPdfRecoverRebuildsXref) {
     rec.source = "carver";
 
     RecoveryEngine engine;
-    auto result = engine.recoverFile(reader, rec, dest_);
+    auto result = engine.recoverFile(reader, rec, dest_, nullptr, nullptr, true);
     EXPECT_TRUE(result.success) << result.error;
     ASSERT_FALSE(result.destPath.empty());
     std::ifstream in(result.destPath, std::ios::binary);
@@ -179,7 +223,7 @@ TEST_F(RecoveryEngineTest, TruncatedZipRecoverRebuildsDirectory) {
     rec.source = "carver";
 
     RecoveryEngine engine;
-    auto result = engine.recoverFile(reader, rec, dest_);
+    auto result = engine.recoverFile(reader, rec, dest_, nullptr, nullptr, true);
     EXPECT_TRUE(result.success) << result.error;
     ASSERT_FALSE(result.destPath.empty());
     std::ifstream in(result.destPath, std::ios::binary);

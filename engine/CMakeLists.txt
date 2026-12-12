@@ -104,6 +104,7 @@ set(CORE_SOURCES
   src/recovery/recovery_engine.cpp
   src/recovery/path_util.cpp
   src/recovery/validation.cpp
+  src/recovery/media_repair.cpp
   src/recovery/preview_reader.cpp
   src/api/api_drives.cpp
   src/api/api_expert.cpp
@@ -246,6 +247,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_ntfs_thumbcache.cpp
     tests/test_structural_parsers.cpp
     tests/test_video_reconstructor.cpp
+    tests/test_media_repair.cpp
     tests/test_carve_parallel.cpp
     tests/test_dedup_index.cpp
     tests/test_discovery_sources.cpp

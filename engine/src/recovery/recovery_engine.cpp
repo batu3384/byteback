@@ -66,7 +66,7 @@ void resilientRead(DiskReader& reader, uint64_t off, uint32_t want, uint8_t* dst
 
 void finishRecoverWrite(RecoveryResult& result, uint64_t bytes, const std::string& md5,
                         const FileRecord& record, bool cancelled, bool writeFailed = false,
-                        const std::string& sha256 = {}) {
+                        const std::string& sha256 = {}, bool repairEnabled = false) {
     result.bytesRecovered = bytes;
     result.md5Hash = md5;
     result.sha256Hash = sha256;
@@ -98,7 +98,7 @@ void finishRecoverWrite(RecoveryResult& result, uint64_t bytes, const std::strin
         return;
     }
     result.success = true;
-    applyPostRecoveryValidation(result, record);
+    applyPostRecoveryValidation(result, record, repairEnabled);
 }
 
 } // namespace
@@ -434,7 +434,7 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
 
 RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord& record,
                                             const std::string& destDir, RecoveryEngine::ProgressCallback onProgress,
-                                            std::atomic<bool>* isRunning) {
+                                            std::atomic<bool>* isRunning, bool repairEnabled) {
     RecoveryResult result;
     result.success = false;
     result.bytesRecovered = 0;
@@ -482,7 +482,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         result.md5Hash = md5ctx.finalHex();
         result.sha256Hash = sha256ctx.finalHex();
         if (onProgress) onProgress(n, n);
-        applyPostRecoveryValidation(result, record);
+        applyPostRecoveryValidation(result, record, repairEnabled);
         return result;
     }
 
@@ -493,7 +493,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
 
     if (record.runs.empty()) {
         if (record.source == "carver" || record.source == "carver_bgc" || record.source.empty()) {
-            return recoverCarvedFile(reader, record, destDir, onProgress, isRunning);
+            return recoverCarvedFile(reader, record, destDir, onProgress, isRunning, repairEnabled);
         }
         result.error = "no data runs; resident content not extracted";
         return result;
@@ -733,7 +733,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         outFile.close();
         finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
                            isRunning && !(*isRunning), writeFailed || outFile.fail(),
-                           sha256ctx.finalHex());
+                           sha256ctx.finalHex(), repairEnabled);
         return result;
     }
 
@@ -822,13 +822,13 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
     outFile.close();
     finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
                        isRunning && !(*isRunning), writeFailed || outFile.fail(),
-                       sha256ctx.finalHex());
+                       sha256ctx.finalHex(), repairEnabled);
     return result;
 }
 
 RecoveryResult RecoveryEngine::recoverCarvedFile(DiskReader& reader, const FileRecord& record,
                                                   const std::string& destDir, RecoveryEngine::ProgressCallback onProgress,
-                                                  std::atomic<bool>* isRunning) {
+                                                  std::atomic<bool>* isRunning, bool repairEnabled) {
     RecoveryResult result;
     result.success = false;
     result.bytesRecovered = 0;
@@ -907,7 +907,7 @@ RecoveryResult RecoveryEngine::recoverCarvedFile(DiskReader& reader, const FileR
     outFile.close();
     finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
                        isRunning && !(*isRunning), writeFailed || outFile.fail(),
-                       sha256ctx.finalHex());
+                       sha256ctx.finalHex(), repairEnabled);
     return result;
 }
 
@@ -915,12 +915,12 @@ BatchRecoverySummary RecoveryEngine::recoverFilesBatch(DiskReader& reader,
                                                        const std::vector<FileRecord>& records,
                                                        const std::string& destDir,
                                                        ProgressCallback onProgress,
-                                                       std::atomic<bool>* isRunning) {
+                                                       std::atomic<bool>* isRunning, bool repairEnabled) {
     BatchRecoverySummary summary;
     summary.results.reserve(records.size());
     for (const auto& record : records) {
         if (isRunning && !(*isRunning)) break;
-        RecoveryResult one = recoverFile(reader, record, destDir, onProgress, isRunning);
+        RecoveryResult one = recoverFile(reader, record, destDir, onProgress, isRunning, repairEnabled);
         summary.results.push_back(one);
         if (one.success) ++summary.succeeded;
         else ++summary.failed;
