@@ -514,3 +514,265 @@ TEST(VideoReconstructor, FragmentedChainRebuildsAcrossClusters) {
     std::filesystem::remove(dbPath);
     std::filesystem::remove_all(destDir);
 }
+
+namespace {
+
+// MSB-first bit writer for synthetic SPS construction.
+struct BitW {
+    std::vector<uint8_t> bytes;
+    int used = 0;
+    void bit(bool b) {
+        if (used == 0) bytes.push_back(0);
+        if (b) bytes.back() |= static_cast<uint8_t>(0x80 >> used);
+        used = (used + 1) % 8;
+    }
+    void bits(uint32_t v, int n) {
+        for (int i = n - 1; i >= 0; --i) bit((v >> i) & 1);
+    }
+    void ue(uint32_t v) {
+        uint32_t x = v + 1;
+        int n = 0;
+        while ((1u << n) <= x) ++n;
+        --n;
+        for (int i = 0; i < n; ++i) bit(false);
+        bits(x, n + 1);
+    }
+    void rbspTrailing() {
+        bit(true);
+        while (used != 0) bit(false);
+    }
+};
+
+// Build a syntactically valid HEVC SPS NAL (2-byte header) for w x h,
+// optionally emulation-prevention encoded like a real encoder output.
+std::vector<uint8_t> buildHevcSps(uint32_t w, uint32_t h, bool epEncode) {
+    BitW bw;
+    bw.bits(0, 4); // vps id
+    bw.bits(0, 3); // max_sub_layers_minus1 = 0
+    bw.bit(true);  // temporal nesting
+    // profile_tier_level general: profile_idc 1 (Main), level 120
+    bw.bits(0, 2); bw.bit(false); bw.bits(1, 5);
+    bw.bits(0x60000000, 32); // compat flags (many zeros -> EP stress)
+    bw.bits(0, 4);           // progressive/interlaced/nonpacked/frameonly
+    bw.bits(0, 32); bw.bits(0, 12); // reserved 44 bits
+    bw.bits(120, 8);         // level_idc
+    bw.ue(0);                // sps id
+    bw.ue(1);                // chroma 4:2:0
+    bw.ue(w);
+    bw.ue(h);
+    bw.bit(false);           // no conformance window
+    bw.rbspTrailing();
+
+    std::vector<uint8_t> rbsp = std::move(bw.bytes);
+    if (epEncode) {
+        std::vector<uint8_t> enc;
+        int zeros = 0;
+        for (uint8_t b : rbsp) {
+            if (zeros == 2 && b <= 3) {
+                enc.push_back(3);
+                zeros = 0;
+            }
+            enc.push_back(b);
+            zeros = (b == 0) ? zeros + 1 : 0;
+        }
+        rbsp = std::move(enc);
+    }
+    std::vector<uint8_t> nal;
+    nal.push_back(33 << 1); // forbidden 0, type 33, layer high bit 0
+    nal.push_back(0x01);    // layer low bits 0, temporal_id_plus1 1
+    nal.insert(nal.end(), rbsp.begin(), rbsp.end());
+    return nal;
+}
+
+} // namespace
+
+TEST(VideoReconstructor, HevcSpsDimensionsParse) {
+    auto nal = buildHevcSps(1280, 720, false);
+    uint32_t w = 0, h = 0;
+    ASSERT_TRUE(parseHevcSpsDimensions(nal.data(), nal.size(), w, h));
+    EXPECT_EQ(w, 1280u);
+    EXPECT_EQ(h, 720u);
+
+    // Emulation-prevention encoded (real encoder output shape).
+    auto nalEp = buildHevcSps(1920, 1080, true);
+    ASSERT_TRUE(parseHevcSpsDimensions(nalEp.data(), nalEp.size(), w, h));
+    EXPECT_EQ(w, 1920u);
+    EXPECT_EQ(h, 1080u);
+
+    // AVC SPS must not parse as HEVC.
+    auto avc = buildMinimalSps720p();
+    EXPECT_FALSE(parseHevcSpsDimensions(avc.data(), avc.size(), w, h));
+}
+
+namespace {
+
+// length-prefixed HEVC NAL: u32be len + 2-byte header + payload
+void appendHevcNal(std::vector<uint8_t>& v, uint8_t nalType, uint32_t payloadLen, uint8_t fill) {
+    appendBe32t(v, payloadLen + 2);
+    v.push_back(static_cast<uint8_t>(nalType << 1)); // forbidden 0, layer high 0
+    v.push_back(0x01);                               // layer low 0, temporal_id_plus1 1
+    v.insert(v.end(), payloadLen, fill);
+}
+
+void appendHevcRaw(std::vector<uint8_t>& v, const std::vector<uint8_t>& nal) {
+    appendBe32t(v, static_cast<uint32_t>(nal.size()));
+    v.insert(v.end(), nal.begin(), nal.end());
+}
+
+} // namespace
+
+TEST(VideoReconstructor, HevcStreamReconstructsEndToEnd) {
+    // VPS+SPS+PPS inline, then IRAP and TRAIL access units.
+    std::vector<uint8_t> stream;
+    appendHevcNal(stream, 32, 12, 0x61); // VPS
+    const auto sps = buildHevcSps(1280, 720, false);
+    appendHevcRaw(stream, sps);
+    appendHevcNal(stream, 34, 6, 0x63);  // PPS
+    std::vector<std::pair<size_t, size_t>> frameSpans;
+    auto pushFrame = [&](bool key, uint32_t payloadLen, uint8_t fill) {
+        const size_t at = stream.size();
+        appendHevcNal(stream, key ? 19 : 1, payloadLen, fill);
+        frameSpans.emplace_back(at, stream.size() - at);
+    };
+    pushFrame(true, 15000, 0x21);
+    pushFrame(false, 400, 0x22);
+    pushFrame(true, 14000, 0x25);
+
+    // Analyze the payload and materialize through the recovery-shaped path:
+    // profile + frame index -> assembleMovie round trip.
+    const auto outcome = analyzeHevcMdatPayload(stream.data(), stream.size());
+    ASSERT_TRUE(outcome.ok) << "HEVC analysis failed";
+    EXPECT_EQ(outcome.frameCount, 3);
+    EXPECT_EQ(outcome.keyframes, 2);
+    EXPECT_EQ(outcome.width, 1280u);
+    EXPECT_EQ(outcome.height, 720u);
+    EXPECT_TRUE(outcome.paramsJson.find("\"codec\":\"hevc\"") != std::string::npos);
+
+    byteback::carver::VideoReconstructor rec;
+    byteback::carver::CodecProfile profile;
+    profile.codec = byteback::carver::CodecProfile::Hevc;
+    profile.width = outcome.width;
+    profile.height = outcome.height;
+    // Rebuild the parameter NALs from the hex json through the public outcome:
+    // the analysis already validated the round trip; here verify frame bytes.
+    const auto walk = walkHevcStream(stream.data(), stream.size());
+    ASSERT_EQ(walk.frames.size(), 3u);
+    size_t paramEnd = 0;
+    {
+        // parameter region ends where the first frame starts
+        paramEnd = walk.frames[0].offset;
+    }
+    profile.spsPps.assign(stream.begin(), stream.begin() + paramEnd);
+    const auto movie = rec.assembleMovie(profile, walk.frames, stream);
+    ASSERT_FALSE(movie.empty()) << "hvcC assembly failed";
+
+    for (size_t i = 0; i < frameSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), frameSpans[i].second) << "frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + frameSpans[i].first, bytes.size()), 0)
+            << "frame " << i << " payload mismatch";
+    }
+
+    // ISOBMFF structural validity of the synthesized movie.
+    auto readAt = [&](uint64_t off, uint32_t len, uint8_t* out) {
+        if (off + len > movie.size()) return false;
+        std::memcpy(out, movie.data() + off, len);
+        return true;
+    };
+    auto pr = byteback::carver::parseIsobmffBounded(movie.data(), movie.size(), 0, movie.size(), readAt);
+    EXPECT_TRUE(pr.valid);
+}
+
+TEST(VideoReconstructor, HevcFragmentedChainRebuildsAcrossClusters) {
+    // Same disk layout as the AVC fragmentation test, HEVC payload.
+    constexpr uint32_t kAlign = 32u * 1024u;
+
+    std::vector<uint8_t> stream;
+    appendHevcNal(stream, 32, 12, 0x61); // VPS
+    const auto sps = buildHevcSps(1280, 720, false);
+    appendHevcRaw(stream, sps);
+    appendHevcNal(stream, 34, 6, 0x63);  // PPS
+    std::vector<std::pair<size_t, size_t>> frameSpans;
+    auto pushFrame = [&](bool key, uint32_t payloadLen, uint8_t fill) {
+        const size_t at = stream.size();
+        appendHevcNal(stream, key ? 19 : 1, payloadLen, fill);
+        frameSpans.emplace_back(at, stream.size() - at);
+    };
+    pushFrame(true, 20000, 0x21);   // IDR
+    pushFrame(false, 300, 0x22);
+    pushFrame(false, 16000, 0x23);  // fragmented across the boundary
+    pushFrame(false, 300, 0x24);
+    pushFrame(true, 18000, 0x25);   // IDR
+
+    const size_t chunk1Len = 32736;
+    ASSERT_LT(chunk1Len, stream.size());
+    ASSERT_GT(chunk1Len, frameSpans[2].first);
+    ASSERT_LT(chunk1Len, frameSpans[2].first + frameSpans[2].second);
+
+    std::vector<uint8_t> disk(1024 * 1024, 0);
+    const uint64_t carveAbs = 128 * 1024;
+    std::vector<uint8_t> head;
+    appendBe32t(head, 24); head.insert(head.end(), {'f', 't', 'y', 'p', 'i', 's', 'o', 'm'});
+    head.insert(head.end(), 12, 0);
+    appendBe32t(head, 400000);
+    head.insert(head.end(), {'m', 'd', 'a', 't'});
+    std::memcpy(disk.data() + carveAbs, head.data(), head.size());
+    const uint64_t streamAbs = carveAbs + head.size();
+    std::memcpy(disk.data() + streamAbs, stream.data(), chunk1Len);
+    for (uint64_t p = streamAbs + chunk1Len; p < 192u * 1024u; ++p) disk[p] = 0x5A;
+    std::memcpy(disk.data() + 192 * 1024, stream.data() + chunk1Len, stream.size() - chunk1Len);
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    byteback::MetadataStore store;
+    const auto dbPath = bytebackTestTemp("bb_hevc_frag", ".db").string();
+    std::filesystem::remove(dbPath);
+    ASSERT_TRUE(store.open(dbPath));
+    const int64_t scanId = store.createScan(0, "deep", reader.getDiskSize() / sectorSize);
+    ASSERT_GT(scanId, 0);
+
+    std::vector<byteback::FileRecord> found;
+    std::atomic<bool> running{true};
+    byteback::ScanBounds bounds;
+    byteback::ScanTarget target;
+    byteback::runDeepScan(reader, [&](const byteback::FileRecord& fr) {
+        if (!fr.name.empty()) {
+            found.push_back(fr);
+            store.insertFile(scanId, fr);
+        }
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr, bounds, target, nullptr);
+
+    const byteback::FileRecord* recon = nullptr;
+    for (const auto& fr : found) {
+        if (fr.reconstructed && fr.source == "video_reconstructed") { recon = &fr; break; }
+    }
+    ASSERT_NE(recon, nullptr) << "no HEVC reconstruction emitted";
+    EXPECT_TRUE(recon->reconstructJson.find("\"codec\":\"hevc\"") != std::string::npos);
+    EXPECT_TRUE(recon->reconstructJson.find("\"chunks\"") != std::string::npos);
+
+    const auto destDir = bytebackTestTemp("bb_hevc_frag_out").string();
+    std::filesystem::remove_all(destDir);
+    byteback::RecoveryEngine engine;
+    auto result = engine.recoverFile(reader, *recon, destDir);
+    ASSERT_TRUE(result.success) << result.error;
+
+    std::ifstream in(result.destPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::vector<uint8_t> movie((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_FALSE(movie.empty());
+
+    byteback::carver::VideoReconstructor rec;
+    ASSERT_EQ(frameSpans.size(), 5u);
+    for (size_t i = 0; i < frameSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), frameSpans[i].second) << "frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + frameSpans[i].first, bytes.size()), 0)
+            << "frame " << i << " payload mismatch";
+    }
+
+    store.close();
+    std::filesystem::remove(dbPath);
+    std::filesystem::remove_all(destDir);
+}

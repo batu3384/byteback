@@ -223,6 +223,7 @@ struct ReconParams {
     // contiguous carves — then srcByteOff+mdatPayloadOff is the single piece.
     struct Chunk { uint64_t diskOff; uint32_t len; };
     std::vector<Chunk> chunks;
+    bool hevc = false;
 };
 
 bool parseReconJson(const std::string& j, ReconParams& p) {
@@ -241,6 +242,7 @@ bool parseReconJson(const std::string& j, ReconParams& p) {
     p.height = static_cast<uint32_t>(v);
     if (numberAfter("timescale", v)) p.timescale = static_cast<uint32_t>(v);
     if (numberAfter("frameDuration", v)) p.frameDuration = static_cast<uint32_t>(v);
+    p.hevc = j.find("\"codec\":\"hevc\"") != std::string::npos;
     if (!numberAfter("srcByteOff", p.srcByteOff)) return false;
     if (!numberAfter("mdatPayloadOff", p.mdatPayloadOff)) return false;
 
@@ -372,7 +374,7 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
     }
 
     carver::CodecProfile profile;
-    profile.codec = carver::CodecProfile::Avc;
+    profile.codec = params.hevc ? carver::CodecProfile::Hevc : carver::CodecProfile::Avc;
     profile.width = params.width;
     profile.height = params.height;
     profile.timescale = params.timescale;

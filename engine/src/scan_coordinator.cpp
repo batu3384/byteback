@@ -377,13 +377,14 @@ bool isVideoCarveCandidate(const FileRecord& fr) {
 // window, entropy-based re-sync.
 carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t streamAbsOff,
                                             const uint8_t* head, size_t headLen,
-                                            std::atomic<bool>* isRunning) {
+                                            std::atomic<bool>* isRunning, bool hevc = false) {
     carver::ReconstructionOutcome none;
     constexpr uint32_t kAlign = 32u * 1024u;
     constexpr uint64_t kWindow = 16ull << 20;
     constexpr size_t kMaxChunks = 8;
 
-    auto walk = carver::walkAvcStream(head, headLen);
+    auto walk = hevc ? carver::walkHevcStream(head, headLen)
+                            : carver::walkAvcStream(head, headLen);
     if (walk.frames.empty()) return none;
     // The trailing NAL starts where the last COMPLETE frame ends: payload
     // bytes are not validated during the walk, so validEnd may already be
@@ -397,10 +398,19 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
                             (static_cast<uint32_t>(head[nalStart + 2]) << 8) |
                             static_cast<uint32_t>(head[nalStart + 3]);
     if (nalLen == 0 || nalLen > (64u << 20)) return none;
-    const uint8_t nalHdr = head[nalStart + 4];
-    if (nalHdr & 0x80) return none;
-    const uint8_t nalType = nalHdr & 0x1F;
-    if (nalType != 1 && nalType != 5) return none; // chain only mid-frame cuts
+    if (hevc) {
+        if (nalStart + 6 > headLen) return none;
+        const uint8_t h0 = head[nalStart + 4];
+        if (h0 & 0x80) return none;
+        if ((head[nalStart + 5] & 0x07) == 0) return none; // temporal_id_plus1
+        const uint8_t t = (h0 >> 1) & 0x3F;
+        if (t > 21) return none; // chain only mid-frame cuts
+    } else {
+        const uint8_t nalHdr = head[nalStart + 4];
+        if (nalHdr & 0x80) return none;
+        const uint8_t nalType = nalHdr & 0x1F;
+        if (nalType != 1 && nalType != 5) return none; // chain only mid-frame cuts
+    }
 
     // Chunk1 hypothesis: stream bytes continue to the next 32 KiB boundary.
     const uint64_t validEndAbs = streamAbsOff + nalStart;
@@ -435,7 +445,7 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
             auto res = reader.readBytes(pos, kAlign, buf.data());
             if (!res.success || res.bytesRead < kAlign / 2) continue;
             buf.resize(res.bytesRead);
-            const int score = carver::scoreAvcContinuation(buf.data(), buf.size(), static_cast<uint32_t>(skip));
+            const int score = carver::scoreAvcContinuation(buf.data(), buf.size(), static_cast<uint32_t>(skip), hevc);
             if (score > bestScore) {
                 bestScore = score;
                 bestPos = pos;
@@ -448,7 +458,8 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
         logical.insert(logical.end(), bestBuf.begin(), bestBuf.end());
 
         // Re-walk the concatenated tail: does the stream continue past this chunk?
-        const auto tail = carver::walkAvcStream(logical.data(), logical.size());
+        const auto tail = hevc ? carver::walkHevcStream(logical.data(), logical.size())
+                               : carver::walkAvcStream(logical.data(), logical.size());
         if (tail.partialNalRemaining == 0) break; // stream ends inside accepted data
         if (tail.validEnd + 5 > logical.size()) break;
         const size_t tNal = tail.validEnd;
@@ -467,7 +478,8 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
 
     if (chunks.size() < 2) return none;
 
-    auto outcome = carver::analyzeAvcMdatPayload(logical.data(), logical.size());
+    auto outcome = hevc ? carver::analyzeHevcMdatPayload(logical.data(), logical.size())
+                        : carver::analyzeAvcMdatPayload(logical.data(), logical.size());
     if (!outcome.ok) return none;
     // Inject the physical chunk map into the persisted parameters; frames stay
     // logical-stream relative, recovery resolves them through the chunk table.
@@ -504,14 +516,26 @@ void runVideoReconstructionPass(DiskReader& reader,
 
         uint64_t mdatOff = 0, mdatLen = 0;
         if (!locateMdatPayload(buf.data(), buf.size(), mdatOff, mdatLen)) continue;
-        auto outcome = analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        auto outcome = carver::analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        if (!outcome.ok) {
+            // HEVC streams (GoPro HERO11+, DJI, mirrorless H.265 modes) use a
+            // 2-byte NAL header; the AVC walk finds no frames in them.
+            outcome = carver::analyzeHevcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        }
         // Fragmented recordings: when the stream is cut mid-frame the tail
         // lives in later clusters. Chain wins when it finds more frames.
         {
             const uint64_t streamAbsOff = fileStart + mdatOff;
+            bool hevcStream = outcome.paramsJson.find("\"codec\":\"hevc\"") != std::string::npos;
+            if (!outcome.ok) {
+                // Undecided stream: whichever walk yields frames decides the codec.
+                const auto wA = carver::walkAvcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+                const auto wH = carver::walkHevcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+                hevcStream = wH.frames.size() > wA.frames.size();
+            }
             auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
                                                  buf.data() + mdatOff, static_cast<size_t>(mdatLen),
-                                                 isRunning);
+                                                 isRunning, hevcStream);
             if (chained.ok && chained.frameCount > outcome.frameCount) {
                 outcome = std::move(chained);
             }

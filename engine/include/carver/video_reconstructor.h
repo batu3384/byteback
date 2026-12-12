@@ -62,12 +62,12 @@ struct AvcWalkResult {
 
 // Walk like classifyAvc but keep the trailing partial-NAL state needed to
 // chain continuation clusters when the stream is fragmented on disk.
-AvcWalkResult walkAvcStream(const uint8_t* data, size_t size);
+AvcWalkResult walkAvcStream(const uint8_t* data, size_t size, bool lenientFinal = false);
 
 // Score a continuation candidate cluster: skip `skip` bytes (they complete
 // the partial NAL), then count valid complete frames that follow. 0 = reject.
 // skip larger than size still scores the boundary case: nothing to validate.
-int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip);
+int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip, bool hevc = false);
 
 // Scan-time analysis of a carved-but-moovless video payload. Produces the
 // reconstruction parameters persisted in FileRecord::reconstructJson; the
@@ -88,6 +88,11 @@ struct ReconstructionOutcome {
 // frames, and — when at least one keyframe and inline SPS/PPS exist — emit
 // reconstruction parameters. Payload is expected to begin at the first NAL.
 ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size);
+
+// HEVC variants: length-prefixed H.265 access units (2-byte NAL header).
+AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal = false);
+ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size);
+
 
 // Locate the first mdat payload inside a carved video file buffer
 // (ftyp/wide boxes first). Returns false when no mdat header is found.

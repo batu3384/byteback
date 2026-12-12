@@ -140,9 +140,60 @@ bool buildAvcC(const std::vector<uint8_t>& spsPps, std::vector<uint8_t>& out) {
     return true;
 }
 
+// hvcC decoder configuration record (ISO/IEC 14496-15 8.3.3.1.2) from
+// length-prefixed VPS/SPS/PPS NALs. The general_profile_tier_level bytes are
+// copied from the emulation-prevention-stripped SPS RBSP.
+bool buildHvcC(const std::vector<uint8_t>& paramNals, std::vector<uint8_t>& out) {
+    std::vector<std::vector<uint8_t>> vps, sps, pps;
+    size_t off = 0;
+    while (off + 6 <= paramNals.size()) {
+        const uint32_t len = rdBe32(paramNals.data() + off);
+        if (len == 0 || len > paramNals.size() - off - 4) return false;
+        std::vector<uint8_t> nal(paramNals.begin() + off + 4, paramNals.begin() + off + 4 + len);
+        const uint8_t type = (nal[0] >> 1) & 0x3F;
+        if (type == 32) vps.push_back(std::move(nal));
+        else if (type == 33) sps.push_back(std::move(nal));
+        else if (type == 34) pps.push_back(std::move(nal));
+        off += 4 + len;
+    }
+    if (vps.empty() || sps.empty() || pps.empty()) return false;
+    std::vector<uint8_t> rbsp;
+    if (sps[0].size() < 15 || !hevc::stripEmulationPrevention(sps[0].data() + 2, sps[0].size() - 2, rbsp))
+        return false;
+    if (rbsp.size() < 13) return false;
+
+    out.push_back(1);            // configurationVersion
+    out.push_back(rbsp[1]);      // profile_space/tier/profile_idc
+    out.insert(out.end(), rbsp.begin() + 2, rbsp.begin() + 6);   // compatibility flags
+    out.insert(out.end(), rbsp.begin() + 6, rbsp.begin() + 12);  // constraint flags
+    out.push_back(rbsp[12]);     // level_idc
+    be16(out, 0xF000);           // reserved + min_spatial_segmentation_idc 0
+    out.push_back(0xFC);         // reserved + parallelismType 0
+    out.push_back(0xFC | 1);     // reserved + chromaFormat 1 (4:2:0)
+    out.push_back(0xF8);         // reserved + bitDepthLumaMinus8 0
+    out.push_back(0xF8);         // reserved + bitDepthChromaMinus8 0
+    be16(out, 0);                // avgFrameRate unspecified
+    const uint8_t temporalLayers = static_cast<uint8_t>((rbsp[0] >> 1) & 0x7);
+    out.push_back(static_cast<uint8_t>((0 << 6) | ((temporalLayers + 1) << 3) | (1 << 2) | 3));
+    auto writeArray = [&](uint8_t type, const std::vector<std::vector<uint8_t>>& nals) {
+        out.push_back(static_cast<uint8_t>(0x80 | type)); // completeness 1
+        be16(out, static_cast<uint16_t>(nals.size()));
+        for (const auto& n : nals) {
+            be16(out, static_cast<uint16_t>(n.size()));
+            out.insert(out.end(), n.begin(), n.end());
+        }
+    };
+    out.push_back(3); // numOfArrays
+    writeArray(32, vps);
+    writeArray(33, sps);
+    writeArray(34, pps);
+    return true;
+}
+
 } // namespace
 
-std::vector<VideoFrame> VideoReconstructor::classifyAvc(const uint8_t* data, size_t size) const {
+std::vector<VideoFrame> VideoReconstructor::classifyAvc
+(const uint8_t* data, size_t size) const {
     std::vector<VideoFrame> frames;
     if (!data || size < 5) return frames;
     size_t off = 0;
@@ -189,13 +240,17 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
         if (f.keyframe) ++keyCount;
     }
     if (keyCount == 0 || frames.empty()) return {};
-    if (profile.codec != CodecProfile::Avc) return {}; // HEVC: follow-on work
+    if (profile.codec != CodecProfile::Avc && profile.codec != CodecProfile::Hevc) return {};
     for (const auto& f : frames) {
         if (f.offset + f.length > mdatPayload.size() || f.length == 0) return {};
     }
 
     std::vector<uint8_t> avcC;
-    if (!buildAvcC(profile.spsPps, avcC)) return {};
+    if (profile.codec == CodecProfile::Avc) {
+        if (!buildAvcC(profile.spsPps, avcC)) return {};
+    } else {
+        if (!buildHvcC(profile.spsPps, avcC)) return {};
+    }
 
     std::vector<uint8_t> out;
     BoxWriter w(out);
@@ -264,7 +319,8 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
                         fullBoxHeader(out, 0, 0);
                         be32(out, 1);
                         {
-                            const size_t avc1 = w.begin("avc1");
+                            const bool hevc = profile.codec == CodecProfile::Hevc;
+                            const size_t avc1 = w.begin(hevc ? "hvc1" : "avc1");
                             for (int i = 0; i < 6; ++i) out.push_back(0);
                             be16(out, 1); // data reference index
                             be16(out, 0); be16(out, 0);
@@ -279,7 +335,7 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
                             be16(out, 0x0018); // depth 24
                             be16(out, 0xFFFF);
                             {
-                                const size_t avcc = w.begin("avcC");
+                                const size_t avcc = w.begin(hevc ? "hvcC" : "avcC");
                                 out.insert(out.end(), avcC.begin(), avcC.end());
                                 w.end(avcc);
                             }
@@ -494,7 +550,7 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size)
 
 // --- fragmented walking ---------------------------------------------------
 
-AvcWalkResult walkAvcStream(const uint8_t* data, size_t size) {
+AvcWalkResult walkAvcStream(const uint8_t* data, size_t size, bool lenientFinal) {
     AvcWalkResult res;
     if (!data || size < 5) return res;
     size_t off = 0;
@@ -541,21 +597,182 @@ AvcWalkResult walkAvcStream(const uint8_t* data, size_t size) {
         off += 4 + len;
         if (curOpen) cur.length = static_cast<uint32_t>(off - cur.offset);
     }
-    // The final frame counts only when the stream ends exactly on its NAL
-    // boundary; a mid-NAL cut leaves it incomplete (fragmentation).
-    if (curOpen && cur.length > 0 && off == size) res.frames.push_back(cur);
+    // Strict mode counts the final frame only when the stream ends exactly on
+    // its boundary: chained scanning anchors on the last frame end, and payload
+    // is never validated, so a lenient push could anchor inside foreign junk.
+    // Lenient mode (final assembly only) trusts complete NAL lengths.
+    if (curOpen && cur.length > 0 && (lenientFinal || off == size)) res.frames.push_back(cur);
     res.validEnd = off;
     return res;
 }
 
-int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip) {
+
+// --- HEVC walking ------------------------------------------------------------
+
+// Length-prefixed HEVC access-unit walk. NAL header is 2 bytes: forbidden(1),
+// type(6), layer(6), temporal_id_plus1(3). IRAP types 16-21 count as keyframes.
+AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal) {
+    AvcWalkResult res;
+    if (!data || size < 6) return res;
+    auto nalType = [&](size_t at) -> uint8_t { return (data[at] >> 1) & 0x3F; };
+    auto hdrValid = [&](size_t at) -> bool {
+        return (data[at] & 0x80) == 0 && (data[at + 1] & 0x07) != 0;
+    };
+    size_t off = 0;
+    // Skip leading VPS/SPS/PPS parameter NALs.
+    while (off + 6 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > size - off - 4) break;
+        const uint8_t type = nalType(off + 4);
+        if ((type == 32 || type == 33 || type == 34) && hdrValid(off + 4)) { off += 4 + len; continue; }
+        break;
+    }
+    VideoFrame cur;
+    bool curOpen = false;
+    auto isKey = [](uint8_t t) { return t >= 16 && t <= 21; };
+    auto isSlice = [](uint8_t t) { return t <= 21; };
+    while (off + 6 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > (64u << 20)) break;
+        if (!hdrValid(off + 4)) break;
+        const uint8_t type = nalType(off + 4);
+        if (type > 34) break; // beyond defined VCL/parameter range
+        if (off + 4 + len > size) {
+            if (isSlice(type) && curOpen) {
+                cur.length = static_cast<uint32_t>(off - cur.offset);
+                if (cur.length > 0) res.frames.push_back(cur);
+                curOpen = false;
+            }
+            res.partialNalRemaining = static_cast<uint32_t>(off + 4 + len - size);
+            res.frameOpen = curOpen || isSlice(type);
+            res.validEnd = size;
+            return res;
+        }
+        if (isSlice(type)) {
+            // shortcut: one slice NAL per frame (see classifyAvc note)
+            if (curOpen) res.frames.push_back(cur);
+            cur = VideoFrame{};
+            cur.offset = off;
+            cur.keyframe = isKey(type);
+            curOpen = true;
+        } else if (!curOpen) {
+            break; // stray parameter/SEI before any slice
+        }
+        off += 4 + len;
+        if (curOpen) cur.length = static_cast<uint32_t>(off - cur.offset);
+    }
+    if (curOpen && cur.length > 0 && (lenientFinal || off == size)) res.frames.push_back(cur);
+    res.validEnd = off;
+    return res;
+}
+
+int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip, bool hevc) {
     if (!data || size < 5 || skip >= size) return 0;
     const uint8_t* p = data + skip;
     const size_t n = size - skip;
     // After the skip the next length-prefixed NAL must align exactly; count
     // complete frames following it. Reuse the strict walk for consistency.
-    const auto walk = walkAvcStream(p, n);
+    const auto walk = hevc ? walkHevcStream(p, n) : walkAvcStream(p, n);
     return static_cast<int>(walk.frames.size());
+}
+
+// HEVC variant of analyzeAvcMdatPayload: same shape, different NAL layout.
+ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size) {
+    ReconstructionOutcome out;
+    if (!payload || size < 32) return out;
+
+    const auto walk = walkHevcStream(payload, size, true);
+    if (walk.frames.empty()) return out;
+
+    // Harvest inline VPS/SPS/PPS (length-prefixed) for the codec profile.
+    std::vector<uint8_t> paramNals;
+    bool sawVps = false, sawSps = false, sawPps = false;
+    size_t off = 0;
+    while (off + 6 <= size && off < (1u << 20)) {
+        const uint32_t len = rdBe32(payload + off);
+        if (len == 0 || len > size - off - 4) break;
+        const uint8_t type = (payload[off + 4] >> 1) & 0x3F;
+        if (type <= 21) break; // first VCL ends the parameter region
+        if (type == 32) sawVps = true;
+        if (type == 33) sawSps = true;
+        if (type == 34) sawPps = true;
+        if (type == 32 || type == 33 || type == 34) {
+            paramNals.insert(paramNals.end(), payload + off, payload + off + 4 + len);
+        }
+        off += 4 + len;
+    }
+    if (!sawVps || !sawSps || !sawPps) return out;
+
+    CodecProfile profile;
+    profile.codec = CodecProfile::Hevc;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000;
+    profile.spsPps = paramNals;
+    // Width/height from the first SPS NAL (skip its 4-byte length prefix).
+    {
+        size_t at = 0;
+        while (at + 6 <= paramNals.size()) {
+            const uint32_t len = rdBe32(paramNals.data() + at);
+            if (len == 0 || len > paramNals.size() - at - 4) break;
+            if (((paramNals[at + 4] >> 1) & 0x3F) == 33) {
+                uint32_t w = 0, h = 0;
+                if (parseHevcSpsDimensions(paramNals.data() + at + 4, len, w, h)) {
+                    profile.width = w;
+                    profile.height = h;
+                }
+                break;
+            }
+            at += 4 + len;
+        }
+    }
+    if (profile.width == 0 || profile.height == 0) return out;
+
+    std::vector<uint8_t> payloadVec(payload, payload + size);
+    VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(profile, walk.frames, payloadVec);
+    if (movie.empty()) return out;
+
+    int keys = 0;
+    uint64_t packed = 0;
+    for (const auto& f : walk.frames) {
+        if (f.keyframe) ++keys;
+        packed += f.length;
+    }
+    if (keys == 0) return out;
+
+    static const char* hex = "0123456789abcdef";
+    auto hexEnc = [&](const std::vector<uint8_t>& v) {
+        std::string s;
+        s.reserve(v.size() * 2);
+        for (uint8_t b : v) {
+            s.push_back(hex[b >> 4]);
+            s.push_back(hex[b & 0xF]);
+        }
+        return s;
+    };
+    std::string json = "{";
+    json += "\"codec\":\"hevc\"";
+    json += ",\"width\":" + std::to_string(profile.width);
+    json += ",\"height\":" + std::to_string(profile.height);
+    json += ",\"timescale\":" + std::to_string(profile.timescale);
+    json += ",\"frameDuration\":" + std::to_string(profile.frameDuration);
+    json += ",\"spsPpsHex\":\"" + hexEnc(paramNals) + "\"";
+    json += ",\"frames\":[";
+    for (size_t i = 0; i < walk.frames.size(); ++i) {
+        if (i) json += ",";
+        json += "[" + std::to_string(walk.frames[i].offset) + "," + std::to_string(walk.frames[i].length) +
+                (walk.frames[i].keyframe ? ",1]" : ",0]");
+    }
+    json += "]}";
+
+    out.ok = true;
+    out.frameCount = static_cast<int>(walk.frames.size());
+    out.keyframes = keys;
+    out.packedVideoBytes = packed;
+    out.width = profile.width;
+    out.height = profile.height;
+    out.paramsJson = std::move(json);
+    return out;
 }
 
 } // namespace carver
