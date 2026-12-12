@@ -1,14 +1,14 @@
-# Byteback — build artifacts and local state
+# Byteback — build artifacts, local state, and test residue
 
-node_modules/
-out/
-dist/
-.vite/
+# Build trees
 engine/build/
+engine/build-asan/
+engine/build-fuzz/
 engine/build-standalone-test/
 shell/build/
-# Vendored amalgamation (required for native build — do not ignore)
-*.node
+compile_commands.json
+
+# Compiled binaries and CMake intermediates
 *.obj
 *.o
 *.lib
@@ -18,40 +18,23 @@ shell/build/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
-.DS_Store
-Thumbs.db
-*.db
-*.sqlite
 
-# Agent workflow artifacts (CA-050)
-.superpowers/
-
-playwright-report/
-test-results/
-
-# Stale nested folder after flatten (delete locally if present)
-byteback/
-
-# Wiki sync clone (local only)
-.wiki-sync/
-
-# Logs & IDE / agent session state
-*.log
-debug_electron.log
-.zcode/
-.cursor/
-.mimosa/
-compile_commands.json
+# Release staging and packages (scripts/package-windows.ps1)
+/dist/
 release/
 
-# Local EWF leftovers from native tests (never commit)
+# Local databases, logs, and native test fixtures written to cwd
+*.db
+*.sqlite
+*.log
 /*.E01
 /*.E02
 /*.E03
-
-# Native test .dd residue (clone/roundtrip fixtures written to cwd)
 /*.dd
 /engine/*.dd
 
-# Release artifacts from scripts/package-windows.ps1
-/dist/
+# OS and local tooling scratch
+.DS_Store
+Thumbs.db
+.superpowers/
+.wiki-sync/

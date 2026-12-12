@@ -10,14 +10,20 @@ on:
       version:
         description: 'Version to package, without the leading v'
         required: true
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: write
 
 jobs:
+  sanitizers:
+    uses: ./.github/workflows/sanitize.yml
+    permissions:
+      contents: read
+
   package:
     name: Package Windows release
+    needs: sanitizers
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +31,10 @@ jobs:
       - name: Resolve version
         id: version
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $v = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '${{ inputs.version }}' }
+          $v = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { $env:INPUT_VERSION }
           if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "version '$v' is not MAJOR.MINOR.PATCH" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
@@ -43,9 +51,31 @@ jobs:
 
       - name: Configure and build shell (Release)
         shell: pwsh
+        env:
+          BYTEBACK_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DBYTEBACK_BUILD_TESTS=ON -DBYTEBACK_REQUIRE_ADMIN=ON "-DBYTEBACK_VERSION=$env:BYTEBACK_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
           cmake --build shell/build --config Release --parallel
+
+      - name: Engine tests
+        shell: pwsh
+        run: ctest --test-dir shell/build/engine-build -C Release --output-on-failure --no-tests=error
+
+      - name: Verify embedded Windows manifest
+        shell: pwsh
+        run: |
+          $manifest = Join-Path $env:RUNNER_TEMP 'byteback.manifest'
+          mt.exe '-inputresource:shell/build/Release/byteback-shell.exe;#1' "-out:$manifest"
+          if ($LASTEXITCODE -ne 0) { throw 'manifest extraction failed' }
+          [xml]$xml = Get-Content -Raw -LiteralPath $manifest
+          $level = $xml.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+          $dpi = $xml.SelectSingleNode("//*[local-name()='dpiAwareness']")
+          $longPaths = $xml.SelectSingleNode("//*[local-name()='longPathAware']")
+          if ($level.level -ne 'requireAdministrator' -or $level.uiAccess -ne 'false' -or
+              $dpi.InnerText -ne 'PerMonitorV2' -or $longPaths.InnerText -ne 'true') {
+            throw 'unexpected Byteback application manifest'
+          }
 
       - name: Shell tests
         shell: pwsh
@@ -67,19 +97,27 @@ jobs:
         timeout-minutes: 5
         env:
           QT_QPA_PLATFORM: offscreen
+          BYTEBACK_SMOKE_REQUIRE_PHYSICAL_READ: '1'
         run: |
           # Drop Qt from PATH, so the run uses only the DLLs staged next to the exe.
           $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Qt\\' }) -join ';'
           $exe = "dist/byteback-${{ steps.version.outputs.version }}-win64/byteback-shell.exe"
           $out = & $exe --smoke 2>&1 | Out-String
           Write-Host $out
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "staged application failed its smoke test" }
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '(?m)^SMOKE_OK\b' -or $out -notmatch '(?m)^RESOURCE_SIGNATURES=[1-9]\d*') {
+            throw "staged application failed its smoke test"
+          }
 
       - name: Build installer
         shell: pwsh
         run: |
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=${{ steps.version.outputs.version }}" installer\byteback.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+
+      - name: Verify protected installation and uninstall
+        shell: pwsh
+        timeout-minutes: 5
+        run: pwsh -File scripts/test-installer-windows.ps1 -Setup "dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe"
 
       - name: Checksums
         shell: pwsh

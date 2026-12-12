@@ -74,6 +74,21 @@ jobs:
         run: cmake --build shell/build --config Release --parallel
         shell: pwsh
 
+      - name: Verify embedded Windows manifest
+        shell: pwsh
+        run: |
+          $manifest = Join-Path $env:RUNNER_TEMP 'byteback.manifest'
+          mt.exe '-inputresource:shell/build/Release/byteback-shell.exe;#1' "-out:$manifest"
+          if ($LASTEXITCODE -ne 0) { throw 'manifest extraction failed' }
+          [xml]$xml = Get-Content -Raw -LiteralPath $manifest
+          $level = $xml.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+          $dpi = $xml.SelectSingleNode("//*[local-name()='dpiAwareness']")
+          $longPaths = $xml.SelectSingleNode("//*[local-name()='longPathAware']")
+          if ($level.level -ne 'requireAdministrator' -or $level.uiAccess -ne 'false' -or
+              $dpi.InnerText -ne 'PerMonitorV2' -or $longPaths.InnerText -ne 'true') {
+            throw 'unexpected Byteback application manifest'
+          }
+
       - name: Qt shell tests
         run: ctest --test-dir shell/build -C Release --output-on-failure
         shell: pwsh
