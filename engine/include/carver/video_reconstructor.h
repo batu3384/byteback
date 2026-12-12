@@ -51,6 +51,24 @@ public:
 namespace byteback {
 namespace carver {
 
+// Detailed AVC stream walk for fragmented reconstruction: reports where the
+// valid stream prefix ends and how much of the in-progress NAL is missing.
+struct AvcWalkResult {
+    std::vector<VideoFrame> frames; // complete frames, offsets relative to data
+    size_t validEnd = 0;            // bytes forming the valid stream prefix
+    uint32_t partialNalRemaining = 0; // missing bytes of the in-progress NAL (0 = clean boundary)
+    bool frameOpen = false;         // partial NAL belongs to an unfinished frame
+};
+
+// Walk like classifyAvc but keep the trailing partial-NAL state needed to
+// chain continuation clusters when the stream is fragmented on disk.
+AvcWalkResult walkAvcStream(const uint8_t* data, size_t size);
+
+// Score a continuation candidate cluster: skip `skip` bytes (they complete
+// the partial NAL), then count valid complete frames that follow. 0 = reject.
+// skip larger than size still scores the boundary case: nothing to validate.
+int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip);
+
 // Scan-time analysis of a carved-but-moovless video payload. Produces the
 // reconstruction parameters persisted in FileRecord::reconstructJson; the
 // actual byte materialization happens at recovery time from the source disk.

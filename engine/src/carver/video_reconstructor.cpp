@@ -491,5 +491,72 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size)
     out.paramsJson = std::move(json);
     return out;
 }
+
+// --- fragmented walking ---------------------------------------------------
+
+AvcWalkResult walkAvcStream(const uint8_t* data, size_t size) {
+    AvcWalkResult res;
+    if (!data || size < 5) return res;
+    size_t off = 0;
+    // Skip leading SPS/PPS parameter NALs.
+    while (off + 5 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > size - off - 4) break;
+        const uint8_t type = data[off + 4] & 0x1F;
+        if (type == 7 || type == 8) { off += 4 + len; continue; }
+        break;
+    }
+    VideoFrame cur;
+    bool curOpen = false;
+    while (off + 5 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > (64u << 20)) break;
+        const uint8_t hdr = data[off + 4];
+        if (hdr & 0x80) break;
+        const uint8_t type = hdr & 0x1F;
+        if (type == 0 || type > 12) break;
+        if (off + 4 + len > size) {
+            // A slice NAL header closes the previous frame even when this
+            // NAL itself is cut: the previous frame's bytes are complete.
+            if ((type == 5 || type == 1) && curOpen) {
+                cur.length = static_cast<uint32_t>(off - cur.offset);
+                if (cur.length > 0) res.frames.push_back(cur);
+                curOpen = false;
+            }
+            // Fragmentation cut inside this NAL: report the missing tail.
+            res.partialNalRemaining = static_cast<uint32_t>(off + 4 + len - size);
+            res.frameOpen = curOpen || type == 5 || type == 1;
+            res.validEnd = size;
+            return res;
+        }
+        if (type == 5 || type == 1) {
+            if (curOpen) res.frames.push_back(cur);
+            cur = VideoFrame{};
+            cur.offset = off;
+            cur.keyframe = (type == 5);
+            curOpen = true;
+        } else if (!curOpen) {
+            break;
+        }
+        off += 4 + len;
+        if (curOpen) cur.length = static_cast<uint32_t>(off - cur.offset);
+    }
+    // The final frame counts only when the stream ends exactly on its NAL
+    // boundary; a mid-NAL cut leaves it incomplete (fragmentation).
+    if (curOpen && cur.length > 0 && off == size) res.frames.push_back(cur);
+    res.validEnd = off;
+    return res;
+}
+
+int scoreAvcContinuation(const uint8_t* data, size_t size, uint32_t skip) {
+    if (!data || size < 5 || skip >= size) return 0;
+    const uint8_t* p = data + skip;
+    const size_t n = size - skip;
+    // After the skip the next length-prefixed NAL must align exactly; count
+    // complete frames following it. Reuse the strict walk for consistency.
+    const auto walk = walkAvcStream(p, n);
+    return static_cast<int>(walk.frames.size());
+}
+
 } // namespace carver
 } // namespace byteback

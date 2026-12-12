@@ -366,6 +366,123 @@ bool isVideoCarveCandidate(const FileRecord& fr) {
     return fr.extension == "mp4" || fr.extension == "mov" || fr.extension == "braw";
 }
 
+// Fragmented chain: when the contiguous walk ends mid-stream (a slice NAL
+// is open but its bytes run out), the rest of the recording lives in later
+// unallocated clusters. Chain them by cluster-aligned continuation search:
+// a candidate cluster is accepted when skipping the partial-NAL remainder
+// lands exactly on valid length-prefixed NAL structure.
+// shortcut: alignment is absolute-disk 32 KiB (typical SD cluster) and the
+// forward window is 16 MiB; multi-cluster-spanning single NALs abort the
+// chain. upgrade: volume-relative alignment from the FS boot sector, larger
+// window, entropy-based re-sync.
+carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t streamAbsOff,
+                                            const uint8_t* head, size_t headLen,
+                                            std::atomic<bool>* isRunning) {
+    carver::ReconstructionOutcome none;
+    constexpr uint32_t kAlign = 32u * 1024u;
+    constexpr uint64_t kWindow = 16ull << 20;
+    constexpr size_t kMaxChunks = 8;
+
+    auto walk = carver::walkAvcStream(head, headLen);
+    if (walk.frames.empty()) return none;
+    // The trailing NAL starts where the last COMPLETE frame ends: payload
+    // bytes are not validated during the walk, so validEnd may already be
+    // inside foreign allocation junk. Anchoring on the frame boundary keeps
+    // the length-prefix parse honest.
+    const auto& lastFrame = walk.frames.back();
+    const size_t nalStart = static_cast<size_t>(lastFrame.offset) + lastFrame.length;
+    if (nalStart + 5 > headLen) return none; // stream looks complete
+    const uint32_t nalLen = (static_cast<uint32_t>(head[nalStart]) << 24) |
+                            (static_cast<uint32_t>(head[nalStart + 1]) << 16) |
+                            (static_cast<uint32_t>(head[nalStart + 2]) << 8) |
+                            static_cast<uint32_t>(head[nalStart + 3]);
+    if (nalLen == 0 || nalLen > (64u << 20)) return none;
+    const uint8_t nalHdr = head[nalStart + 4];
+    if (nalHdr & 0x80) return none;
+    const uint8_t nalType = nalHdr & 0x1F;
+    if (nalType != 1 && nalType != 5) return none; // chain only mid-frame cuts
+
+    // Chunk1 hypothesis: stream bytes continue to the next 32 KiB boundary.
+    const uint64_t validEndAbs = streamAbsOff + nalStart;
+    uint64_t chunkEndAbs = (validEndAbs + kAlign - 1) / kAlign * kAlign;
+    if (chunkEndAbs == validEndAbs) chunkEndAbs += kAlign;
+    const uint64_t inChunk = chunkEndAbs - validEndAbs;
+    const uint64_t nalTotal = 4ull + nalLen;
+    if (inChunk >= nalTotal) return none; // NAL completes inside chunk1: unhandled shape
+    const uint64_t remaining = nalTotal - inChunk;
+    if (remaining >= kAlign) return none; // multi-cluster NAL: v1 abort
+
+    // Logical stream head = carve bytes up to the chunk1 boundary.
+    const size_t headStreamLen = static_cast<size_t>(nalStart + inChunk);
+    if (headStreamLen > headLen) return none; // carve too short for the hypothesis
+    std::vector<uint8_t> logical(head, head + headStreamLen);
+
+    struct Chunk { uint64_t diskOff; uint32_t len; };
+    std::vector<Chunk> chunks;
+    chunks.push_back({streamAbsOff, static_cast<uint32_t>(headStreamLen)});
+
+    uint64_t searchFrom = chunkEndAbs;
+    uint64_t skip = remaining;
+    const uint64_t diskSize = reader.getDiskSize();
+    for (size_t iter = 0; iter < kMaxChunks; ++iter) {
+        if (isRunning && !(*isRunning)) return none;
+        // Scan aligned positions in the forward window for the best continuation.
+        uint64_t bestPos = 0;
+        int bestScore = 0;
+        std::vector<uint8_t> bestBuf;
+        for (uint64_t pos = searchFrom; pos < searchFrom + kWindow && pos + kAlign <= diskSize; pos += kAlign) {
+            std::vector<uint8_t> buf(kAlign);
+            auto res = reader.readBytes(pos, kAlign, buf.data());
+            if (!res.success || res.bytesRead < kAlign / 2) continue;
+            buf.resize(res.bytesRead);
+            const int score = carver::scoreAvcContinuation(buf.data(), buf.size(), static_cast<uint32_t>(skip));
+            if (score > bestScore) {
+                bestScore = score;
+                bestPos = pos;
+                bestBuf = std::move(buf);
+            }
+        }
+        if (bestScore == 0) break;
+
+        chunks.push_back({bestPos, static_cast<uint32_t>(bestBuf.size())});
+        logical.insert(logical.end(), bestBuf.begin(), bestBuf.end());
+
+        // Re-walk the concatenated tail: does the stream continue past this chunk?
+        const auto tail = carver::walkAvcStream(logical.data(), logical.size());
+        if (tail.partialNalRemaining == 0) break; // stream ends inside accepted data
+        if (tail.validEnd + 5 > logical.size()) break;
+        const size_t tNal = tail.validEnd;
+        const uint32_t tLen = (static_cast<uint32_t>(logical[tNal]) << 24) |
+                              (static_cast<uint32_t>(logical[tNal + 1]) << 16) |
+                              (static_cast<uint32_t>(logical[tNal + 2]) << 8) |
+                              static_cast<uint32_t>(logical[tNal + 3]);
+        if (tLen == 0 || tLen > (64u << 20)) break;
+        const uint64_t consumed = logical.size() - tNal;
+        const uint64_t total = 4ull + tLen;
+        if (consumed >= total) break;
+        skip = total - consumed;
+        if (skip >= kAlign) break;
+        searchFrom = bestPos + kAlign;
+    }
+
+    if (chunks.size() < 2) return none;
+
+    auto outcome = carver::analyzeAvcMdatPayload(logical.data(), logical.size());
+    if (!outcome.ok) return none;
+    // Inject the physical chunk map into the persisted parameters; frames stay
+    // logical-stream relative, recovery resolves them through the chunk table.
+    if (!outcome.paramsJson.empty() && outcome.paramsJson.back() == (char)0x7d) {
+        outcome.paramsJson.pop_back();
+        outcome.paramsJson += ",\"chunks\":[";
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (i) outcome.paramsJson += ",";
+            outcome.paramsJson += "[" + std::to_string(chunks[i].diskOff) + "," + std::to_string(chunks[i].len) + "]";
+        }
+        outcome.paramsJson += "]}";
+    }
+    return outcome;
+}
+
 void runVideoReconstructionPass(DiskReader& reader,
                                 const std::vector<FileRecord>& candidates,
                                 const FileSystemParser::FileRecordCallback& emit,
@@ -387,7 +504,18 @@ void runVideoReconstructionPass(DiskReader& reader,
 
         uint64_t mdatOff = 0, mdatLen = 0;
         if (!locateMdatPayload(buf.data(), buf.size(), mdatOff, mdatLen)) continue;
-        const auto outcome = analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        auto outcome = analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        // Fragmented recordings: when the stream is cut mid-frame the tail
+        // lives in later clusters. Chain wins when it finds more frames.
+        {
+            const uint64_t streamAbsOff = fileStart + mdatOff;
+            auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
+                                                 buf.data() + mdatOff, static_cast<size_t>(mdatLen),
+                                                 isRunning);
+            if (chained.ok && chained.frameCount > outcome.frameCount) {
+                outcome = std::move(chained);
+            }
+        }
         if (!outcome.ok) continue;
 
         // Persist the absolute source position with the parameters so recovery

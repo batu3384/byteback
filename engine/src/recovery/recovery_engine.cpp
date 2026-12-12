@@ -218,6 +218,11 @@ struct ReconParams {
     std::vector<Frame> frames;
     uint64_t srcByteOff = 0;
     uint64_t mdatPayloadOff = 0;
+    // Fragmented streams: physical (diskOffset, length) pieces whose
+    // concatenation forms the logical stream frames index into. Empty for
+    // contiguous carves — then srcByteOff+mdatPayloadOff is the single piece.
+    struct Chunk { uint64_t diskOff; uint32_t len; };
+    std::vector<Chunk> chunks;
 };
 
 bool parseReconJson(const std::string& j, ReconParams& p) {
@@ -276,7 +281,53 @@ bool parseReconJson(const std::string& j, ReconParams& p) {
         while (*cur && *cur != ']') ++cur;
         if (*cur == ']') ++cur;
     }
+    // Optional physical chunk table for fragmented streams.
+    const size_t ca = j.find("\"chunks\":[");
+    if (ca != std::string::npos) {
+        const char* cc = j.c_str() + ca + 10;
+        while (*cc) {
+            while (*cc && *cc != (char)0x5b && *cc != (char)0x5d) ++cc;
+            if (*cc != (char)0x5b) break;
+            ++cc;
+            char* end = nullptr;
+            const uint64_t d = std::strtoull(cc, &end, 10);
+            if (end == cc || *end != (char)0x2c) break;
+            cc = end + 1;
+            const uint64_t l = std::strtoull(cc, &end, 10);
+            if (end == cc) break;
+            if (l == 0 || l > (64ull << 20)) return false;
+            p.chunks.push_back({d, static_cast<uint32_t>(l)});
+            while (*cc && *cc != (char)0x5d) ++cc;
+            if (*cc == (char)0x5d) ++cc;
+        }
+    }
     return !p.frames.empty() && !p.spsPps.empty();
+}
+
+// Read `len` bytes of the logical stream at `logicalOff`. Fragmented
+// streams resolve through the chunk table; contiguous ones through the
+// single implicit chunk at srcByteOff+mdatPayloadOff.
+bool readLogicalStream(DiskReader& reader, const ReconParams& params,
+                       uint64_t logicalOff, uint32_t len, uint8_t* out) {
+    uint64_t base = 0;
+    uint32_t written = 0;
+    const bool fragmented = !params.chunks.empty();
+    const size_t count = fragmented ? params.chunks.size() : 1;
+    for (size_t i = 0; i < count && written < len; ++i) {
+        const uint64_t chunkLen = fragmented ? params.chunks[i].len : UINT64_MAX;
+        const uint64_t chunkDisk = fragmented ? params.chunks[i].diskOff
+                                              : params.srcByteOff + params.mdatPayloadOff;
+        if (logicalOff < base + chunkLen) {
+            const uint64_t inChunk = logicalOff - base;
+            const uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(chunkLen - inChunk, len - written));
+            auto res = reader.readBytes(chunkDisk + inChunk, avail, out + written);
+            if (!res.success || res.bytesRead < avail) return false;
+            written += avail;
+            logicalOff += avail;
+        }
+        base += chunkLen;
+    }
+    return written == len;
 }
 
 // Rebuild [ftyp][mdat][moov] by re-reading frame bytes from the source disk.
@@ -312,11 +363,9 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
             result.error = "cancelled";
             return result;
         }
-        const uint64_t absOff = params.srcByteOff + params.mdatPayloadOff + f.off;
         const size_t at = payload.size();
         payload.resize(at + f.len);
-        auto res = reader.readBytes(absOff, f.len, payload.data() + at);
-        if (!res.success || res.bytesRead < f.len) {
+        if (!readLogicalStream(reader, params, f.off, f.len, payload.data() + at)) {
             result.error = "source read failed during reconstruction";
             return result;
         }

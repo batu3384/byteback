@@ -348,3 +348,169 @@ TEST(VideoReconstructor, DeepScanReconstructsAndRecoveryMaterializes) {
     std::filesystem::remove(dbPath);
     std::filesystem::remove_all(destDir);
 }
+
+TEST(VideoReconstructor, WalkReportsPartialNalState) {
+    auto stream = buildSpsPps();
+    auto f1 = buildAvcFrame(true, 800, 0x11);
+    auto f2 = buildAvcFrame(false, 300, 0x22);
+    stream.insert(stream.end(), f1.begin(), f1.end());
+    stream.insert(stream.end(), f2.begin(), f2.end());
+
+    // Complete stream: clean boundary, nothing missing.
+    VideoReconstructor rec;
+    const auto whole = walkAvcStream(stream.data(), stream.size());
+    ASSERT_EQ(whole.frames.size(), 2u);
+    EXPECT_EQ(whole.validEnd, stream.size());
+    EXPECT_EQ(whole.partialNalRemaining, 0u);
+
+    // Cut inside the second frame's NAL payload: the walk must report how
+    // many bytes the open NAL is missing.
+    const size_t cutInside = stream.size() - 100;
+    const auto part = walkAvcStream(stream.data(), cutInside);
+    ASSERT_EQ(part.frames.size(), 1u) << "only the first frame is complete";
+    EXPECT_EQ(part.partialNalRemaining, 100u);
+    EXPECT_TRUE(part.frameOpen);
+    EXPECT_EQ(part.validEnd, cutInside);
+}
+
+TEST(VideoReconstructor, ContinuationScoring) {
+    auto stream = buildSpsPps();
+    auto f1 = buildAvcFrame(true, 800, 0x11);
+    auto f2 = buildAvcFrame(false, 300, 0x22);
+    auto f3 = buildAvcFrame(false, 300, 0x23);
+    stream.insert(stream.end(), f1.begin(), f1.end());
+    stream.insert(stream.end(), f2.begin(), f2.end());
+    stream.insert(stream.end(), f3.begin(), f3.end());
+
+    // Fragment inside f2: first chunk ends 100 bytes into f2's NAL payload.
+    const size_t f2start = stream.size() - f3.size() - f2.size();
+    const size_t fragPoint = f2start + (f2.size() - 100);
+    // Continuation cluster content = the stream bytes from fragPoint on.
+    std::vector<uint8_t> cont(stream.begin() + fragPoint, stream.end());
+
+    // The partial NAL is missing 100 bytes; after skipping them the walk
+    // must find the remaining complete frame f3 (f2 completes at the skip).
+    const int score = scoreAvcContinuation(cont.data(), cont.size(), 100);
+    EXPECT_GE(score, 1);
+
+    // Junk cluster scores zero.
+    std::vector<uint8_t> junk(4096, 0x5A);
+    EXPECT_EQ(scoreAvcContinuation(junk.data(), junk.size(), 100), 0);
+
+    // Wrong skip misaligns the length prefixes: must not score.
+    EXPECT_EQ(scoreAvcContinuation(cont.data(), cont.size(), 99), 0);
+}
+
+TEST(VideoReconstructor, FragmentedChainRebuildsAcrossClusters) {
+    // Layout (32 KiB alignment): ftyp+mdat header at 128 KiB, stream chunk1
+    // fills to the 160 KiB boundary, junk fill to 192 KiB, then the stream
+    // continuation cluster at 192 KiB. The contiguous carve reads junk after
+    // chunk1; only the fragmented chain recovers all five frames intact.
+    constexpr uint32_t kAlign = 32u * 1024u;
+    const auto sps = buildMinimalSps720p();
+
+    std::vector<uint8_t> stream;
+    appendBe32t(stream, static_cast<uint32_t>(sps.size()));
+    stream.insert(stream.end(), sps.begin(), sps.end());
+    appendNalt(stream, 0x68, 4, 0x43); // PPS
+    std::vector<std::pair<size_t, size_t>> frameSpans; // (start, len) in stream
+    auto pushFrame = [&](bool key, uint32_t payloadLen, uint8_t fill) {
+        const size_t at = stream.size();
+        appendNalt(stream, key ? 0x65 : 0x41, payloadLen, fill);
+        frameSpans.emplace_back(at, stream.size() - at);
+    };
+    pushFrame(true, 20000, 0x11);   // f1 IDR
+    pushFrame(false, 300, 0x22);    // f2
+    pushFrame(false, 16000, 0x33);  // f3 fragmented across the boundary
+    pushFrame(false, 300, 0x44);    // f4
+    pushFrame(true, 18000, 0x55);   // f5 IDR
+
+    const size_t chunk1Len = 32736; // stream bytes before the 160 KiB boundary
+    ASSERT_LT(chunk1Len, stream.size());
+    ASSERT_GT(chunk1Len, frameSpans[2].first); // cut inside f3
+    ASSERT_LT(chunk1Len, frameSpans[2].first + frameSpans[2].second);
+
+    std::vector<uint8_t> disk(1024 * 1024, 0);
+    const uint64_t carveAbs = 128 * 1024;
+    std::vector<uint8_t> head;
+    appendBe32t(head, 24); head.insert(head.end(), {'f', 't', 'y', 'p', 'i', 's', 'o', 'm'});
+    head.insert(head.end(), 12, 0);
+    appendBe32t(head, 400000); // camera oversized contiguous mdat allocation
+    head.insert(head.end(), {'m', 'd', 'a', 't'});
+    std::memcpy(disk.data() + carveAbs, head.data(), head.size());
+    const uint64_t streamAbs = carveAbs + head.size();
+    std::memcpy(disk.data() + streamAbs, stream.data(), chunk1Len);
+    // junk fill between the two clusters
+    for (uint64_t p = streamAbs + chunk1Len; p < 192u * 1024u; ++p) disk[p] = 0x5A;
+    const size_t chunk2Len = std::min<size_t>(kAlign, stream.size() - chunk1Len);
+    std::memcpy(disk.data() + 192 * 1024, stream.data() + chunk1Len, stream.size() - chunk1Len);
+    (void)chunk2Len;
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    byteback::MetadataStore store;
+    const auto dbPath = bytebackTestTemp("bb_video_frag", ".db").string();
+    std::filesystem::remove(dbPath);
+    ASSERT_TRUE(store.open(dbPath));
+    const int64_t scanId = store.createScan(0, "deep", reader.getDiskSize() / sectorSize);
+    ASSERT_GT(scanId, 0);
+
+    std::vector<byteback::FileRecord> found;
+    std::atomic<bool> running{true};
+    byteback::ScanBounds bounds;
+    byteback::ScanTarget target;
+    byteback::runDeepScan(reader, [&](const byteback::FileRecord& fr) {
+        if (!fr.name.empty()) {
+            found.push_back(fr);
+            store.insertFile(scanId, fr);
+        }
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr, bounds, target, nullptr);
+
+    const byteback::FileRecord* recon = nullptr;
+    for (const auto& fr : found) {
+        if (fr.reconstructed && fr.source == "video_reconstructed") { recon = &fr; break; }
+    }
+    ASSERT_NE(recon, nullptr) << "no reconstruction emitted";
+    EXPECT_TRUE(recon->reconstructJson.find("\"chunks\"") != std::string::npos)
+        << "fragmented chain did not win over the truncated contiguous carve";
+
+    const auto fromDb = store.getFiles(scanId, 0, 1000);
+    const byteback::FileRecord* dbRecon = nullptr;
+    for (const auto& fr : fromDb) {
+        if (fr.reconstructed) { dbRecon = &fr; break; }
+    }
+    ASSERT_NE(dbRecon, nullptr);
+
+    const auto destDir = bytebackTestTemp("bb_video_frag_out").string();
+    std::filesystem::remove_all(destDir);
+    byteback::RecoveryEngine engine;
+    auto result = engine.recoverFile(reader, *dbRecon, destDir);
+    ASSERT_TRUE(result.success) << result.error;
+
+    std::ifstream in(result.destPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::vector<uint8_t> movie((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_FALSE(movie.empty());
+
+    // All five original frames byte-exact — including f3 split across clusters.
+    byteback::carver::VideoReconstructor rec;
+    ASSERT_EQ(frameSpans.size(), 5u);
+    for (size_t i = 0; i < frameSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), frameSpans[i].second) << "frame " << i;
+        if (std::memcmp(bytes.data(), stream.data() + frameSpans[i].first, bytes.size()) != 0) {
+            size_t diffAt = 0;
+            while (diffAt < bytes.size() && bytes[diffAt] == stream[frameSpans[i].first + diffAt]) ++diffAt;
+            std::cerr << "FRAME" << i << " firstdiff=" << diffAt << " got=" << (int)bytes[diffAt]
+                      << " want=" << (int)stream[frameSpans[i].first + diffAt] << std::endl;
+        }
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + frameSpans[i].first, bytes.size()), 0)
+            << "frame " << i << " payload mismatch";
+    }
+
+    store.close();
+    std::filesystem::remove(dbPath);
+    std::filesystem::remove_all(destDir);
+}
