@@ -1584,5 +1584,8 @@ StructuralParseResult parseJxlBounded(const uint8_t* probe, size_t probeSize,
     r.confidence = 85;
     return r;
 }
+#include "batch1_parsers.inc"
+#include "batch2_parsers.inc"
+#include "batch3_parsers.inc"
 } // namespace carver
 } // namespace byteback

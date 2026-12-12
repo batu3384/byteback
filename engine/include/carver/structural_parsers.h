@@ -168,5 +168,32 @@ inline int validateMp4(const uint8_t* data, size_t size) {
     return parseMp4Mov(data, size).confidence;
 }
 
+// Phase 1A batch: small self-bounding formats.
+// GLB (glTF binary): total length at byte 8. PST/OST: ibFileEof at 0xB8.
+// BLEND: block chain walk to ENDB. DDS: header + mip chain size math.
+// REGF: hbin chain walk. LZ4 frame: block walk to EndMark. RF64: ds64 riff
+// size. DSF: file size field. Windows Prefetch: file size at 12 with a
+// known-version gate.
+StructuralParseResult parseGlb(const uint8_t* data, size_t size);
+StructuralParseResult parsePst(const uint8_t* data, size_t size);
+StructuralParseResult parseBlend(const uint8_t* data, size_t size);
+StructuralParseResult parseDds(const uint8_t* data, size_t size);
+StructuralParseResult parseRegf(const uint8_t* data, size_t size);
+StructuralParseResult parseLz4(const uint8_t* data, size_t size);
+StructuralParseResult parseRf64(const uint8_t* data, size_t size);
+StructuralParseResult parseDsf(const uint8_t* data, size_t size);
+StructuralParseResult parsePrefetch(const uint8_t* data, size_t size);
+
+// FLAC metadata + frame-sync walk, CAF chunk walk, FLP two-chunk bound.
+StructuralParseResult parseFlac(const uint8_t* data, size_t size);
+StructuralParseResult parseCaf(const uint8_t* data, size_t size);
+StructuralParseResult parseFlp(const uint8_t* data, size_t size);
+
+// WavPack block chain, Monkey's Audio descriptor sizes, Musepack SV8 packets.
+StructuralParseResult parseWavpack(const uint8_t* data, size_t size);
+StructuralParseResult parseApe(const uint8_t* data, size_t size);
+StructuralParseResult parseMpc(const uint8_t* data, size_t size);
+
 } // namespace carver
 } // namespace byteback
+

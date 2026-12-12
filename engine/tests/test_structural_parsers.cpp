@@ -616,3 +616,320 @@ TEST(BrawParse, PlainWideGarbageRejected) {
     auto r = parseIsobmffBounded(b.data(), b.size(), 0, b.size(), nullptr);
     EXPECT_FALSE(r.valid);
 }
+
+// ---- Phase 1A batch 1: GLB / PST / BLEND / DDS / REGF / LZ4 / RF64 / DSF / PF ----
+
+TEST(GlbParse, TotalLengthBoundsExactEnd) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'g', 'l', 'T', 'F'});
+    appendLe32(v, 2);      // version
+    appendLe32(v, 12 + 8 + 100); // total length: header + one chunk hdr + payload
+    appendLe32(v, 100);    // chunk length
+    appendLe32(v, 0x4E4F534A); // JSON
+    v.insert(v.end(), 100, 0x20);
+    v.insert(v.end(), 64, 0x5A); // foreign tail beyond declared length
+    const auto pr = parseGlb(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 12u + 8u + 100u);
+}
+
+TEST(GlbParse, RejectsBadVersion) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'g', 'l', 'T', 'F'});
+    appendLe32(v, 99);
+    appendLe32(v, 20);
+    v.insert(v.end(), 8, 0);
+    EXPECT_FALSE(parseGlb(v.data(), v.size()).valid);
+}
+
+TEST(PstParse, IbFileEofBoundsExactEnd) {
+    std::vector<uint8_t> v(0x200, 0);
+    v[0] = 0x21; v[1] = 0x42; v[2] = 0x44; v[3] = 0x4E; // !BDN
+    const uint64_t eof = 0x180;
+    for (int i = 0; i < 8; ++i) v[0xB8 + i] = static_cast<uint8_t>((eof >> (8 * i)) & 0xFF);
+    v.resize(0x300, 0x5A); // foreign tail
+    const auto pr = parsePst(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, eof);
+}
+
+TEST(PstParse, RejectsZeroEof) {
+    std::vector<uint8_t> v(0x100, 0);
+    v[0] = 0x21; v[1] = 0x42; v[2] = 0x44; v[3] = 0x4E;
+    EXPECT_FALSE(parsePst(v.data(), v.size()).valid);
+}
+
+TEST(BlendParse, BlockWalkEndsAtEndb) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'B', 'L', 'E', 'N', 'D', 'E', 'R'});
+    v.push_back('-'); // 64-bit pointers
+    v.push_back('v'); // little-endian
+    v.insert(v.end(), {'3', '0', '0'});
+    // one data block: code + size + 8-byte ptr + sdna + count + payload
+    v.insert(v.end(), {'D', 'N', 'A', '1'});
+    appendLe32(v, 16);   // payload size
+    appendLe32(v, 0); appendLe32(v, 0); // old ptr (8 bytes le)
+    appendLe32(v, 0);    // sdna index
+    appendLe32(v, 1);    // count
+    v.insert(v.end(), 16, 0x42);
+    // ENDB block with empty payload
+    v.insert(v.end(), {'E', 'N', 'D', 'B'});
+    appendLe32(v, 0);
+    appendLe32(v, 0); appendLe32(v, 0);
+    appendLe32(v, 0);
+    appendLe32(v, 0);
+    const size_t endOfFile = v.size();
+    v.insert(v.end(), 32, 0x5A); // foreign tail
+    const auto pr = parseBlend(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, endOfFile);
+}
+
+TEST(DdsParse, Dxt5WithMipmapsComputesSize) {
+    std::vector<uint8_t> v(128, 0);
+    v[0] = 'D'; v[1] = 'D'; v[2] = 'S'; v[3] = ' ';
+    const auto put32 = [&](size_t at, uint32_t x) {
+        v[at] = x & 0xFF; v[at+1] = (x >> 8) & 0xFF; v[at+2] = (x >> 16) & 0xFF; v[at+3] = (x >> 24) & 0xFF;
+    };
+    put32(4, 124);   // header size
+    put32(12, 64);   // height
+    put32(16, 64);   // width
+    put32(28, 2);    // mipmaps: 64x64 + 32x32
+    put32(84, 0x35545844); // 'DXT5'
+    // DXT5: 16 bytes per 4x4 block. 64x64 -> 16*16*16 = 4096; 32x32 -> 1024.
+    const uint64_t expect = 128 + 4096 + 1024;
+    v.resize(static_cast<size_t>(expect) + 32, 0x5A); // foreign tail
+    const auto pr = parseDds(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(RegfParse, HbinChainBoundsFile) {
+    std::vector<uint8_t> v(4096, 0);
+    v[0] = 'r'; v[1] = 'e'; v[2] = 'g'; v[3] = 'f';
+    const auto emitHbin = [&](size_t at, uint32_t size) {
+        if (v.size() < at + size) v.resize(at + size, 0);
+        v[at] = 'h'; v[at+1] = 'b'; v[at+2] = 'i'; v[at+3] = 'n';
+        v[at+8] = size & 0xFF; v[at+9] = (size >> 8) & 0xFF; v[at+10] = (size >> 16) & 0xFF; v[at+11] = (size >> 24) & 0xFF;
+    };
+    emitHbin(4096, 4096);
+    emitHbin(8192, 8192);
+    const uint64_t expect = 8192 + 8192;
+    v.resize(static_cast<size_t>(expect) + 128, 0x5A);
+    const auto pr = parseRegf(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(RegfParse, BrokenHbinStopsWalk) {
+    std::vector<uint8_t> v(4096, 0);
+    v[0] = 'r'; v[1] = 'e'; v[2] = 'g'; v[3] = 'f';
+    v.resize(8192, 0);
+    v[4096] = 'h'; v[4097] = 'b'; v[4098] = 'i'; v[4099] = 'n';
+    v[4104] = 0; v[4105] = 0x10; // size 4096
+    // next hbin at 8192 is zeros -> walk stops at 8192
+    const auto pr = parseRegf(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 8192u);
+}
+
+TEST(Lz4Parse, FrameWalkEndsAtEndmark) {
+    std::vector<uint8_t> v;
+    appendLe32(v, 0x184D2204); // frame magic
+    v.push_back(0x40);         // FLG: version 01, no content size/checksum
+    v.push_back(0x70);         // BD
+    v.push_back(0x00);         // header checksum (not validated here)
+    appendLe32(v, 5 | 0x80000000u); // one uncompressed block of 5
+    v.insert(v.end(), {'h', 'e', 'l', 'l', 'o'});
+    appendLe32(v, 0); // EndMark
+    const size_t expect = v.size();
+    v.insert(v.end(), 16, 0x5A);
+    const auto pr = parseLz4(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(Rf64Parse, Ds64RiffSizeBoundsFile) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'R', 'F', '6', '4'});
+    appendLe32(v, 0xFFFFFFFF);
+    v.insert(v.end(), {'W', 'A', 'V', 'E'});
+    v.insert(v.end(), {'d', 's', '6', '4'});
+    appendLe32(v, 28);
+    // riffSize u64le: total file size minus 8
+    uint64_t riffSize = 4096 - 8;
+    for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((riffSize >> (8 * i)) & 0xFF));
+    v.insert(v.end(), 20, 0); // table entries etc.
+    v.resize(4096, 0x11);
+    v.insert(v.end(), 32, 0x5A);
+    const auto pr = parseRf64(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 4096u);
+}
+
+TEST(DsfParse, FileSizeFieldBoundsFile) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'D', 'S', 'D', ' '});
+    uint64_t chunkSize = 28;
+    for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((chunkSize >> (8 * i)) & 0xFF));
+    uint64_t fileSize = 8192;
+    for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((fileSize >> (8 * i)) & 0xFF));
+    v.resize(8192, 0x22);
+    v.insert(v.end(), 16, 0x5A);
+    const auto pr = parseDsf(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 8192u);
+}
+
+TEST(PrefetchParse, HeaderSizeBoundsFile) {
+    std::vector<uint8_t> v(256, 0);
+    const auto put32 = [&](size_t at, uint32_t x) {
+        v[at] = x & 0xFF; v[at+1] = (x >> 8) & 0xFF; v[at+2] = (x >> 16) & 0xFF; v[at+3] = (x >> 24) & 0xFF;
+    };
+    put32(0, 0x1A); // version 26 (Win7)
+    v[4] = 'S'; v[5] = 'C'; v[6] = 'C'; v[7] = 'A';
+    put32(12, 200); // file size
+    v.resize(300, 0x5A);
+    const auto pr = parsePrefetch(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 200u);
+}
+
+TEST(PrefetchParse, RejectsUnknownVersion) {
+    std::vector<uint8_t> v(256, 0);
+    v[4] = 'S'; v[5] = 'C'; v[6] = 'C'; v[7] = 'A';
+    EXPECT_FALSE(parsePrefetch(v.data(), v.size()).valid);
+}
+
+// ---- Phase 1A batch 2: FLAC / CAF / FLP ----
+
+TEST(FlacParse, MetadataWalkThenFrameSyncStops) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'f', 'L', 'a', 'C'});
+    // STREAMINFO block (not last): type 0, len 34
+    v.push_back(0x00); v.push_back(0x00); v.push_back(0x00); v.push_back(34);
+    v.insert(v.end(), 34, 0x11);
+    // PADDING block (last): type 1 | 0x80, len 4
+    v.push_back(0x81); v.push_back(0x00); v.push_back(0x00); v.push_back(4);
+    v.insert(v.end(), 4, 0x00);
+    // One plausible frame sync then garbage that breaks the walk quickly.
+    v.push_back(0xFF); v.push_back(0xF8);
+    v.insert(v.end(), 32, 0x22);
+    const size_t endBeforeGarbage = v.size();
+    v.insert(v.end(), 64, 0x5A);
+    const auto pr = parseFlac(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    // Exact frame decoding is out of scope: the bound must cover at least the
+    // metadata and the first sync, and must not run past the probe end.
+    EXPECT_GE(pr.size, endBeforeGarbage - 32);
+    EXPECT_LE(pr.size, v.size());
+}
+
+TEST(FlacParse, RejectsTruncatedMetadata) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'f', 'L', 'a', 'C'});
+    v.push_back(0x00); v.push_back(0x00); v.push_back(0x01); v.push_back(0x00); // len 256, absent
+    EXPECT_FALSE(parseFlac(v.data(), v.size()).valid);
+}
+
+TEST(CafParse, ChunkWalkBoundsExactEnd) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'c', 'a', 'f', 'f'});
+    appendBe32(v, 1); // version... actually u16 flags: use raw bytes
+    // overwrite: caff header is version u16be + flags u16be
+    v[4] = 0; v[5] = 1; v[6] = 0; v[7] = 0;
+    // desc chunk: type + size i64be + payload
+    v.insert(v.end(), {'d', 'e', 's', 'c'});
+    v.insert(v.end(), {0, 0, 0, 0, 0, 0, 0, 32}); // size 32 big-endian
+    v.insert(v.end(), 32, 0x33);
+    // data chunk: size 16 payload
+    v.insert(v.end(), {'d', 'a', 't', 'a'});
+    v.insert(v.end(), {0, 0, 0, 0, 0, 0, 0, 16});
+    v.insert(v.end(), 16, 0x44);
+    const size_t expect = v.size();
+    v.insert(v.end(), 32, 0x5A);
+    const auto pr = parseCaf(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(FlpParse, ChunkWalkBoundsExactEnd) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'F', 'L', 'h', 'd'});
+    appendLe32(v, 6);   // header length
+    v.insert(v.end(), {0x00, 0x00, 0x01, 0x00, 0x60, 0x00}); // 6-byte payload
+    v.insert(v.end(), {'F', 'L', 'd', 't'});
+    appendLe32(v, 20);
+    v.insert(v.end(), 20, 0x55);
+    const size_t expect = v.size();
+    v.insert(v.end(), 16, 0x5A);
+    const auto pr = parseFlp(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+// ---- Phase 1A batch 3: WavPack / Monkey's Audio / Musepack ----
+
+TEST(WavpackParse, BlockWalkBoundsExactEnd) {
+    std::vector<uint8_t> v;
+    // wvpk block: magic + size u32le (total block size minus 8) + version u16
+    // + track/index + total samples + block index + block samples + flags + crc
+    const auto emitBlock = [&](uint32_t payloadLen) {
+        const size_t hdrAt = v.size();
+        v.insert(v.end(), {'w', 'v', 'p', 'k'});
+        appendLe32(v, payloadLen + 24); // block size field excludes magic+size
+        appendLe16(v, 0x410);           // version
+        v.insert(v.end(), 22, 0x11);    // index/samples/flags/crc fields
+        v.insert(v.end(), payloadLen, 0x22);
+        (void)hdrAt;
+    };
+    emitBlock(40);
+    emitBlock(24);
+    const size_t expect = v.size();
+    v.insert(v.end(), 32, 0x5A);
+    const auto pr = parseWavpack(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(ApeParse, DescriptorAndHeaderBound) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'M', 'A', 'C', ' '});
+    appendLe16(v, 3990);   // version
+    appendLe16(v, 0);      // padding (>=3980 format)
+    // APE_DESCRIPTOR u32 fields: descriptor/header/seektable/headerData sizes,
+    // frame data low+high, terminating data — sizes per the SDK layout.
+    appendLe32(v, 52);     // descriptor bytes
+    appendLe32(v, 24);     // header bytes
+    appendLe32(v, 0);      // seektable bytes
+    appendLe32(v, 0);      // header data bytes
+    appendLe32(v, 200);    // frame data bytes (low)
+    appendLe32(v, 0);      // frame data bytes (high)
+    appendLe32(v, 0);      // terminating data bytes
+    v.insert(v.end(), 16, 0);   // md5
+    v.insert(v.end(), 24, 0x33); // header bytes payload
+    v.insert(v.end(), 200, 0x44); // frame data
+    const size_t expect = v.size();
+    v.insert(v.end(), 16, 0x5A);
+    const auto pr = parseApe(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(MpcParse, Sv8PacketWalkBoundsEnd) {
+    std::vector<uint8_t> v;
+    v.insert(v.end(), {'M', 'P', 'C', 'K'});
+    // SV8 packets: 2-byte key + varint size (incl. key+size bytes) + payload
+    // SH packet then RG/SE; end with SE packet.
+    v.insert(v.end(), {'S', 'H'});
+    v.push_back(6);          // size 6 = key(2) + len(1) + payload(3)
+    v.insert(v.end(), {0, 0, 0});
+    v.insert(v.end(), {'S', 'E'});
+    v.push_back(4);          // size 4 = key(2) + len(1) + payload(1)
+    v.insert(v.end(), {0});
+    const size_t expect = v.size();
+    v.insert(v.end(), 16, 0x5A);
+    const auto pr = parseMpc(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}

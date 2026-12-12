@@ -74,7 +74,12 @@ bool hasStructuralSizeParser(const std::string& ext) {
            ext == "flv" || ext == "wmv" ||
            ext == "raf" || ext == "ico" || ext == "icns" || ext == "dpx" ||
            ext == "ttf" || ext == "otf" || ext == "ttc" || ext == "mxf" || ext == "mlv" ||
-           ext == "lha" || ext == "jxl";
+           ext == "lha" || ext == "jxl" ||
+           ext == "glb" || ext == "pst" || ext == "ost" || ext == "blend" ||
+           ext == "dds" || ext == "hiv" || ext == "regf" || ext == "lz4" ||
+           ext == "rf64" || ext == "dsf" || ext == "pf" ||
+           ext == "flac" || ext == "caf" || ext == "flp" ||
+           ext == "wv" || ext == "ape" || ext == "mpc";
 }
 
 // Bounded-targeted parse for formats whose size derives from headers beyond
@@ -167,6 +172,21 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "ttf" || ext == "otf" || ext == "ttc") pr = carver::parseSfnt(data, size);
     else if (ext == "lha") pr = carver::parseLha(data, size);
     else if (ext == "jxl") pr = carver::parseJxlBounded(data, size, 0, size, nullptr);
+    else if (ext == "glb") pr = carver::parseGlb(data, size);
+    else if (ext == "pst" || ext == "ost") pr = carver::parsePst(data, size);
+    else if (ext == "blend") pr = carver::parseBlend(data, size);
+    else if (ext == "dds") pr = carver::parseDds(data, size);
+    else if (ext == "hiv" || ext == "regf") pr = carver::parseRegf(data, size);
+    else if (ext == "lz4") pr = carver::parseLz4(data, size);
+    else if (ext == "rf64") pr = carver::parseRf64(data, size);
+    else if (ext == "dsf") pr = carver::parseDsf(data, size);
+    else if (ext == "pf") pr = carver::parsePrefetch(data, size);
+    else if (ext == "flac") pr = carver::parseFlac(data, size);
+    else if (ext == "caf") pr = carver::parseCaf(data, size);
+    else if (ext == "flp") pr = carver::parseFlp(data, size);
+    else if (ext == "wv") pr = carver::parseWavpack(data, size);
+    else if (ext == "ape") pr = carver::parseApe(data, size);
+    else if (ext == "mpc") pr = carver::parseMpc(data, size);
     else return;
 
     if (!pr.valid) return;
@@ -412,6 +432,8 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     // ============================================================
     addSig("MP3 Audio", ".mp3", "Audio", {0x49, 0x44, 0x33}, {}, 128 * 1024 * 1024);
     addSig("FLAC Audio", ".flac", "Audio", {0x66, 0x4C, 0x61, 0x43}, {}, 100 * 1024 * 1024);
+    addSig("Core Audio CAF", ".caf", "Audio", {0x63, 0x61, 0x66, 0x66}, {}, 4ULL * 1024 * 1024 * 1024);
+    addSig("FL Studio Project", ".flp", "Audio", {0x46, 0x4C, 0x68, 0x64}, {}, 500 * 1024 * 1024);
     addSig("OGG Audio", ".ogg", "Audio", {0x4F, 0x67, 0x67, 0x53}, {}, 100 * 1024 * 1024);
     addSig("MIDI Audio", ".mid", "Audio", {0x4D, 0x54, 0x68, 0x64}, {}, 5 * 1024 * 1024);
     addSig("AIFF Audio", ".aiff", "Audio", {0x46, 0x4F, 0x52, 0x4D}, {}, 100 * 1024 * 1024);
@@ -440,7 +462,6 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("PST/OST Email Data", ".pst", "Email", {0x21, 0x42, 0x44, 0x4E}, {}, 2ULL * 1024 * 1024 * 1024);
     addSig("MS Access DB", ".mdb", "Database", {0x00, 0x01, 0x00, 0x00, 0x53, 0x74, 0x61, 0x6E, 0x64, 0x61, 0x72, 0x64, 0x20, 0x4A, 0x65, 0x74}, {}, 2ULL * 1024 * 1024 * 1024);
     addSig("MS Access 2007+", ".accdb", "Database", {0x00, 0x01, 0x00, 0x00, 0x53, 0x74, 0x61, 0x6E, 0x64, 0x61, 0x72, 0x64, 0x20, 0x41, 0x43, 0x45}, {}, 2ULL * 1024 * 1024 * 1024);
-    addSig("Windows Registry", ".reg", "System", {0x72, 0x65, 0x67, 0x66}, {}, 100 * 1024 * 1024);
     addSig("Windows Shortcut", ".lnk", "System", {0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00}, {}, 1 * 1024 * 1024);
 
     // ============================================================
@@ -450,6 +471,12 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Windows EDB", ".edb", "Database", {0xEF, 0xCD, 0xAB, 0x89}, {}, 500 * 1024 * 1024);
     addSig("Thumbcache DB", ".db", "Database", {0x56, 0x65, 0x72, 0x35, 0x46, 0x69, 0x6C}, {}, 512 * 1024 * 1024);
     addSig("Windows Prefetch", ".pf", "Misc", {0x4D, 0x41, 0x4D, 0x04}, {}, 1024 * 1024); // MAMx (Win10/11)
+    addSig("Windows Prefetch v26", ".pf", "Misc", {0x1A, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
+    addSig("Windows Prefetch v30", ".pf", "Misc", {0x1E, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
+    addSig("Windows Prefetch v31", ".pf", "Misc", {0x1F, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
+    addSig("Windows Prefetch v23", ".pf", "Misc", {0x17, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
+    addSig("Windows Prefetch v17", ".pf", "Misc", {0x11, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
+
     // Real EVTX magic is "ElfFile\0" (the old "elif" matched every Python file).
     addSig("EVTX Log", ".evtx", "Misc", {0x45, 0x6C, 0x66, 0x46, 0x69, 0x6C, 0x65, 0x00}, {}, 100 * 1024 * 1024);
 
@@ -572,6 +599,10 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Khronos KTX2", ".ktx2", "Image", {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A}, {}, 2ULL * 1024 * 1024 * 1024);
     addSig("Khronos KTX", ".ktx", "Image", {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A}, {}, 2ULL * 1024 * 1024 * 1024);
     addSig("DirectDraw DDS", ".dds", "Image", {0x44, 0x44, 0x53, 0x20}, {}, 2ULL * 1024 * 1024 * 1024);
+    addSig("glTF Binary GLB", ".glb", "Document", {0x67, 0x6C, 0x54, 0x46}, {}, 2ULL * 1024 * 1024 * 1024);
+    addSig("RF64 Broadcast Wave", ".rf64", "Audio", {0x52, 0x46, 0x36, 0x34, 0xFF, 0xFF, 0xFF, 0xFF, 0x57, 0x41, 0x56, 0x45}, {}, 20ULL * 1024 * 1024 * 1024);
+    addSig("Registry Hive", ".hiv", "System", {0x72, 0x65, 0x67, 0x66}, {}, 2ULL * 1024 * 1024 * 1024);
+
     addSig("JPEG-XL Container", ".jxl", "Image", {0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A}, {}, 2ULL * 1024 * 1024 * 1024);
     addSig("Apple ICNS Icon", ".icns", "Image", {0x69, 0x63, 0x6E, 0x73}, {}, 100 * 1024 * 1024);
     addSig("PCX Image v5", ".pcx", "Image", {0x0A, 0x05, 0x01}, {}, 100 * 1024 * 1024);

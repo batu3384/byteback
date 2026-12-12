@@ -12,7 +12,7 @@ TEST(SignatureCoverage, LoadsAtLeastOneHundredFortySignatures) {
     // that could never win the same-offset dedup.
     CarvingEngine carver;
     ASSERT_TRUE(carver.loadSignatures(""));
-    EXPECT_GE(carver.signatureCount(), 196u);
+    EXPECT_GE(carver.signatureCount(), 228u); // 1A batches: parser-backed catalog
 }
 
 TEST(SignatureCoverage, OverlayLoadsFromNonAsciiUtf8Path) {
