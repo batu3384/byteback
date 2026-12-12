@@ -222,12 +222,14 @@ void bindFileRecord(sqlite3_stmt* stmt, int64_t scanId, const FileRecord& r) {
     sqlite3_bind_int64(stmt, 19, static_cast<sqlite3_int64>(r.startByteOffset));
     sqlite3_bind_text(stmt, 20, r.contentHash.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 21, r.mftRef);
+    sqlite3_bind_int(stmt, 22, r.reconstructed ? 1 : 0);
+    sqlite3_bind_text(stmt, 23, r.reconstructJson.c_str(), -1, SQLITE_TRANSIENT);
 }
 
 constexpr const char* kFileSelect =
     "id, parent_id, name, extension, path, size_bytes, "
     "start_sector, end_sector, status, compressed, confidence, category, source, "
-    "created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref";
+    "created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json";
 
 std::string buildFtsMatch(const std::string& query) {
     std::string out;
@@ -399,6 +401,10 @@ bool MetadataStore::open(const std::string& dbPath) {
         if (err) sqlite3_free(err);
         sqlite3_exec(db_, "ALTER TABLE scans ADD COLUMN content_unread INTEGER DEFAULT 0;", nullptr, nullptr, &err);
         if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "ALTER TABLE files ADD COLUMN reconstructed INTEGER DEFAULT 0;", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "ALTER TABLE files ADD COLUMN reconstruct_json TEXT DEFAULT '';", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
         ensureFtsIndex(db_);
         ensureContentFtsIndex(db_);
         // CA-040/W7: stamp the schema version only AFTER migrations ran, and
@@ -530,8 +536,8 @@ int64_t MetadataStore::insertFile(int64_t scanId, const FileRecord& r) {
     const char* sql = R"(
         INSERT INTO files (scan_id, parent_id, name, extension, path, size_bytes,
             start_sector, end_sector, status, compressed, confidence, category, source,
-            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )";
 
     sqlite3_stmt* stmt = nullptr;
@@ -560,8 +566,8 @@ bool MetadataStore::insertFilesBatch(int64_t scanId, const std::vector<FileRecor
     const char* sql = R"(
         INSERT INTO files (scan_id, parent_id, name, extension, path, size_bytes,
             start_sector, end_sector, status, compressed, confidence, category, source,
-            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )";
 
     sqlite3_stmt* stmt = nullptr;
@@ -943,7 +949,7 @@ std::vector<FileRecord> MetadataStore::getFiles(int64_t scanId, int offset, int 
     std::string sql = R"(
         SELECT id, parent_id, name, extension, path, size_bytes,
                start_sector, end_sector, status, compressed, confidence, category, source,
-               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref
+               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json
         FROM files WHERE scan_id = ?
     )";
     appendListFilter(sql, filter, "");
@@ -1026,6 +1032,12 @@ std::vector<FileRecord> MetadataStore::getFiles(int64_t scanId, int offset, int 
         }
         if (sqlite3_column_count(stmt) > 20) {
             r.mftRef = sqlite3_column_int64(stmt, 20);
+        }
+        if (sqlite3_column_count(stmt) > 21) {
+            r.reconstructed = sqlite3_column_int(stmt, 21) != 0;
+        }
+        if (sqlite3_column_count(stmt) > 22) {
+            r.reconstructJson = safe_column_text(stmt, 22);
         }
         records.push_back(std::move(r));
     }
@@ -1639,6 +1651,12 @@ FileRecord rowToFileRecord(sqlite3_stmt* stmt) {
         if (sqlite3_column_count(stmt) > 20) {
             r.mftRef = sqlite3_column_int64(stmt, 20);
         }
+        if (sqlite3_column_count(stmt) > 21) {
+            r.reconstructed = sqlite3_column_int(stmt, 21) != 0;
+        }
+        if (sqlite3_column_count(stmt) > 22) {
+            r.reconstructJson = safe_column_text(stmt, 22);
+        }
         return r;
 }
 } // namespace
@@ -1665,7 +1683,7 @@ std::vector<FileRecord> MetadataStore::searchFiles(int64_t scanId, const std::st
     const char* baseSql = R"(
         SELECT id, parent_id, name, extension, path, size_bytes,
                start_sector, end_sector, status, compressed, confidence, category, source,
-               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref
+               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json
         FROM files WHERE scan_id = ?
     )";
 
@@ -1674,7 +1692,7 @@ std::vector<FileRecord> MetadataStore::searchFiles(int64_t scanId, const std::st
         std::string sql = R"(
             SELECT f.id, f.parent_id, f.name, f.extension, f.path, f.size_bytes,
                    f.start_sector, f.end_sector, f.status, f.compressed, f.confidence, f.category, f.source,
-                   f.created_at, f.modified_at, f.runs_json, f.resident_blob, f.integrity_checksum, f.start_byte_offset, f.content_hash, f.mft_ref
+                   f.created_at, f.modified_at, f.runs_json, f.resident_blob, f.integrity_checksum, f.start_byte_offset, f.content_hash, f.mft_ref, f.reconstructed, f.reconstruct_json
             FROM files f
             INNER JOIN files_fts fts ON f.id = fts.rowid
             WHERE f.scan_id = ? AND fts.scan_id = ? AND fts.files_fts MATCH ?
@@ -1818,12 +1836,12 @@ FileRecord MetadataStore::getFileById(int64_t fileId, int64_t scanId) {
     const char* sql = scanId > 0 ? R"(
         SELECT id, parent_id, name, extension, path, size_bytes,
                start_sector, end_sector, status, compressed, confidence, category, source,
-               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref
+               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json
         FROM files WHERE id = ? AND scan_id = ?
     )" : R"(
         SELECT id, parent_id, name, extension, path, size_bytes,
                start_sector, end_sector, status, compressed, confidence, category, source,
-               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref
+               created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json
         FROM files WHERE id = ?
     )";
     sqlite3_stmt* stmt = nullptr;

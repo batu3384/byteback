@@ -1,7 +1,11 @@
 #include "carver/structural_parsers.h"
+#include "byteback_carver.h"
+#include "byteback_io.h"
 #include <gtest/gtest.h>
 #include <cstring>
 #include <vector>
+#include <map>
+#include <atomic>
 
 using namespace byteback::carver;
 
@@ -234,4 +238,381 @@ TEST(X3fParse, TargetedReadFindsTailPointerBeyondProbe) {
     auto r = parseX3fBounded(b.data(), 32, 0, b.size(), readAt);
     ASSERT_TRUE(r.valid);
     EXPECT_EQ(r.size, b.size());
+}
+
+// ---- 1A batch: camera/pro media structural parsers -------------------------
+
+namespace {
+std::vector<uint8_t> buildMinimalRaf(uint32_t jpgOff, uint32_t jpgLen,
+                                     uint32_t metaOff, uint32_t metaLen,
+                                     uint32_t cfaOff, uint32_t cfaLen) {
+    std::vector<uint8_t> b(0x70, 0);
+    std::memcpy(b.data(), "FUJIFILMCCD-RAW ", 16);
+    std::memcpy(b.data() + 0x10, "0201", 4);
+    auto putBe32 = [&](size_t at, uint32_t v) {
+        b[at] = (v >> 24) & 0xFF; b[at + 1] = (v >> 16) & 0xFF;
+        b[at + 2] = (v >> 8) & 0xFF; b[at + 3] = v & 0xFF;
+    };
+    putBe32(0x54, jpgOff); putBe32(0x58, jpgLen);
+    putBe32(0x5C, metaOff); putBe32(0x60, metaLen);
+    putBe32(0x64, cfaOff); putBe32(0x68, cfaLen);
+    return b;
+}
+
+std::vector<uint8_t> buildMlvChain(const std::vector<std::pair<const char*, uint32_t>>& blocks) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'M', 'L', 'V', 'I'});
+    appendLe32(b, 52); // header blockSize
+    b.insert(b.end(), {'v', '2', '.', '0', 0, 0, 0, 0});
+    for (int i = 0; i < 8; ++i) b.push_back(0); // guid
+    b.insert(b.end(), 44 - b.size() % 52 - 8, 0); // pad toward 52 total
+    while (b.size() < 52) b.push_back(0);
+    for (const auto& blk : blocks) {
+        const size_t off = b.size();
+        b.resize(off + 16);
+        std::memcpy(b.data() + off, blk.first, 4);
+        const uint32_t sz = blk.second;
+        b[off + 4] = sz & 0xFF; b[off + 5] = (sz >> 8) & 0xFF;
+        b[off + 6] = (sz >> 16) & 0xFF; b[off + 7] = (sz >> 24) & 0xFF;
+        if (sz >= 16) b.resize(off + sz, 0xAB);
+    }
+    return b;
+}
+
+void appendMxfKlv(std::vector<uint8_t>& b, const uint8_t key[16], uint64_t payloadLen) {
+    b.insert(b.end(), key, key + 16);
+    // BER long form, 4 length bytes
+    b.push_back(0x84);
+    b.push_back((payloadLen >> 24) & 0xFF);
+    b.push_back((payloadLen >> 16) & 0xFF);
+    b.push_back((payloadLen >> 8) & 0xFF);
+    b.push_back(payloadLen & 0xFF);
+    b.insert(b.end(), payloadLen, 0xCD);
+}
+} // namespace
+
+TEST(StructuralParsers, TiffGoproMakeTagsGprEvenWithDngVersion) {
+    auto b = buildTiffWithAsciiMake("GoPro", true);
+    auto r = parseTiff(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.extension, "gpr");
+}
+
+TEST(RafParse, BoundsFromLargestOfJpegMetaCfa) {
+    auto b = buildMinimalRaf(0x94, 1000, 2000, 500, 3000, 8000);
+    b.resize(11000, 0);
+    auto r = parseRaf(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 11000u);
+    EXPECT_EQ(r.extension, "raf");
+}
+
+TEST(RafParse, RejectsBadMagicAndZeroBlocks) {
+    auto b = buildMinimalRaf(0, 0, 0, 0, 0, 0);
+    b.resize(4096, 0);
+    EXPECT_FALSE(parseRaf(b.data(), b.size()).valid);
+    b[0] = 'X';
+    EXPECT_FALSE(parseRaf(b.data(), b.size()).valid);
+}
+
+TEST(MlvParse, WalksBlocksToEnd) {
+    auto b = buildMlvChain({{"RAWI", 100}, {"VIDF", 2000}, {"AUDF", 500}});
+    auto readAt = [&](uint64_t off, uint32_t len, uint8_t* out) {
+        if (off + len > b.size()) return false;
+        std::memcpy(out, b.data() + off, len);
+        return true;
+    };
+    auto r = parseMlvBounded(b.data(), 52, 0, b.size(), readAt);
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, b.size());
+    EXPECT_EQ(r.extension, "mlv");
+}
+
+TEST(MlvParse, TruncatedTailStillBoundsTheReadablePrefix) {
+    // A crash-terminated recording ends mid-block: the walk stops at the
+    // unreadable point and the carved prefix is still a valid partial video.
+    auto b = buildMlvChain({{"VIDF", 20}});
+    b.resize(b.size() - 4); // payload cut short
+    auto readAt = [&](uint64_t off, uint32_t len, uint8_t* out) {
+        if (off + len > b.size()) return false;
+        std::memcpy(out, b.data() + off, len);
+        return true;
+    };
+    auto r = parseMlvBounded(b.data(), 52, 0, 1u << 20, readAt);
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 52u + 20u);
+}
+
+TEST(MlvParse, RejectsGarbageBlockType) {
+    auto b = buildMlvChain({{"", 32}});
+    auto r = parseMlvBounded(b.data(), b.size(), 0, 1u << 20, nullptr);
+    EXPECT_FALSE(r.valid);
+}
+
+TEST(MxfParse, WalksKlvToFileEnd) {
+    static const uint8_t headerPart[16] = {0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01,
+                                           0x0D, 0x01, 0x02, 0x01, 0x01, 0x02, 0x04, 0x00};
+    static const uint8_t fillKey[16] = {0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x02,
+                                        0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00};
+    std::vector<uint8_t> b;
+    appendMxfKlv(b, headerPart, 64);
+    appendMxfKlv(b, fillKey, 500);
+    const auto expectEnd = b.size();
+    auto readAt = [&](uint64_t off, uint32_t len, uint8_t* out) {
+        if (off + len > b.size()) return false;
+        std::memcpy(out, b.data() + off, len);
+        return true;
+    };
+    auto r = parseMxfBounded(b.data(), 64, 0, 1u << 20, readAt);
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, expectEnd);
+    EXPECT_EQ(r.extension, "mxf");
+}
+
+TEST(MxfParse, RejectsNonPartitionLeadingKey) {
+    static const uint8_t fillKey[16] = {0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x02,
+                                        0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00};
+    std::vector<uint8_t> b;
+    appendMxfKlv(b, fillKey, 64);
+    auto r = parseMxfBounded(b.data(), b.size(), 0, 1u << 20, nullptr);
+    EXPECT_FALSE(r.valid);
+}
+
+TEST(IcoParse, BoundsFromDirectoryExtents) {
+    std::vector<uint8_t> b = {0, 0, 1, 0, 2, 0};
+    // entry 1: 32x32, data size 100 at offset 38 (end of the 2-entry directory)
+    b.insert(b.end(), {32, 32, 0, 0, 1, 0, 32, 0});
+    appendLe32(b, 100); appendLe32(b, 38);
+    // entry 2: 16x16, data size 50 at offset 138
+    b.insert(b.end(), {16, 16, 0, 0, 1, 0, 32, 0});
+    appendLe32(b, 50); appendLe32(b, 138);
+    b.resize(188, 0);
+    auto r = parseIco(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 188u);
+}
+
+TEST(IcnsParse, BoundsFromTotalLengthField) {
+    std::vector<uint8_t> b = {'i', 'c', 'n', 's', 0, 0, 0, 200};
+    b.resize(200, 0);
+    auto r = parseIcns(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 200u);
+    b[7] = 100; // shrink declared below real content: still valid but truncated bound
+    auto r2 = parseIcns(b.data(), b.size());
+    ASSERT_TRUE(r2.valid);
+    EXPECT_EQ(r2.size, 100u);
+}
+
+TEST(DpxParse, ReadsFileSizeFieldBigEndian) {
+    std::vector<uint8_t> b(64, 0);
+    std::memcpy(b.data(), "SDPX", 4);
+    b[16] = 0; b[17] = 0; b[18] = 0x20; b[19] = 0; // file size 8192 BE
+    b.resize(8192, 0);
+    auto r = parseDpx(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 8192u);
+}
+
+TEST(DpxParse, ReadsFileSizeFieldLittleEndian) {
+    std::vector<uint8_t> b(64, 0);
+    std::memcpy(b.data(), "XPDS", 4);
+    b[16] = 0; b[17] = 0x20; b[18] = 0; b[19] = 0; // 8192 LE
+    b.resize(8192, 0);
+    auto r = parseDpx(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 8192u);
+}
+
+TEST(SfntParse, TtfTableExtentsBoundFile) {
+    std::vector<uint8_t> b;
+    appendBe32(b, 0x00010000); // sfnt version
+    b.push_back(0); b.push_back(2); // numTables 2 BE
+    b.insert(b.end(), 6, 0); // searchRange etc
+    // table 1: head, offset 44, length 54
+    b.insert(b.end(), {'h', 'e', 'a', 'd'}); appendBe32(b, 0); appendBe32(b, 44); appendBe32(b, 54);
+    // table 2: maxp, offset 100, length 32
+    b.insert(b.end(), {'m', 'a', 'x', 'p'}); appendBe32(b, 0); appendBe32(b, 100); appendBe32(b, 32);
+    b.resize(132, 0);
+    auto r = parseSfnt(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 132u);
+    EXPECT_EQ(r.extension, "ttf");
+}
+
+TEST(SfntParse, OttoTagsOtf) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'O', 'T', 'T', 'O'});
+    b.push_back(0); b.push_back(1);
+    b.insert(b.end(), 6, 0);
+    b.insert(b.end(), {'C', 'F', 'F', ' '}); appendBe32(b, 0); appendBe32(b, 28); appendBe32(b, 200);
+    b.resize(228, 0);
+    auto r = parseSfnt(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.extension, "otf");
+    EXPECT_EQ(r.size, 228u);
+}
+
+TEST(SfntParse, RejectsZeroTables) {
+    std::vector<uint8_t> b(12, 0);
+    b[3] = 1; // version 0x00010000
+    EXPECT_FALSE(parseSfnt(b.data(), b.size()).valid);
+}
+
+// ---- carve-pipeline integration: new signatures must reach the trie and emit
+
+TEST(CarveIntegration1A, RafMlvMxfEmitExactSizes) {
+    // MLV chain
+    std::vector<uint8_t> mlv;
+    mlv.insert(mlv.end(), {'M', 'L', 'V', 'I'});
+    appendLe32(mlv, 52);
+    mlv.insert(mlv.end(), {'v', '2', '.', '0', 0, 0, 0, 0});
+    while (mlv.size() < 52) mlv.push_back(0);
+    for (auto blk : {std::make_pair((const char*)"RAWI", (uint32_t)100),
+                     std::make_pair((const char*)"VIDF", (uint32_t)500)}) {
+        const size_t off = mlv.size();
+        mlv.resize(off + 16);
+        std::memcpy(mlv.data() + off, blk.first, 4);
+        mlv[off + 4] = blk.second & 0xFF; mlv[off + 5] = (blk.second >> 8) & 0xFF;
+        mlv.resize(off + blk.second, 0xAB);
+    }
+    // RAF
+    std::vector<uint8_t> raf(0x70, 0);
+    std::memcpy(raf.data(), "FUJIFILMCCD-RAW ", 16);
+    auto putBe32 = [&](size_t at, uint32_t v) {
+        raf[at] = (v >> 24) & 0xFF; raf[at + 1] = (v >> 16) & 0xFF;
+        raf[at + 2] = (v >> 8) & 0xFF; raf[at + 3] = v & 0xFF;
+    };
+    putBe32(0x54, 0x94); putBe32(0x58, 300);
+    putBe32(0x5C, 600); putBe32(0x60, 100);
+    putBe32(0x64, 1000); putBe32(0x68, 5000);
+    raf.resize(6000, 0);
+
+    std::vector<uint8_t> disk(256 * 1024, 0);
+    const uint64_t mlvOff = 4096, rafOff = 65536;
+    std::memcpy(disk.data() + mlvOff, mlv.data(), mlv.size());
+    std::memcpy(disk.data() + rafOff, raf.data(), raf.size());
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    byteback::CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+    std::map<std::string, uint64_t> carved;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const byteback::FileRecord& fr) {
+        if (fr.id != -1 && (fr.extension == "mlv" || fr.extension == "raf")) {
+            carved[fr.extension] = fr.sizeBytes;
+        }
+    }, &running));
+    EXPECT_EQ(carved["mlv"], mlv.size());
+    EXPECT_EQ(carved["raf"], raf.size());
+}
+
+// ---- batch B: riff subtype refinement, LHA, JXL container ----------------
+
+TEST(RiffParse, RefinesWaveAviWebpByFormType) {
+    auto mk = [](const char* form, uint32_t payload) {
+        std::vector<uint8_t> b(12, 0);
+        std::memcpy(b.data(), "RIFF", 4);
+        b[4] = (payload + 4) & 0xFF; b[5] = ((payload + 4) >> 8) & 0xFF;
+        b[6] = ((payload + 4) >> 16) & 0xFF; b[7] = ((payload + 4) >> 24) & 0xFF;
+        std::memcpy(b.data() + 8, form, 4);
+        b.resize(payload + 8, 0);
+        return b;
+    };
+    auto wav = mk("WAVE", 500);
+    auto r1 = parseRiff(wav.data(), wav.size());
+    ASSERT_TRUE(r1.valid);
+    EXPECT_EQ(r1.extension, "wav");
+    auto avi = mk("AVI ", 500);
+    EXPECT_EQ(parseRiff(avi.data(), avi.size()).extension, "avi");
+    auto webp = mk("WEBP", 500);
+    EXPECT_EQ(parseRiff(webp.data(), webp.size()).extension, "webp");
+    auto unknown = mk("XIMP", 500);
+    EXPECT_EQ(parseRiff(unknown.data(), unknown.size()).extension, "");
+}
+
+TEST(LhaParse, Level0HeaderBoundsPackedSize) {
+    // Level-0: [hdrSize u8][sum u8][method 5][packed u32][orig u32][ts u32][attr u8][level u8]
+    //          [nameLen u8][name][crc u16] then packed data. hdrSize covers bytes after it.
+    std::vector<uint8_t> b;
+    const uint32_t packed = 700, orig = 1500;
+    const char* name = "a.txt";
+    const uint8_t hdrLen = 1 + 5 + 4 + 4 + 4 + 1 + 1 + 1 + 5 + 2; // every byte after the size byte
+    b.push_back(hdrLen);
+    b.push_back(0); // checksum (not validated)
+    b.insert(b.end(), {'-', 'l', 'h', '5', '-'});
+    appendLe32(b, packed);
+    appendLe32(b, orig);
+    appendLe32(b, 0); // timestamp
+    b.push_back(0x20); b.push_back(0); // attr, level 0
+    b.push_back(5);
+    b.insert(b.end(), {'a', '.', 't', 'x', 't'});
+    appendLe16(b, 0); // crc
+    const size_t total = 1 + hdrLen + packed;
+    b.resize(total, 0xAA);
+    auto r = parseLha(b.data(), b.size());
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, total);
+    EXPECT_EQ(r.extension, "lha");
+}
+
+TEST(LhaParse, RejectsAbsurdPackedSize) {
+    std::vector<uint8_t> b(32, 0);
+    b[0] = 20;
+    std::memcpy(b.data() + 2, "-lh5-", 5);
+    b[7] = 0xFF; b[8] = 0xFF; b[9] = 0xFF; b[10] = 0xFF; // packed ~4 GiB
+    EXPECT_FALSE(parseLha(b.data(), b.size()).valid);
+}
+
+TEST(JxlParse, ContainerBoxesBoundExactEnd) {
+    std::vector<uint8_t> b;
+    appendBe32(b, 0x0C); b.insert(b.end(), {'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A});
+    appendBe32(b, 20); b.insert(b.end(), {'f', 't', 'y', 'p'}); b.insert(b.end(), {'j', 'x', 'l', ' '});
+    appendBe32(b, 0); appendBe32(b, 9); // brand ver + 9 bytes payload to reach 20 total? keep simple: payload len = 20-8
+    b.resize(32, 0);
+    appendBe32(b, 15); b.insert(b.end(), {'j', 'x', 'l', 'c'});
+    b.resize(32 + 15, 0xAB);
+    auto r = parseJxlBounded(b.data(), b.size(), 0, 1u << 20, nullptr);
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, 47u);
+    EXPECT_EQ(r.extension, "jxl");
+}
+
+TEST(JxlParse, RejectsTruncatedBoxLength) {
+    std::vector<uint8_t> b;
+    appendBe32(b, 0x0C); b.insert(b.end(), {'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A});
+    appendBe32(b, 0xFFFFFFFF); b.insert(b.end(), {'j', 'x', 'l', 'c'});
+    b.resize(64, 0);
+    auto r = parseJxlBounded(b.data(), b.size(), 0, 1u << 20, nullptr);
+    EXPECT_FALSE(r.valid);
+}
+
+TEST(BrawParse, WideAtomQtVariantCarvesAsBraw) {
+    // BRAW layout: wide(8) then mdat with a declared size, moov trailing.
+    std::vector<uint8_t> b;
+    appendBe32(b, 8); b.insert(b.end(), {'w', 'i', 'd', 'e'});
+    const uint32_t mdatPayload = 2000;
+    appendBe32(b, mdatPayload + 8); b.insert(b.end(), {'m', 'd', 'a', 't'});
+    b.resize(b.size() + mdatPayload, 0xAB);
+    appendBe32(b, 16); b.insert(b.end(), {'m', 'o', 'o', 'v'});
+    b.insert(b.end(), 8, 0);
+    const auto expectEnd = b.size();
+    auto readAt = [&](uint64_t off, uint32_t len, uint8_t* out) {
+        if (off + len > b.size()) return false;
+        std::memcpy(out, b.data() + off, len);
+        return true;
+    };
+    auto r = parseIsobmffBounded(b.data(), 16, 0, b.size(), readAt);
+    ASSERT_TRUE(r.valid);
+    EXPECT_EQ(r.size, expectEnd);
+    EXPECT_EQ(r.extension, "braw");
+}
+
+TEST(BrawParse, PlainWideGarbageRejected) {
+    std::vector<uint8_t> b;
+    appendBe32(b, 8); b.insert(b.end(), {'w', 'i', 'd', 'e'});
+    b.insert(b.end(), 64, 0x00); // no boxes follow
+    auto r = parseIsobmffBounded(b.data(), b.size(), 0, b.size(), nullptr);
+    EXPECT_FALSE(r.valid);
 }

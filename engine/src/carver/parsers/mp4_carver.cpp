@@ -190,11 +190,16 @@ StructuralParseResult parseIsobmffBounded(const uint8_t* probe, size_t probeSize
         walkEnd = off;
     }
 
-    if (!hasFtyp) return r;
+    // BRAW: QuickTime-derived but carries no ftyp. The opener is the 8-byte
+    // "wide" placeholder atom followed directly by mdat (Blackmagic layout).
+    const bool brawOpener = probeSize >= 16 &&
+        readBe32(probe) == 8 && std::memcmp(probe + 4, "wide", 4) == 0 &&
+        std::memcmp(probe + 12, "mdat", 4) == 0;
+    if (!hasFtyp && !(brawOpener && hasMdat)) return r;
     r.valid = true;
-    r.extension = extensionForIsobmffBrand(probe, probeSize);
-    r.confidence = 65;
-    if (hasMdat) r.confidence = 80;
+    r.extension = brawOpener ? "braw" : extensionForIsobmffBrand(probe, probeSize);
+    r.confidence = brawOpener ? 80 : 65;
+    if (!brawOpener && hasMdat) r.confidence = 80;
     if (hasMoov) r.confidence = 90;
     r.size = walkEnd > 0 ? walkEnd : off;
     return r;

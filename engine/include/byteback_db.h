@@ -63,6 +63,11 @@ struct FileRecord {
     std::string source;    // "mft", "fat", "carve", "fragment"
     int64_t createdAt = 0;
     int64_t modifiedAt = 0;
+    // 1B: emitted by the post-carve video reconstruction pass. reconstructJson
+    // carries the frame index + codec profile needed to re-materialize the
+    // synthetic moov at recovery time without rescanning the source.
+    bool reconstructed = false;
+    std::string reconstructJson;
 };
 
 // Logical payload of one run. skipBytes is startByteOffset on the first run.

@@ -40,7 +40,7 @@ int dispatchValidator(const std::string& ext, const uint8_t* data, size_t size) 
         return carver::validateSqlite(data, size);
     if (ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
         ext == "qt" || ext == "3gp" || ext == "heic" || ext == "heif" ||
-        ext == "avif" || ext == "cr3")   return carver::validateMp4(data, size);
+        ext == "avif" || ext == "cr3" || ext == "braw")   return carver::validateMp4(data, size);
     return 55; // no structural validator — header/footer only, not "almost certain"
 }
 
@@ -52,7 +52,8 @@ bool isZipFamilyExt(const std::string& ext) {
 bool isMp4FamilyExt(const std::string& ext) {
     return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
            ext == "qt" || ext == "3gp" || ext == "heic" || ext == "heif" ||
-           ext == "avif" || ext == "cr3";
+           ext == "avif" || ext == "cr3" || ext == "braw";
+// BRAW uses the same ISOBMFF box walk even though it has no ftyp.
 }
 
 // Under CA-001, footerless signatures only ever emit when a structural parser
@@ -70,7 +71,10 @@ bool hasStructuralSizeParser(const std::string& ext) {
            ext == "psd" || ext == "psb" || ext == "exe" || ext == "dll" || ext == "elf" ||
            ext == "pcap" || ext == "pcapng" || ext == "evtx" ||
            ext == "aiff" || ext == "mid" || ext == "woff" || ext == "woff2" ||
-           ext == "flv" || ext == "wmv";
+           ext == "flv" || ext == "wmv" ||
+           ext == "raf" || ext == "ico" || ext == "icns" || ext == "dpx" ||
+           ext == "ttf" || ext == "otf" || ext == "ttc" || ext == "mxf" || ext == "mlv" ||
+           ext == "lha" || ext == "jxl";
 }
 
 // Bounded-targeted parse for formats whose size derives from headers beyond
@@ -103,6 +107,12 @@ bool applyBoundedTargetedParse(const std::string& ext, DiskReader& reader, uint6
         pr = carver::parseFlvBounded(probe, probeSize, carveStartOffset, maxSize, readAt);
     } else if (ext == "wmv") {
         pr = carver::parseAsfBounded(probe, probeSize, carveStartOffset, maxSize, readAt);
+    } else if (ext == "mxf") {
+        pr = carver::parseMxfBounded(probe, probeSize, carveStartOffset, maxSize, readAt);
+    } else if (ext == "mlv") {
+        pr = carver::parseMlvBounded(probe, probeSize, carveStartOffset, maxSize, readAt);
+    } else if (ext == "jxl") {
+        pr = carver::parseJxlBounded(probe, probeSize, carveStartOffset, maxSize, readAt);
     } else {
         return false;
     }
@@ -150,6 +160,13 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "wmv") pr = carver::parseAsfBounded(data, size, 0, size, nullptr);
     else if (ext == "mp3") pr = carver::parseMp3Bounded(data, size, 0, size, nullptr);
     else if (ext == "x3f") pr = carver::parseX3fBounded(data, size, 0, size, nullptr);
+    else if (ext == "raf") pr = carver::parseRaf(data, size);
+    else if (ext == "ico") pr = carver::parseIco(data, size);
+    else if (ext == "icns") pr = carver::parseIcns(data, size);
+    else if (ext == "dpx") pr = carver::parseDpx(data, size);
+    else if (ext == "ttf" || ext == "otf" || ext == "ttc") pr = carver::parseSfnt(data, size);
+    else if (ext == "lha") pr = carver::parseLha(data, size);
+    else if (ext == "jxl") pr = carver::parseJxlBounded(data, size, 0, size, nullptr);
     else return;
 
     if (!pr.valid) return;
@@ -457,7 +474,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     // ============================================================
     addSig("PCap Network", ".pcap", "Network", {0xD4, 0xC3, 0xB2, 0xA1}, {}, 1ULL * 1024 * 1024 * 1024);
     addSig("PCap-ng Network", ".pcapng", "Network", {0x0A, 0x0D, 0x0D, 0x0A}, {}, 1ULL * 1024 * 1024 * 1024);
-    addSig("Fuji RAF RAW", ".raf", "Image", {0x46, 0x55, 0x4A, 0x49, 0x46, 0x49, 0x4C, 0x4D, 0x43, 0x43, 0x44, 0x44, 0x2D, 0x52, 0x41, 0x57}, {}, 100 * 1024 * 1024);
+    addSig("Fuji RAF RAW", ".raf", "Image", {0x46, 0x55, 0x4A, 0x49, 0x46, 0x49, 0x4C, 0x4D, 0x43, 0x43, 0x44, 0x2D, 0x52, 0x41, 0x57, 0x20}, {}, 100 * 1024 * 1024);
     // CA-038: ORF/RW2 are TIFF-IFD with a variant magic (parseTiff). X3F
     // bounds via SECd at EOF-4 (parseX3fBounded). NEF/ARW/DNG: generic TIFF
     // magic; parseTiff Make/DNGVersion retags .nef/.arw/.dng.
@@ -533,6 +550,8 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
 
     // --- Media -------------------------------------------------------------------
     addSig("MXF Video", ".mxf", "Video", {0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02}, {}, 8ULL * 1024 * 1024 * 1024);
+    addSig("Magic Lantern MLV", ".mlv", "Video", {0x4D, 0x4C, 0x56, 0x49}, {}, 8ULL * 1024 * 1024 * 1024);
+    addSig("Blackmagic BRAW", ".braw", "Video", {0x00, 0x00, 0x00, 0x08, 0x77, 0x69, 0x64, 0x65}, {}, 8ULL * 1024 * 1024 * 1024);
     addSig("RED Camera R3D", ".r3d", "Video", {0x52, 0x45, 0x44, 0x32}, {}, 20ULL * 1024 * 1024 * 1024);
     addSig("DPX Frame", ".dpx", "Video", {0x53, 0x44, 0x50, 0x58}, {}, 100 * 1024 * 1024);
     addSig("DPX Frame BE", ".dpx", "Video", {0x58, 0x50, 0x44, 0x53}, {}, 100 * 1024 * 1024);

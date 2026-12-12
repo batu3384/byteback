@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+#include <string>
+
+namespace byteback {
+namespace carver {
+
+// Phase 1B: fragmented camera video reconstruction.
+// classifyAvc walks length-prefixed H.264 access units and assembleMovie
+// repacks the surviving frames behind a synthesized moov (ISO/IEC 14496-12).
+
+struct VideoFrame {
+    uint64_t offset = 0;  // byte offset inside the mdat payload stream
+    uint32_t length = 0;  // total access-unit bytes (length prefixes included)
+    bool keyframe = false;
+};
+
+struct CodecProfile {
+    enum Codec { Avc, Hevc } codec = Avc;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t timescale = 90000;
+    uint32_t frameDuration = 3000;
+    std::vector<uint8_t> spsPps; // length-prefixed SPS+PPS NALs, avcC source
+};
+
+class VideoReconstructor {
+public:
+    // Split a candidate mdat payload into access units. Leading SPS/PPS NALs
+    // are skipped (they belong to the codec profile, not a frame). The walk
+    // stops at the first structurally invalid NAL — trailing junk is excluded.
+    std::vector<VideoFrame> classifyAvc(const uint8_t* data, size_t size) const;
+
+    // Repack frames contiguously as [ftyp][mdat][moov]. Empty result when no
+    // keyframe exists — a stream without a keyframe cannot decode (honesty).
+    std::vector<uint8_t> assembleMovie(const CodecProfile& profile,
+                                       const std::vector<VideoFrame>& frames,
+                                       const std::vector<uint8_t>& mdatPayload) const;
+
+    // Test/verification hook: read frame `index` back out of an assembled movie
+    // using its own stsz/co64 tables. Empty when the tables are inconsistent.
+    std::vector<uint8_t> extractFrameBytes(const std::vector<uint8_t>& movie, size_t index) const;
+};
+
+} // namespace carver
+} // namespace byteback
+
+namespace byteback {
+namespace carver {
+
+// Scan-time analysis of a carved-but-moovless video payload. Produces the
+// reconstruction parameters persisted in FileRecord::reconstructJson; the
+// actual byte materialization happens at recovery time from the source disk.
+struct ReconstructionOutcome {
+    bool ok = false;
+    int frameCount = 0;
+    int keyframes = 0;
+    uint64_t packedVideoBytes = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    // JSON: codec profile + mdat-relative frame index. Frames reference the
+    // payload passed here; the caller adds its absolute disk offset base.
+    std::string paramsJson;
+};
+
+// Walk the length-prefixed AVC stream starting at an mdat payload, classify
+// frames, and — when at least one keyframe and inline SPS/PPS exist — emit
+// reconstruction parameters. Payload is expected to begin at the first NAL.
+ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size);
+
+// Locate the first mdat payload inside a carved video file buffer
+// (ftyp/wide boxes first). Returns false when no mdat header is found.
+bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, uint64_t& payloadLen);
+
+} // namespace carver
+} // namespace byteback

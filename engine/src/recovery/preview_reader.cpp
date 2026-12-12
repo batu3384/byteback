@@ -1,6 +1,7 @@
 #include "recovery/preview_reader.h"
 #include "byteback_memory.h"
 #include "carver/file_validators.h"
+#include "carver/avc_utils.h"
 #include "zlib.h"
 #include <algorithm>
 #include <cctype>
@@ -286,62 +287,6 @@ bool extractMp4CoverImage(const uint8_t* data, size_t size, std::vector<uint8_t>
     return false;
 }
 
-bool parseSpsDimensions(const uint8_t* nal, size_t nalLen, uint32_t& width, uint32_t& height) {
-    if (!nal || nalLen < 8 || (nal[0] & 0x1F) != 7) return false;
-    const uint8_t profileIdc = nal[1];
-    BitReader br{nal + 1, nalLen - 1};
-    br.bitPos = 24; // profile + constraint + level
-    br.readUe(); // seq_parameter_set_id
-    if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 || profileIdc == 244 ||
-        profileIdc == 44 || profileIdc == 83 || profileIdc == 86 || profileIdc == 118 ||
-        profileIdc == 128 || profileIdc == 138 || profileIdc == 139 || profileIdc == 134 ||
-        profileIdc == 135) {
-        const uint32_t chroma = br.readUe();
-        if (chroma == 3) br.getBit();
-        br.readUe();
-        br.readUe();
-        br.getBit();
-        if (br.getBit()) {
-            const int n = chroma != 3 ? 8 : 12;
-            for (int i = 0; i < n; ++i) {
-                if (!br.getBit()) continue;
-                int last = 8;
-                int next = 8;
-                const int cnt = i < 6 ? 16 : 64;
-                for (int j = 0; j < cnt; ++j) {
-                    if (next) {
-                        const int delta = static_cast<int>(br.readUe());
-                        next = (last + delta + 256) % 256;
-                    }
-                    last = next ? next : last;
-                }
-            }
-        }
-    }
-    br.readUe(); // log2_max_frame_num_minus4
-    const uint32_t poc = br.readUe();
-    if (poc == 0) {
-        br.readUe();
-    } else if (poc == 1) {
-        br.getBit();
-        br.readUe(); // offset_for_non_ref_pic (se(v))
-        br.readUe(); // offset_for_top_to_bottom_field (se(v))
-        const uint32_t cycles = br.readUe();
-        if (cycles > 255) return false; // H.264 spec max is 255; prevents uint32 wrap infinite loop
-        for (uint32_t i = 0; i < cycles; ++i) {
-            if (br.bitPos >= br.size * 8) return false;
-            br.readUe();
-        }
-    }
-    br.readUe(); // max_num_ref_frames
-    br.getBit(); // gaps_in_frame_num_allowed_flag
-    const uint32_t wMbs = br.readUe() + 1;
-    const uint32_t hMap = br.readUe() + 1;
-    const bool frameMbsOnly = br.getBit();
-    width = wMbs * 16;
-    height = (2 - (frameMbsOnly ? 1u : 0u)) * hMap * 16;
-    return width > 0 && height > 0;
-}
 
 struct Mp4AvcHint {
     bool hasIdr = false;
@@ -383,12 +328,12 @@ bool sniffMp4MdatAvc(const uint8_t* data, size_t size, Mp4AvcHint& hint) {
                         lastSps = mdat + i;
                         lastSpsLen = n;
                         hint.hasSps = true;
-                        parseSpsDimensions(lastSps, lastSpsLen, hint.width, hint.height);
+                        carver::parseAvcSpsDimensions(lastSps, lastSpsLen, hint.width, hint.height);
                     } else if (nalType == 5) {
                         hint.hasIdr = true;
                         hint.idrOff = pos + header + i;
                         if (lastSps && hint.width == 0) {
-                            parseSpsDimensions(lastSps, lastSpsLen, hint.width, hint.height);
+                            carver::parseAvcSpsDimensions(lastSps, lastSpsLen, hint.width, hint.height);
                         }
                         return true;
                     }

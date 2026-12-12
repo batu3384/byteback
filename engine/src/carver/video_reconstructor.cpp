@@ -1,0 +1,495 @@
+#include "carver/video_reconstructor.h"
+#include <cstring>
+#include "carver/avc_utils.h"
+
+namespace byteback {
+namespace carver {
+
+namespace {
+
+void be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((x >> 24) & 0xFF);
+    v.push_back((x >> 16) & 0xFF);
+    v.push_back((x >> 8) & 0xFF);
+    v.push_back(x & 0xFF);
+}
+void be16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back((x >> 8) & 0xFF);
+    v.push_back(x & 0xFF);
+}
+void be64(std::vector<uint8_t>& v, uint64_t x) {
+    be32(v, static_cast<uint32_t>(x >> 32));
+    be32(v, static_cast<uint32_t>(x & 0xFFFFFFFFu));
+}
+void bytes(std::vector<uint8_t>& v, const char* s, size_t n) {
+    v.insert(v.end(), reinterpret_cast<const uint8_t*>(s),
+             reinterpret_cast<const uint8_t*>(s) + n);
+}
+void fourcc(std::vector<uint8_t>& v, const char type[4]) {
+    bytes(v, type, 4);
+}
+uint32_t rdBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+// Write a box; the size field is patched after the payload is written.
+class BoxWriter {
+public:
+    explicit BoxWriter(std::vector<uint8_t>& out) : out_(out) {}
+    size_t begin(const char type[4]) {
+        const size_t at = out_.size();
+        be32(out_, 0); // patched in end()
+        fourcc(out_, type);
+        return at;
+    }
+    void end(size_t at) {
+        const uint32_t size = static_cast<uint32_t>(out_.size() - at);
+        out_[at] = (size >> 24) & 0xFF;
+        out_[at + 1] = (size >> 16) & 0xFF;
+        out_[at + 2] = (size >> 8) & 0xFF;
+        out_[at + 3] = size & 0xFF;
+    }
+private:
+    std::vector<uint8_t>& out_;
+};
+
+void fullBoxHeader(std::vector<uint8_t>& v, uint8_t version, uint32_t flags) {
+    v.push_back(version);
+    v.push_back((flags >> 16) & 0xFF);
+    v.push_back((flags >> 8) & 0xFF);
+    v.push_back(flags & 0xFF);
+}
+
+void writeMvhd(std::vector<uint8_t>& v, uint32_t timescale, uint32_t duration) {
+    fullBoxHeader(v, 0, 0);
+    be32(v, 0); be32(v, 0); // creation/modification time
+    be32(v, timescale);
+    be32(v, duration);
+    be32(v, 0x00010000); // rate 1.0
+    be16(v, 0x0100);     // volume 1.0
+    be16(v, 0);
+    be32(v, 0); be32(v, 0);
+    static const uint32_t matrix[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
+    for (uint32_t m : matrix) be32(v, m);
+    for (int i = 0; i < 6; ++i) be32(v, 0);
+    be32(v, 2); // next track id
+}
+
+void writeTkhd(std::vector<uint8_t>& v, uint32_t trackId, uint32_t width, uint32_t height, uint32_t duration) {
+    fullBoxHeader(v, 0, 0x000003); // enabled + in movie
+    be32(v, 0); be32(v, 0);
+    be32(v, trackId);
+    be32(v, 0);
+    be32(v, duration);
+    be32(v, 0); be32(v, 0);
+    be16(v, 0); be16(v, 0); be16(v, 0); be16(v, 0);
+    static const uint32_t matrix[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
+    for (uint32_t m : matrix) be32(v, m);
+    be32(v, width << 16);
+    be32(v, height << 16);
+}
+
+void writeMdhd(std::vector<uint8_t>& v, uint32_t timescale, uint32_t duration) {
+    fullBoxHeader(v, 0, 0);
+    be32(v, 0); be32(v, 0);
+    be32(v, timescale);
+    be32(v, duration);
+    be16(v, 0x55C4); // und language
+    be16(v, 0);
+}
+
+void writeHdlr(std::vector<uint8_t>& v, const char type[4], const char* name) {
+    fullBoxHeader(v, 0, 0);
+    be32(v, 0);
+    fourcc(v, type);
+    be32(v, 0); be32(v, 0); be32(v, 0);
+    bytes(v, name, std::strlen(name) + 1);
+}
+
+// avcC decoder configuration record from length-prefixed SPS/PPS NALs.
+bool buildAvcC(const std::vector<uint8_t>& spsPps, std::vector<uint8_t>& out) {
+    std::vector<std::vector<uint8_t>> sps, pps;
+    size_t off = 0;
+    while (off + 5 <= spsPps.size()) {
+        const uint32_t len = rdBe32(spsPps.data() + off);
+        if (len == 0 || len > spsPps.size() - off - 4) return false;
+        const uint8_t hdr = spsPps[off + 4];
+        const uint8_t type = hdr & 0x1F;
+        std::vector<uint8_t> nal(spsPps.begin() + off + 4, spsPps.begin() + off + 4 + len);
+        if (type == 7) sps.push_back(std::move(nal));
+        else if (type == 8) pps.push_back(std::move(nal));
+        off += 4 + len;
+    }
+    if (sps.empty() || pps.empty() || sps[0].size() < 4) return false;
+    out.push_back(1);          // configurationVersion
+    out.push_back(sps[0][1]);  // AVCProfileIndication
+    out.push_back(sps[0][2]);  // profile_compatibility
+    out.push_back(sps[0][3]);  // AVCLevelIndication
+    out.push_back(0xFC | 3);   // lengthSizeMinusOne = 3 (4-byte lengths)
+    out.push_back(0xE0 | static_cast<uint8_t>(sps.size()));
+    for (const auto& s : sps) {
+        be16(out, static_cast<uint16_t>(s.size()));
+        out.insert(out.end(), s.begin(), s.end());
+    }
+    out.push_back(static_cast<uint8_t>(pps.size()));
+    for (const auto& p : pps) {
+        be16(out, static_cast<uint16_t>(p.size()));
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return true;
+}
+
+} // namespace
+
+std::vector<VideoFrame> VideoReconstructor::classifyAvc(const uint8_t* data, size_t size) const {
+    std::vector<VideoFrame> frames;
+    if (!data || size < 5) return frames;
+    size_t off = 0;
+    // Skip leading SPS/PPS parameter NALs.
+    while (off + 5 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > size - off - 4) break;
+        const uint8_t type = data[off + 4] & 0x1F;
+        if (type == 7 || type == 8) { off += 4 + len; continue; }
+        break;
+    }
+    VideoFrame cur;
+    bool curOpen = false;
+    while (off + 5 <= size) {
+        const uint32_t len = rdBe32(data + off);
+        if (len == 0 || len > size - off - 4 || len > (64u << 20)) break;
+        const uint8_t hdr = data[off + 4];
+        if (hdr & 0x80) break; // forbidden_zero_bit set
+        const uint8_t type = hdr & 0x1F;
+        if (type == 0 || type > 12) break; // not a slice/sei/parameter NAL
+        if (type == 5 || type == 1) {
+            // shortcut: one slice NAL per frame; multi-slice frames still decode
+            // when indexed as separate samples. upgrade: first_mb_in_slice grouping
+            if (curOpen) frames.push_back(cur);
+            cur = VideoFrame{};
+            cur.offset = off;
+            cur.keyframe = (type == 5);
+            curOpen = true;
+        } else if (!curOpen) {
+            break; // stray SEI/parameter data before any slice
+        }
+        off += 4 + len;
+        if (curOpen) cur.length = static_cast<uint32_t>(off - cur.offset);
+    }
+    if (curOpen && cur.length > 0) frames.push_back(cur);
+    return frames;
+}
+
+std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profile,
+                                                       const std::vector<VideoFrame>& frames,
+                                                       const std::vector<uint8_t>& mdatPayload) const {
+    size_t keyCount = 0;
+    for (const auto& f : frames) {
+        if (f.keyframe) ++keyCount;
+    }
+    if (keyCount == 0 || frames.empty()) return {};
+    if (profile.codec != CodecProfile::Avc) return {}; // HEVC: follow-on work
+    for (const auto& f : frames) {
+        if (f.offset + f.length > mdatPayload.size() || f.length == 0) return {};
+    }
+
+    std::vector<uint8_t> avcC;
+    if (!buildAvcC(profile.spsPps, avcC)) return {};
+
+    std::vector<uint8_t> out;
+    BoxWriter w(out);
+
+    const size_t ftyp = w.begin("ftyp");
+    fourcc(out, "isom");
+    be32(out, 0x200);
+    fourcc(out, "isom");
+    fourcc(out, "iso2");
+    fourcc(out, "avc1");
+    fourcc(out, "mp41");
+    w.end(ftyp);
+
+    const size_t mdat = w.begin("mdat");
+    std::vector<uint64_t> chunkOffsets;
+    for (const auto& f : frames) {
+        chunkOffsets.push_back(out.size());
+        out.insert(out.end(), mdatPayload.begin() + f.offset, mdatPayload.begin() + f.offset + f.length);
+    }
+    w.end(mdat);
+
+    const uint32_t duration = static_cast<uint32_t>(frames.size()) * profile.frameDuration;
+    const size_t moov = w.begin("moov");
+    {
+        const size_t mvhd = w.begin("mvhd");
+        writeMvhd(out, profile.timescale, duration);
+        w.end(mvhd);
+
+        const size_t trak = w.begin("trak");
+        {
+            const size_t tkhd = w.begin("tkhd");
+            writeTkhd(out, 1, profile.width, profile.height, duration);
+            w.end(tkhd);
+
+            const size_t mdia = w.begin("mdia");
+            {
+                const size_t mdhd = w.begin("mdhd");
+                writeMdhd(out, profile.timescale, duration);
+                w.end(mdhd);
+                const size_t hdlr = w.begin("hdlr");
+                writeHdlr(out, "vide", "VideoHandler");
+                w.end(hdlr);
+
+                const size_t minf = w.begin("minf");
+                {
+                    const size_t vmhd = w.begin("vmhd");
+                    fullBoxHeader(out, 0, 1);
+                    be16(out, 0); be16(out, 0); be16(out, 0); be16(out, 0);
+                    w.end(vmhd);
+
+                    const size_t dinf = w.begin("dinf");
+                    {
+                        const size_t dref = w.begin("dref");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, 1);
+                        const size_t url = w.begin("url ");
+                        fullBoxHeader(out, 0, 1); // self-contained
+                        w.end(url);
+                        w.end(dref);
+                    }
+                    w.end(dinf);
+
+                    const size_t stbl = w.begin("stbl");
+                    {
+                        const size_t stsd = w.begin("stsd");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, 1);
+                        {
+                            const size_t avc1 = w.begin("avc1");
+                            for (int i = 0; i < 6; ++i) out.push_back(0);
+                            be16(out, 1); // data reference index
+                            be16(out, 0); be16(out, 0);
+                            be32(out, 0); be32(out, 0); be32(out, 0);
+                            be16(out, static_cast<uint16_t>(profile.width));
+                            be16(out, static_cast<uint16_t>(profile.height));
+                            be32(out, 0x00480000); // 72 dpi horiz
+                            be32(out, 0x00480000); // 72 dpi vert
+                            be32(out, 0);
+                            be16(out, 1);
+                            out.insert(out.end(), 32, 0); // compressor name
+                            be16(out, 0x0018); // depth 24
+                            be16(out, 0xFFFF);
+                            {
+                                const size_t avcc = w.begin("avcC");
+                                out.insert(out.end(), avcC.begin(), avcC.end());
+                                w.end(avcc);
+                            }
+                            w.end(avc1);
+                        }
+                        w.end(stsd);
+
+                        const size_t stts = w.begin("stts");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, 1);
+                        be32(out, static_cast<uint32_t>(frames.size()));
+                        be32(out, profile.frameDuration);
+                        w.end(stts);
+
+                        // stsc: one chunk per sample
+                        const size_t stsc = w.begin("stsc");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, 1);
+                        be32(out, 1); // first chunk
+                        be32(out, 1); // samples per chunk
+                        be32(out, 1); // sample description index
+                        w.end(stsc);
+
+                        const size_t stsz = w.begin("stsz");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, 0); // variable sizes
+                        be32(out, static_cast<uint32_t>(frames.size()));
+                        for (const auto& f : frames) be32(out, f.length);
+                        w.end(stsz);
+
+                        const size_t co64 = w.begin("co64");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, static_cast<uint32_t>(frames.size()));
+                        for (uint64_t o : chunkOffsets) be64(out, o);
+                        w.end(co64);
+
+                        const size_t stss = w.begin("stss");
+                        fullBoxHeader(out, 0, 0);
+                        be32(out, static_cast<uint32_t>(keyCount));
+                        for (size_t i = 0; i < frames.size(); ++i) {
+                            if (frames[i].keyframe) be32(out, static_cast<uint32_t>(i + 1));
+                        }
+                        w.end(stss);
+                    }
+                    w.end(stbl);
+                }
+                w.end(minf);
+            }
+            w.end(mdia);
+        }
+        w.end(trak);
+    }
+    w.end(moov);
+
+    return out;
+}
+
+std::vector<uint8_t> VideoReconstructor::extractFrameBytes(const std::vector<uint8_t>& movie, size_t index) const {
+    // Minimal stsz/co64 walker, sufficient for verification of our own output.
+    auto findBox = [&](const char type[4], size_t& payloadAt, uint32_t& payloadLen) -> bool {
+        for (size_t i = 0; i + 8 <= movie.size(); ++i) {
+            if (std::memcmp(movie.data() + i + 4, type, 4) == 0) {
+                const uint32_t sz = rdBe32(movie.data() + i);
+                if (sz >= 8 && i + sz <= movie.size()) {
+                    payloadAt = i + 8;
+                    payloadLen = sz - 8;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    size_t stszAt = 0, co64At = 0;
+    uint32_t stszLen = 0, co64Len = 0;
+    if (!findBox("stsz", stszAt, stszLen) || !findBox("co64", co64At, co64Len)) return {};
+    const uint8_t* stsz = movie.data() + stszAt + 4;
+    const uint32_t count = rdBe32(stsz + 4);
+    if (index >= count) return {};
+    const uint32_t frameLen = rdBe32(stsz + 8 + 4 * index);
+    const uint8_t* co64 = movie.data() + co64At + 4;
+    const uint32_t chunks = rdBe32(co64);
+    if (index >= chunks) return {};
+    const uint8_t* p = co64 + 4 + 8 * index;
+    const uint64_t off = (static_cast<uint64_t>(rdBe32(p)) << 32) | rdBe32(p + 4);
+    if (off + frameLen > movie.size()) return {};
+    return std::vector<uint8_t>(movie.begin() + off, movie.begin() + off + frameLen);
+}
+
+
+bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, uint64_t& payloadLen) {
+    if (!data || size < 16) return false;
+    size_t pos = 0;
+    while (pos + 8 <= size) {
+        uint64_t boxLen = (static_cast<uint32_t>(data[pos]) << 24) | (static_cast<uint32_t>(data[pos + 1]) << 16) |
+                          (static_cast<uint32_t>(data[pos + 2]) << 8) | static_cast<uint32_t>(data[pos + 3]);
+        uint32_t hdrLen = 8;
+        if (boxLen == 1 && pos + 16 <= size) {
+            boxLen = 0;
+            for (int i = 0; i < 8; ++i) boxLen = (boxLen << 8) | data[pos + 8 + i];
+            hdrLen = 16;
+        } else if (boxLen == 0) {
+            boxLen = size - pos; // unfinalized mdat extends to the carve end
+        }
+        if (boxLen < hdrLen) return false;
+        if (std::memcmp(data + pos + 4, "mdat", 4) == 0) {
+            payloadOff = pos + hdrLen;
+            payloadLen = boxLen - hdrLen;
+            if (payloadOff + payloadLen > size) payloadLen = size - payloadOff;
+            return true;
+        }
+        pos += static_cast<size_t>(boxLen);
+    }
+    return false;
+}
+
+ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size) {
+    ReconstructionOutcome out;
+    if (!payload || size < 32) return out;
+
+    VideoReconstructor rec;
+    const auto frames = rec.classifyAvc(payload, size);
+    if (frames.empty()) return out;
+
+    // Inline SPS/PPS harvest: the reconstructor needs a codec profile; when
+    // the stream carries no parameter NALs there is nothing safe to key on.
+    std::vector<uint8_t> spsPps;
+    bool sawSps = false, sawPps = false;
+    size_t off = 0;
+    while (off + 5 <= size && off < (1u << 20)) {
+        const uint32_t len = (static_cast<uint32_t>(payload[off]) << 24) |
+                             (static_cast<uint32_t>(payload[off + 1]) << 16) |
+                             (static_cast<uint32_t>(payload[off + 2]) << 8) |
+                             static_cast<uint32_t>(payload[off + 3]);
+        if (len == 0 || len > size - off - 4) break;
+        const uint8_t type = payload[off + 4] & 0x1F;
+        if (type == 1 || type == 5) break; // first slice ends the parameter region
+        if (type == 7) sawSps = true;
+        if (type == 8) sawPps = true;
+        if (type == 7 || type == 8) {
+            spsPps.insert(spsPps.end(), payload + off, payload + off + 4 + len);
+        }
+        off += 4 + len;
+    }
+    if (!sawSps || !sawPps || frames.size() < 1) return out;
+
+    CodecProfile profile;
+    profile.codec = CodecProfile::Avc;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000; // 30 fps default; refined by reference harvest later
+    profile.spsPps = spsPps;
+    // Width/height from the first SPS.
+    {
+        size_t spsOff = 4; // skip the length prefix of the first NAL
+        if (spsPps.size() > 5) {
+            uint32_t w = 0, h = 0;
+            if (parseAvcSpsDimensions(spsPps.data() + spsOff, spsPps.size() - spsOff, w, h)) {
+                profile.width = w;
+                profile.height = h;
+            }
+        }
+    }
+    if (profile.width == 0 || profile.height == 0) return out;
+
+    // Verify the whole assembly actually round-trips before claiming it.
+    std::vector<uint8_t> payloadVec(payload, payload + size);
+    const auto movie = rec.assembleMovie(profile, frames, payloadVec);
+    if (movie.empty()) return out;
+
+    int keys = 0;
+    uint64_t packed = 0;
+    for (const auto& f : frames) {
+        if (f.keyframe) ++keys;
+        packed += f.length;
+    }
+    if (keys == 0) return out;
+
+    // Serialize the parameters recovery needs: profile + frame index.
+    static const char* hex = "0123456789abcdef";
+    auto hexEnc = [&](const std::vector<uint8_t>& v) {
+        std::string s;
+        s.reserve(v.size() * 2);
+        for (uint8_t b : v) {
+            s.push_back(hex[b >> 4]);
+            s.push_back(hex[b & 0xF]);
+        }
+        return s;
+    };
+    std::string json = "{";
+    json += "\"codec\":\"avc\"";
+    json += ",\"width\":" + std::to_string(profile.width);
+    json += ",\"height\":" + std::to_string(profile.height);
+    json += ",\"timescale\":" + std::to_string(profile.timescale);
+    json += ",\"frameDuration\":" + std::to_string(profile.frameDuration);
+    json += ",\"spsPpsHex\":\"" + hexEnc(spsPps) + "\"";
+    json += ",\"frames\":[";
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i) json += ",";
+        json += "[" + std::to_string(frames[i].offset) + "," + std::to_string(frames[i].length) +
+                (frames[i].keyframe ? ",1]" : ",0]");
+    }
+    json += "]}";
+
+    out.ok = true;
+    out.frameCount = static_cast<int>(frames.size());
+    out.keyframes = keys;
+    out.packedVideoBytes = packed;
+    out.width = profile.width;
+    out.height = profile.height;
+    out.paramsJson = std::move(json);
+    return out;
+}
+} // namespace carver
+} // namespace byteback

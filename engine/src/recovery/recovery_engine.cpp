@@ -8,6 +8,7 @@
 #include "fs/vss_scanner.h"
 #include "fs/virtual_raid.h"
 #include "scan/discovery_sources.h"
+#include "carver/video_reconstructor.h"
 #include "io/volume_mapper_win.h"
 #include "io/hex_bind.h"
 #include <fstream>
@@ -207,8 +208,175 @@ bool loadRecoverRecord(MetadataStore& store, int64_t scanId, int64_t fileId,
     return true;
 }
 
+// ---- 1B recovery materialization -------------------------------------------
+// Parse the flat reconstruction parameter JSON written by the scan-time pass.
+// Format fixed by analyzeAvcMdatPayload + runVideoReconstructionPass.
+struct ReconParams {
+    uint32_t width = 0, height = 0, timescale = 90000, frameDuration = 3000;
+    std::vector<uint8_t> spsPps;
+    struct Frame { uint64_t off; uint32_t len; bool key; };
+    std::vector<Frame> frames;
+    uint64_t srcByteOff = 0;
+    uint64_t mdatPayloadOff = 0;
+};
+
+bool parseReconJson(const std::string& j, ReconParams& p) {
+    if (j.empty()) return false;
+    auto numberAfter = [&](const char* key, uint64_t& out) -> bool {
+        const std::string pat = std::string("\"") + key + "\":";
+        const size_t at = j.find(pat);
+        if (at == std::string::npos) return false;
+        out = std::strtoull(j.c_str() + at + pat.size(), nullptr, 10);
+        return true;
+    };
+    uint64_t v = 0;
+    if (!numberAfter("width", v) || v == 0) return false;
+    p.width = static_cast<uint32_t>(v);
+    if (!numberAfter("height", v) || v == 0) return false;
+    p.height = static_cast<uint32_t>(v);
+    if (numberAfter("timescale", v)) p.timescale = static_cast<uint32_t>(v);
+    if (numberAfter("frameDuration", v)) p.frameDuration = static_cast<uint32_t>(v);
+    if (!numberAfter("srcByteOff", p.srcByteOff)) return false;
+    if (!numberAfter("mdatPayloadOff", p.mdatPayloadOff)) return false;
+
+    const std::string hexKey = "\"spsPpsHex\":\"";
+    const size_t hs = j.find(hexKey);
+    if (hs == std::string::npos) return false;
+    const size_t he = j.find('"', hs + hexKey.size());
+    if (he == std::string::npos) return false;
+    const std::string hexStr = j.substr(hs + hexKey.size(), he - hs - hexKey.size());
+    for (size_t i = 0; i + 1 < hexStr.size(); i += 2) {
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        };
+        const int hi = nib(hexStr[i]), lo = nib(hexStr[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        p.spsPps.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+
+    const size_t fa = j.find("\"frames\":[");
+    if (fa == std::string::npos) return false;
+    const char* cur = j.c_str() + fa + 10;
+    while (*cur) {
+        while (*cur && *cur != '[' && *cur != ']') ++cur;
+        if (*cur != '[') break;
+        ++cur;
+        char* end = nullptr;
+        const uint64_t off = std::strtoull(cur, &end, 10);
+        if (end == cur || *end != ',') break;
+        cur = end + 1;
+        const uint64_t len = std::strtoull(cur, &end, 10);
+        if (end == cur || *end != ',') break;
+        cur = end + 1;
+        const long key = std::strtol(cur, &end, 10);
+        if (len == 0 || len > (64u << 20)) return false;
+        p.frames.push_back({off, static_cast<uint32_t>(len), key != 0});
+        while (*cur && *cur != ']') ++cur;
+        if (*cur == ']') ++cur;
+    }
+    return !p.frames.empty() && !p.spsPps.empty();
+}
+
+// Rebuild [ftyp][mdat][moov] by re-reading frame bytes from the source disk.
+RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& record,
+                                         const std::string& destDir, RecoveryEngine::ProgressCallback onProgress,
+                                         std::atomic<bool>* isRunning) {
+    RecoveryResult result;
+    result.success = false;
+
+    ReconParams params;
+    if (!parseReconJson(record.reconstructJson, params)) {
+        result.error = "reconstruction parameters missing or corrupt";
+        return result;
+    }
+    if (!reader.isOpen() && !reader.hasRaidBackend()) {
+        result.error = "Disk is not open";
+        return result;
+    }
+
+    // Re-read every frame from the source into one packed payload.
+    // shortcut: bounded by the 64 MiB scan-time analysis cap, so memory is
+    // bounded too. upgrade: stream through a small ring buffer.
+    uint64_t totalLen = 0;
+    for (const auto& f : params.frames) totalLen += f.len;
+    if (totalLen == 0 || totalLen > (128ull << 20)) {
+        result.error = "reconstruction size out of bounds";
+        return result;
+    }
+    std::vector<uint8_t> payload;
+    payload.reserve(static_cast<size_t>(totalLen));
+    for (const auto& f : params.frames) {
+        if (isRunning && !(*isRunning)) {
+            result.error = "cancelled";
+            return result;
+        }
+        const uint64_t absOff = params.srcByteOff + params.mdatPayloadOff + f.off;
+        const size_t at = payload.size();
+        payload.resize(at + f.len);
+        auto res = reader.readBytes(absOff, f.len, payload.data() + at);
+        if (!res.success || res.bytesRead < f.len) {
+            result.error = "source read failed during reconstruction";
+            return result;
+        }
+    }
+
+    carver::CodecProfile profile;
+    profile.codec = carver::CodecProfile::Avc;
+    profile.width = params.width;
+    profile.height = params.height;
+    profile.timescale = params.timescale;
+    profile.frameDuration = params.frameDuration;
+    profile.spsPps = params.spsPps;
+
+    std::vector<carver::VideoFrame> frames;
+    uint64_t packedOff = 0;
+    for (const auto& f : params.frames) {
+        carver::VideoFrame vf;
+        vf.offset = packedOff;
+        vf.length = f.len;
+        vf.keyframe = f.key;
+        frames.push_back(vf);
+        packedOff += f.len;
+    }
+
+    carver::VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(profile, frames, payload);
+    if (movie.empty()) {
+        result.error = "movie assembly failed";
+        return result;
+    }
+
+    std::filesystem::create_directories(utf8Path(destDir));
+    if (!applyUniquePath(result, destDir, record.name)) return result;
+    std::ofstream outFile(utf8Path(result.destPath), std::ios::binary | std::ios::out | std::ios::trunc);
+    if (!outFile.is_open()) {
+        result.error = "Could not open destination file: " + result.destPath;
+        return result;
+    }
+    crypto::Md5 md5ctx;
+    crypto::Sha256 sha256ctx;
+    md5ctx.update(movie.data(), movie.size());
+    sha256ctx.update(movie.data(), movie.size());
+    outFile.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+    outFile.flush();
+    const bool writeFailed = !outFile.good();
+    outFile.close();
+    if (writeFailed || outFile.fail()) {
+        result.error = "destination write failed";
+        return result;
+    }
+    result.success = true;
+    result.bytesRecovered = movie.size();
+    result.md5Hash = md5ctx.finalHex();
+    result.sha256Hash = sha256ctx.finalHex();
+    if (onProgress) onProgress(movie.size(), movie.size());
+    return result;
+}
+
 RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord& record,
-                                            const std::string& destDir, ProgressCallback onProgress,
+                                            const std::string& destDir, RecoveryEngine::ProgressCallback onProgress,
                                             std::atomic<bool>* isRunning) {
     RecoveryResult result;
     result.success = false;
@@ -219,6 +387,10 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
     if (isDiscoveryOnlySource(record.source)) {
         result.error = "discovery-only record; no recoverable data";
         return result;
+    }
+
+    if (record.reconstructed) {
+        return recoverReconstructedVideo(reader, record, destDir, onProgress, isRunning);
     }
 
     if (!record.residentData.empty()) {
@@ -598,7 +770,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
 }
 
 RecoveryResult RecoveryEngine::recoverCarvedFile(DiskReader& reader, const FileRecord& record,
-                                                  const std::string& destDir, ProgressCallback onProgress,
+                                                  const std::string& destDir, RecoveryEngine::ProgressCallback onProgress,
                                                   std::atomic<bool>* isRunning) {
     RecoveryResult result;
     result.success = false;

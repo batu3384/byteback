@@ -17,6 +17,7 @@
 #include "fs/lvm_parser.h"
 #include "fs/ldm_parser.h"
 #include "fs/hfs_catalog.h"
+#include "carver/video_reconstructor.h"
 #include "fs/apfs_container.h"
 #include "byteback_fs.h"
 #include <iostream>
@@ -345,6 +346,78 @@ void remapLdmSpannedRecord(FileRecord& fr, const LdmPrivhead& ph, const std::vec
 
 } // namespace
 
+
+// ------------------------------------------------------------------
+// Phase 1B: post-carve video reconstruction.
+//
+// Carve-emitted mp4/mov/braw records whose box walk found no moov (low
+// confidence) get one re-analysis: read the carved bytes back, locate the
+// mdat payload, classify the H.264 access units and — when keyframes plus
+// inline SPS/PPS exist — emit an additional record tagged
+// source=video_reconstructed. Recovery later rebuilds [ftyp][mdat][moov]
+// from reconstructJson without rescanning the source.
+// shortcut: only the first 64 MiB of a candidate is analyzed; longer videos
+// reconstruct partially. upgrade: chunked classification with overlap.
+// ------------------------------------------------------------------
+bool isVideoCarveCandidate(const FileRecord& fr) {
+    if (!DedupIndex::isCarveFamilySource(fr.source)) return false;
+    if (fr.sizeBytes < 64 * 1024) return false;
+    if (fr.confidence >= 90) return false; // already has a moov — nothing to rebuild
+    return fr.extension == "mp4" || fr.extension == "mov" || fr.extension == "braw";
+}
+
+void runVideoReconstructionPass(DiskReader& reader,
+                                const std::vector<FileRecord>& candidates,
+                                const FileSystemParser::FileRecordCallback& emit,
+                                std::atomic<bool>* isRunning) {
+    using namespace byteback::carver;
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    constexpr uint64_t kMaxAnalyze = 64ull << 20;
+    int emitted = 0;
+    for (const auto& cand : candidates) {
+        if (isRunning && !(*isRunning)) break;
+        if (emitted >= 512) break;
+        const uint64_t fileStart = cand.startSector * static_cast<uint64_t>(sectorSize) + cand.startByteOffset;
+        const uint64_t readLen = std::min<uint64_t>(cand.sizeBytes, kMaxAnalyze);
+        if (readLen < 64 * 1024) continue;
+        std::vector<uint8_t> buf(static_cast<size_t>(readLen));
+        const auto res = reader.readBytes(fileStart, static_cast<uint32_t>(buf.size()), buf.data());
+        if (!res.success || res.bytesRead < 64 * 1024) continue;
+        buf.resize(res.bytesRead);
+
+        uint64_t mdatOff = 0, mdatLen = 0;
+        if (!locateMdatPayload(buf.data(), buf.size(), mdatOff, mdatLen)) continue;
+        const auto outcome = analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+        if (!outcome.ok) continue;
+
+        // Persist the absolute source position with the parameters so recovery
+        // can re-read frame bytes: frame_abs = srcByteOff + mdatPayloadOff + frame.off
+        std::string json = outcome.paramsJson;
+        if (!json.empty() && json.back() == '}') {
+            json.pop_back();
+            json += ",\"srcByteOff\":" + std::to_string(fileStart);
+            json += ",\"mdatPayloadOff\":" + std::to_string(mdatOff) + "}";
+        }
+
+        FileRecord fr;
+        fr.id = 0;
+        fr.name = "reconstructed_video_" + std::to_string(cand.startSector) + ".mp4";
+        fr.extension = "mp4";
+        fr.category = "Video";
+        fr.source = "video_reconstructed";
+        fr.startSector = cand.startSector;
+        fr.startByteOffset = cand.startByteOffset;
+        fr.endSector = cand.endSector;
+        fr.status = cand.status;
+        // packed frames + synthesized moov overhead (stsz/co64 grow per frame)
+        fr.sizeBytes = outcome.packedVideoBytes + 4096 + 36ull * outcome.frameCount;
+        fr.confidence = std::min(85, 55 + outcome.keyframes * 5);
+        fr.reconstructed = true;
+        fr.reconstructJson = std::move(json);
+        emit(fr);
+        ++emitted;
+    }
+}
 void tagRaidScanSource(FileRecord& fr, const DiskReader& reader) {
     if (!reader.hasRaidBackend()) return;
     if (fr.source.empty()) return;
@@ -1347,6 +1420,17 @@ void runDeepScan(DiskReader& reader,
         onProgress(overall.tick(std::min(totalSectors, current)), totalSectors);
     };
 
+    // 1B: observe carve-emitted video records for the post-carve
+    // reconstruction pass. Bounded: only moov-less candidates are kept.
+    std::vector<FileRecord> videoCandidates;
+    auto userOnFileFound = onFileFound;
+    decltype(onFileFound) observingCallback = [&](const FileRecord& fr) {
+        if (videoCandidates.size() < 2048 && isVideoCarveCandidate(fr)) {
+            videoCandidates.push_back(fr);
+        }
+        userOnFileFound(fr);
+    };
+
     if (!target.metadataComplete) {
         auto quickProgress = [&](uint64_t current, uint64_t total) {
             uint64_t denom = total > 0 ? total : 1;
@@ -1370,10 +1454,11 @@ void runDeepScan(DiskReader& reader,
     const CarveResumeCallback carveResume = [&](uint64_t resumeSector) {
         if (onCheckpoint) onCheckpoint(true, resumeSector);
     };
-    runCarveScanImpl(reader, onFileFound, carveProgress, isRunning, badSectorOut, bounds,
+    runCarveScanImpl(reader, observingCallback, carveProgress, isRunning, badSectorOut, bounds,
                      unallocCarve, target.carveResumeSector,
                      unallocCarve ? &carveRanges : nullptr, target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
+    runVideoReconstructionPass(reader, videoCandidates, userOnFileFound, isRunning);
     if (unallocCarve) {
         emit(totalSectors);
     } else {

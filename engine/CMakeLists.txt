@@ -93,6 +93,7 @@ set(CORE_SOURCES
   src/carver/parsers/zip_family.cpp
   src/carver/parsers/sqlite_carver.cpp
   src/carver/parsers/mp4_carver.cpp
+  src/carver/video_reconstructor.cpp
   src/carver/parsers/bounded_size_parsers.cpp
   src/math/entropy.cpp
   src/memory/memory_pool.cpp
@@ -244,6 +245,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_memory_pool.cpp
     tests/test_ntfs_thumbcache.cpp
     tests/test_structural_parsers.cpp
+    tests/test_video_reconstructor.cpp
     tests/test_carve_parallel.cpp
     tests/test_dedup_index.cpp
     tests/test_discovery_sources.cpp

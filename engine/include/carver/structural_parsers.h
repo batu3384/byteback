@@ -65,6 +65,34 @@ StructuralParseResult parseX3fBounded(const uint8_t* probe, size_t probeSize,
 // (computed with the field zeroed) does not match.
 uint32_t oggCrc32(const uint8_t* data, size_t len);
 
+
+// Fujifilm RAF: big-endian container; JPEG/meta/CFA offset+length triples at
+// fixed positions 0x54/0x5C/0x64 bound the file exactly.
+StructuralParseResult parseRaf(const uint8_t* data, size_t size);
+
+// Magic Lantern MLV: "MLVI" file header then length-prefixed blocks
+// (type[4] + size u32le + timestamp u64). Walked via readAt.
+StructuralParseResult parseMlvBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+
+// MXF (SMPTE 377): header partition pack key, then KLV walk
+// (16-byte key + BER length) until the stream breaks.
+StructuralParseResult parseMxfBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+
+// LHA/LHZ level-0/1 headers carry packed size; JPEG XL container walks boxes.
+StructuralParseResult parseLha(const uint8_t* data, size_t size);
+StructuralParseResult parseJxlBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+// Windows ICO / Apple ICNS / DPX frame / sfnt (TTF/OTF): small self-bounding headers.
+StructuralParseResult parseIco(const uint8_t* data, size_t size);
+StructuralParseResult parseIcns(const uint8_t* data, size_t size);
+StructuralParseResult parseDpx(const uint8_t* data, size_t size);
+StructuralParseResult parseSfnt(const uint8_t* data, size_t size);
+
 // TIFF family (incl. CR2): IFD0 chain walk; StripOffsets+StripByteCounts
 // bound the exact file end. Invalid or unbounded -> not carveable.
 StructuralParseResult parseTiff(const uint8_t* data, size_t size);
