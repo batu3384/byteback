@@ -378,7 +378,8 @@ bool isVideoCarveCandidate(const FileRecord& fr) {
 carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t streamAbsOff,
                                             const uint8_t* head, size_t headLen,
                                             std::atomic<bool>* isRunning, bool hevc = false,
-                                            const carver::CodecProfile* ref = nullptr) {
+                                            const carver::CodecProfile* ref = nullptr,
+                                            const std::vector<SectorRange>* unalloc = nullptr) {
     carver::ReconstructionOutcome none;
     constexpr uint32_t kAlign = 32u * 1024u;
     constexpr uint64_t kWindow = 16ull << 20;
@@ -442,6 +443,19 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
         int bestScore = 0;
         std::vector<uint8_t> bestBuf;
         for (uint64_t pos = searchFrom; pos < searchFrom + kWindow && pos + kAlign <= diskSize; pos += kAlign) {
+            // Owned clusters are never stream continuations: a live file
+            // sitting there means the camera wrote elsewhere. Skipping them
+            // also shrinks the read window on mostly-allocated volumes.
+            if (unalloc && !unalloc->empty()) {
+                const uint64_t sec = pos / 512;
+                const uint64_t secEnd = (pos + kAlign - 1) / 512;
+                bool inside = false;
+                for (const auto& r : *unalloc) {
+                    if (sec >= r.start && secEnd < r.start + r.count) { inside = true; break; }
+                    if (r.start > secEnd) break;
+                }
+                if (!inside) continue;
+            }
             std::vector<uint8_t> buf(kAlign);
             auto res = reader.readBytes(pos, kAlign, buf.data());
             if (!res.success || res.bytesRead < kAlign / 2) continue;
@@ -500,7 +514,8 @@ void runVideoReconstructionPass(DiskReader& reader,
                                 const std::vector<FileRecord>& candidates,
                                 const std::vector<FileRecord>& refCandidates,
                                 const FileSystemParser::FileRecordCallback& emit,
-                                std::atomic<bool>* isRunning) {
+                                std::atomic<bool>* isRunning,
+                                const std::vector<SectorRange>* unalloc = nullptr) {
     using namespace byteback::carver;
     const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
     constexpr uint64_t kMaxAnalyze = 64ull << 20;
@@ -573,7 +588,7 @@ void runVideoReconstructionPass(DiskReader& reader,
             auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
                                                  buf.data() + mdatOff, static_cast<size_t>(mdatLen),
                                                  isRunning, hevcStream,
-                                                 hevcStream ? refHevc : refAvc);
+                                                 hevcStream ? refHevc : refAvc, unalloc);
             if (chained.ok && chained.frameCount > outcome.frameCount) {
                 outcome = std::move(chained);
             }
@@ -1654,7 +1669,8 @@ void runDeepScan(DiskReader& reader,
                      unallocCarve, target.carveResumeSector,
                      unallocCarve ? &carveRanges : nullptr, target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
-    runVideoReconstructionPass(reader, videoCandidates, videoReferences, userOnFileFound, isRunning);
+    runVideoReconstructionPass(reader, videoCandidates, videoReferences, userOnFileFound, isRunning,
+                               unallocCarve ? &carveRanges : nullptr);
     if (unallocCarve) {
         emit(totalSectors);
     } else {
