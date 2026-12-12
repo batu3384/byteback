@@ -73,6 +73,21 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
         }
     }
 
+    // ZFS: the uberblock ring of vdev label L0 starts at +128 KiB; any live
+    // slot carries magic 0x00bab10c in its first four bytes (little-endian).
+    {
+        std::vector<uint8_t> ring(16 * 1024);
+        auto ures = reader.readSectors(partitionOffsetBytes + 128 * 1024, 16 * 1024, ring.data());
+        if (ures.success && ures.bytesRead >= 4096) {
+            for (size_t slot = 0; slot + 4 <= ring.size(); slot += 1024) {
+                if (ring[slot] == 0x0C && ring[slot + 1] == 0xB1 && ring[slot + 2] == 0xBA &&
+                    ring[slot + 3] == 0x00) {
+                    return VolumeFsKind::Zfs;
+                }
+            }
+        }
+    }
+
     uint32_t hfsRead = ((1024 + 2 + sectorSize - 1) / sectorSize) * sectorSize;
     std::vector<uint8_t> hfsBuf(hfsRead);
     if (!readComplete(reader.readSectors(partitionOffsetBytes, hfsRead, hfsBuf.data()), hfsRead)) {

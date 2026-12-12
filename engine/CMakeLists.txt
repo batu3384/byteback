@@ -33,6 +33,7 @@ foreach(zsrc ${ZLIB_SOURCES})
   set_source_files_properties(${zsrc} PROPERTIES LANGUAGE C)
 endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
 
 # Source files
 set(SQLITE_SOURCES third_party/sqlite3.c)
@@ -72,6 +73,8 @@ set(CORE_SOURCES
   src/fs/lvm_parser.cpp
   src/fs/ldm_parser.cpp
   src/fs/storage_spaces.cpp
+  src/fs/zfs_parser.cpp
+  third_party/lz4/lz4.c
   src/fs/iso9660_parser.cpp
   src/fs/udf_parser.cpp
   src/fs/unallocated_map.cpp
@@ -205,6 +208,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_partition_probe.cpp
     tests/test_lvm_parser.cpp
     tests/test_storage_spaces.cpp
+    tests/test_zfs_parser.cpp
     tests/test_ldm_parser.cpp
     tests/test_iso9660_parser.cpp
     tests/test_udf_parser.cpp

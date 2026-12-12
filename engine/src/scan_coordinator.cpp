@@ -12,6 +12,7 @@
 #include "fs/bitlocker_fve.h"
 #include "fs/luks.h"
 #include "fs/xfs_parser.h"
+#include "fs/zfs_parser.h"
 #include "fs/iso9660_parser.h"
 #include "fs/udf_parser.h"
 #include "fs/lvm_parser.h"
@@ -900,6 +901,11 @@ void runQuickScan(DiskReader& reader,
                     anyFsScanned = true;
                 break;
             }
+            case VolumeFsKind::Zfs: {
+                if (zfs::scanZfsAt(reader, callbackWrapper, isRunning, offsetBytes, partSizeBytes))
+                    anyFsScanned = true;
+                break;
+            }
             case VolumeFsKind::Iso9660: {
                 Iso9660Parser iso;
                 if (iso.scanAt(reader, callbackWrapper, isRunning, offsetBytes)) anyFsScanned = true;
@@ -1100,6 +1106,9 @@ void runQuickScan(DiskReader& reader,
                 btrfs.scanAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
                 break;
             }
+            case VolumeFsKind::Zfs:
+                zfs::scanZfsAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
+                break;
             case VolumeFsKind::Iso9660: {
                 Iso9660Parser iso;
                 iso.scanAt(reader, callbackWrapper, isRunning, 0);

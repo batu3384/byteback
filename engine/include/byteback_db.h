@@ -51,6 +51,10 @@ struct FileRecord {
         uint64_t sectorCount;
         uint64_t byteCount = 0; // 0 = sectorCount * sectorSize (NTFS/FAT). ISO extents set exact.
         uint64_t byteOffset = 0; // optional per-run in-sector byte offset (for unaligned multi-fragment carves)
+        // ZFS per-block compression id (3=lzjb, 4=lz4 per zio_compress); 0 elsewhere.
+        // byteCount then means logical (decompressed) bytes while the on-disk
+        // span stays sectorCount*sectorSize.
+        uint8_t zfsCodec = 0;
     };
     std::vector<DataRun> runs;
     std::vector<uint8_t> residentData; // NTFS resident $DATA bytes (no runs)
@@ -74,6 +78,11 @@ struct FileRecord {
 inline uint64_t dataRunPayloadBytes(const FileRecord::DataRun& run, uint32_t sectorSize,
                                     uint64_t skipBytes = 0) {
     if (sectorSize == 0) sectorSize = 512;
+    // ZFS compressed blocks (lzjb=3, lz4=15 per zio_compress): byteCount is
+    // the logical inflated size and is deliberately LARGER than the on-disk
+    // span, so the physical clamp below must never apply.
+    if ((run.zfsCodec == 3 || run.zfsCodec == 15) && run.byteCount > 0)
+        return run.byteCount;
     const uint64_t phys = run.sectorCount * static_cast<uint64_t>(sectorSize);
     if (skipBytes >= phys) return 0;
     uint64_t n = phys - skipBytes;

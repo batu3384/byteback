@@ -10,7 +10,13 @@ std::string serializeRuns(const std::vector<FileRecord::DataRun>& runs) {
         if (i) out += ',';
         out += "[" + std::to_string(runs[i].startSector) + "," +
                std::to_string(runs[i].sectorCount);
-        if (runs[i].byteOffset > 0) {
+        if (runs[i].zfsCodec > 0) {
+            // positional: byteCount/byteOffset must be present for the
+            // codec field to land in slot 5; older rows without it decode
+            // with zfsCodec=0, which is correct for every non-ZFS source.
+            out += "," + std::to_string(runs[i].byteCount) + "," +
+                   std::to_string(runs[i].byteOffset) + "," + std::to_string(runs[i].zfsCodec);
+        } else if (runs[i].byteOffset > 0) {
             out += "," + std::to_string(runs[i].byteCount) + "," + std::to_string(runs[i].byteOffset);
         } else if (runs[i].byteCount > 0) {
             out += "," + std::to_string(runs[i].byteCount);
@@ -61,7 +67,15 @@ std::vector<FileRecord::DataRun> deserializeRuns(const std::string& json) {
             const size_t c3 = json.find(',', c2 + 1);
             if (c3 != std::string::npos && c3 < close) {
                 if (!parseU64(json, c2 + 1, c3 - c2 - 1, run.byteCount)) break;
-                if (!parseU64(json, c3 + 1, close - c3 - 1, run.byteOffset)) break;
+                const size_t c4 = json.find(',', c3 + 1);
+                if (c4 != std::string::npos && c4 < close) {
+                    if (!parseU64(json, c3 + 1, c4 - c3 - 1, run.byteOffset)) break;
+                    uint64_t codec = 0;
+                    if (!parseU64(json, c4 + 1, close - c4 - 1, codec)) break;
+                    run.zfsCodec = static_cast<uint8_t>(codec);
+                } else {
+                    if (!parseU64(json, c3 + 1, close - c3 - 1, run.byteOffset)) break;
+                }
             } else {
                 if (!parseU64(json, c2 + 1, close - c2 - 1, run.byteCount)) break;
             }

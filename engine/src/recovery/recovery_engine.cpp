@@ -7,6 +7,7 @@
 #include "fs/ntfs_util.h"
 #include "fs/vss_scanner.h"
 #include "fs/virtual_raid.h"
+#include "fs/zfs_parser.h"
 #include "scan/discovery_sources.h"
 #include "carver/video_reconstructor.h"
 #include "io/volume_mapper_win.h"
@@ -785,6 +786,43 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 bytesWritten += n;
                 if (onProgress) onProgress(bytesWritten, totalBytes);
             }
+            continue;
+        }
+
+        // ZFS compressed block: the on-disk span is the compressed image, so
+        // logical-position streaming cannot work — inflate the whole block at
+        // once, then emit logical bytes. One blkptr is at most the pool's
+        // recordsize (<= 16 MiB), so the single allocation stays bounded.
+        if (run.zfsCodec == zfs::kCompLzjb || run.zfsCodec == zfs::kCompLz4) {
+            const uint64_t physBytes = run.sectorCount * static_cast<uint64_t>(sectorSize);
+            // compressed blocks decompress BEYOND their on-disk span, so the
+            // logical size comes straight from the run, not payloadBytes.
+            const uint64_t logicalSize = run.byteCount > 0 ? run.byteCount : runSizeBytes;
+            const uint64_t logicalCap = std::min<uint64_t>(logicalSize, totalBytes - bytesWritten);
+            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX) break;
+            std::vector<uint8_t> phys(static_cast<size_t>(physBytes));
+            resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
+                          phys.data(), sectorSize, result.zeroFilled);
+            std::vector<uint8_t> logical;
+            if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
+                                      static_cast<size_t>(logicalSize))) {
+                // inflation failed: emit zeros for the logical span rather
+                // than corrupt bytes — a partial file beats a lying one.
+                logical.assign(static_cast<size_t>(logicalSize), 0);
+            }
+            size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, logical.size()));
+            if (result.allZeros &&
+                std::any_of(logical.data(), logical.data() + emit,
+                            [](uint8_t b) { return b != 0; }))
+                result.allZeros = false;
+            outFile.write(reinterpret_cast<const char*>(logical.data()),
+                          static_cast<std::streamsize>(emit));
+            if (!outFile.good()) break;
+            md5ctx.update(logical.data(), emit);
+            sha256ctx.update(logical.data(), emit);
+            bytesWritten += emit;
+            runBytesRead += emit;
+            if (onProgress) onProgress(bytesWritten, totalBytes);
             continue;
         }
 
