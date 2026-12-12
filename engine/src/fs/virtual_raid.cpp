@@ -91,7 +91,8 @@ VirtualRaid::VirtualRaid(RaidLevel level, std::vector<std::shared_ptr<DiskReader
       data_offset_bytes_(data_offset_bytes), member_data_offsets_(std::move(member_data_offsets)),
       member_data_lengths_(std::move(member_data_lengths)),
       raid5_algorithm_(raid5_algorithm) {
-    if (num_disks_ < 2) throw std::invalid_argument("RAID requires at least 2 disks.");
+    if (num_disks_ < 2 && level != RaidLevel::JBOD) throw std::invalid_argument("RAID requires at least 2 disks.");
+    if (num_disks_ == 0) throw std::invalid_argument("RAID requires at least 1 disk.");
     initFromMembers(std::move(members));
 }
 
@@ -120,18 +121,57 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
     if (level == RaidLevel::RAID1E && n < 3) {
         throw std::invalid_argument("RAID 1E requires at least 3 disks.");
     }
-    std::vector<std::shared_ptr<DiskReader>> members;
-    members.reserve(n);
-    for (const auto& p : paths) {
+    auto isMissingSlot = [](const std::string& s) {
+        std::string lo;
+        lo.reserve(s.size());
+        for (unsigned char c : s) lo.push_back(static_cast<char>(std::tolower(c)));
+        return lo == "missing" || lo == "fail" || lo == "offline";
+    };
+    std::vector<std::shared_ptr<DiskReader>> members(n);
+    std::vector<size_t> missingIndices;
+    uint64_t siblingSize = 0;
+    uint32_t siblingSector = 512;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& p = paths[i];
+        if (isMissingSlot(p)) {
+            missingIndices.push_back(i);
+            continue;
+        }
         if (!isEvidenceImagePath(p)) throw std::invalid_argument("invalid RAID member image path");
         auto reader = std::make_shared<DiskReader>();
         std::string err;
         if (!reader->attachEvidenceImage(p, &err)) {
             throw std::runtime_error(err.empty() ? "Failed to open RAID member image" : err);
         }
-        members.push_back(std::move(reader));
+        siblingSize = (siblingSize == 0) ? reader->getDiskSize() : std::min(siblingSize, reader->getDiskSize());
+        if (reader->getSectorSize() != 0) siblingSector = reader->getSectorSize();
+        members[i] = std::move(reader);
     }
-    return VirtualRaid(level, std::move(members), block_size, data_offset_bytes, raid5_algorithm);
+    if (!missingIndices.empty()) {
+        if (siblingSize == 0) throw std::invalid_argument("Degraded RAID requires at least one readable member.");
+        if (level == RaidLevel::RAID0 || level == RaidLevel::JBOD) {
+            throw std::invalid_argument("RAID 0 / JBOD cannot operate with missing disks.");
+        }
+        if (level == RaidLevel::RAID5 && missingIndices.size() > 1) {
+            throw std::invalid_argument("RAID 5 tolerates at most 1 missing disk.");
+        }
+        if (level == RaidLevel::RAID6 && missingIndices.size() > 2) {
+            throw std::invalid_argument("RAID 6 tolerates at most 2 missing disks.");
+        }
+        if (level == RaidLevel::RAID1 && missingIndices.size() >= n) {
+            throw std::invalid_argument("RAID 1 requires at least 1 healthy disk.");
+        }
+        for (size_t idx : missingIndices) {
+            auto dummy = std::make_shared<DiskReader>();
+            dummy->attachZeroVolume(siblingSize, siblingSector);
+            members[idx] = std::move(dummy);
+        }
+    }
+    VirtualRaid raid(level, std::move(members), block_size, data_offset_bytes, raid5_algorithm);
+    for (size_t idx : missingIndices) {
+        raid.fail_disk(idx);
+    }
+    return raid;
 }
 
 void VirtualRaid::initFromMembers(std::vector<std::shared_ptr<DiskReader>> members) {
@@ -183,13 +223,10 @@ uint64_t VirtualRaid::memberBase(size_t disk_idx) const {
 }
 
 uint64_t VirtualRaid::memberPayloadBytes() const {
-    if (member_data_offsets_.size() == num_disks_) {
+    if (member_data_offsets_.size() == num_disks_ || !member_data_lengths_.empty()) {
         uint64_t payload = (std::numeric_limits<uint64_t>::max)();
         for (size_t i = 0; i < num_disks_; ++i) {
-            const uint64_t sz = disk_readers_[i]->getDiskSize();
-            const uint64_t off = member_data_offsets_[i];
-            const uint64_t p = sz > off ? sz - off : 0;
-            payload = std::min(payload, p);
+            payload = std::min(payload, memberExtentBytes(i));
         }
         return payload == (std::numeric_limits<uint64_t>::max)() ? 0 : payload;
     }
@@ -227,7 +264,7 @@ uint64_t VirtualRaid::capacity() const {
         case RaidLevel::RAID6: return usable * (num_disks_ - 2);
         case RaidLevel::RAID10: return usable * (num_disks_ / 2);
         case RaidLevel::JBOD: return 0;
-        case RaidLevel::RAID1E: return (usable * num_disks_) / 2;
+        case RaidLevel::RAID1E: return (((payload / block_size_) * num_disks_) / 2) * block_size_;
     }
     return 0;
 }
@@ -500,7 +537,7 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
                     throw std::runtime_error("RAID 6 read failed: parity unreadable during reconstruction");
                 }
                 for (size_t i = 0; i < num_disks_; ++i) {
-                    if (i == p_disk || i == q_disk || !disk_active_[i]) continue;
+                    if (i == p_disk || i == q_disk || i == failed[0] || i == failed[1] || !disk_active_[i]) continue;
                     if (!readMemberAligned(i, stripe_base, block_size_, temp.data())) {
                         throw std::runtime_error("RAID 6 read failed: member unreadable during reconstruction");
                     }

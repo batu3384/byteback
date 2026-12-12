@@ -34,6 +34,7 @@ struct RaidGeometry {
     // Slot permutation of the input member list used for this geometry.
     // Identity when user order already scores. Empty means identity.
     std::vector<size_t> memberOrder;
+    std::vector<size_t> parityStripeCandidates; // Metadata-free parity is not proof of layout.
 };
 
 // members must be opened and equal-sized (caller validates sizes).

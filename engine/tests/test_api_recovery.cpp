@@ -6,6 +6,7 @@
 #include "byteback_api.h"
 #include "byteback_db.h"
 #include "fixtures/volume_fixtures.h"
+#include "recovery/path_util.h"
 #include "test_temp_path.h"
 
 // White-box access to the facade's destination guard: canonicalization and
@@ -240,6 +241,37 @@ TEST(ApiRecovery, RecoverOneFileWritesPayload) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_FALSE(probe.callbackAfterDestroy.load())
         << "recovery callback fired after bb_scan_destroy returned";
+}
+
+TEST(ApiRecovery, CancelReportsRemainingFilesAndCompletesProgress) {
+    ApiRecoveryTemp tmp("byteback_api_rec_stop");
+    ScanCapture cap;
+    struct Probe {
+        bb_scan_session* session = nullptr;
+        std::vector<bb_recover_status> statuses;
+        std::atomic<bool> finished{false};
+    } probe;
+    const std::unique_ptr<bb_scan_session, decltype(&bb_scan_destroy)> session(
+        scanFixtureToCompletion(tmp, cap, "byteback_api_rec_stop"), bb_scan_destroy);
+    ASSERT_NE(session.get(), nullptr) << bb_last_error();
+    probe.session = session.get();
+    ASSERT_TRUE(cap.sawTest.load());
+    std::filesystem::create_directories(tmp.destDir);
+    const uint64_t ids[] = {cap.testId, cap.testId};
+    ASSERT_EQ(bb_recover_files(session.get(), ids, 2, tmp.destDir.c_str(),
+        [](uint32_t done, uint32_t total, void* user) {
+            auto& p = *static_cast<Probe*>(user);
+            if (done == total) p.finished.store(true, std::memory_order_release);
+        },
+        [](const bb_recover_result* result, void* user) {
+            auto& p = *static_cast<Probe*>(user);
+            p.statuses.push_back(result->status);
+            if (p.statuses.size() == 1) bb_recover_cancel(p.session);
+        }, &probe), 0) << bb_last_error();
+    ASSERT_TRUE(waitFor(probe.finished, 15000));
+    EXPECT_EQ(probe.statuses, (std::vector<bb_recover_status>{BB_RECOVER_OK, BB_RECOVER_ABORTED}));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(tmp.destDir) / "TEST.TXT"));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tmp.destDir) / "TEST_1.TXT"));
 }
 
 TEST(ApiRecovery, NonExistentDestRejected) {
@@ -640,6 +672,55 @@ TEST(ApiRecovery, ExtendedPrefixDestRecovers) {
 #endif
 }
 
+TEST(ApiRecovery, LongLocalDestinationWithoutExplicitPrefixRecovers) {
+#ifdef _WIN32
+    namespace fs = std::filesystem;
+    ApiRecoveryTemp tmp("byteback_api_rec_long_dest");
+    const auto base = fs::absolute(byteback::utf8Path(tmp.destDir)).make_preferred();
+    const auto extended = fs::path(L"\\\\?\\" + base.wstring());
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{extended};
+    const auto relative = fs::path(std::wstring(110, L'a')) / std::wstring(110, L'b') /
+                          (std::wstring(110, L'c') + L"\u0131");
+    const auto destination = base / relative;
+    ASSERT_GT(destination.wstring().size(), 260u);
+    ASSERT_TRUE(fs::create_directories(extended / relative));
+    const auto utf8 = byteback::pathToUtf8(destination);
+    const auto canonical = byteback::api::canonicalizeExistingDir(utf8);
+    ASSERT_FALSE(canonical.empty());
+    const auto baseDisks = byteback::api::destDiskNumbers(
+        byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(base)));
+    ASSERT_TRUE(baseDisks.has_value());
+    for (int disk : *baseDisks) {
+        EXPECT_EQ(byteback::api::destEvidenceVerdict(canonical, disk),
+                  byteback::api::DestEvidenceVerdict::evidence);
+    }
+
+    ScanCapture cap;
+    RecoverProbe probe;
+    const std::unique_ptr<bb_scan_session, decltype(&bb_scan_destroy)> session(
+        scanFixtureToCompletion(tmp, cap, "byteback_api_rec_long_dest"), bb_scan_destroy);
+    ASSERT_NE(session.get(), nullptr) << bb_last_error();
+    const uint64_t ids[] = {cap.testId};
+    ASSERT_EQ(recoverWithRetry(session.get(), ids, 1, utf8.c_str(), recoverProgress, &probe, 500), 0)
+        << bb_last_error();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (probe.lastDone.load() < 1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(probe.lastDone.load(), 1u);
+    std::ifstream recovered(extended / relative / "TEST.TXT", std::ios::binary);
+    ASSERT_TRUE(recovered.good());
+    EXPECT_EQ(std::string((std::istreambuf_iterator<char>(recovered)), {}), "Hello FAT16");
+#else
+    GTEST_SKIP() << "Windows MAX_PATH compatibility";
+#endif
+}
+
 TEST(ApiRecovery, DestSystemLocationsRejected) {
     // Q2/Q3: the shell's system+persistence blocklist, enforced at the facade
     // boundary. White-box table first — destPolicyViolation is a pure string
@@ -984,6 +1065,133 @@ TEST(ApiScanReset, GenerationCheckAndLockAreLoadBearing) {
     EXPECT_TRUE(done.load(std::memory_order_acquire));
     EXPECT_EQ(rc.load(std::memory_order_acquire), 0)
         << "resolution must proceed once the reset lock releases: " << bb_last_error();
+
+    bb_scan_destroy(session);
+}
+
+TEST(ApiRecovery, PreserveStructureAndConflictPolicies) {
+    namespace fs = std::filesystem;
+    ApiRecoveryTemp tmp("byteback_api_rec_struct_conflict");
+    ScanCapture cap;
+    bb_scan_session* session = scanFixtureToCompletion(tmp, cap, "byteback_api_rec_struct_conflict");
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    fs::create_directories(tmp.destDir);
+
+    // Insert a resident file carrying traversal and a Windows reserved segment in its path.
+    byteback::FileRecord evil;
+    evil.name = "safe.txt";
+    evil.path = "C:\\..\\..\\CON\\nested\\safe.txt";
+    evil.extension = "txt";
+    evil.category = "Document";
+    evil.source = "ntfs_mft";
+    evil.status = 0;
+    evil.confidence = 95;
+    const std::string payload = "recovered-payload";
+    evil.residentData.assign(payload.begin(), payload.end());
+    evil.sizeBytes = evil.residentData.size();
+    const int64_t evilId = session->store.insertFile(session->scanId, evil);
+    ASSERT_GT(evilId, 0);
+
+    struct BatchSeen {
+        std::atomic<bool> done{false};
+        bb_recover_status status = BB_RECOVER_WRITE_FAILED;
+        std::string outPath;
+    };
+    auto runOne = [&](const bb_recover_options& ropts, BatchSeen& seen) {
+        const uint64_t ids[] = {static_cast<uint64_t>(evilId)};
+        auto prog = [](uint32_t d, uint32_t t, void* u) {
+            if (d >= t) static_cast<BatchSeen*>(u)->done.store(true);
+        };
+        auto res = [](const bb_recover_result* r, void* u) {
+            auto* b = static_cast<BatchSeen*>(u);
+            b->status = r->status;
+            b->outPath = r->path;
+        };
+        ASSERT_EQ(bb_recover_files_ex(session, ids, 1, tmp.destDir.c_str(), &ropts, prog, res, &seen), 0)
+            << bb_last_error();
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!seen.done.load() && std::chrono::steady_clock::now() < dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_TRUE(seen.done.load());
+    };
+
+    // 1. Preserve structure sanitizes traversal + reserved segment ("CON" -> "CON_dir").
+    const fs::path expectedPath = fs::path(tmp.destDir) / "CON_dir" / "nested" / "safe.txt";
+    {
+        BatchSeen seen;
+        bb_recover_options ropts{1, BB_CONFLICT_RENAME};
+        runOne(ropts, seen);
+        EXPECT_EQ(seen.status, BB_RECOVER_OK);
+        ASSERT_TRUE(fs::exists(expectedPath)) << "missing structured output: " << seen.outPath;
+    }
+
+    // 2. BB_CONFLICT_SKIP leaves a sentinel at expectedPath untouched and reports SKIPPED.
+    {
+        std::ofstream(expectedPath, std::ios::binary | std::ios::trunc) << "keep-me";
+        BatchSeen seen;
+        bb_recover_options ropts{1, BB_CONFLICT_SKIP};
+        runOne(ropts, seen);
+        EXPECT_EQ(seen.status, BB_RECOVER_SKIPPED);
+        std::ifstream in(expectedPath, std::ios::binary);
+        EXPECT_EQ(std::string((std::istreambuf_iterator<char>(in)), {}), "keep-me");
+    }
+
+    // 3. BB_CONFLICT_OVERWRITE replaces the existing regular file with recovered bytes.
+    {
+        BatchSeen seen;
+        bb_recover_options ropts{1, BB_CONFLICT_OVERWRITE};
+        runOne(ropts, seen);
+        EXPECT_EQ(seen.status, BB_RECOVER_OK);
+        std::ifstream in(expectedPath, std::ios::binary);
+        EXPECT_EQ(std::string((std::istreambuf_iterator<char>(in)), {}), payload);
+    }
+
+    // 4. BB_CONFLICT_RENAME keeps original and creates safe_1.txt.
+    {
+        BatchSeen seen;
+        bb_recover_options ropts{1, BB_CONFLICT_RENAME};
+        runOne(ropts, seen);
+        EXPECT_EQ(seen.status, BB_RECOVER_OK);
+        EXPECT_TRUE(fs::exists(expectedPath.parent_path() / "safe_1.txt"));
+    }
+
+    // 5. Paged byte read via bb_read_file_range at non-zero offset.
+    uint8_t slice[16]{};
+    uint32_t got = 0;
+    ASSERT_EQ(bb_read_file_range(session, static_cast<uint64_t>(evilId), 10, 7, slice, &got), 0)
+        << bb_last_error();
+    ASSERT_EQ(got, 7u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(slice), got), "payload");
+    ASSERT_EQ(bb_read_file_range(session, static_cast<uint64_t>(evilId), 999, 7, slice, &got), 0);
+    EXPECT_EQ(got, 0u);
+
+    // 6. Folder tree aggregation, folder_prefix filtering, timeline & bad-sector queries.
+    bb_folder_entry folders[16]{};
+    uint32_t folderCount = 0;
+    uint32_t gen = 0;
+    ASSERT_EQ(bb_query_folders(session, folders, 16, &folderCount, &gen), 0) << bb_last_error();
+    EXPECT_GT(folderCount, 0u);
+
+    bb_file_filter ff{};
+    ff.status = -1;
+    ff.folder_prefix = "C:\\..\\..\\CON\\nested";
+    uint64_t prefixedCount = 0;
+    ASSERT_EQ(bb_count_files_ex(session, &ff, &prefixedCount, &gen), 0) << bb_last_error();
+    EXPECT_EQ(prefixedCount, 1u);
+
+    bb_timeline_event tEvents[8]{};
+    uint32_t tCount = 0;
+    ASSERT_EQ(bb_query_timeline(session, 0, 8, tEvents, &tCount), 0) << bb_last_error();
+
+    uint64_t badLbas[8]{};
+    uint32_t badReturned = 0;
+    uint64_t badTotal = 999;
+    ASSERT_EQ(bb_scan_bad_sectors(session, &badTotal, badLbas, 8, &badReturned), 0) << bb_last_error();
+    EXPECT_EQ(badTotal, 0u);
+
+    int ewfOk = 1;
+    char md5Hex[40]{};
+    EXPECT_LT(bb_ewf_verify("nonexistent_image.E01", md5Hex, sizeof(md5Hex), &ewfOk), 0);
 
     bb_scan_destroy(session);
 }

@@ -53,21 +53,22 @@ bool ldmVstr(const uint8_t* p, const uint8_t* end, std::string& out) {
 
 bool openVmdb(DiskReader& reader, const LdmPrivhead& ph, uint32_t& vblkSize, uint32_t& skip,
               uint32_t& finish) {
-    if (ph.configSize < 19 || ph.configStart == 0) return false;
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    if (ph.configSize < 19 || ph.configSize > 65536 || ph.configStart == 0) return false;
     const uint64_t disk = reader.getDiskSize();
-    const uint64_t vmdbOff = (ph.configStart + 17) * ss;
-    if (vmdbOff + ss > disk) return false;
-    std::vector<uint8_t> sec(ss, 0);
-    if (!readComplete(reader.readSectors(vmdbOff, ss, sec.data()), ss)) return false;
-    if (std::memcmp(sec.data(), "VMDB", 4) != 0) return false;
-    if (rdBe16(sec.data() + 0x12) != 4 || rdBe16(sec.data() + 0x14) != 10) return false;
-    vblkSize = rdBe32(sec.data() + 8);
-    const uint32_t vblkOff = rdBe32(sec.data() + 0x0C);
-    const uint32_t lastSeq = rdBe32(sec.data() + 4);
+    if (ph.configStart > (UINT64_MAX / 512) - 18) return false;
+    const uint64_t vmdbOff = (ph.configStart + 17) * 512ull;
+    if (vmdbOff + 512 > disk) return false;
+    uint8_t sec[512] = {};
+    if (!readComplete(reader.readBytes(vmdbOff, 512, sec), 512)) return false;
+    if (std::memcmp(sec, "VMDB", 4) != 0) return false;
+    if (rdBe16(sec + 0x12) != 4 || rdBe16(sec + 0x14) != 10) return false;
+    vblkSize = rdBe32(sec + 8);
+    const uint32_t vblkOff = rdBe32(sec + 0x0C);
+    const uint32_t lastSeq = rdBe32(sec + 4);
     if (vblkSize < 64 || vblkSize > 512 || (512 % vblkSize) != 0 || lastSeq == 0) return false;
     skip = vblkOff >> 9;
-    finish = static_cast<uint32_t>((static_cast<uint64_t>(vblkSize) * lastSeq) >> 9);
+    const uint64_t fin64 = (static_cast<uint64_t>(vblkSize) * lastSeq) >> 9;
+    finish = static_cast<uint32_t>(std::min<uint64_t>(fin64, ph.configSize));
     return finish > skip;
 }
 
@@ -85,6 +86,7 @@ bool parseLdmPrivhead(const uint8_t* buf, size_t n, LdmPrivhead& out) {
     out.configStart = rdBe64(buf + 0x12B);
     out.configSize = rdBe64(buf + 0x133);
     if (out.logicalDiskSize == 0) return false;
+    if (out.logicalDiskStart > UINT64_MAX - out.logicalDiskSize) return false;
     if (out.logicalDiskStart + out.logicalDiskSize > out.configStart) return false;
     out.diskGuid.assign(reinterpret_cast<const char*>(buf + 0x30), 64);
     const auto z = out.diskGuid.find('\0');
@@ -132,6 +134,8 @@ bool parseLdmPrt3(const uint8_t* buf, size_t n, LdmPrt3& out) {
     if (buf[0x12] & 0x08) {
         const int rIndex = ldmRel(buf, nn, 0x34, rDisk);
         if (rIndex < 0) return false;
+        out.index = ldmVnum(buf + 0x34 + rDisk, buf + n);
+        out.hasIndex = true;
         len = rIndex;
     }
     len += 28;
@@ -177,18 +181,17 @@ bool readLdmPrt3(DiskReader& reader, const LdmPrivhead& ph, std::vector<LdmPrt3>
     out.clear();
     uint32_t vblkSize = 0, skip = 0, finish = 0;
     if (!openVmdb(reader, ph, vblkSize, skip, finish)) return false;
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
     const uint64_t disk = reader.getDiskSize();
-    std::vector<uint8_t> sec(ss, 0);
+    uint8_t sec[512] = {};
     const uint32_t per = 512 / vblkSize;
-    const uint32_t maxSec = finish < static_cast<uint32_t>(ph.configSize) ? finish : static_cast<uint32_t>(ph.configSize);
+    const uint32_t maxSec = std::min<uint32_t>(finish, static_cast<uint32_t>(ph.configSize));
     for (uint32_t s = skip; s < maxSec; ++s) {
-        const uint64_t off = (ph.configStart + 17 + s) * ss;
-        if (off + ss > disk) break;
-        if (!readComplete(reader.readSectors(off, ss, sec.data()), ss)) break;
+        const uint64_t off = (ph.configStart + 17 + s) * 512ull;
+        if (off + 512 > disk) break;
+        if (!readComplete(reader.readBytes(off, 512, sec), 512)) break;
         for (uint32_t v = 0; v < per; ++v) {
             LdmPrt3 p;
-            if (parseLdmPrt3(sec.data() + v * vblkSize, vblkSize, p)) out.push_back(p);
+            if (parseLdmPrt3(sec + v * vblkSize, vblkSize, p)) out.push_back(p);
         }
     }
     return !out.empty();
@@ -198,18 +201,17 @@ bool readLdmDsk3(DiskReader& reader, const LdmPrivhead& ph, std::vector<LdmDsk3>
     out.clear();
     uint32_t vblkSize = 0, skip = 0, finish = 0;
     if (!openVmdb(reader, ph, vblkSize, skip, finish)) return false;
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
     const uint64_t disk = reader.getDiskSize();
-    std::vector<uint8_t> sec(ss, 0);
+    uint8_t sec[512] = {};
     const uint32_t per = 512 / vblkSize;
-    const uint32_t maxSec = finish < static_cast<uint32_t>(ph.configSize) ? finish : static_cast<uint32_t>(ph.configSize);
+    const uint32_t maxSec = std::min<uint32_t>(finish, static_cast<uint32_t>(ph.configSize));
     for (uint32_t s = skip; s < maxSec; ++s) {
-        const uint64_t off = (ph.configStart + 17 + s) * ss;
-        if (off + ss > disk) break;
-        if (!readComplete(reader.readSectors(off, ss, sec.data()), ss)) break;
+        const uint64_t off = (ph.configStart + 17 + s) * 512ull;
+        if (off + 512 > disk) break;
+        if (!readComplete(reader.readBytes(off, 512, sec), 512)) break;
         for (uint32_t v = 0; v < per; ++v) {
             LdmDsk3 d;
-            if (parseLdmDsk3(sec.data() + v * vblkSize, vblkSize, d)) out.push_back(d);
+            if (parseLdmDsk3(sec + v * vblkSize, vblkSize, d)) out.push_back(d);
         }
     }
     return !out.empty();
@@ -256,25 +258,24 @@ bool readLdmCmp3(DiskReader& reader, const LdmPrivhead& ph, std::vector<LdmCmp3>
     out.clear();
     uint32_t vblkSize = 0, skip = 0, finish = 0;
     if (!openVmdb(reader, ph, vblkSize, skip, finish)) return false;
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
     const uint64_t disk = reader.getDiskSize();
-    std::vector<uint8_t> sec(ss, 0);
+    uint8_t sec[512] = {};
     const uint32_t per = 512 / vblkSize;
-    const uint32_t maxSec = finish < static_cast<uint32_t>(ph.configSize) ? finish : static_cast<uint32_t>(ph.configSize);
+    const uint32_t maxSec = std::min<uint32_t>(finish, static_cast<uint32_t>(ph.configSize));
     for (uint32_t s = skip; s < maxSec; ++s) {
-        const uint64_t off = (ph.configStart + 17 + s) * ss;
-        if (off + ss > disk) break;
-        if (!readComplete(reader.readSectors(off, ss, sec.data()), ss)) break;
+        const uint64_t off = (ph.configStart + 17 + s) * 512ull;
+        if (off + 512 > disk) break;
+        if (!readComplete(reader.readBytes(off, 512, sec), 512)) break;
         for (uint32_t v = 0; v < per; ++v) {
             LdmCmp3 c;
-            if (parseLdmCmp3(sec.data() + v * vblkSize, vblkSize, c)) out.push_back(c);
+            if (parseLdmCmp3(sec + v * vblkSize, vblkSize, c)) out.push_back(c);
         }
     }
     return !out.empty();
 }
 
 std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskReader*>& disks) {
-    if (disks.size() < 2 || disks.size() > 16) return nullptr;
+    if (disks.empty() || disks.size() > 16) return nullptr;
     struct Member {
         DiskReader* d = nullptr;
         LdmPrivhead ph;
@@ -340,7 +341,9 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         auto& v = groups[key];
         bool dup = false;
         for (const auto& x : v) {
-            if (x.prt.volumeOffset == e.prt.volumeOffset) dup = true;
+            if (x.prt.diskId == e.prt.diskId && x.prt.start == e.prt.start &&
+                x.prt.volumeOffset == e.prt.volumeOffset && x.prt.index == e.prt.index)
+                dup = true;
         }
         if (!dup) v.push_back(e);
     }
@@ -416,7 +419,9 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         auto it = groups.find(c.objId);
         if (it == groups.end()) continue;
         auto v = it->second;
-        std::sort(v.begin(), v.end(), [](const Ext& a, const Ext& b) {
+        const bool anyIndexed = std::any_of(v.begin(), v.end(), [](const Ext& e) { return e.prt.hasIndex; });
+        std::sort(v.begin(), v.end(), [anyIndexed](const Ext& a, const Ext& b) {
+            if (anyIndexed && a.prt.index != b.prt.index) return a.prt.index < b.prt.index;
             return a.prt.volumeOffset < b.prt.volumeOffset;
         });
         RaidLevel level = RaidLevel::RAID0;
@@ -458,7 +463,7 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
 }
 
 std::shared_ptr<VirtualRaid> assembleLdmFromEvidencePaths(const std::vector<std::string>& paths) {
-    if (paths.size() < 2 || paths.size() > 16) return nullptr;
+    if (paths.empty() || paths.size() > 16) return nullptr;
     std::vector<std::shared_ptr<DiskReader>> owned;
     std::vector<DiskReader*> raw;
     owned.reserve(paths.size());

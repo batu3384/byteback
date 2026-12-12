@@ -339,3 +339,36 @@ TEST(BitLockerRecovery, UnlockRejectsNon48DigitPasswordBeforeMetadata) {
     EXPECT_FALSE(longResult.success);
     EXPECT_EQ(longResult.error, "recovery password must be 48 digits");
 }
+
+TEST(BitLockerRecovery, DerivesSaltedBase11KeyAndRejectsBadChecksum) {
+    // Valid 48-digit BitLocker recovery password: 8 groups, each group % 11 == 0 and group / 11 <= 65535.
+    // 000000 -> 0, 000011 -> 1, 000022 -> 2, ..., 000077 -> 7.
+    const std::string valid = "000000-000011-000022-000033-000044-000055-000066-000077";
+    const uint8_t salt[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t keyA[32] = {}, keyB[32] = {};
+    ASSERT_TRUE(deriveBitLockerRecoveryKey(valid, salt, keyA));
+
+    // Independent check: decode 16B LE key (0..7), SHA-256 -> initial hash -> PasswordKeyData stretch 0x100000 rounds.
+    uint8_t rawKey[16] = {};
+    for (int i = 0; i < 8; ++i) { rawKey[i * 2] = static_cast<uint8_t>(i); rawKey[i * 2 + 1] = 0; }
+    uint8_t initHash[32] = {};
+    crypto::sha256(rawKey, sizeof(rawKey), initHash);
+    struct StretchBlock {
+        uint8_t updatedHash[32];
+        uint8_t passwordHash[32];
+        uint8_t salt[16];
+        uint64_t iteration;
+    } blk{};
+    std::memcpy(blk.passwordHash, initHash, 32);
+    std::memcpy(blk.salt, salt, 16);
+    for (uint64_t it = 0; it < 0x100000; ++it) {
+        blk.iteration = it;
+        crypto::sha256(reinterpret_cast<const uint8_t*>(&blk), sizeof(blk), blk.updatedHash);
+    }
+    std::memcpy(keyB, blk.updatedHash, 32);
+    EXPECT_EQ(std::memcmp(keyA, keyB, 32), 0);
+
+    // Bad checksum group (000001 % 11 != 0) must be rejected.
+    const std::string badChecksum = "000001-000011-000022-000033-000044-000055-000066-000077";
+    EXPECT_FALSE(deriveBitLockerRecoveryKey(badChecksum, salt, keyA));
+}

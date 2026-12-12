@@ -462,3 +462,58 @@ TEST(VirtualRaidIo, Raid1eSurvivesOneFailedMember) {
     }, &running);
     EXPECT_TRUE(found) << "RAID1E must read remaining copy after one member fail";
 }
+
+TEST(VirtualRaidIo, DegradedRaid5WithMissingDiskTokenReconstructsData) {
+    constexpr size_t BS = 4096;
+    constexpr size_t STRIPES = 4;
+    const size_t logicalSize = 2 * STRIPES * BS;
+    std::vector<std::vector<uint8_t>> images(3, std::vector<uint8_t>(STRIPES * BS, 0));
+    std::vector<uint8_t> expected(logicalSize, 0);
+
+    // Build Left-Symmetric 3-disk RAID5 stripes.
+    for (uint64_t s = 0; s < STRIPES; ++s) {
+        const uint32_t pDisk = raid_layout::raid5ParityDisk(s, 3, raid_layout::Raid5Algorithm::LeftSymmetric);
+        std::vector<uint8_t> d0(BS), d1(BS);
+        for (size_t b = 0; b < BS; ++b) {
+            d0[b] = static_cast<uint8_t>((s * 17 + b * 3 + 1) & 0xFF);
+            d1[b] = static_cast<uint8_t>((s * 31 + b * 5 + 7) & 0xFF);
+        }
+        const uint32_t disk0 = raid_layout::raid5DataDisk(s, 0, 3, raid_layout::Raid5Algorithm::LeftSymmetric);
+        const uint32_t disk1 = raid_layout::raid5DataDisk(s, 1, 3, raid_layout::Raid5Algorithm::LeftSymmetric);
+        std::memcpy(images[disk0].data() + s * BS, d0.data(), BS);
+        std::memcpy(images[disk1].data() + s * BS, d1.data(), BS);
+        std::memcpy(expected.data() + (s * 2) * BS, d0.data(), BS);
+        std::memcpy(expected.data() + (s * 2 + 1) * BS, d1.data(), BS);
+        for (size_t b = 0; b < BS; ++b) {
+            images[pDisk][s * BS + b] = static_cast<uint8_t>(d0[b] ^ d1[b]);
+        }
+    }
+
+    const auto tmpDir = std::filesystem::temp_directory_path() / "bb_degraded_raid5_test";
+    std::filesystem::create_directories(tmpDir);
+    const auto p0 = tmpDir / "d0.img";
+    const auto p2 = tmpDir / "d2.img";
+    {
+        std::ofstream f0(p0, std::ios::binary | std::ios::trunc);
+        f0.write(reinterpret_cast<const char*>(images[0].data()), static_cast<std::streamsize>(images[0].size()));
+        std::ofstream f2(p2, std::ios::binary | std::ios::trunc);
+        f2.write(reinterpret_cast<const char*>(images[2].data()), static_cast<std::streamsize>(images[2].size()));
+    }
+
+    auto raid = VirtualRaid::fromEvidencePaths(
+        RaidLevel::RAID5, {p0.string(), "missing", p2.string()}, BS, 0, raid_layout::Raid5Algorithm::LeftSymmetric);
+    EXPECT_FALSE(raid.is_disk_active(1));
+    auto out = raid.read(0, logicalSize);
+    EXPECT_EQ(out, expected);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+TEST(VirtualRaidIo, Raid1EOddByOddCapacityUsesFloorNotPerStripeFloor) {
+    constexpr size_t BS = 4096;
+    // 3 disks x 5 stripes = 15 physical blocks -> floor(15 / 2) = 7 logical blocks (28 KiB).
+    std::vector<std::vector<uint8_t>> images(3, std::vector<uint8_t>(5 * BS, 0));
+    VirtualRaid raid = VirtualRaid::fromImages(RaidLevel::RAID1E, images, BS);
+    EXPECT_EQ(raid.capacity(), 7u * BS);
+}

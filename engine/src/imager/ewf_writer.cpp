@@ -90,7 +90,7 @@ std::string EwfWriter::segmentPathFor(int number) const {
 }
 
 void EwfWriter::patchSegmentFileHeader(const std::string& path, uint16_t number, uint16_t total) {
-    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream f(utf8Path(path), std::ios::binary | std::ios::in | std::ios::out);
     if (!f.is_open()) return;
     f.seekp(0x10);
     uint8_t seg[4] = {
@@ -174,7 +174,7 @@ bool EwfWriter::startSegment(int number, bool first) {
     const uint8_t flag = opts_.compression > 0 ? kChunkFlagDeflate : kChunkFlagRaw;
     sectorsDataStart_ = static_cast<uint64_t>(outFile_.tellp()) + kSectionHeaderSize;
     writeSectionHeader("sectors", 0, flag);
-    return true;
+    return outFile_.good();
 }
 
 // C2: flush the staged chunk. compression == 0 stores the bytes verbatim
@@ -198,6 +198,7 @@ bool EwfWriter::flushChunk() {
         outLen = compressed.size();
     }
     outFile_.write(reinterpret_cast<const char*>(outData), static_cast<std::streamsize>(outLen));
+    if (!outFile_.good()) return false;
     currentChunkBytes_ += outLen;
     pendingChunk_.clear();
     return true;
@@ -262,8 +263,10 @@ bool EwfWriter::closeSegment(bool last) {
         outFile_.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     }
     outFile_.seekp(static_cast<std::streamoff>(endPos));
+    outFile_.flush();
+    const bool ok = outFile_.good();
     outFile_.close();
-    return true;
+    return ok;
 }
 
 bool EwfWriter::rotateSegment() {
@@ -307,12 +310,15 @@ bool EwfWriter::write(const uint8_t* data, size_t length) {
         bytesWritten_ += take;
         pos += take;
         if (pendingChunk_.size() == chunkBytes) {
-            // Rotation decision at chunk boundaries, using the full chunk as
-            // the size estimate (compressed extents vary; the estimate is the
-            // conservative upper bound for the u32 table ceiling).
+            // Rotation decision at chunk boundaries: stash pendingChunk_ across
+            // rotateSegment() so closeSegment(false) does NOT flush the new
+            // overflowing chunk into the old segment.
             if (currentChunkBytes_ > 0 &&
                 currentChunkBytes_ + chunkBytes > maxSectorsSectionBytes_) {
+                std::vector<uint8_t> staged;
+                staged.swap(pendingChunk_);
                 if (!rotateSegment()) return false;
+                pendingChunk_.swap(staged);
             }
             if (!flushChunk()) return false;
         }

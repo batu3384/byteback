@@ -105,13 +105,16 @@ std::vector<FileRecord::DataRun> ntfsUnnamedDataRuns(const uint8_t* rec, uint32_
                 rec + attrOffset + sizeof(NTFS_AttributeHeader));
             size_t currentRunPos = attrOffset + nonRes->dataRunOffset;
             int64_t previousLcn = 0;
-            while (currentRunPos < attrOffset + attr->length && currentRunPos < recordSize) {
+            const size_t attrLimit = std::min<size_t>(
+                static_cast<size_t>(attrOffset) + attr->length, recordSize);
+            while (currentRunPos < attrLimit) {
                 uint8_t headerByte = rec[currentRunPos];
                 if (headerByte == 0x00) break;
                 uint8_t lenSize = headerByte & 0x0F;
                 uint8_t offSize = (headerByte >> 4) & 0x0F;
                 currentRunPos++;
-                if (currentRunPos + lenSize + offSize > recordSize) break;
+                if (lenSize == 0 || lenSize > 8 || offSize > 8) break;
+                if (currentRunPos + lenSize + offSize > attrLimit) break;
                 uint64_t clusterCount = 0;
                 for (int j = 0; j < lenSize; j++)
                     clusterCount |= static_cast<uint64_t>(rec[currentRunPos + j]) << (j * 8);
@@ -120,11 +123,12 @@ std::vector<FileRecord::DataRun> ntfsUnnamedDataRuns(const uint8_t* rec, uint32_
                 int64_t lcnOffset = 0;
                 if (!sparse) {
                     for (int j = 0; j < offSize; j++)
-                        lcnOffset |= static_cast<uint64_t>(rec[currentRunPos + j]) << (j * 8);
+                        lcnOffset |= static_cast<int64_t>(static_cast<uint64_t>(rec[currentRunPos + j]) << (j * 8));
                     if (rec[currentRunPos + offSize - 1] & 0x80) {
                         for (int j = offSize; j < 8; j++)
-                            lcnOffset |= static_cast<int64_t>(0xFF) << (j * 8);
+                            lcnOffset |= static_cast<int64_t>(0xFFull << (j * 8));
                     }
+                    if (previousLcn + lcnOffset < 0) break;
                     previousLcn += lcnOffset;
                 }
                 currentRunPos += offSize;
@@ -137,6 +141,7 @@ std::vector<FileRecord::DataRun> ntfsUnnamedDataRuns(const uint8_t* rec, uint32_
             break;
         }
         if (attr->length < sizeof(NTFS_AttributeHeader)) break;
+        if (static_cast<uint64_t>(attrOffset) + attr->length > recordSize) break;
         attrOffset += attr->length;
     }
     return out;
@@ -415,6 +420,57 @@ std::vector<SectorRange> buildExFatUnallocated(DiskReader& reader, uint64_t volO
 
     const uint64_t fatStartSector = partitionOffset + bpb->fatOffset;
     const uint64_t dataStartSector = partitionOffset + bpb->clusterHeapOffset;
+    const uint64_t clusterBytes = static_cast<uint64_t>(bytesPerSector) * sectorsPerCluster;
+
+    // Prefer the authoritative exFAT Allocation Bitmap (dentry 0x81 in root dir):
+    // contiguous NoFatChain files have FAT[cluster] == 0 and are marked ONLY in
+    // the Allocation Bitmap. Fall back to FAT scan only if 0x81 is absent.
+    if (bpb->rootDirectoryCluster >= 2 && clusterBytes > 0 && clusterBytes <= (32u << 20)) {
+        std::vector<uint8_t> rootBuf(static_cast<size_t>(clusterBytes));
+        const uint64_t rootOff = (dataStartSector + static_cast<uint64_t>(bpb->rootDirectoryCluster - 2) * sectorsPerCluster) * bytesPerSector;
+        if (readMapBytes(reader, rootOff, static_cast<uint32_t>(clusterBytes), rootBuf.data())) {
+            uint32_t bmCluster = 0;
+            uint64_t bmLen = 0;
+            for (size_t off = 0; off + 32 <= rootBuf.size(); off += 32) {
+                if (rootBuf[off] == 0x00) break;
+                if (rootBuf[off] == 0x81) {
+                    bmCluster = static_cast<uint32_t>(rootBuf[off + 20]) |
+                                (static_cast<uint32_t>(rootBuf[off + 21]) << 8) |
+                                (static_cast<uint32_t>(rootBuf[off + 22]) << 16) |
+                                (static_cast<uint32_t>(rootBuf[off + 23]) << 24);
+                    for (int k = 7; k >= 0; --k) bmLen = (bmLen << 8) | rootBuf[off + 24 + k];
+                    break;
+                }
+            }
+            const uint64_t needBytes = (static_cast<uint64_t>(bpb->clusterCount) + 7) / 8;
+            if (bmCluster >= 2 && bmLen >= needBytes && needBytes > 0 && needBytes <= (64u << 20)) {
+                std::vector<uint8_t> bm(static_cast<size_t>(needBytes));
+                const uint64_t bmOff = (dataStartSector + static_cast<uint64_t>(bmCluster - 2) * sectorsPerCluster) * bytesPerSector;
+                if (readMapBytes(reader, bmOff, static_cast<uint32_t>(needBytes), bm.data())) {
+                    uint64_t runStartCluster = 0;
+                    uint64_t runLen = 0;
+                    for (uint64_t idx = 0; idx < bpb->clusterCount; ++idx) {
+                        const bool allocated = (bm[static_cast<size_t>(idx / 8)] & (1u << (idx % 8))) != 0;
+                        const uint64_t cluster = idx + 2;
+                        if (!allocated) {
+                            if (runLen == 0) runStartCluster = cluster;
+                            runLen++;
+                        } else if (runLen > 0) {
+                            pushRange(out, dataStartSector + (runStartCluster - 2) * sectorsPerCluster,
+                                      runLen * sectorsPerCluster);
+                            runLen = 0;
+                        }
+                    }
+                    if (runLen > 0) {
+                        pushRange(out, dataStartSector + (runStartCluster - 2) * sectorsPerCluster,
+                                  runLen * sectorsPerCluster);
+                    }
+                    mergeSectorRangesInPlace(out);
+                    return out;
+                }
+            }
+        }
+    }
 
     FatWindow fat;
     if (!fat.init(reader, fatStartSector * bytesPerSector,
@@ -506,56 +562,81 @@ std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOf
     if (!readMapBytes(reader, volOffsetBytes, sectorSize, boot.data())) return out;
 
     const uint64_t sbOff = volOffsetBytes + 1024;
-    std::vector<uint8_t> sbBuf(sectorSize);
-    if (!readMapBytes(reader, sbOff, sectorSize, sbBuf.data())) {
+    std::vector<uint8_t> sbBuf(1024);
+    if (!readMapBytes(reader, sbOff, 1024, sbBuf.data())) {
         return out;
     }
     const auto* sb = reinterpret_cast<const Ext4_SuperBlock*>(sbBuf.data());
-    if (sb->s_magic != 0xEF53) return out;
+    if (sb->s_magic != 0xEF53 || sb->s_log_block_size > 6) return out;
 
     const uint32_t blockSize = 1024u << sb->s_log_block_size;
     if (blockSize == 0 || (blockSize % sectorSize) != 0) return out;
     const uint32_t sectorsPerBlock = blockSize / sectorSize;
 
+    constexpr uint32_t kExt4FeatureIncompat64Bit = 0x80u;
+    const bool is64Bit = (sb->s_feature_incompat & kExt4FeatureIncompat64Bit) != 0;
+    auto u16le = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    };
+    auto u32le = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+
     uint64_t blocksCount = sb->s_blocks_count_lo;
+    uint32_t descSize = 32u;
+    if (is64Bit) {
+        // s_desc_size is at superblock offset 0xFE; s_blocks_count_hi at 0x150.
+        const uint16_t rawDesc = u16le(sbBuf.data() + 0xFE);
+        if (rawDesc >= 64u && rawDesc <= 1024u && (rawDesc % 32u) == 0) descSize = rawDesc;
+        else descSize = 64u;
+        blocksCount |= static_cast<uint64_t>(u32le(sbBuf.data() + 0x150)) << 32;
+    }
     if (blocksCount == 0) return out;
     const uint32_t blocksPerGroup = sb->s_blocks_per_group ? sb->s_blocks_per_group : 8192;
     const uint32_t numGroups =
         static_cast<uint32_t>((blocksCount + blocksPerGroup - 1) / blocksPerGroup);
-    const uint32_t descSize = 32u;
     const uint64_t gdtBlock = (blockSize == 1024u) ? 2u
         : (sb->s_first_data_block ? sb->s_first_data_block : 1u);
     const uint64_t gdtOff = volOffsetBytes + gdtBlock * blockSize;
 
+    // Read GDT and block bitmaps in full blockSize (sector-aligned) chunks so
+    // readSectors succeeds for both 512B and 4Kn sector sizes.
+    const uint32_t descsPerBlock = blockSize / descSize;
+    if (descsPerBlock == 0) return out;
+    std::vector<uint8_t> gdtBlockBuf(blockSize);
+    uint64_t cachedGdtBlk = UINT64_MAX;
+    bool cachedGdtOk = false;
+    std::vector<uint8_t> bitmapBlockBuf(blockSize);
     for (uint32_t g = 0; g < numGroups; ++g) {
-        std::vector<uint8_t> gdBuf(sectorSize);
-        const uint64_t gdOff = gdtOff + static_cast<uint64_t>(g) * descSize;
-        if (gdOff % sectorSize + descSize > sectorSize) continue;
-        if (!readMapBytes(reader, gdOff - (gdOff % sectorSize), sectorSize, gdBuf.data())) {
+        const uint64_t blkIdx = g / descsPerBlock;
+        const uint32_t inBlkOff = (g % descsPerBlock) * descSize;
+        if (blkIdx != cachedGdtBlk) {
+            cachedGdtBlk = blkIdx;
+            cachedGdtOk = readMapBytes(reader, gdtOff + blkIdx * blockSize, blockSize, gdtBlockBuf.data());
+        }
+        if (!cachedGdtOk || inBlkOff + descSize > blockSize) {
             continue;
         }
-        const auto* gd = reinterpret_cast<const Ext4_GroupDesc*>(gdBuf.data() + (gdOff % sectorSize));
-        if (gd->bg_block_bitmap_lo == 0) continue;
+        const uint8_t* gd = gdtBlockBuf.data() + inBlkOff;
+        uint64_t bitmapBlock = u32le(gd + 0);
+        if (descSize >= 64u) {
+            bitmapBlock |= static_cast<uint64_t>(u32le(gd + 32)) << 32;
+        }
+        if (bitmapBlock == 0) continue;
 
-        const uint32_t groupBlockStart = g * blocksPerGroup;
+        const uint64_t groupBlockStart = static_cast<uint64_t>(g) * blocksPerGroup;
         const uint32_t blocksInGroup =
             static_cast<uint32_t>(std::min<uint64_t>(blocksPerGroup, blocksCount - groupBlockStart));
-        const uint64_t bitmapOff = volOffsetBytes + static_cast<uint64_t>(gd->bg_block_bitmap_lo) * blockSize;
-        const uint32_t bitmapBytes = (blocksInGroup + 7) / 8;
-        const uint32_t readBytes =
-            static_cast<uint32_t>(((std::max<uint32_t>(bitmapBytes, blockSize) + sectorSize - 1) / sectorSize) *
-                                  sectorSize);
-        std::vector<uint8_t> bitmap(readBytes);
-        const uint64_t bitmapReadOff = bitmapOff - (bitmapOff % sectorSize);
-        if (!readMapBytes(reader, bitmapReadOff, readBytes, bitmap.data())) continue;
-        const size_t bitmapSkip = static_cast<size_t>(bitmapOff % sectorSize);
+        const uint64_t bitmapOff = volOffsetBytes + bitmapBlock * blockSize;
+        if (!readMapBytes(reader, bitmapOff, blockSize, bitmapBlockBuf.data())) continue;
 
         uint64_t runStartBlock = UINT64_MAX;
         uint64_t runLen = 0;
         for (uint32_t b = 0; b < blocksInGroup; ++b) {
-            const size_t byteIdx = bitmapSkip + b / 8;
+            const size_t byteIdx = b / 8;
             const uint8_t mask = static_cast<uint8_t>(1u << (b % 8));
-            const bool allocated = byteIdx >= bitmap.size() || (bitmap[byteIdx] & mask);
+            const bool allocated = byteIdx >= bitmapBlockBuf.size() || (bitmapBlockBuf[byteIdx] & mask);
             if (!allocated) {
                 if (runLen == 0) runStartBlock = groupBlockStart + b;
                 runLen++;

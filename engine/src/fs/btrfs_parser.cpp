@@ -31,9 +31,9 @@ namespace byteback {
 namespace {
 
 constexpr uint64_t kBtrfsMagic = 0x4D5F53665248425Full; // "_BHRfS_M"
-constexpr uint32_t kSbOffset = 64 * 1024;
-constexpr uint32_t kSbBackup1 = 64 * 1024 * 1024;
-constexpr uint32_t kSbBackup2 = 256 * 1024 * 1024;
+constexpr uint64_t kSbOffset = 64ull * 1024;
+constexpr uint64_t kSbBackup1 = 64ull * 1024 * 1024;
+constexpr uint64_t kSbBackup2 = 256ull * 1024 * 1024 * 1024;
 constexpr uint32_t kHeaderSize = 101; // sizeof(struct btrfs_header)
 constexpr uint32_t kItemSize = 25;    // sizeof(struct btrfs_item)
 constexpr uint32_t kKeyPtrSize = 33;  // sizeof(struct btrfs_key_ptr)
@@ -43,6 +43,7 @@ constexpr uint8_t kKeyDirItem = 84;
 constexpr uint8_t kKeyExtentData = 108;
 constexpr uint8_t kKeyRootItem = 132;
 constexpr uint8_t kKeyChunkItem = 228;
+constexpr uint8_t kExtentInline = 0;
 constexpr uint8_t kExtentReg = 1;
 constexpr uint8_t kExtentPrealloc = 2;
 constexpr uint64_t kFsTreeObjectId = 5;
@@ -93,7 +94,10 @@ struct ChunkMap {
         if (logical >= e.logical + e.length) return false;
         const uint64_t within = logical - e.logical;
         if (e.stripes.empty()) return false;
-        if (e.stripes.size() == 1) {
+        // Single-stripe OR mirrored profiles (DUP / RAID1 / RAID1C3 / RAID1C4):
+        // every stripe holds an identical full copy — never RAID0-interleave them.
+        constexpr uint64_t kMirroredMask = (1ull << 4) | (1ull << 5) | (1ull << 9) | (1ull << 10);
+        if (e.stripes.size() == 1 || (e.type & kMirroredMask) != 0) {
             phys = e.stripes[0].offset + within;
             return true;
         }
@@ -103,6 +107,7 @@ struct ChunkMap {
         const uint64_t dev = e.stripes[0].devid;
         for (const auto& s : e.stripes) if (s.devid != dev) return false;
         const uint64_t sl = e.stripeLen ? e.stripeLen : e.length;
+        if (sl == 0 || e.stripes.size() == 0 || sl > (UINT64_MAX / e.stripes.size())) return false;
         const uint64_t stripeIdx = (within / sl) % e.stripes.size();
         const uint64_t stripeOff = (within / (sl * e.stripes.size())) * sl + (within % sl);
         phys = e.stripes[stripeIdx].offset + stripeOff;
@@ -147,6 +152,7 @@ struct InodeAcc {
     std::string name;
     int64_t atime = 0, mtime = 0, ctime = 0, otime = 0;
     bool compressed = false;
+    std::vector<uint8_t> inlineData;
     // logical file offset -> {phys byte off in partition, len}
     std::vector<std::pair<uint64_t, FileRecord::DataRun>> runs;
 };
@@ -224,17 +230,18 @@ void collectFsTree(WalkCtx& ctx, uint64_t fsRoot,
                                       const uint8_t* d, uint32_t dsz) {
         switch (type) {
         case kKeyInodeItem: {
-            // btrfs_inode_item: size@16, nlink@40(u32), mode@52(u32),
-            // atime@92, ctime@104, mtime@116, otime@128 (timespec sec@+0 i64).
-            if (dsz < 140) break;
+            // Real struct btrfs_inode_item (160 B, linux/btrfs_tree.h):
+            // size@16, nlink@40(u32), mode@52(u32),
+            // atime@112, ctime@124, mtime@136, otime@148 (timespec sec@+0 i64).
+            if (dsz < 160) break;
             InodeAcc& a = inodes[oid];
             a.hasInode = true;
             a.size = le64(d + 16);
             a.mode = le32(d + 52);
-            a.atime = static_cast<int64_t>(le64(d + 92));
-            a.ctime = static_cast<int64_t>(le64(d + 104));
-            a.mtime = static_cast<int64_t>(le64(d + 116));
-            a.otime = static_cast<int64_t>(le64(d + 128));
+            a.atime = static_cast<int64_t>(le64(d + 112));
+            a.ctime = static_cast<int64_t>(le64(d + 124));
+            a.mtime = static_cast<int64_t>(le64(d + 136));
+            a.otime = static_cast<int64_t>(le64(d + 148));
             break;
         }
         case kKeyInodeRef: {
@@ -265,23 +272,48 @@ void collectFsTree(WalkCtx& ctx, uint64_t fsRoot,
             break;
         }
         case kKeyExtentData: {
-            // btrfs_file_extent_item: ram_bytes@8, compression@16, type@20,
-            // disk_bytenr@21, disk_num_bytes@29, offset@37, num_bytes@45.
-            if (dsz < 53) break;
+            // btrfs_file_extent_item: ram_bytes@8, compression@16, type@20.
+            if (dsz < 21) break;
             const uint8_t etype = d[20];
-            if (etype != kExtentReg && etype != kExtentPrealloc) break;
             const uint8_t compr = d[16];
+            if (etype == kExtentInline) {
+                InodeAcc& a = inodes[oid];
+                if (compr != 0) {
+                    a.compressed = true;
+                } else if (koff == 0 && dsz > 21) {
+                    const uint64_t ramBytes = le64(d + 8);
+                    const size_t avail = dsz - 21;
+                    const size_t take = static_cast<size_t>(std::min<uint64_t>(
+                        ramBytes ? ramBytes : static_cast<uint64_t>(avail),
+                        std::min<uint64_t>(static_cast<uint64_t>(avail), 65536ull)));
+                    a.inlineData.assign(d + 21, d + 21 + take);
+                }
+                break;
+            }
+            // Regular / prealloc: disk_bytenr@21, disk_num_bytes@29, offset@37, num_bytes@45.
+            if (dsz < 53) break;
+            if (etype != kExtentReg && etype != kExtentPrealloc) break;
             const uint64_t diskBytenr = le64(d + 21);
+            const uint64_t diskNumBytes = le64(d + 29);
             const uint64_t dataOff = le64(d + 37);
             const uint64_t numBytes = le64(d + 45);
             if (numBytes == 0) break;
-            uint64_t phys = 0;
-            if (!ctx.map.translate(diskBytenr + dataOff, phys)) break;
             InodeAcc& a = inodes[oid];
+            if (diskBytenr == 0 || etype == kExtentPrealloc) {
+                FileRecord::DataRun zrun;
+                zrun.startSector = UINT64_MAX;
+                zrun.sectorCount = (numBytes + ctx.sectorSize - 1) / ctx.sectorSize;
+                a.runs.push_back({koff, zrun});
+                break;
+            }
+            if (diskBytenr > UINT64_MAX - dataOff) break;
+            uint64_t phys = 0;
+            if (!ctx.map.translate(diskBytenr + (compr != 0 ? 0 : dataOff), phys)) break;
             if (compr != 0) a.compressed = true;
+            const uint64_t physLen = (compr != 0 && diskNumBytes > 0) ? diskNumBytes : numBytes;
             FileRecord::DataRun run;
             run.startSector = (ctx.partOff + phys) / ctx.sectorSize;
-            run.sectorCount = (numBytes + ctx.sectorSize - 1) / ctx.sectorSize;
+            run.sectorCount = (physLen + ctx.sectorSize - 1) / ctx.sectorSize;
             a.runs.push_back({koff, run});
             break;
         }
@@ -330,8 +362,10 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
     // --- superblock: primary @64KiB, backups @64MiB/@256GiB ----------------
     std::vector<uint8_t> sb(4096);
     bool haveSb = false;
-    for (uint64_t off : {uint64_t{kSbOffset}, uint64_t{kSbBackup1}, uint64_t{kSbBackup2}}) {
-        if (partitionSizeBytes && partitionOffsetBytes + off + 4096 > partitionOffsetBytes + partitionSizeBytes)
+    for (uint64_t off : {kSbOffset, kSbBackup1, kSbBackup2}) {
+        if (off > UINT64_MAX - 4096 || partitionOffsetBytes > UINT64_MAX - (off + 4096))
+            continue;
+        if (partitionSizeBytes && off + 4096 > partitionSizeBytes)
             continue;
         auto res = reader.readSectors(partitionOffsetBytes + off, 4096, sb.data());
         if (!res.success || res.bytesRead < 4096) continue;
@@ -411,9 +445,10 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
     std::vector<std::pair<uint64_t, uint64_t>> fsRoots; // {tree oid, logical bytenr}
     collectTreeItems(ctx, rootTree, [&](uint64_t oid, uint8_t type, uint64_t koff,
                                         const uint8_t* d, uint32_t dsz) {
-        if (type != kKeyRootItem || dsz < 220) return;
-        // btrfs_root_item: bytenr @ +156, level @ +218 (after 140B inode item).
-        const uint64_t bytenr = le64(d + 156);
+        if (type != kKeyRootItem || dsz < 239) return;
+        // Real struct btrfs_root_item (linux/btrfs_tree.h):
+        // inode (160B) + generation (8B) + root_dirid (8B) -> bytenr @ +176, level @ +238.
+        const uint64_t bytenr = le64(d + 176);
         if (bytenr != 0) fsRoots.push_back({oid, bytenr});
     });
     ctx.visited.clear();
@@ -456,9 +491,14 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
                 auto sorted = a.runs;
                 std::sort(sorted.begin(), sorted.end(),
                           [](const auto& x, const auto& y) { return x.first < y.first; });
-                fr.startSector = sorted.front().second.startSector;
-                fr.endSector = sorted.back().second.startSector + sorted.back().second.sectorCount;
+                fr.startSector = (sorted.front().second.startSector == UINT64_MAX) ? 0 : sorted.front().second.startSector;
+                fr.endSector = (sorted.back().second.startSector == UINT64_MAX)
+                    ? fr.startSector
+                    : sorted.back().second.startSector + sorted.back().second.sectorCount;
                 for (const auto& p : sorted) fr.runs.push_back(p.second);
+            } else if (!a.inlineData.empty() && !isDir) {
+                fr.residentData = a.inlineData;
+                if (fr.sizeBytes == 0) fr.sizeBytes = fr.residentData.size();
             }
             fr.status = 1;
             fr.confidence = a.compressed ? 60 : 90;
@@ -507,9 +547,14 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
                 auto sorted = a.runs;
                 std::sort(sorted.begin(), sorted.end(),
                           [](const auto& x, const auto& y) { return x.first < y.first; });
-                fr.startSector = sorted.front().second.startSector;
-                fr.endSector = sorted.back().second.startSector + sorted.back().second.sectorCount;
+                fr.startSector = (sorted.front().second.startSector == UINT64_MAX) ? 0 : sorted.front().second.startSector;
+                fr.endSector = (sorted.back().second.startSector == UINT64_MAX)
+                    ? fr.startSector
+                    : sorted.back().second.startSector + sorted.back().second.sectorCount;
                 for (const auto& p : sorted) fr.runs.push_back(p.second);
+            } else if (!a.inlineData.empty() && (a.mode & 0xF000u) != 0x4000) {
+                fr.residentData = a.inlineData;
+                if (fr.sizeBytes == 0) fr.sizeBytes = fr.residentData.size();
             }
             fr.status = 0;
             fr.confidence = a.compressed ? 35 : 55;

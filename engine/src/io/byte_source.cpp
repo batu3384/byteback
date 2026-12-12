@@ -58,19 +58,27 @@ public:
             return;
         }
         file_.seekg(0, std::ios::end);
-        size_ = static_cast<uint64_t>(file_.tellg());
+        const std::streampos endPos = file_.tellg();
+        if (endPos < 0) {
+            err_ = "could not determine file size";
+            file_.close();
+            return;
+        }
+        size_ = static_cast<uint64_t>(endPos);
         file_.seekg(0, std::ios::beg);
     }
 
     bool read(uint64_t offset, uint8_t* buf, size_t len) override {
         if (!file_.is_open() || !buf) return false;
-        if (offset + len > size_) {
+        if (offset > size_ || len > size_ - offset) {
             err_ = "read past end";
             return false;
         }
+        file_.clear();
         file_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         file_.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(len));
         if (!file_) {
+            file_.clear();
             err_ = "file read failed";
             return false;
         }
@@ -144,7 +152,7 @@ public:
     bool read(uint64_t offset, uint8_t* buf, size_t len) override {
         if (parts_.empty() || !buf) return false;
         if (len == 0) return true;
-        if (offset + len > size_) {
+        if (offset > size_ || len > size_ - offset) {
             err_ = "read past end";
             return false;
         }
@@ -200,7 +208,7 @@ public:
 
     bool read(uint64_t offset, uint8_t* buf, size_t len) override {
         if (!buf || len == 0) return true;
-        if (offset + len > size_) {
+        if (offset > size_ || len > size_ - offset) {
             err_ = "http read past end";
             return false;
         }

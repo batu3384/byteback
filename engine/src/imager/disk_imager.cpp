@@ -1,6 +1,7 @@
 #include "byteback_imager.h"
 #include "byteback_memory.h"
 #include "crypto/byteback_md5.h"
+#include "crypto/byteback_sha256.h"
 #include "fs/virtual_raid.h"
 #include "io/volume_mapper_win.h"
 #include "recovery/path_util.h"
@@ -130,11 +131,22 @@ bool jsonFindString(const std::string& json, const char* key, std::string& out) 
     if (p == std::string::npos) return false;
     p = json.find('"', p + needle.size());
     if (p == std::string::npos) return false;
-    const size_t start = ++p;
-    while (p < json.size() && json[p] != '"') ++p;
-    if (p >= json.size()) return false;
-    out = json.substr(start, p - start);
-    return true;
+    ++p;
+    out.clear();
+    while (p < json.size() && json[p] != '"') {
+        if (json[p] == '\\' && p + 1 < json.size()) {
+            const char esc = json[++p];
+            if (esc == '\\' || esc == '"') out.push_back(esc);
+            else if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else out.push_back(esc);
+        } else {
+            out.push_back(json[p]);
+        }
+        ++p;
+    }
+    return p < json.size() && json[p] == '"';
 }
 
 bool jsonFindU64(const std::string& json, const char* key, uint64_t& out) {
@@ -183,6 +195,7 @@ void DiskImager::startImaging(int driveIndex, const std::string& destPath, Progr
     stopImaging();
     isRunning_ = true;
     lastImageMd5_.clear();
+    lastImageSha256_.clear();
     lastRunStopped_.store(false);
     imagingThread_ = std::thread(&DiskImager::imagingWorker, this, driveIndex, destPath, onProgress, format, ewfOpts,
                                  volumePath);
@@ -194,6 +207,7 @@ void DiskImager::startImagingFromReader(DiskReader& reader, const std::string& d
     stopImaging();
     isRunning_ = true;
     lastImageMd5_.clear();
+    lastImageSha256_.clear();
     lastRunStopped_.store(false);
     // Lifetime contract: `reader` is captured by reference and MUST outlive
     // the imaging thread (until stopImaging() joins it or the run completes).
@@ -304,6 +318,20 @@ std::string imagingSourceKey(DiskReader& reader, uint64_t sizeBytes) {
         + sourceContentFingerprint(reader, sizeBytes);
 }
 
+std::string jsonEscape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
 bool writeResumeSidecar(const std::string& sidePath, const std::string& sourceKey,
                         uint64_t totalBytes, uint64_t doneBytes, uint32_t sectorSize,
                         const crypto::Md5& md5) {
@@ -315,7 +343,7 @@ bool writeResumeSidecar(const std::string& sidePath, const std::string& sourceKe
     if (!f.is_open()) return false;
     f << "{\n"
       << "  \"format\": \"" << kSidecarFormat << "\",\n"
-      << "  \"sourceKey\": \"" << sourceKey << "\",\n"
+      << "  \"sourceKey\": \"" << jsonEscape(sourceKey) << "\",\n"
       << "  \"totalBytes\": " << totalBytes << ",\n"
       << "  \"doneBytes\": " << doneBytes << ",\n"
       << "  \"sectorSize\": " << sectorSize << ",\n"
@@ -377,11 +405,22 @@ bool verifyResumePrefix(const std::string& partPath, uint64_t resumeBytes,
     const uint64_t win = std::min<uint64_t>(resumeBytes, kResumeSampleWindow);
     std::vector<uint8_t> src(static_cast<size_t>(win), 0);
     const auto res = reader.readSectors(0, static_cast<uint32_t>(win), src.data());
-    if (res.bytesRead < win) {
-        // Keep the zero-filled remainder: deterministic for this source and
-        // consistent with how the failed read was imaged in the first place.
-        why = "source sample read short";
-        return false;
+    if (!res.success || res.bytesRead < win) {
+        // Resilient sector-by-sector sample: a bad sector inside the first 1 MiB
+        // was zero-filled during the original pass, so bisecting matches what was written.
+        uint32_t ss = reader.getSectorSize();
+        if (ss == 0) ss = 512;
+        bool anyReadable = false;
+        for (uint64_t off2 = 0; off2 < win; off2 += ss) {
+            const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(ss, win - off2));
+            const auto sr = reader.readSectors(off2, step, src.data() + off2);
+            if (sr.success && sr.bytesRead >= step) anyReadable = true;
+            else std::memset(src.data() + off2, 0, step);
+        }
+        if (!anyReadable) {
+            why = "source sample unreadable";
+            return false;
+        }
     }
     if (std::memcmp(head.data(), src.data(), static_cast<size_t>(win)) != 0) {
         why = "source changed since the cancelled run";
@@ -402,6 +441,9 @@ bool statesMatch(const crypto::Md5& live, const crypto::Md5State& sidecarState) 
 
 void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, ProgressCallback onProgress,
                             ImageFormat format, EwfOptions ewfOpts) {
+    badSectorReads_.store(0);
+    lastImageMd5_.clear();
+    lastImageSha256_.clear();
     auto fail = [&]() {
         if (onProgress) onProgress(0, 0);
         isRunning_ = false;
@@ -427,6 +469,7 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
     std::ofstream rawOut;
     std::unique_ptr<EwfWriter> ewf;
     crypto::Md5 rawMd5;
+    crypto::Sha256 imgSha256;
     std::vector<std::pair<uint64_t, uint64_t>> failedSectorRuns; // D1
 
     // B2: resume state (RAW only).
@@ -447,7 +490,7 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
         // the stale artifacts first (logged; raw imaging has no result object
         // beyond lastImageMd5/progress, so the note goes to the log).
         bool sidecarPresent = false;
-        {
+        if (allowResume_.load()) {
             std::ifstream side(utf8Path(sidePath), std::ios::binary);
             sidecarPresent = side.is_open();
         }
@@ -544,6 +587,7 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
         struct SubRead { uint64_t sector; uint32_t sectors; };
         std::vector<SubRead> subReads{{sector, sectorsToRead}};
         while (!subReads.empty()) {
+            if (!isRunning_) break;
             const auto sub = subReads.back();
             subReads.pop_back();
             const uint32_t want = sub.sectors * sectorSize;
@@ -562,7 +606,10 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                 failedSectorRuns.push_back({sub.sector, sub.sectors}); // D1
                 continue;
             }
-            if (res.paddedZeros) badSectorReads_.fetch_add(1);
+            if (res.paddedZeros && res.bytesRead == want) {
+                badSectorReads_.fetch_add(sub.sectors);
+                failedSectorRuns.push_back({sub.sector, sub.sectors});
+            }
             if (res.bytesRead < want) {
                 // Short-but-successful read (device EOD, flaky link): the
                 // chunk advances a full chunk regardless, so the tail must be
@@ -570,12 +617,14 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                 // following byte and silently corrupt the rest of the image.
                 const size_t missing = want - res.bytesRead;
                 std::memset(dst + res.bytesRead, 0, missing);
-                badSectorReads_.fetch_add(missing / sectorSize);
-                chunkFailedSectors += missing / sectorSize;
+                const uint64_t missSectors = (missing + sectorSize - 1) / sectorSize;
+                badSectorReads_.fetch_add(missSectors);
+                chunkFailedSectors += missSectors;
                 failedSectorRuns.push_back({sub.sector + res.bytesRead / sectorSize,
-                                            missing / sectorSize}); // D1 (approx tail)
+                                            missSectors}); // D1 (approx tail)
             }
         }
+        if (!isRunning_) break;
 
         const uint8_t* outPtr = poolBuf->data();
         size_t outLen = bytesToRead;
@@ -585,13 +634,15 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                 writeOk = false;
                 break;
             }
+            imgSha256.update(outPtr, outLen);
         } else {
             rawOut.write(reinterpret_cast<const char*>(outPtr), static_cast<std::streamsize>(outLen));
-            rawMd5.update(outPtr, outLen);
             if (!rawOut.good()) {
                 writeOk = false;
                 break;
             }
+            rawMd5.update(outPtr, outLen);
+            imgSha256.update(outPtr, outLen);
         }
 
         sector += sectorsToRead;
@@ -615,10 +666,12 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                     const uint32_t nb = ns * sectorSize;
                     if (ewf) {
                         if (!ewf->write(poolBuf->data(), nb)) { writeOk = false; break; }
+                        imgSha256.update(poolBuf->data(), nb);
                     } else {
                         rawOut.write(reinterpret_cast<const char*>(poolBuf->data()), nb);
-                        rawMd5.update(poolBuf->data(), nb);
                         if (!rawOut.good()) { writeOk = false; break; }
+                        rawMd5.update(poolBuf->data(), nb);
+                        imgSha256.update(poolBuf->data(), nb);
                     }
                     wroteSectors += ns;
                 }
@@ -667,7 +720,10 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                 return;
             }
         }
-        if (!stoppedEarly) lastImageMd5_ = ewf->md5Hex();
+        if (!stoppedEarly) {
+            lastImageMd5_ = ewf->md5Hex();
+            lastImageSha256_ = imgSha256.finalHex();
+        }
     } else {
         rawOut.close();
         if (stoppedEarly) {
@@ -683,6 +739,7 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
             // Bounded: at most 2*64 retries per run, one read each.
             // EWF is stream-only and keeps honest zeros + acquiry errors.
             std::string md5Hex;
+            std::string sha256Hex;
             bool rehash = false;
             if (isRunning_ && !failedSectorRuns.empty()) {
                 std::fstream part(utf8Path(partPath),
@@ -721,25 +778,46 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                     part.flush();
                     part.close();
                     if (recovered > 0) {
-                        badSectorReads_.fetch_sub(recovered);
+                        uint64_t curBad = badSectorReads_.load();
+                        while (curBad > 0) {
+                            const uint64_t nextBad = (recovered >= curBad) ? 0 : (curBad - recovered);
+                            if (badSectorReads_.compare_exchange_weak(curBad, nextBad)) break;
+                        }
                         failedSectorRuns = mergeSectorRuns(std::move(stillBad));
                         rehash = true;
                     }
                 }
             }
-            if (rehash) {
+            if (rehash || resumed) {
                 std::ifstream in(utf8Path(partPath), std::ios::binary);
+                if (!in.is_open()) {
+                    fail();
+                    return;
+                }
                 crypto::Md5 md5;
+                crypto::Sha256 sha;
                 std::vector<char> rbuf(1 << 20);
+                uint64_t hashedBytes = 0;
                 while (in) {
                     in.read(rbuf.data(), static_cast<std::streamsize>(rbuf.size()));
                     const std::streamsize got = in.gcount();
-                    if (got > 0) md5.update(reinterpret_cast<const uint8_t*>(rbuf.data()),
-                                          static_cast<size_t>(got));
+                    if (got > 0) {
+                        const auto* p = reinterpret_cast<const uint8_t*>(rbuf.data());
+                        const size_t n = static_cast<size_t>(got);
+                        if (rehash) md5.update(p, n);
+                        sha.update(p, n);
+                        hashedBytes += n;
+                    }
                 }
-                md5Hex = md5.finalHex();
+                if (in.bad() || (diskSize > 0 && hashedBytes == 0)) {
+                    fail();
+                    return;
+                }
+                md5Hex = rehash ? md5.finalHex() : rawMd5.finalHex();
+                sha256Hex = sha.finalHex();
             } else {
                 md5Hex = rawMd5.finalHex();
+                sha256Hex = imgSha256.finalHex();
             }
 
             // Success: promote .part over the destination (removing any old
@@ -756,6 +834,7 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
             ec.clear();
             std::filesystem::remove(utf8Path(sidePath), ec);
             lastImageMd5_ = md5Hex;
+            lastImageSha256_ = sha256Hex;
         }
     }
 

@@ -115,6 +115,7 @@ bool looksLikeLuks1(const uint8_t* p, size_t n) {
 bool applyLuksMasterKey(DiskReader& reader, const LuksUnlockResult& unlocked) {
     if (!unlocked.success || unlocked.masterKey.empty()) return false;
     if (!reader.setXtsFvek(unlocked.masterKey.data(), unlocked.masterKey.size())) return false;
+    reader.setXtsUnitBytes(512);
     reader.setXtsDecryptFrom(unlocked.payloadOffsetBytes);
     return true;
 }
@@ -179,13 +180,27 @@ LuksUnlockResult unlockLuks1WithPassword(DiskReader& reader, const std::string& 
         if (!readComplete(reader.readBytes(kmOff, static_cast<uint32_t>(af.size()), af.data()),
                           static_cast<uint32_t>(af.size())))
             continue;
+        // LUKS1/cryptsetup resets the keyslot XTS sector tweak to 0 for each slot.
         for (uint64_t i = 0; i < afSecs; ++i)
-            xtsSector(pwdKey.data(), keyBytes, static_cast<uint64_t>(kmSec) + i, af.data() + i * 512, false);
+            xtsSector(pwdKey.data(), keyBytes, i, af.data() + i * 512, false);
         std::vector<uint8_t> mk(keyBytes);
         afMerge(af.data(), mk.data(), keyBytes, stripes);
+        auto scrub = [](void* p, size_t n) {
+            volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+            for (size_t k = 0; k < n; ++k) vp[k] = 0;
+        };
+        scrub(pwdKey.data(), pwdKey.size());
+        scrub(af.data(), af.size());
         uint8_t dig[kDigest];
         crypto::pbkdf2HmacSha256(mk.data(), mk.size(), mkSalt, kSalt, mkIter, dig, kDigest);
-        if (std::memcmp(dig, mkDig, kDigest) != 0) continue;
+        uint8_t diff = 0;
+        for (size_t k = 0; k < kDigest; ++k) diff |= static_cast<uint8_t>(dig[k] ^ mkDig[k]);
+        const bool ok = (diff == 0);
+        scrub(dig, sizeof(dig));
+        if (!ok) {
+            scrub(mk.data(), mk.size());
+            continue;
+        }
         r.success = true;
         r.masterKey = std::move(mk);
         r.payloadOffsetBytes = volumeOffsetBytes + static_cast<uint64_t>(payloadSec) * 512;
@@ -238,7 +253,7 @@ std::vector<uint8_t> wrapLuks1(const std::vector<uint8_t>& payload, const std::s
     uint8_t sec[512];
     std::memset(sec, 0, 512);
     std::memcpy(sec, af.data(), af.size());
-    xtsSector(pwdKey.data(), keyBytes, kKmSec, sec, true);
+    xtsSector(pwdKey.data(), keyBytes, 0, sec, true);
     std::memcpy(img.data() + kKmSec * 512, sec, 512);
     for (size_t off = 0; off < payload.size(); off += 512) {
         std::memset(sec, 0, 512);

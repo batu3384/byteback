@@ -42,20 +42,21 @@ inline uint32_t readBe(const uint8_t* p, size_t bytes) {
 // use. Inline here so validators can verify chunk/footer CRCs without linking
 // an external hash library. Polynomial 0xEDB88320.
 inline uint32_t crc32(const uint8_t* data, size_t len) {
-    static uint32_t table[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k)
-                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
+    struct CrcTable {
+        uint32_t v[256];
+        CrcTable() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k)
+                    c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                v[i] = c;
+            }
         }
-        init = true;
-    }
+    };
+    static const CrcTable table;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i)
-        crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+        crc = table.v[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
     return crc ^ 0xFFFFFFFFu;
 }
 
@@ -103,7 +104,11 @@ inline int validateJpeg(const uint8_t* data, size_t size) {
 inline bool appendMissingJpegEoi(std::vector<uint8_t>& buf) {
     if (buf.size() < 4) return false;
     if (buf[0] != 0xFF || buf[1] != 0xD8) return false;
-    if (buf[buf.size() - 2] == 0xFF && buf.back() == 0xD9) return false;
+    // Ignore trailing zero padding (common on sector-aligned carved JPEGs)
+    // before deciding whether EOI is truly missing.
+    size_t trimmed = buf.size();
+    while (trimmed > 2 && buf[trimmed - 1] == 0x00) --trimmed;
+    if (trimmed >= 4 && buf[trimmed - 2] == 0xFF && buf[trimmed - 1] == 0xD9) return false;
     if (validateJpeg(buf.data(), buf.size()) < 75) return false;
     buf.push_back(0xFF);
     buf.push_back(0xD9);

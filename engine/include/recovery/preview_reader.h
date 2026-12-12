@@ -10,8 +10,8 @@
 namespace byteback {
 
 constexpr size_t kPreviewMaxBytes = 64 * 1024;
+constexpr size_t kImagePreviewMaxBytes = 4 * 1024 * 1024;
 constexpr size_t kVideoHeadMaxBytes = 512 * 1024;
-constexpr size_t kFfmpegProbeMaxBytes = 4 * 1024 * 1024;
 
 struct FilePreviewResult {
     bool success = false;
@@ -27,6 +27,6 @@ bool readRecordPrefix(DiskReader& reader, const FileRecord& record, std::vector<
                       size_t maxBytes = kPreviewMaxBytes);
 
 FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record,
-                                  bool allowExternalTools = true);
+                                  size_t maxBytes = kPreviewMaxBytes);
 
 } // namespace byteback

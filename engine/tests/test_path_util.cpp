@@ -13,6 +13,12 @@ TEST(PathUtil, SafeBasenameStripsTraversal) {
     EXPECT_EQ(safeBasename("bad:name?.txt"), "bad_name_.txt");
 }
 
+TEST(PathUtil, NamesAndDirectoriesReplaceWindowsControlBytes) {
+    const std::string bad = std::string("a\0", 2) + '\x01' + '\x1f' + "b";
+    EXPECT_EQ(safeBasename(bad + ".txt"), "a___b.txt");
+    EXPECT_EQ(safeRelativeDir("/" + bad + "/nested"), "a___b/nested");
+}
+
 // Win32 cannot create names ending in dots/spaces (silently stripped ->
 // recovered tree diverges from the record) and resolves reserved device
 // names (CON/NUL/COM1..., also with an extension, e.g. "nul.bin") to

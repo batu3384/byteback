@@ -1,5 +1,17 @@
 #include "crypto/byteback_aes.h"
+#include <atomic>
 #include <cstring>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#include <wmmintrin.h>
+#define BB_HAVE_AESNI 1
+#elif defined(__AES__) && defined(__x86_64__)
+#include <wmmintrin.h>
+#define BB_HAVE_AESNI 1
+#else
+#define BB_HAVE_AESNI 0
+#endif
 
 namespace byteback {
 namespace crypto {
@@ -46,52 +58,40 @@ const uint8_t kInvSbox[256] = {
 
 const uint8_t kRcon[11] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
 
-uint8_t xtime(uint8_t x) {
+inline uint8_t xtime(uint8_t x) {
     return static_cast<uint8_t>((x << 1) ^ ((x >> 7) * 0x1b));
 }
 
-uint8_t gfMul(uint8_t a, uint8_t b) {
-    uint8_t p = 0;
-    for (int i = 0; i < 8; ++i) {
-        if (b & 1) p = static_cast<uint8_t>(p ^ a);
-        uint8_t hi = static_cast<uint8_t>(a & 0x80);
-        a = static_cast<uint8_t>(a << 1);
-        if (hi) a = static_cast<uint8_t>(a ^ 0x1b);
-        b = static_cast<uint8_t>(b >> 1);
-    }
-    return p;
-}
-
-void addRoundKey(uint8_t s[16], const uint8_t* rk) {
+inline void addRoundKey(uint8_t s[16], const uint8_t* rk) {
     for (int i = 0; i < 16; ++i) s[i] ^= rk[i];
 }
 
-void subBytes(uint8_t s[16]) {
+inline void subBytes(uint8_t s[16]) {
     for (int i = 0; i < 16; ++i) s[i] = kSbox[s[i]];
 }
 
-void invSubBytes(uint8_t s[16]) {
+inline void invSubBytes(uint8_t s[16]) {
     for (int i = 0; i < 16; ++i) s[i] = kInvSbox[s[i]];
 }
 
-void shiftRows(uint8_t s[16]) {
+inline void shiftRows(uint8_t s[16]) {
     uint8_t t;
     t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
     t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
     t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
 }
 
-void invShiftRows(uint8_t s[16]) {
+inline void invShiftRows(uint8_t s[16]) {
     uint8_t t;
     t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
     t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
     t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
 }
 
-void mixColumns(uint8_t s[16]) {
+inline void mixColumns(uint8_t s[16]) {
     for (int c = 0; c < 4; ++c) {
         uint8_t* p = s + c * 4;
-        uint8_t a = p[0], b = p[1], c1 = p[2], d = p[3];
+        const uint8_t a = p[0], b = p[1], c1 = p[2], d = p[3];
         p[0] = static_cast<uint8_t>(xtime(a) ^ xtime(b) ^ b ^ c1 ^ d);
         p[1] = static_cast<uint8_t>(a ^ xtime(b) ^ xtime(c1) ^ c1 ^ d);
         p[2] = static_cast<uint8_t>(a ^ b ^ xtime(c1) ^ xtime(d) ^ d);
@@ -99,14 +99,19 @@ void mixColumns(uint8_t s[16]) {
     }
 }
 
-void invMixColumns(uint8_t s[16]) {
+// Fast constant-time InvMixColumns using xtime powers (no 8-bit loop).
+inline void invMixColumns(uint8_t s[16]) {
     for (int c = 0; c < 4; ++c) {
         uint8_t* p = s + c * 4;
-        uint8_t a = p[0], b = p[1], c1 = p[2], d = p[3];
-        p[0] = static_cast<uint8_t>(gfMul(a, 14) ^ gfMul(b, 11) ^ gfMul(c1, 13) ^ gfMul(d, 9));
-        p[1] = static_cast<uint8_t>(gfMul(a, 9) ^ gfMul(b, 14) ^ gfMul(c1, 11) ^ gfMul(d, 13));
-        p[2] = static_cast<uint8_t>(gfMul(a, 13) ^ gfMul(b, 9) ^ gfMul(c1, 14) ^ gfMul(d, 11));
-        p[3] = static_cast<uint8_t>(gfMul(a, 11) ^ gfMul(b, 13) ^ gfMul(c1, 9) ^ gfMul(d, 14));
+        const uint8_t a = p[0], b = p[1], c1 = p[2], d = p[3];
+        const uint8_t a2 = xtime(a), a4 = xtime(a2), a8 = xtime(a4);
+        const uint8_t b2 = xtime(b), b4 = xtime(b2), b8 = xtime(b4);
+        const uint8_t c2 = xtime(c1), c4 = xtime(c2), c8 = xtime(c4);
+        const uint8_t d2 = xtime(d), d4 = xtime(d2), d8 = xtime(d4);
+        p[0] = static_cast<uint8_t>((a8 ^ a4 ^ a2) ^ (b8 ^ b2 ^ b) ^ (c8 ^ c4 ^ c1) ^ (d8 ^ d));
+        p[1] = static_cast<uint8_t>((a8 ^ a) ^ (b8 ^ b4 ^ b2) ^ (c8 ^ c2 ^ c1) ^ (d8 ^ d4 ^ d));
+        p[2] = static_cast<uint8_t>((a8 ^ a4 ^ a) ^ (b8 ^ b) ^ (c8 ^ c4 ^ c2) ^ (d8 ^ d2 ^ d));
+        p[3] = static_cast<uint8_t>((a8 ^ a2 ^ a) ^ (b8 ^ b4 ^ b) ^ (c8 ^ c1) ^ (d8 ^ d4 ^ d2));
     }
 }
 
@@ -171,35 +176,141 @@ void aesBlockCrypt(const uint8_t* rk, int rounds, const uint8_t in[16], uint8_t 
     std::memcpy(out, s, 16);
 }
 
-void xtsGfMul(uint8_t t[16]) {
-    uint8_t carryIn = 0;
-    for (size_t j = 0; j < 16; ++j) {
-        uint8_t carryOut = static_cast<uint8_t>(t[j] >> 7);
-        t[j] = static_cast<uint8_t>((t[j] << 1) | carryIn);
-        carryIn = carryOut;
-    }
-    if (carryIn) t[0] ^= 0x87;
+inline void scrubBytes(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
 }
 
-using AesBlockFn = void (*)(const uint8_t*, const uint8_t*, uint8_t*);
+inline void xtsGfMul(uint8_t t[16]) {
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 8; ++i) {
+        lo |= static_cast<uint64_t>(t[i]) << (8 * i);
+        hi |= static_cast<uint64_t>(t[8 + i]) << (8 * i);
+    }
+    const uint64_t carryLo = lo >> 63;
+    const uint64_t carryHi = hi >> 63;
+    lo = (lo << 1) ^ (carryHi ? 0x87ULL : 0ULL);
+    hi = (hi << 1) | carryLo;
+    for (int i = 0; i < 8; ++i) {
+        t[i] = static_cast<uint8_t>(lo >> (8 * i));
+        t[8 + i] = static_cast<uint8_t>(hi >> (8 * i));
+    }
+}
 
-bool xtsAesCryptImpl(const uint8_t* key, size_t tweakKeyOff, AesBlockFn enc, AesBlockFn dec,
-                     const uint8_t tweak[16], const uint8_t* in, uint8_t* out,
-                     size_t len, bool encrypt) {
-    if (!key || !tweak || !in || !out || !enc || !dec) return false;
+#if BB_HAVE_AESNI
+bool cpuHasAesNi() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+#if defined(_MSC_VER) && defined(_M_X64)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 1);
+    v = (regs[2] & (1 << 25)) != 0 ? 1 : 0;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    v = __builtin_cpu_supports("aes") ? 1 : 0;
+#else
+    v = 0;
+#endif
+    cached.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
+inline __m128i aesNiEncryptBlock(const __m128i* rk, int rounds, __m128i m) {
+    m = _mm_xor_si128(m, rk[0]);
+    for (int r = 1; r < rounds; ++r) {
+        m = _mm_aesenc_si128(m, rk[r]);
+    }
+    return _mm_aesenclast_si128(m, rk[rounds]);
+}
+
+inline __m128i aesNiDecryptBlock(const __m128i* drk, int rounds, __m128i m) {
+    m = _mm_xor_si128(m, drk[0]);
+    for (int r = 1; r < rounds; ++r) {
+        m = _mm_aesdec_si128(m, drk[r]);
+    }
+    return _mm_aesdeclast_si128(m, drk[rounds]);
+}
+
+void buildAesNiSchedule(const uint8_t* rkBytes, int rounds, __m128i* encRk, __m128i* decRk) {
+    for (int r = 0; r <= rounds; ++r) {
+        encRk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rkBytes + r * 16));
+    }
+    if (decRk) {
+        decRk[0] = encRk[rounds];
+        for (int r = 1; r < rounds; ++r) {
+            decRk[r] = _mm_aesimc_si128(encRk[rounds - r]);
+        }
+        decRk[rounds] = encRk[0];
+    }
+}
+#endif
+
+// Expand data & tweak keys ONCE per call (not once per 16-byte block) and use
+// AES-NI when the CPU supports it.
+bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int rounds,
+                          const uint8_t tweak[16], const uint8_t* in, uint8_t* out,
+                          size_t len, bool encrypt) {
+    if (!dataKey || !tweakKey || !tweak || !in || !out) return false;
     if (len == 0) return true;
     if (len % 16 != 0) return false;
+
+    uint8_t dataRk[240];
+    uint8_t tweakRk[240];
+    if (rounds == 10) {
+        expandKey(dataKey, dataRk);
+        expandKey(tweakKey, tweakRk);
+    } else {
+        expandKey256(dataKey, dataRk);
+        expandKey256(tweakKey, tweakRk);
+    }
+
+#if BB_HAVE_AESNI
+    if (cpuHasAesNi()) {
+        __m128i encDataRk[15];
+        __m128i decDataRk[15];
+        __m128i encTweakRk[15];
+        buildAesNiSchedule(dataRk, rounds, encDataRk, encrypt ? nullptr : decDataRk);
+        buildAesNiSchedule(tweakRk, rounds, encTweakRk, nullptr);
+
+        __m128i tv = aesNiEncryptBlock(encTweakRk, rounds,
+                                       _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweak)));
+        uint8_t t[16];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(t), tv);
+
+        for (size_t off = 0; off < len; off += 16) {
+            const __m128i curT = _mm_loadu_si128(reinterpret_cast<const __m128i*>(t));
+            const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+            const __m128i x = _mm_xor_si128(src, curT);
+            const __m128i y = encrypt ? aesNiEncryptBlock(encDataRk, rounds, x)
+                                      : aesNiDecryptBlock(decDataRk, rounds, x);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), _mm_xor_si128(y, curT));
+            xtsGfMul(t);
+        }
+        scrubBytes(t, sizeof(t));
+        scrubBytes(encDataRk, sizeof(encDataRk));
+        scrubBytes(decDataRk, sizeof(decDataRk));
+        scrubBytes(encTweakRk, sizeof(encTweakRk));
+        scrubBytes(dataRk, sizeof(dataRk));
+        scrubBytes(tweakRk, sizeof(tweakRk));
+        return true;
+    }
+#endif
+
     uint8_t t[16];
-    enc(key + tweakKeyOff, tweak, t);
+    aesBlockCrypt(tweakRk, rounds, tweak, t, false);
     for (size_t off = 0; off < len; off += 16) {
         uint8_t block[16];
         for (int i = 0; i < 16; ++i) block[i] = static_cast<uint8_t>(in[off + i] ^ t[i]);
         uint8_t xf[16];
-        if (encrypt) enc(key, block, xf);
-        else dec(key, block, xf);
+        aesBlockCrypt(dataRk, rounds, block, xf, !encrypt);
         for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(xf[i] ^ t[i]);
+        scrubBytes(block, sizeof(block));
+        scrubBytes(xf, sizeof(xf));
         xtsGfMul(t);
     }
+    scrubBytes(t, sizeof(t));
+    scrubBytes(dataRk, sizeof(dataRk));
+    scrubBytes(tweakRk, sizeof(tweakRk));
     return true;
 }
 
@@ -209,34 +320,40 @@ void aes128EncryptBlock(const uint8_t key[16], const uint8_t in[16], uint8_t out
     uint8_t rk[176];
     expandKey(key, rk);
     aesBlockCrypt(rk, 10, in, out, false);
+    scrubBytes(rk, sizeof(rk));
 }
 
 void aes128DecryptBlock(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
     uint8_t rk[176];
     expandKey(key, rk);
     aesBlockCrypt(rk, 10, in, out, true);
+    scrubBytes(rk, sizeof(rk));
 }
 
 void aes256EncryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
     uint8_t rk[240];
     expandKey256(key, rk);
     aesBlockCrypt(rk, 14, in, out, false);
+    scrubBytes(rk, sizeof(rk));
 }
 
 void aes256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
     uint8_t rk[240];
     expandKey256(key, rk);
     aesBlockCrypt(rk, 14, in, out, true);
+    scrubBytes(rk, sizeof(rk));
 }
 
 bool xtsAes128Crypt(const uint8_t key32[32], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    return xtsAesCryptImpl(key32, 16, aes128EncryptBlock, aes128DecryptBlock, tweak, in, out, len, encrypt);
+    if (!key32) return false;
+    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt);
 }
 
 bool xtsAes256Crypt(const uint8_t key64[64], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    return xtsAesCryptImpl(key64, 32, aes256EncryptBlock, aes256DecryptBlock, tweak, in, out, len, encrypt);
+    if (!key64) return false;
+    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt);
 }
 
 } // namespace crypto

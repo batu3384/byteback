@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 is_excluded() {
   local f="$1"
   case "$f" in
-    src/byteback_engine.cpp) return 0 ;;
     src/io/disk_reader_win.cpp|src/io/volume_mapper_win.cpp) return 0 ;;
     src/smart/smart_monitor.cpp|src/security/data_shredder.cpp) return 0 ;;
     src/recovery/process_util.cpp) return 0 ;;

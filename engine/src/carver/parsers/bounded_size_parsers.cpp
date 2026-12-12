@@ -5,6 +5,7 @@
 // unbounded would otherwise be emitted at the signature's maxSize — the
 // phantom-record generator that flooded results.
 #include "carver/structural_parsers.h"
+#include "zlib.h"
 #include <algorithm>
 #include <cstring>
 #include <cctype>
@@ -24,7 +25,7 @@ constexpr uint64_t kFetchBudget = 65536;
 bool fetchAt(const uint8_t* probe, size_t probeSize, uint64_t probeAbsOffset,
              const BoxHeaderReader& readAt, uint64_t& budget,
              uint64_t abs, uint32_t len, uint8_t* out) {
-    if (abs >= probeAbsOffset && abs + len <= probeAbsOffset + probeSize) {
+    if (abs >= probeAbsOffset && len <= probeSize && (abs - probeAbsOffset) <= probeSize - len) {
         std::memcpy(out, probe + static_cast<size_t>(abs - probeAbsOffset), len);
         return true;
     }
@@ -135,7 +136,9 @@ StructuralParseResult parseTiff(const uint8_t* data, size_t size) {
                 for (uint32_t k = 0; k < cnt && k < 4096; ++k) {
                     const uint64_t off = valueAt(k);
                     const uint64_t len = k < ncounts ? counts[k] : 0;
-                    if (off > size) return r;
+                    // Strip data in >1 MiB TIFF/RAW files legitimately begins past the
+                    // probe window; only reject impossible (>100 GiB) offsets.
+                    if (off > (100ull << 30) || len > (100ull << 30)) return r;
                     end = std::max(end, off + len);
                 }
             }
@@ -196,7 +199,7 @@ StructuralParseResult parseSevenZip(const uint8_t* data, size_t size) {
     if (!data || size < 32 || memcmp(data, kMagic, 6) != 0) return r;
     const uint64_t nho = rd64le(data + 12);
     const uint64_t nhs = rd64le(data + 20);
-    if (nhs == 0 || nho + nhs > (64ull << 30)) return r;
+    if (nhs == 0 || nho > (64ull << 30) || nhs > (64ull << 30) - nho) return r;
     r.valid = true;
     r.size = 32 + nho + nhs;
     r.confidence = 70;
@@ -549,6 +552,757 @@ StructuralParseResult parseMp3Bounded(const uint8_t* probe, size_t probeSize,
     if (frames < 20 || pos < 4) return r;
     r.valid = true;
     r.size = pos;
+    r.confidence = 85;
+    return r;
+}
+
+namespace {
+
+uint64_t rd64be(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+bool readRarVint(const uint8_t* p, size_t avail, uint64_t& val, size_t& used) {
+    val = 0;
+    used = 0;
+    for (size_t i = 0; i < avail && i < 10; ++i) {
+        val |= static_cast<uint64_t>(p[i] & 0x7Fu) << (7 * i);
+        used = i + 1;
+        if ((p[i] & 0x80u) == 0) return true;
+    }
+    return false;
+}
+
+bool ole2EntryNameEquals(const uint8_t* entry, const char* ascii) {
+    const uint16_t nameLen = rd16(entry + 64, true);
+    const size_t wantLen = std::strlen(ascii);
+    if (nameLen < (wantLen + 1) * 2 || nameLen > 64) return false;
+    for (size_t i = 0; i < wantLen; ++i) {
+        if (entry[i * 2] != static_cast<uint8_t>(ascii[i]) || entry[i * 2 + 1] != 0) return false;
+    }
+    return entry[wantLen * 2] == 0 && entry[wantLen * 2 + 1] == 0;
+}
+
+bool ole2EntryNameStartsWith(const uint8_t* entry, const char* ascii) {
+    const uint16_t nameLen = rd16(entry + 64, true);
+    const size_t wantLen = std::strlen(ascii);
+    if (nameLen < wantLen * 2 || nameLen > 64) return false;
+    for (size_t i = 0; i < wantLen; ++i) {
+        if (entry[i * 2] != static_cast<uint8_t>(ascii[i]) || entry[i * 2 + 1] != 0) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+StructuralParseResult parseOle2(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    static const uint8_t kOle2[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    if (!data || size < 512 || std::memcmp(data, kOle2, 8) != 0) return r;
+    if (rd16(data + 28, true) != 0xFFFEu) return r;
+    const uint16_t secShift = rd16(data + 30, true);
+    if (secShift != 9 && secShift != 12) return r;
+    const uint64_t secSize = 1ull << secShift;
+    if (size < secSize) return r;
+
+    const uint32_t numFatSectors = rd32(data + 44, true);
+    const uint32_t firstDirSec = rd32(data + 48, true);
+    if (numFatSectors == 0 || numFatSectors > 65536) return r;
+
+    constexpr uint32_t kFreeSect = 0xFFFFFFFFu;
+    constexpr uint32_t kMaxRegSect = 0xFFFFFFFAu;
+    uint64_t maxSec = 0;
+    const uint32_t entriesPerFat = static_cast<uint32_t>(secSize / 4);
+    uint32_t difatCount = std::min<uint32_t>(numFatSectors, 109u);
+    bool sawValidFat = false;
+    for (uint32_t i = 0; i < difatCount; ++i) {
+        const uint32_t fatSec = rd32(data + 76 + static_cast<size_t>(i) * 4, true);
+        if (fatSec > kMaxRegSect) continue;
+        sawValidFat = true;
+        maxSec = std::max<uint64_t>(maxSec, fatSec);
+        const uint64_t fatOff = (static_cast<uint64_t>(fatSec) + 1) * secSize;
+        if (fatOff + secSize <= size) {
+            for (uint32_t j = 0; j < entriesPerFat; ++j) {
+                const uint32_t v = rd32(data + fatOff + static_cast<size_t>(j) * 4, true);
+                if (v != kFreeSect) {
+                    maxSec = std::max<uint64_t>(maxSec, static_cast<uint64_t>(i) * entriesPerFat + j);
+                }
+            }
+        }
+    }
+    if (!sawValidFat) return r;
+    if (firstDirSec <= kMaxRegSect) {
+        maxSec = std::max<uint64_t>(maxSec, firstDirSec);
+        // Inspect first directory sector (and up to 7 adjacent) for Office subtype.
+        const uint64_t dirOff = (static_cast<uint64_t>(firstDirSec) + 1) * secSize;
+        if (dirOff + secSize <= size) {
+            const size_t nEnt = static_cast<size_t>(secSize / 128);
+            for (size_t e = 0; e < nEnt; ++e) {
+                const uint8_t* ent = data + dirOff + e * 128;
+                const uint8_t objType = ent[66];
+                if (objType != 1 && objType != 2 && objType != 5) continue;
+                if (ole2EntryNameEquals(ent, "WordDocument")) r.extension = "doc";
+                else if (ole2EntryNameEquals(ent, "Workbook") || ole2EntryNameEquals(ent, "Book")) r.extension = "xls";
+                else if (ole2EntryNameEquals(ent, "PowerPoint Document")) r.extension = "ppt";
+                else if (ole2EntryNameStartsWith(ent, "__substg1.0")) r.extension = "msg";
+            }
+        }
+    }
+    const uint64_t total = (maxSec + 2) * secSize;
+    if (total < secSize * 2 || total > (100ull << 20)) return r;
+    r.valid = true;
+    r.size = total;
+    r.confidence = 85;
+    return r;
+}
+
+StructuralParseResult parseRarBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt) {
+    StructuralParseResult r;
+    static const uint8_t kRar4[7] = {0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00};
+    static const uint8_t kRar5[8] = {0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00};
+    if (!probe || probeSize < 14) return r;
+
+    uint64_t budget = kFetchBudget;
+    if (std::memcmp(probe, kRar5, 8) == 0) {
+        uint64_t off = 8;
+        int blocks = 0;
+        bool sawEnd = false;
+        while (off + 8 <= maxBytes && blocks < 100000) {
+            uint8_t buf[64];
+            const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(64ull, maxBytes - off));
+            if (want < 8 || !fetchAt(probe, probeSize, probeAbsOffset, readAt, budget,
+                                     probeAbsOffset + off, want, buf)) break;
+            size_t pos = 4; // skip header CRC32
+            uint64_t hdrSize = 0, hdrType = 0, hdrFlags = 0, extraSize = 0, dataSize = 0;
+            size_t u = 0;
+            if (!readRarVint(buf + pos, want - pos, hdrSize, u) || hdrSize == 0 || hdrSize > (1u << 24)) break;
+            const size_t hdrStart = pos + u;
+            pos = hdrStart;
+            if (!readRarVint(buf + pos, want - pos, hdrType, u) || hdrType > 5) break;
+            pos += u;
+            if (!readRarVint(buf + pos, want - pos, hdrFlags, u)) break;
+            pos += u;
+            if (hdrFlags & 0x01u) {
+                if (!readRarVint(buf + pos, want - pos, extraSize, u)) break;
+                pos += u;
+            }
+            if (hdrFlags & 0x02u) {
+                if (!readRarVint(buf + pos, want - pos, dataSize, u)) break;
+                pos += u;
+            }
+            const uint64_t blkTotal = static_cast<uint64_t>(hdrStart) + hdrSize + dataSize;
+            if (blkTotal == 0 || blkTotal > maxBytes - off) break;
+            off += blkTotal;
+            ++blocks;
+            if (hdrType == 5) { sawEnd = true; break; } // ENDARC
+        }
+        if (sawEnd || blocks >= 2) {
+            r.valid = true;
+            r.size = off;
+            r.extension = "rar";
+            r.confidence = sawEnd ? 90 : 70;
+        }
+        return r;
+    }
+
+    if (std::memcmp(probe, kRar4, 7) == 0) {
+        uint64_t off = 7;
+        int blocks = 0;
+        bool sawEnd = false;
+        while (off + 7 <= maxBytes && blocks < 100000) {
+            uint8_t h[11];
+            const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(11ull, maxBytes - off));
+            if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget,
+                         probeAbsOffset + off, want, h)) break;
+            const uint8_t type = h[2];
+            const uint16_t flags = rd16(h + 3, true);
+            const uint16_t hsize = rd16(h + 5, true);
+            if (hsize < 7 || type < 0x72 || type > 0x7B) break;
+            uint64_t addSize = 0;
+            if ((flags & 0x8000u) != 0 || type == 0x74) {
+                if (want < 11 || hsize < 11) break;
+                addSize = rd32(h + 7, true);
+            }
+            const uint64_t blkTotal = static_cast<uint64_t>(hsize) + addSize;
+            if (blkTotal > maxBytes - off) break;
+            off += blkTotal;
+            ++blocks;
+            if (type == 0x7B) { sawEnd = true; break; } // ENDARC
+        }
+        if (sawEnd || blocks >= 2) {
+            r.valid = true;
+            r.size = off;
+            r.extension = "rar";
+            r.confidence = sawEnd ? 90 : 70;
+        }
+    }
+    return r;
+}
+
+StructuralParseResult parseGzip(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 18) return r;
+    if (data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 || (data[3] & 0xE0u) != 0) return r;
+
+    size_t consumed = 0;
+    size_t outLimit = 64u << 20; // cap uncompressed sink bytes against zip bombs
+    size_t totalOut = 0;
+    uint8_t sink[4096];
+
+    while (consumed + 18 <= size &&
+           data[consumed] == 0x1F && data[consumed + 1] == 0x8B &&
+           data[consumed + 2] == 0x08 && (data[consumed + 3] & 0xE0u) == 0) {
+        z_stream zs{};
+        zs.next_in = const_cast<Bytef*>(data + consumed);
+        zs.avail_in = static_cast<uInt>(std::min<size_t>(size - consumed, 0x7FFFFFFFu));
+        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) break;
+        int ret = Z_OK;
+        while (ret == Z_OK) {
+            zs.next_out = sink;
+            zs.avail_out = sizeof(sink);
+            ret = inflate(&zs, Z_NO_FLUSH);
+            totalOut += sizeof(sink) - zs.avail_out;
+            if (totalOut > outLimit) { ret = Z_DATA_ERROR; break; }
+            if (zs.avail_in == 0 && ret == Z_OK) break;
+        }
+        const size_t memberIn = static_cast<size_t>(zs.total_in);
+        inflateEnd(&zs);
+        if (ret != Z_STREAM_END || memberIn < 18) break;
+        consumed += memberIn;
+    }
+    if (consumed >= 18) {
+        r.valid = true;
+        r.size = consumed;
+        r.extension = "gz";
+        r.confidence = 90;
+    }
+    return r;
+}
+
+StructuralParseResult parseBz2(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 14) return r;
+    if (data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' || data[3] < '1' || data[3] > '9') return r;
+    static const uint8_t kBlkMagic[6] = {0x31, 0x41, 0x59, 0x26, 0x53, 0x59};
+    if (std::memcmp(data + 4, kBlkMagic, 6) != 0) return r;
+
+    // Locate bit-aligned 48-bit EOS magic 0x177245385090 + 32-bit combined CRC.
+    constexpr uint64_t kEosMagic = 0x177245385090ull;
+    const size_t scanLimit = std::min<size_t>(size, 1u << 20);
+    for (size_t i = 10; i + 10 <= scanLimit; ++i) {
+        uint64_t w = (static_cast<uint64_t>(data[i]) << 56) |
+                     (static_cast<uint64_t>(data[i + 1]) << 48) |
+                     (static_cast<uint64_t>(data[i + 2]) << 40) |
+                     (static_cast<uint64_t>(data[i + 3]) << 32) |
+                     (static_cast<uint64_t>(data[i + 4]) << 24) |
+                     (static_cast<uint64_t>(data[i + 5]) << 16) |
+                     (static_cast<uint64_t>(data[i + 6]) << 8) |
+                     static_cast<uint64_t>(data[i + 7]);
+        for (int shift = 0; shift < 8; ++shift) {
+            const uint64_t cand = (w >> (16 - shift)) & 0xFFFFFFFFFFFFull;
+            if (cand == kEosMagic) {
+                const uint64_t totalBits = static_cast<uint64_t>(i) * 8 + static_cast<uint64_t>(shift) + 48 + 32;
+                const uint64_t totalBytes = (totalBits + 7) / 8;
+                if (totalBytes <= size) {
+                    r.valid = true;
+                    r.size = totalBytes;
+                    r.extension = "bz2";
+                    r.confidence = 85;
+                    return r;
+                }
+            }
+        }
+    }
+    return r;
+}
+
+StructuralParseResult parseXz(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    static const uint8_t kXzMagic[6] = {0xFD, '7', 'z', 'X', 'Z', 0x00};
+    if (!data || size < 32 || std::memcmp(data, kXzMagic, 6) != 0) return r;
+    if (data[6] != 0 || (data[7] & 0xF0u) != 0) return r;
+    const uint32_t hdrCrc = static_cast<uint32_t>(crc32(0, data + 6, 2));
+    if (hdrCrc != rd32(data + 8, true)) return r;
+
+    // Scan 4-byte aligned offsets for the CRC-verified XZ Stream Footer ("YZ").
+    for (size_t pos = 12; pos + 12 <= size; pos += 4) {
+        if (data[pos + 10] != 'Y' || data[pos + 11] != 'Z') continue;
+        if (data[pos + 8] != data[6] || data[pos + 9] != data[7]) continue;
+        const uint32_t ftrCrc = static_cast<uint32_t>(crc32(0, data + pos + 4, 6));
+        if (ftrCrc == rd32(data + pos, true)) {
+            r.valid = true;
+            r.size = pos + 12;
+            r.extension = "xz";
+            r.confidence = 92;
+            return r;
+        }
+    }
+    return r;
+}
+
+StructuralParseResult parseZstdBounded(const uint8_t* probe, size_t probeSize,
+                                       uint64_t probeAbsOffset, uint64_t maxBytes,
+                                       const BoxHeaderReader& readAt) {
+    StructuralParseResult r;
+    static const uint8_t kZstd[4] = {0x28, 0xB5, 0x2F, 0xFD};
+    if (!probe || probeSize < 8 || std::memcmp(probe, kZstd, 4) != 0) return r;
+
+    uint64_t budget = kFetchBudget;
+    const uint8_t fhd = probe[4];
+    if ((fhd & 0x08u) != 0) return r; // reserved bit must be 0
+    const uint8_t fcsFlag = (fhd >> 6) & 3u;
+    const bool singleSeg = (fhd & 0x20u) != 0;
+    const bool hasChecksum = (fhd & 0x04u) != 0;
+    const uint8_t didFlag = fhd & 3u;
+
+    uint64_t off = 5;
+    if (!singleSeg) off += 1; // Window_Descriptor
+    static const uint8_t kDidSizes[4] = {0, 1, 2, 4};
+    off += kDidSizes[didFlag];
+    uint8_t fcsSize = 0;
+    if (fcsFlag == 0) fcsSize = singleSeg ? 1 : 0;
+    else if (fcsFlag == 1) fcsSize = 2;
+    else if (fcsFlag == 2) fcsSize = 4;
+    else fcsSize = 8;
+    off += fcsSize;
+    if (off + 3 > maxBytes) return r;
+
+    int blocks = 0;
+    bool sawLast = false;
+    while (off + 3 <= maxBytes && blocks < 65536) {
+        uint8_t bh[3];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget,
+                     probeAbsOffset + off, 3, bh)) break;
+        const uint32_t raw = static_cast<uint32_t>(bh[0]) | (static_cast<uint32_t>(bh[1]) << 8) |
+                             (static_cast<uint32_t>(bh[2]) << 16);
+        const bool last = (raw & 1u) != 0;
+        const uint32_t btype = (raw >> 1) & 3u;
+        const uint32_t bsize = raw >> 3;
+        if (btype == 3 || bsize > 131072u) return r; // reserved block type or >128KiB
+        const uint64_t payload = (btype == 1) ? 1ull : static_cast<uint64_t>(bsize);
+        if (3ull + payload > maxBytes - off) return r;
+        off += 3ull + payload;
+        ++blocks;
+        if (last) { sawLast = true; break; }
+    }
+    if (!sawLast) return r;
+    if (hasChecksum) {
+        if (off + 4 > maxBytes) return r;
+        off += 4;
+    }
+    r.valid = true;
+    r.size = off;
+    r.extension = "zst";
+    r.confidence = 90;
+    return r;
+}
+
+StructuralParseResult parsePsdBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt) {
+    StructuralParseResult r;
+    if (!probe || probeSize < 26) return r;
+    if (std::memcmp(probe, "8BPS", 4) != 0) return r;
+    const uint16_t ver = rd16(probe + 4, false);
+    if (ver != 1 && ver != 2) return r;
+    for (int i = 6; i < 12; ++i) if (probe[i] != 0) return r; // reserved zeros
+    const uint16_t channels = rd16(probe + 12, false);
+    const uint32_t height = rd32(probe + 14, false);
+    const uint32_t width = rd32(probe + 18, false);
+    const uint16_t depth = rd16(probe + 22, false);
+    const uint16_t mode = rd16(probe + 24, false);
+    if (channels == 0 || channels > 56 || height == 0 || width == 0 || height > 300000 || width > 300000)
+        return r;
+    if (depth != 1 && depth != 8 && depth != 16 && depth != 32) return r;
+    if (mode > 9) return r;
+
+    uint64_t budget = kFetchBudget;
+    auto rdU32BeAt = [&](uint64_t rel, uint32_t& out) -> bool {
+        if (rel + 4 > maxBytes) return false;
+        uint8_t b[4];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + rel, 4, b)) return false;
+        out = rd32(b, false);
+        return true;
+    };
+    auto rdU64BeAt = [&](uint64_t rel, uint64_t& out) -> bool {
+        if (rel + 8 > maxBytes) return false;
+        uint8_t b[8];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + rel, 8, b)) return false;
+        out = rd64be(b);
+        return true;
+    };
+
+    uint64_t off = 26;
+    uint32_t secLen32 = 0;
+    // 1. Color Mode Data
+    if (!rdU32BeAt(off, secLen32) || 4ull + secLen32 > maxBytes - off) return r;
+    off += 4ull + secLen32;
+    // 2. Image Resources
+    if (!rdU32BeAt(off, secLen32) || 4ull + secLen32 > maxBytes - off) return r;
+    off += 4ull + secLen32;
+    // 3. Layer and Mask Information (u32 for PSD, u64 for PSB)
+    if (ver == 2) {
+        uint64_t secLen64 = 0;
+        if (!rdU64BeAt(off, secLen64) || 8ull + secLen64 > maxBytes - off) return r;
+        off += 8ull + secLen64;
+    } else {
+        if (!rdU32BeAt(off, secLen32) || 4ull + secLen32 > maxBytes - off) return r;
+        off += 4ull + secLen32;
+    }
+    // 4. Image Data
+    if (off + 2 > maxBytes) return r;
+    uint8_t compB[2];
+    if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + off, 2, compB)) return r;
+    const uint16_t comp = rd16(compB, false);
+    off += 2;
+    const uint64_t rowCount = static_cast<uint64_t>(channels) * height;
+    if (comp == 0) {
+        const uint64_t rowBytes = (static_cast<uint64_t>(width) * depth + 7) / 8;
+        if (rowCount > (maxBytes - off) / std::max<uint64_t>(1ull, rowBytes)) return r;
+        off += rowCount * rowBytes;
+    } else if (comp == 1) {
+        // PackBits RLE: rowCount entries of u16 (PSD) or u32 (PSB) byte counts.
+        const uint32_t entryBytes = (ver == 2) ? 4u : 2u;
+        if (rowCount > 4000000ull || rowCount * entryBytes > maxBytes - off) return r;
+        uint64_t dataBytes = 0;
+        uint64_t tblOff = off;
+        off += rowCount * entryBytes;
+        constexpr uint32_t kChunkRows = 1024;
+        std::vector<uint8_t> tblBuf(kChunkRows * entryBytes);
+        for (uint64_t row = 0; row < rowCount; row += kChunkRows) {
+            const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(kChunkRows, rowCount - row));
+            if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget,
+                         probeAbsOffset + tblOff + row * entryBytes, take * entryBytes, tblBuf.data()))
+                return r;
+            for (uint32_t j = 0; j < take; ++j) {
+                dataBytes += (ver == 2) ? rd32(tblBuf.data() + j * 4, false)
+                                        : rd16(tblBuf.data() + j * 2, false);
+            }
+            if (dataBytes > maxBytes - off) return r;
+        }
+        off += dataBytes;
+    } else {
+        return r;
+    }
+
+    r.valid = true;
+    r.size = off;
+    r.extension = (ver == 2) ? "psb" : "psd";
+    r.confidence = 90;
+    return r;
+}
+
+StructuralParseResult parsePe(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 128 || data[0] != 'M' || data[1] != 'Z') return r;
+    const uint32_t peOff = rd32(data + 0x3C, true);
+    if (peOff < 0x40 || peOff > 65536 || static_cast<size_t>(peOff) + 24 > size) return r;
+    if (std::memcmp(data + peOff, "PE\0\0", 4) != 0) return r;
+    const uint16_t numSections = rd16(data + peOff + 6, true);
+    const uint16_t optSize = rd16(data + peOff + 20, true);
+    const uint16_t chars = rd16(data + peOff + 22, true);
+    if (numSections == 0 || numSections > 96 || optSize < 2) return r;
+    const size_t optOff = static_cast<size_t>(peOff) + 24;
+    if (optOff + optSize > size) return r;
+    const uint16_t optMagic = rd16(data + optOff, true);
+    if (optMagic != 0x010Bu && optMagic != 0x020Bu) return r;
+
+    const size_t secTableOff = optOff + optSize;
+    if (secTableOff + static_cast<size_t>(numSections) * 40 > size) return r;
+
+    uint64_t maxEnd = secTableOff + static_cast<uint64_t>(numSections) * 40;
+    for (uint16_t i = 0; i < numSections; ++i) {
+        const uint8_t* sh = data + secTableOff + static_cast<size_t>(i) * 40;
+        const uint32_t rawSize = rd32(sh + 16, true);
+        const uint32_t rawPtr = rd32(sh + 20, true);
+        if (rawSize > 0) {
+            const uint64_t end = static_cast<uint64_t>(rawPtr) + rawSize;
+            if (end > (512ull << 20)) return r;
+            maxEnd = std::max<uint64_t>(maxEnd, end);
+        }
+    }
+    // Include Authenticode security directory if present (DataDirectory[4] uses file offset).
+    const size_t ddOff = optOff + ((optMagic == 0x020Bu) ? 112u : 96u);
+    const size_t numRvaOff = optOff + ((optMagic == 0x020Bu) ? 108u : 92u);
+    if (numRvaOff + 4 <= optOff + optSize && ddOff + 40 <= optOff + optSize) {
+        const uint32_t numRva = rd32(data + numRvaOff, true);
+        if (numRva > 4) {
+            const uint32_t certOff = rd32(data + ddOff + 32, true);
+            const uint32_t certSize = rd32(data + ddOff + 36, true);
+            if (certOff > 0 && certSize > 0 && certOff >= maxEnd &&
+                static_cast<uint64_t>(certOff) + certSize <= (512ull << 20)) {
+                maxEnd = static_cast<uint64_t>(certOff) + certSize;
+            }
+        }
+    }
+
+    r.valid = true;
+    r.size = maxEnd;
+    r.extension = (chars & 0x2000u) ? "dll" : "exe";
+    r.confidence = 90;
+    return r;
+}
+
+StructuralParseResult parseElf(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 64) return r;
+    if (data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') return r;
+    const uint8_t cls = data[4]; // 1 = 32-bit, 2 = 64-bit
+    const uint8_t enc = data[5]; // 1 = LE, 2 = BE
+    if ((cls != 1 && cls != 2) || (enc != 1 && enc != 2) || data[6] != 1) return r;
+    const bool le = (enc == 1);
+    auto r64 = [&](const uint8_t* p) { return le ? rd64le(p) : rd64be(p); };
+
+    uint64_t phoff = 0, shoff = 0;
+    uint16_t phentsize = 0, phnum = 0, shentsize = 0, shnum = 0;
+    if (cls == 1) {
+        phoff = rd32(data + 28, le);
+        shoff = rd32(data + 32, le);
+        phentsize = rd16(data + 42, le);
+        phnum = rd16(data + 44, le);
+        shentsize = rd16(data + 46, le);
+        shnum = rd16(data + 48, le);
+    } else {
+        phoff = r64(data + 32);
+        shoff = r64(data + 40);
+        phentsize = rd16(data + 54, le);
+        phnum = rd16(data + 56, le);
+        shentsize = rd16(data + 58, le);
+        shnum = rd16(data + 60, le);
+    }
+
+    uint64_t maxEnd = (cls == 1) ? 52 : 64;
+    bool sawSegmentOrSection = false;
+    if (phoff > 0 && phnum > 0 && phnum <= 256 && phentsize >= (cls == 1 ? 32 : 56)) {
+        const uint64_t phEnd = phoff + static_cast<uint64_t>(phnum) * phentsize;
+        if (phEnd <= (512ull << 20)) maxEnd = std::max<uint64_t>(maxEnd, phEnd);
+        if (phEnd <= size) {
+            for (uint16_t i = 0; i < phnum; ++i) {
+                const uint8_t* ph = data + phoff + static_cast<size_t>(i) * phentsize;
+                const uint64_t pOff = (cls == 1) ? rd32(ph + 4, le) : r64(ph + 8);
+                const uint64_t pFilesz = (cls == 1) ? rd32(ph + 16, le) : r64(ph + 32);
+                if (pFilesz > 0 && pOff <= (512ull << 20) && pFilesz <= (512ull << 20)) {
+                    maxEnd = std::max<uint64_t>(maxEnd, pOff + pFilesz);
+                    sawSegmentOrSection = true;
+                }
+            }
+        }
+    }
+    if (shoff > 0 && shnum > 0 && shnum <= 4096 && shentsize >= (cls == 1 ? 40 : 64)) {
+        const uint64_t shEnd = shoff + static_cast<uint64_t>(shnum) * shentsize;
+        if (shEnd <= (512ull << 20)) {
+            maxEnd = std::max<uint64_t>(maxEnd, shEnd);
+            sawSegmentOrSection = true;
+        }
+        if (shEnd <= size) {
+            for (uint16_t i = 0; i < shnum; ++i) {
+                const uint8_t* sh = data + shoff + static_cast<size_t>(i) * shentsize;
+                const uint32_t shType = rd32(sh + 4, le);
+                if (shType == 8) continue; // SHT_NOBITS (.bss) occupies no file bytes
+                const uint64_t sOff = (cls == 1) ? rd32(sh + 16, le) : r64(sh + 24);
+                const uint64_t sSize = (cls == 1) ? rd32(sh + 20, le) : r64(sh + 32);
+                if (sSize > 0 && sOff <= (512ull << 20) && sSize <= (512ull << 20)) {
+                    maxEnd = std::max<uint64_t>(maxEnd, sOff + sSize);
+                }
+            }
+        }
+    }
+    if (!sawSegmentOrSection) return r;
+    r.valid = true;
+    r.size = maxEnd;
+    r.extension = "elf";
+    r.confidence = 88;
+    return r;
+}
+
+StructuralParseResult parsePcap(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 40) return r;
+    const bool le = (data[0] == 0xD4 && data[1] == 0xC3 && data[2] == 0xB2 && data[3] == 0xA1);
+    const bool be = (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0xC3 && data[3] == 0xD4);
+    if (!le && !be) return r;
+    const uint16_t vMaj = rd16(data + 4, le);
+    const uint16_t vMin = rd16(data + 6, le);
+    const uint32_t snaplen = rd32(data + 16, le);
+    if (vMaj != 2 || vMin != 4 || snaplen == 0 || snaplen > (16u << 20)) return r;
+
+    size_t pos = 24;
+    int packets = 0;
+    while (pos + 16 <= size && packets < 100000) {
+        const uint32_t incl = rd32(data + pos + 8, le);
+        const uint32_t orig = rd32(data + pos + 12, le);
+        if (incl == 0 || incl > snaplen || incl > orig || 16ull + incl > size - pos) break;
+        pos += 16 + incl;
+        ++packets;
+    }
+    if (packets == 0) return r;
+    r.valid = true;
+    r.size = pos;
+    r.extension = "pcap";
+    r.confidence = 85;
+    return r;
+}
+
+StructuralParseResult parsePcapng(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 28) return r;
+    if (data[0] != 0x0A || data[1] != 0x0D || data[2] != 0x0D || data[3] != 0x0A) return r;
+    const uint32_t bom = rd32(data + 8, true);
+    const bool le = (bom == 0x1A2B3C4Du);
+    const bool be = (bom == 0x4D3C2B1Au);
+    if (!le && !be) return r;
+
+    size_t pos = 0;
+    int blocks = 0;
+    while (pos + 12 <= size && blocks < 100000) {
+        const uint32_t totalLen = rd32(data + pos + 4, le);
+        if (totalLen < 12 || (totalLen & 3u) != 0 || totalLen > size - pos) break;
+        if (rd32(data + pos + totalLen - 4, le) != totalLen) break;
+        pos += totalLen;
+        ++blocks;
+    }
+    if (blocks == 0) return r;
+    r.valid = true;
+    r.size = pos;
+    r.extension = "pcapng";
+    r.confidence = 88;
+    return r;
+}
+
+StructuralParseResult parseEvtx(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 128 || std::memcmp(data, "ElfFile\0", 8) != 0) return r;
+    const uint16_t hdrSize = rd16(data + 40, true);
+    const uint16_t minorVer = rd16(data + 36, true);
+    const uint16_t majorVer = rd16(data + 38, true);
+    const uint16_t numChunks = rd16(data + 42, true);
+    if (majorVer != 3 || minorVer > 2 || hdrSize != 128 || numChunks == 0) return r;
+    const uint64_t total = 4096ull + static_cast<uint64_t>(numChunks) * 65536ull;
+    if (total > (100ull << 20)) return r;
+    r.valid = true;
+    r.size = total;
+    r.extension = "evtx";
+    r.confidence = 88;
+    return r;
+}
+
+StructuralParseResult parseAiff(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 12 || std::memcmp(data, "FORM", 4) != 0) return r;
+    if (std::memcmp(data + 8, "AIFF", 4) != 0 && std::memcmp(data + 8, "AIFC", 4) != 0) return r;
+    const uint64_t declared = static_cast<uint64_t>(rd32(data + 4, false)) + 8ull;
+    if (declared < 12 || declared > (512ull << 20)) return r;
+    r.valid = true;
+    r.size = declared;
+    r.extension = "aiff";
+    r.confidence = 82;
+    return r;
+}
+
+StructuralParseResult parseMidi(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 22 || std::memcmp(data, "MThd", 4) != 0) return r;
+    if (rd32(data + 4, false) != 6u) return r;
+    const uint16_t ntrks = rd16(data + 10, false);
+    if (ntrks == 0 || ntrks > 256) return r;
+    size_t pos = 14;
+    for (uint16_t t = 0; t < ntrks; ++t) {
+        if (pos + 8 > size || std::memcmp(data + pos, "MTrk", 4) != 0) return r;
+        const uint32_t tlen = rd32(data + pos + 4, false);
+        if (8ull + tlen > size - pos) return r;
+        pos += 8 + tlen;
+    }
+    r.valid = true;
+    r.size = pos;
+    r.extension = "mid";
+    r.confidence = 88;
+    return r;
+}
+
+StructuralParseResult parseWoff(const uint8_t* data, size_t size) {
+    StructuralParseResult r;
+    if (!data || size < 44) return r;
+    const bool v1 = std::memcmp(data, "wOFF", 4) == 0;
+    const bool v2 = std::memcmp(data, "wOF2", 4) == 0;
+    if (!v1 && !v2) return r;
+    const uint32_t declared = rd32(data + 8, false);
+    if (declared < 44 || declared > (32u << 20)) return r;
+    r.valid = true;
+    r.size = declared;
+    r.extension = v2 ? "woff2" : "woff";
+    r.confidence = 82;
+    return r;
+}
+
+StructuralParseResult parseFlvBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt) {
+    StructuralParseResult r;
+    if (!probe || probeSize < 13 || std::memcmp(probe, "FLV\x01", 4) != 0) return r;
+    const uint32_t dataOff = rd32(probe + 5, false);
+    if (dataOff < 9 || dataOff + 4 > maxBytes) return r;
+    uint64_t budget = kFetchBudget;
+    uint64_t off = dataOff;
+    int tags = 0;
+    while (off + 4 <= maxBytes && tags < 200000) {
+        uint8_t prevB[4];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + off, 4, prevB)) break;
+        off += 4;
+        if (off + 11 > maxBytes) break;
+        uint8_t th[11];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + off, 11, th)) break;
+        const uint8_t ttype = th[0] & 0x1Fu;
+        if (ttype != 8 && ttype != 9 && ttype != 18) { off -= 4; break; }
+        const uint32_t dlen = (static_cast<uint32_t>(th[1]) << 16) |
+                              (static_cast<uint32_t>(th[2]) << 8) | th[3];
+        if (11ull + dlen > maxBytes - off) { off -= 4; break; }
+        off += 11ull + dlen;
+        ++tags;
+    }
+    if (tags == 0) return r;
+    // Include trailing PreviousTagSize if present.
+    if (off + 4 <= maxBytes) off += 4;
+    r.valid = true;
+    r.size = off;
+    r.extension = "flv";
+    r.confidence = 82;
+    return r;
+}
+
+StructuralParseResult parseAsfBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt) {
+    StructuralParseResult r;
+    static const uint8_t kAsfHdr[16] = {
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+        0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
+    };
+    static const uint8_t kAsfData[16] = {
+        0x36, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+        0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
+    };
+    if (!probe || probeSize < 30 || std::memcmp(probe, kAsfHdr, 16) != 0) return r;
+    uint64_t budget = kFetchBudget;
+    uint64_t off = 0;
+    bool sawData = false;
+    for (int obj = 0; obj < 16 && off + 24 <= maxBytes; ++obj) {
+        uint8_t oh[24];
+        if (!fetchAt(probe, probeSize, probeAbsOffset, readAt, budget, probeAbsOffset + off, 24, oh)) break;
+        const uint64_t objSize = rd64le(oh + 16);
+        if (objSize < 24 || objSize > maxBytes - off) break;
+        if (obj == 0 && std::memcmp(oh, kAsfHdr, 16) != 0) break;
+        if (std::memcmp(oh, kAsfData, 16) == 0) sawData = true;
+        off += objSize;
+        if (sawData && obj >= 2) break;
+    }
+    if (!sawData || off < 54) return r;
+    r.valid = true;
+    r.size = off;
+    r.extension = "wmv";
     r.confidence = 85;
     return r;
 }

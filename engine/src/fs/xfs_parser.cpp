@@ -154,19 +154,37 @@ void DecodeExtRec(const uint8_t* p, Extent* e) {
     e->count = l1 & 0x1FFFFF;
 }
 
+// Convert an XFS packed xfs_fsblock_t ((agno << agblklog) | agbno) to a
+// partition-relative byte offset. Necessary whenever sb_agblocks is not an
+// exact power of two.
+inline bool FsbToByteOffset(const XfsSuperblock& sb, uint64_t fsb, uint64_t& outBytes) {
+    if (sb.blocksize == 0 || sb.agblocks == 0 || sb.agblklog >= 64) return false;
+    const uint64_t agno = fsb >> sb.agblklog;
+    const uint64_t agbno = fsb & ((1ull << sb.agblklog) - 1);
+    if (agbno >= sb.agblocks) return false;
+    if (agno > UINT64_MAX / sb.agblocks) return false;
+    const uint64_t linBlock = agno * static_cast<uint64_t>(sb.agblocks) + agbno;
+    if (linBlock > UINT64_MAX / sb.blocksize) return false;
+    outBytes = linBlock * sb.blocksize;
+    return true;
+}
+
 // Deterministic inode location (XFS_INO_TO_AGNO / XFS_INO_TO_AGINO / XFS_AGINO_TO_OFFSET).
 bool ReadInodeAt(DiskReader& reader, uint64_t partOffset, const XfsSuperblock& sb,
                  uint64_t ino, std::vector<uint8_t>* out, bool* unread = nullptr) {
     if (unread) *unread = false;
+    const uint32_t aginoBits = static_cast<uint32_t>(sb.agblklog) + static_cast<uint32_t>(sb.inopblog);
     if (sb.blocksize == 0 || sb.inodesize < 256 || sb.agcount == 0 || sb.agblocks == 0 ||
-        sb.agblklog >= 64 || sb.inopblog >= 32 || sb.inodelog >= 32) {
+        aginoBits == 0 || aginoBits >= 64 || sb.inopblog >= 32 || sb.inodelog >= 32) {
         return false;
     }
-    const uint64_t agno = ino >> sb.agblklog;
+    const uint64_t agno = ino >> aginoBits;
     if (agno >= sb.agcount) return false;
-    const uint64_t agino = ino & (((1ull << sb.agblklog) - 1));
+    const uint64_t agino = ino & ((1ull << aginoBits) - 1);
+    const uint64_t agbno = agino >> sb.inopblog;
+    if (agbno >= sb.agblocks) return false;
     const uint64_t off = partOffset + agno * (static_cast<uint64_t>(sb.agblocks) * sb.blocksize) +
-                         ((agino >> sb.inopblog) << sb.blocklog) +
+                         (agbno << sb.blocklog) +
                          ((agino & ((1u << sb.inopblog) - 1)) << sb.inodelog);
     out->assign(sb.inodesize, 0);
     const auto res = reader.readBytes(off, sb.inodesize, out->data());
@@ -197,8 +215,10 @@ struct WalkCtx {
 // maxrecs-sized key area (xfs_bmbt_ptr_addr: hdr + maxrecs*sizeof(key) + i*8).
 void BtreeBlock(WalkCtx& ctx, uint64_t fsb, std::vector<Extent>* out, int depth) {
     if (depth <= 0 || fsb == 0 || fsb == ~0ull) return; // NULLFSBLOCK / absurd
+    uint64_t blkOff = 0;
+    if (!FsbToByteOffset(ctx.sb, fsb, blkOff)) return;
     std::vector<uint8_t> buf(ctx.sb.blocksize);
-    auto res = ctx.reader->readBytes(ctx.partOffset + fsb * ctx.sb.blocksize, ctx.sb.blocksize,
+    auto res = ctx.reader->readBytes(ctx.partOffset + blkOff, ctx.sb.blocksize,
                                      buf.data());
     if (!readComplete(res, ctx.sb.blocksize)) {
         ctx.bmapUnread = true;
@@ -376,7 +396,9 @@ void CollectDirEntries(WalkCtx& ctx, std::vector<Extent> runs, std::vector<DirEn
         if (ri >= runs.size()) break;
         const Extent& r = runs[ri];
         if (r.startoff > fsb || r.startoff + r.count < fsb + blkFsb) continue; // gap/split
-        const uint64_t off = ctx.partOffset + (r.startblock + (fsb - r.startoff)) * ctx.sb.blocksize;
+        uint64_t dirBlkOff = 0;
+        if (!FsbToByteOffset(ctx.sb, r.startblock + (fsb - r.startoff), dirBlkOff)) continue;
+        const uint64_t off = ctx.partOffset + dirBlkOff;
         auto dirRes = ctx.reader->readBytes(off, blkBytes, buf.data());
         if (!readComplete(dirRes, blkBytes)) {
             ctx.dirUnread = true;
@@ -416,8 +438,9 @@ void WalkInode(WalkCtx& ctx, uint64_t ino, const std::string& path,
     std::vector<std::pair<uint64_t, uint64_t>> runs;
     for (const Extent& e : exts) {
         if (e.count == 0) continue;
-        if (e.startblock > (UINT64_MAX >> ctx.sb.blocklog)) continue; // byte offset would wrap
-        runs.emplace_back(e.startblock * ctx.sb.blocksize, e.count * ctx.sb.blocksize);
+        uint64_t byteOff = 0;
+        if (!FsbToByteOffset(ctx.sb, e.startblock, byteOff)) continue;
+        runs.emplace_back(byteOff, e.count * ctx.sb.blocksize);
     }
 
     const uint16_t fmt = v.mode & 0xF000;
@@ -447,8 +470,9 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
     constexpr int kBuckets = 64;
     constexpr size_t kAgiBytes = kUnlinkedOff + static_cast<size_t>(kBuckets) * 4;
     constexpr int kMaxHops = 4096; // ponytail: per-AG chain cap; upgrade: AGI btree
-    if (ctx.sb.agblklog >= 64 || ctx.sb.agcount == 0) return;
-    const uint64_t agMask = (1ull << ctx.sb.agblklog) - 1;
+    const uint32_t aginoBits = static_cast<uint32_t>(ctx.sb.agblklog) + static_cast<uint32_t>(ctx.sb.inopblog);
+    if (aginoBits == 0 || aginoBits >= 64 || ctx.sb.agcount == 0) return;
+    const uint64_t agMask = (1ull << aginoBits) - 1;
     for (uint32_t ag = 0; ag < ctx.sb.agcount; ++ag) {
         std::vector<uint8_t> agi(kAgiBytes);
         const uint64_t off = ctx.partOffset +
@@ -461,7 +485,7 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
             std::set<uint64_t> chainSeen; // a cyclic chain stops itself, not the cap
             while (agino != 0 && hops++ < kMaxHops) {
                 if (agino > agMask) break;
-                const uint64_t ino = (static_cast<uint64_t>(ag) << ctx.sb.agblklog) | agino;
+                const uint64_t ino = (static_cast<uint64_t>(ag) << aginoBits) | agino;
                 if (!chainSeen.insert(ino).second) break;
                 std::vector<uint8_t> raw;
                 if (!ReadInodeAt(*ctx.reader, ctx.partOffset, ctx.sb, ino, &raw)) break;
@@ -474,9 +498,9 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
                         std::vector<std::pair<uint64_t, uint64_t>> runs;
                         for (const Extent& e : exts) {
                             if (e.count == 0) continue;
-                            if (e.startblock > (UINT64_MAX >> ctx.sb.blocklog)) continue;
-                            runs.emplace_back(e.startblock * ctx.sb.blocksize,
-                                              e.count * ctx.sb.blocksize);
+                            uint64_t byteOff = 0;
+                            if (!FsbToByteOffset(ctx.sb, e.startblock, byteOff)) continue;
+                            runs.emplace_back(byteOff, e.count * ctx.sb.blocksize);
                         }
                         const std::string name = "inode-" + std::to_string(ino);
                         cb(std::string(kXfsUnlinkedPathPrefix) + name, ino, v.size, false, runs, 48, v.mtime);

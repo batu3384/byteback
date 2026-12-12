@@ -10,7 +10,11 @@ std::string serializeRuns(const std::vector<FileRecord::DataRun>& runs) {
         if (i) out += ',';
         out += "[" + std::to_string(runs[i].startSector) + "," +
                std::to_string(runs[i].sectorCount);
-        if (runs[i].byteCount > 0) out += "," + std::to_string(runs[i].byteCount);
+        if (runs[i].byteOffset > 0) {
+            out += "," + std::to_string(runs[i].byteCount) + "," + std::to_string(runs[i].byteOffset);
+        } else if (runs[i].byteCount > 0) {
+            out += "," + std::to_string(runs[i].byteCount);
+        }
         out += "]";
     }
     return out + "]";
@@ -54,7 +58,13 @@ std::vector<FileRecord::DataRun> deserializeRuns(const std::string& json) {
         const size_t c2 = json.find(',', c1 + 1);
         if (c2 != std::string::npos && c2 < close) {
             if (!parseU64(json, c1 + 1, c2 - c1 - 1, run.sectorCount)) break;
-            if (!parseU64(json, c2 + 1, close - c2 - 1, run.byteCount)) break;
+            const size_t c3 = json.find(',', c2 + 1);
+            if (c3 != std::string::npos && c3 < close) {
+                if (!parseU64(json, c2 + 1, c3 - c2 - 1, run.byteCount)) break;
+                if (!parseU64(json, c3 + 1, close - c3 - 1, run.byteOffset)) break;
+            } else {
+                if (!parseU64(json, c2 + 1, close - c2 - 1, run.byteCount)) break;
+            }
         } else {
             if (!parseU64(json, c1 + 1, close - c1 - 1, run.sectorCount)) break;
         }

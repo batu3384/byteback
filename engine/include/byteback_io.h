@@ -198,6 +198,7 @@ public:
         std::shared_ptr<MemoryVolumeState> mem;
         uint32_t sectorSize = 512;
         bool memoryMode = false;
+        bool rawIsVhd = false;
         bool unclonable = false;
         {
             std::lock_guard<std::mutex> lock(ioMutex_);
@@ -205,6 +206,7 @@ public:
             driveIndex = currentDriveIndex_;
             volumePath = volumePath_;
             rawPath = rawFilePath_;
+            rawIsVhd = rawBackendIsVhd_;
             ewfPath = ewfPath_;
             mem = memoryVolume_;
             memoryMode = memoryMode_ && static_cast<bool>(memoryVolume_);
@@ -225,7 +227,11 @@ public:
         } else if (!volumePath.empty()) {
             if (!c->openVolumePath(volumePath)) return nullptr;
         } else if (!rawPath.empty()) {
-            if (!c->attachRawFile(rawPath, &err)) return nullptr;
+            if (rawIsVhd) {
+                if (!c->attachVhdFile(rawPath, &err)) return nullptr;
+            } else {
+                if (!c->attachRawFile(rawPath, &err)) return nullptr;
+            }
         } else if (!ewfPath.empty()) {
             if (!c->attachEwfImage(ewfPath, &err)) return nullptr;
         } else {
@@ -262,6 +268,32 @@ public:
     bool attachEwfImage(const std::string& pathOrUrl, std::string* errOut = nullptr);
     bool attachRawFile(const std::string& path, std::string* errOut = nullptr);
     bool attachHttpRawImage(const std::string& url, std::string* errOut = nullptr);
+
+    // Zero-RAM virtual volume backed by an all-zero ByteSource (used for missing/failed
+    // RAID slots so degraded arrays reconstruct without allocating sibling disk memory).
+    void attachZeroVolume(uint64_t sizeBytes, uint32_t sectorSize = 512) {
+        class ZeroByteSource final : public ByteSource {
+        public:
+            explicit ZeroByteSource(uint64_t sz) : size_(sz) {}
+            uint64_t size() const override { return size_; }
+            bool read(uint64_t offset, uint8_t* dst, size_t len) override {
+                if (!dst || len == 0) return true;
+                if (offset >= size_ || len > size_ - offset) return false;
+                std::memset(dst, 0, len);
+                return true;
+            }
+        private:
+            uint64_t size_;
+        };
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        closeDriveUnlocked();
+        rawBackend_ = std::make_unique<ZeroByteSource>(sizeBytes);
+        rawBackendIsHttp_ = false;
+        rawBackendIsVhd_ = false;
+        rawFilePath_.clear();
+        sectorSize_ = sectorSize ? sectorSize : 512;
+        diskSize_ = sizeBytes;
+    }
     bool attachVhdMemory(std::vector<uint8_t> image, std::string* errOut = nullptr);
     bool attachVhdFile(const std::string& path, std::string* errOut = nullptr);
     // Local evidence file: RAW/dd/img, E01, VHD/VHDX/VMDK/VDI/QCOW2/DMG (64 MiB expand cap).
@@ -308,6 +340,7 @@ public:
     bool setXtsFvek(const uint8_t* key, size_t keyBytes);
     bool setXtsFvek128(const uint8_t* key32, size_t n);
     void setXtsDecryptFrom(uint64_t byteOffset);
+    void setXtsUnitBytes(uint32_t unitBytes);
     uint64_t xtsDecryptFromBytes() const;
     void clearXtsFvek();
     bool hasXtsFvek() const;
@@ -324,6 +357,7 @@ private:
     std::vector<uint64_t> badSectorList_; // capped; representative samples
 
     void* handle_; // HANDLE on Windows
+    void* readEvent_ = nullptr; // persistent OVERLAPPED event HANDLE on Windows
     uint64_t diskSize_;
     uint32_t sectorSize_;
     int currentDriveIndex_ = -1;
@@ -339,9 +373,11 @@ private:
     std::unique_ptr<EwfReader> ewfBackend_;
     std::unique_ptr<ByteSource> rawBackend_;
     bool rawBackendIsHttp_ = false;
+    bool rawBackendIsVhd_ = false;
     uint8_t xtsKey_[64]{};
     uint8_t xtsKeyLen_ = 0; // 0=off, 32=AES-128-XTS, 64=AES-256-XTS
     uint64_t xtsFromBytes_ = 0; // ciphertext starts here (LUKS payload); tweak 0
+    uint32_t xtsUnitBytes_ = 0; // 0 = use sectorSize_; LUKS1 sets 512 for 4Kn drives
 
     void maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer);
 };

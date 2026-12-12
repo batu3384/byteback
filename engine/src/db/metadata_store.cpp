@@ -346,14 +346,23 @@ bool MetadataStore::open(const std::string& dbPath) {
             return 1; // first row is enough
         };
         char* err = nullptr;
-        const int rc = sqlite3_exec(db_, "PRAGMA quick_check;", cb, &qc, &err);
-        if (err) sqlite3_free(err);
+        int rc = sqlite3_exec(db_, "PRAGMA quick_check;", cb, &qc, &err);
+        if (err) { sqlite3_free(err); err = nullptr; }
+        if (rc == SQLITE_SCHEMA) {
+            qc = {};
+            rc = sqlite3_exec(db_, "PRAGMA quick_check;", cb, &qc, &err);
+            if (err) { sqlite3_free(err); err = nullptr; }
+        }
         // rc=SQLITE_ABORT is expected: the callback returns 1 after the first
-        // row. Corruption is flagged by the row TEXT, not the rc.
-        const bool abortedEarly = (rc == SQLITE_ABORT);
-        if ((!abortedEarly && rc != SQLITE_OK) || (qc.sawRow && qc.first != "ok")) {
+        // row. Corruption is flagged by the row TEXT or CORRUPT/NOTADB rc.
+        const bool corrupt = (qc.sawRow && qc.first != "ok") ||
+                             rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB;
+        if (corrupt) {
             std::fprintf(stderr, "[byteback] DB quick_check failed: %s (rc=%d)\n",
                          qc.sawRow ? qc.first.c_str() : "no result", rc);
+            sqlite3_close(db_);
+            db_ = nullptr;
+            return false;
         }
     }
     bool ok = createTables();
@@ -490,6 +499,10 @@ bool MetadataStore::createTables() {
 
         CREATE INDEX IF NOT EXISTS idx_files_scan_id ON files(scan_id);
         CREATE INDEX IF NOT EXISTS idx_files_scan_status ON files(scan_id, status);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_cat ON files(scan_id, category);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_size ON files(scan_id, size_bytes DESC);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_conf ON files(scan_id, confidence DESC);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_mod ON files(scan_id, modified_at DESC);
         CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
         CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
         CREATE INDEX IF NOT EXISTS idx_files_confidence ON files(confidence);
@@ -594,6 +607,21 @@ std::vector<int64_t> MetadataStore::getFileIdsAfter(int64_t scanId, int64_t afte
     }
     sqlite3_finalize(stmt);
     return ids;
+}
+
+int64_t MetadataStore::getMaxFileId(int64_t scanId) {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    if (!db_) return 0;
+    const char* sql = "SELECT COALESCE(MAX(id), 0) FROM files WHERE scan_id = ?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_int64(stmt, 1, scanId);
+    int64_t maxId = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        maxId = sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return maxId;
 }
 
 int64_t MetadataStore::createScan(int driveIndex, const std::string& scanType, uint64_t totalSectors) {
@@ -836,20 +864,23 @@ bool MetadataStore::markOverlappedDeleted(int64_t scanId) {
         return false;
     }
     sqlite3_bind_int64(sel, 1, scanId);
-    sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr);
+    const bool inTxn = (sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK);
+    bool stepOk = true;
     while (sqlite3_step(sel) == SQLITE_ROW) {
         auto runs = deserializeRuns(safe_column_text(sel, 1));
         uint64_t total = 0, covered = 0;
         for (const auto& r : runs) {
-            // Sparse holes (UINT64_MAX) hold no physical data — they cannot
-            // be overwritten and must not count toward the overlap fraction.
             if (r.sectorCount == 0 || r.startSector == UINT64_MAX) continue;
-            const uint64_t rs = r.startSector, re = r.startSector + r.sectorCount;
+            const uint64_t rs = r.startSector;
+            const uint64_t re = (r.sectorCount > UINT64_MAX - rs) ? UINT64_MAX : (rs + r.sectorCount);
             total += r.sectorCount;
-            for (const auto& m : iv) {
-                if (m.first >= re) break;
-                if (m.second <= rs) continue;
-                covered += std::min(m.second, re) - std::max(m.first, rs);
+            auto it = std::lower_bound(
+                iv.begin(), iv.end(), rs,
+                [](const std::pair<uint64_t, uint64_t>& seg, uint64_t target) {
+                    return seg.second <= target;
+                });
+            for (; it != iv.end() && it->first < re; ++it) {
+                covered += std::min<uint64_t>(it->second, re) - std::max<uint64_t>(it->first, rs);
             }
         }
         if (total == 0 || covered == 0) continue;
@@ -861,10 +892,12 @@ bool MetadataStore::markOverlappedDeleted(int64_t scanId) {
         if (next >= cur) continue;
         sqlite3_bind_int(upd, 1, next);
         sqlite3_bind_int64(upd, 2, id);
-        sqlite3_step(upd);
+        if (sqlite3_step(upd) != SQLITE_DONE) stepOk = false;
         sqlite3_reset(upd);
     }
-    sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+    if (inTxn) {
+        sqlite3_exec(db_, stepOk ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    }
     sqlite3_finalize(sel);
     sqlite3_finalize(upd);
     return true;
@@ -958,6 +991,7 @@ std::vector<FileRecord> MetadataStore::getFiles(int64_t scanId, int offset, int 
     sqlite3_bind_int(stmt, bind++, limit);
     if (!keyset) sqlite3_bind_int(stmt, bind++, offset);
 
+    bool anyContentHash = false;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         FileRecord r;
         r.id = sqlite3_column_int64(stmt, 0);
@@ -976,20 +1010,28 @@ std::vector<FileRecord> MetadataStore::getFiles(int64_t scanId, int offset, int 
         r.createdAt = sqlite3_column_int64(stmt, 13);
         r.modifiedAt = sqlite3_column_int64(stmt, 14);
         r.runs = deserializeRuns(safe_column_text(stmt, 15));
+        const void* blob = sqlite3_column_blob(stmt, 16);
+        int blobLen = sqlite3_column_bytes(stmt, 16);
+        if (blob && blobLen > 0) {
+            const auto* b = static_cast<const uint8_t*>(blob);
+            r.residentData.assign(b, b + blobLen);
+        }
+        r.integrityChecksum = static_cast<uint64_t>(sqlite3_column_int64(stmt, 17));
         if (sqlite3_column_count(stmt) > 18) {
             r.startByteOffset = static_cast<uint64_t>(sqlite3_column_int64(stmt, 18));
         }
         if (sqlite3_column_count(stmt) > 19) {
             r.contentHash = safe_column_text(stmt, 19);
+            if (!r.contentHash.empty()) anyContentHash = true;
         }
         if (sqlite3_column_count(stmt) > 20) {
             r.mftRef = sqlite3_column_int64(stmt, 20);
         }
-        records.push_back(r);
+        records.push_back(std::move(r));
     }
 
     sqlite3_finalize(stmt);
-    if (!records.empty()) {
+    if (anyContentHash) {
         const char* grp =
             "SELECT content_hash, size_bytes, COUNT(*) FROM files "
             "WHERE scan_id = ? AND content_hash IS NOT NULL AND content_hash != '' "
@@ -1054,10 +1096,12 @@ bool MetadataStore::exportCsv(int64_t scanId, const std::string& destPath, const
         if (errOut) *errOut = "csv header must carry exactly 10 column labels";
         return false;
     }
-    std::lock_guard<std::recursive_mutex> lock(mu_);
-    if (!db_) {
-        if (errOut) *errOut = "database is not open";
-        return false;
+    {
+        std::lock_guard<std::recursive_mutex> checkLock(mu_);
+        if (!db_) {
+            if (errOut) *errOut = "database is not open";
+            return false;
+        }
     }
 
 #ifdef _WIN32
@@ -1137,6 +1181,10 @@ bool MetadataStore::exportCsv(int64_t scanId, const std::string& destPath, const
         // FTS pass runs first; the LIKE fallback runs only after zero FTS rows.
         if (p == 1 && totalRows > 0) break;
         stepLock.lock();
+        if (!db_) {
+            stepLock.unlock();
+            return fail("database closed during CSV export");
+        }
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db_, passes[p].c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             const std::string msg = sqlite3_errmsg(db_);
@@ -1629,7 +1677,7 @@ std::vector<FileRecord> MetadataStore::searchFiles(int64_t scanId, const std::st
                    f.created_at, f.modified_at, f.runs_json, f.resident_blob, f.integrity_checksum, f.start_byte_offset, f.content_hash, f.mft_ref
             FROM files f
             INNER JOIN files_fts fts ON f.id = fts.rowid
-            WHERE f.scan_id = ? AND fts.scan_id = ? AND fts MATCH ?
+            WHERE f.scan_id = ? AND fts.scan_id = ? AND fts.files_fts MATCH ?
         )";
         appendListFilter(sql, filter, "f.");
         sql += " ORDER BY f.id LIMIT ? OFFSET ?";
@@ -1728,7 +1776,7 @@ int64_t MetadataStore::searchFilesCount(int64_t scanId, const std::string& query
         std::string sql = R"(
             SELECT COUNT(*) FROM files f
             INNER JOIN files_fts fts ON f.id = fts.rowid
-            WHERE f.scan_id = ? AND fts.scan_id = ? AND fts MATCH ?
+            WHERE f.scan_id = ? AND fts.scan_id = ? AND fts.files_fts MATCH ?
         )";
         appendListFilter(sql, filter, "f.");
         sqlite3_stmt* stmt = nullptr;

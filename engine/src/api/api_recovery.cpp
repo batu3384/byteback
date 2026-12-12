@@ -62,6 +62,7 @@
 #include "api_session.h"
 #include "byteback_recovery.h"
 #include "byteback_io.h"
+#include "fs/vss_scanner.h"
 #include "recovery/path_util.h"
 #include "recovery/preview_reader.h"
 #include "forensic/audit_logger.h"
@@ -94,7 +95,20 @@ std::string canonicalizeExistingDir(const std::string& dir) {
     // to open a directory handle. Access 0 — metadata query only, no read.
     // The open resolves junctions/symlinks/8.3 aliases, so the final-path
     // query below reports the real target, never the disguise.
-    const std::wstring wide = byteback::utf8Path(dir).wstring();
+    auto path = byteback::utf8Path(dir);
+    path.make_preferred();
+    std::wstring wide = path.wstring();
+    if (wide.find(L'\0') != std::wstring::npos) return {};
+    const bool localAbsolute = wide.size() >= 3 && wide[1] == L':' && wide[2] == L'\\' &&
+        ((wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z'));
+    if (localAbsolute && wide.size() >= MAX_PATH) {
+        // Extended paths bypass Win32 dot-segment normalization. Normalize
+        // first, then still resolve junctions by handle before applying policy.
+        wchar_t full[32768];
+        const DWORD length = GetFullPathNameW(wide.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+        if (!length || length >= std::size(full) - 4) return {};
+        wide = L"\\\\?\\" + std::wstring(full, length);
+    }
     HANDLE h = CreateFileW(wide.c_str(), 0,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -284,7 +298,8 @@ std::optional<std::vector<int>> destDiskNumbers(const std::string& canonicalDest
         if (!(rest.size() >= 2 && rest[1] == ':' &&
               ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z'))))
             return std::nullopt;
-        const std::wstring wide = byteback::utf8Path(rest).wstring();
+        const std::wstring wide = byteback::utf8Path(
+            rest.size() >= MAX_PATH ? canonicalDest : rest).wstring();
         wchar_t mountRoot[4096];
         if (!GetVolumePathNameW(wide.c_str(), mountRoot,
                                 static_cast<DWORD>(sizeof(mountRoot) / sizeof(mountRoot[0]))))
@@ -347,7 +362,53 @@ struct RecoverJob {
     std::string volumePath; // evidence image path; empty for physical drives
     std::shared_ptr<byteback::VirtualRaid> raid; // assembled RAID set, when the source is one
     std::shared_ptr<byteback::DiskReader> fvek; // unlocked key of an encrypted source, if any
+    bool preserveStructure = false;
+    bb_conflict_policy conflictPolicy = BB_CONFLICT_RENAME;
 };
+
+bool isUnderCanonicalRoot(const std::string& canonicalRoot, const std::string& canonicalChild) {
+    if (canonicalChild.size() < canonicalRoot.size()) return false;
+#ifdef _WIN32
+    auto eq = [](char a, char b) { return byteback::api::asciiLower(a) == byteback::api::asciiLower(b); };
+    const char sep = '\\';
+#else
+    auto eq = [](char a, char b) { return a == b; };
+    const char sep = '/';
+#endif
+    for (size_t i = 0; i < canonicalRoot.size(); ++i) {
+        if (!eq(canonicalRoot[i], canonicalChild[i])) return false;
+    }
+    if (canonicalChild.size() == canonicalRoot.size()) return true;
+    return canonicalRoot.back() == sep || canonicalChild[canonicalRoot.size()] == sep;
+}
+
+std::string parentDirectoryOf(const std::string& recordPath) {
+    const size_t pos = recordPath.find_last_of("/\\");
+    if (pos == std::string::npos) return {};
+    return recordPath.substr(0, pos);
+}
+
+bool prepareRecordDestDir(const std::string& canonicalRoot, const byteback::FileRecord& rec,
+                          bool preserveStructure, std::string& outDir, std::string& err) {
+    outDir = canonicalRoot;
+    if (!preserveStructure) return true;
+    const std::string rel = byteback::safeRelativeDir(parentDirectoryOf(rec.path));
+    if (rel.empty()) return true;
+    const std::string joined = byteback::joinDestDir(canonicalRoot, rel);
+    std::error_code ec;
+    std::filesystem::create_directories(byteback::utf8Path(joined), ec);
+    if (ec) {
+        err = "cannot create destination subdirectory";
+        return false;
+    }
+    const std::string canonSub = byteback::api::canonicalizeExistingDir(joined);
+    if (canonSub.empty() || !isUnderCanonicalRoot(canonicalRoot, canonSub)) {
+        err = "destination subdirectory escaped destination root";
+        return false;
+    }
+    outDir = canonSub;
+    return true;
+}
 
 void fireProgress(const RecoverJob& job, uint32_t done, uint32_t total) {
     if (!job.cb) return;
@@ -414,34 +475,90 @@ bool probeWritable(const std::string& canonicalDest) {
 
 void recoverWorker(RecoverJob job) {
     size_t index = 0;
+    auto& running = job.session->recoverContinue;
+    const uint32_t total = static_cast<uint32_t>(job.records.size());
     try {
         byteback::RecoveryEngine engine;
-        const uint32_t total = static_cast<uint32_t>(job.records.size());
-        for (; index < job.records.size(); ++index) {
+        // Reuse one source reader across non-VSS records instead of re-opening
+        // the drive/image (CreateFile / E01 / VHD header parse) on every file.
+        byteback::DiskReader sharedReader;
+        bool sharedBound = false;
+        std::string sharedBindErr;
+        for (; index < job.records.size() && running.load(); ++index) {
             const auto& rec = job.records[index];
             byteback::RecoveryResult one;
+            bool skipped = false;
+            std::string skippedPath;
             try {
-                // Per-record binding mirrors BatchRecoverWorker: resident
-                // payloads need no reader at all, everything else re-opens
-                // the source so a mixed batch (VSS records, plain runs)
-                // binds each file correctly.
-                byteback::DiskReader reader;
-                if (!rec.residentData.empty()) {
-                    one = engine.recoverFile(reader, rec, job.destDir);
+                std::string targetDir;
+                std::string dirErr;
+                if (!prepareRecordDestDir(job.destDir, rec, job.preserveStructure, targetDir, dirErr)) {
+                    one.success = false;
+                    one.error = dirErr;
                 } else {
-                    std::string err;
-                    if (!byteback::bindReaderForRecord(reader, rec, job.driveIndex,
-                                                       job.raid, err, job.volumePath)) {
-                        one.success = false;
-                        one.error = err;
-                    } else {
-                        if (job.fvek) reader.copyXtsFvekFrom(*job.fvek);
-                        one = engine.recoverFile(reader, rec, job.destDir);
+                    bool readyToWrite = true;
+                    if (job.conflictPolicy != BB_CONFLICT_RENAME) {
+                        const auto candidate = byteback::utf8Path(targetDir) /
+                                               byteback::utf8Path(byteback::safeBasename(rec.name));
+                        std::error_code ec;
+                        const auto st = std::filesystem::symlink_status(candidate, ec);
+                        if (!ec && std::filesystem::exists(st)) {
+                            if (job.conflictPolicy == BB_CONFLICT_SKIP) {
+                                skipped = true;
+                                skippedPath = byteback::pathToUtf8(candidate);
+                                readyToWrite = false;
+                            } else if (job.conflictPolicy == BB_CONFLICT_OVERWRITE) {
+                                if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+                                    one.success = false;
+                                    one.error = "cannot overwrite non-regular destination entry";
+                                    readyToWrite = false;
+                                } else if (!std::filesystem::remove(candidate, ec) || ec) {
+                                    one.success = false;
+                                    one.error = "cannot remove existing destination file for overwrite";
+                                    readyToWrite = false;
+                                }
+                            }
+                        }
+                    }
+                    if (readyToWrite) {
+                        if (!rec.residentData.empty()) {
+                            byteback::DiskReader unusedReader;
+                            one = engine.recoverFile(unusedReader, rec, targetDir, nullptr, &running);
+                        } else if (!byteback::vssDevicePathFromRecord(rec).empty()) {
+                            byteback::DiskReader vssReader;
+                            std::string err;
+                            if (!byteback::bindReaderForRecord(vssReader, rec, job.driveIndex,
+                                                               job.raid, err, job.volumePath)) {
+                                one.success = false;
+                                one.error = err;
+                            } else {
+                                one = engine.recoverFile(vssReader, rec, targetDir, nullptr, &running);
+                            }
+                        } else {
+                            if (!sharedBound) {
+                                sharedBound = byteback::bindReaderForRecord(
+                                    sharedReader, rec, job.driveIndex, job.raid, sharedBindErr, job.volumePath);
+                                if (sharedBound && job.fvek) {
+                                    sharedReader.copyXtsFvekFrom(*job.fvek);
+                                }
+                            }
+                            if (!sharedBound) {
+                                one.success = false;
+                                one.error = sharedBindErr;
+                            } else {
+                                one = engine.recoverFile(sharedReader, rec, targetDir, nullptr, &running);
+                            }
+                        }
                     }
                 }
             } catch (...) {
                 one.success = false;
                 one.error = "recovery failed with an internal error";
+            }
+            if (skipped) {
+                fireResult(job, index, BB_RECOVER_SKIPPED, skippedPath, "");
+                fireProgress(job, static_cast<uint32_t>(index + 1), total);
+                continue;
             }
             // Bridge bookkeeping mirror: only a clean full recovery counts
             // against the scan row (countsAsRecovered rejects zero-filled
@@ -455,17 +572,25 @@ void recoverWorker(RecoverJob job) {
             // worker outliving its scan can overlap a later session, and the
             // event must still land in THIS scan db's chain.
             if (one.success && !one.destPath.empty()) {
+                const uint64_t fid = index < job.ids.size() ? job.ids[index] : 0;
+                if (fid != 0 && (!one.md5Hash.empty() || !one.sha256Hash.empty())) {
+                    std::lock_guard<std::mutex> hlock(job.session->recoverHashMu);
+                    job.session->recoveredHashes[fid] = {one.md5Hash, one.sha256Hash};
+                }
                 job.session->auditLogger->LogEvent(
                     "RECOVER | scan=" + std::to_string(job.scanId) +
-                    " file=" + std::to_string(index < job.ids.size() ? job.ids[index] : 0) +
+                    " file=" + std::to_string(fid) +
                     " dest=" + one.destPath +
                     " bytes=" + std::to_string(one.bytesRecovered) +
-                    (one.md5Hash.empty() ? "" : " md5=" + one.md5Hash));
+                    (one.md5Hash.empty() ? "" : " md5=" + one.md5Hash) +
+                    (one.sha256Hash.empty() ? "" : " sha256=" + one.sha256Hash));
             }
             // Per-file outcome: a dead source or failed write is visible in
             // the ABI now instead of hiding inside the progress count.
             if (byteback::countsAsRecovered(one)) {
                 fireResult(job, index, BB_RECOVER_OK, one.destPath, "");
+            } else if (one.cancelled) {
+                fireResult(job, index, BB_RECOVER_ABORTED, "", one.error);
             } else if (one.success) {
                 // Written but zero-filled: the extents no longer carry data.
                 fireResult(job, index, BB_RECOVER_SOURCE_GONE, "",
@@ -483,8 +608,11 @@ void recoverWorker(RecoverJob job) {
         // again. Files never attempted still owe the consumer a result —
         // the ABI promises one per requested file.
     }
-    for (; index < job.records.size(); ++index) {
-        fireResult(job, index, BB_RECOVER_ABORTED, "", "recovery batch aborted");
+    if (index < job.records.size()) {
+        for (; index < job.records.size(); ++index) {
+            fireResult(job, index, BB_RECOVER_ABORTED, "", "recovery batch aborted");
+        }
+        fireProgress(job, total, total);
     }
     job.session->recoverActive.store(false, std::memory_order_release);
 }
@@ -527,6 +655,18 @@ bool resolveIds(bb_scan_session* s, const uint64_t* fileIds, uint32_t count,
 int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t count,
                      const char* dest_dir, bb_recover_progress_cb cb,
                      bb_recover_result_cb result_cb, void* user) {
+    return bb_recover_files_ex(s, file_ids, count, dest_dir, nullptr, cb, result_cb, user);
+}
+
+int bb_recover_files_ex(bb_scan_session* s, const uint64_t* file_ids, uint32_t count,
+                        const char* dest_dir, const bb_recover_options* opts,
+                        bb_recover_progress_cb cb, bb_recover_result_cb result_cb,
+                        void* user) {
+    if (opts && (opts->conflict_policy < BB_CONFLICT_RENAME ||
+                 opts->conflict_policy > BB_CONFLICT_OVERWRITE)) {
+        setError("bb_recover_files_ex: invalid conflict policy");
+        return -1;
+    }
     if (!s) {
         setError("bb_recover_files: session is null");
         return -1;
@@ -539,9 +679,12 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
         setError("bb_recover_files: dest_dir is empty");
         return -1;
     }
-    if (s->scanId <= 0) {
-        setError("bb_recover_files: scan not started; nothing to recover from");
-        return -1;
+    {
+        std::lock_guard<std::mutex> lk(s->lifecycleMu);
+        if (s->scanId <= 0) {
+            setError("bb_recover_files: scan not started; nothing to recover from");
+            return -1;
+        }
     }
 
     // Reader binding parameters, derived exactly like the scan legs derive
@@ -578,16 +721,6 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
         setError("bb_recover_files: unsafe destination directory");
         return -1;
     }
-    {
-        std::error_code ec;
-        const auto fsPath = byteback::utf8Path(destDir);
-        if (!std::filesystem::exists(fsPath, ec) ||
-            !std::filesystem::is_directory(fsPath, ec)) {
-            setError("bb_recover_files: destination directory does not exist: " + destDir);
-            return -1;
-        }
-    }
-
     // Canonicalize BEFORE the evidence comparison and keep the canonical
     // form for writing: junctions/symlinks/8.3/\\?\ disguises collapse onto
     // the real target, and the validated location is the written location.
@@ -660,6 +793,10 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
     job.volumePath = target.imagePath;
     job.fvek = s->fvek;
     job.raid = s->raid;
+    if (opts) {
+        job.preserveStructure = opts->preserve_structure != 0;
+        job.conflictPolicy = static_cast<bb_conflict_policy>(opts->conflict_policy);
+    }
 
     // One recovery batch at a time per session. The mutex serializes the
     // thread lifecycle against bb_scan_destroy's join; the flag is the
@@ -673,6 +810,7 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
             return -1;
         }
         if (s->recoverThread.joinable()) s->recoverThread.join();
+        s->recoverContinue.store(true);
         s->recoverActive.store(true, std::memory_order_release);
         try {
             s->recoverThread = std::thread(recoverWorker, std::move(job));
@@ -683,6 +821,10 @@ int bb_recover_files(bb_scan_session* s, const uint64_t* file_ids, uint32_t coun
         }
     }
     return 0;
+}
+
+void bb_recover_cancel(bb_scan_session* s) {
+    if (s) s->recoverContinue.store(false);
 }
 
 // Resolves one file of the current generation and binds a reader to its bytes.
@@ -721,7 +863,11 @@ bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
         setError(std::string(caller) + ": " + err);
         return false;
     }
-    if (s->fvek) reader.copyXtsFvekFrom(*s->fvek);
+    // VSS shadow copies already expose decrypted filesystem blocks through the
+    // OS volume device — never double-decrypt them with the raw FVEK.
+    if (s->fvek && byteback::vssDevicePathFromRecord(rec).empty()) {
+        reader.copyXtsFvekFrom(*s->fvek);
+    }
     return true;
 }
 
@@ -742,8 +888,9 @@ int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t
     if (!bindFileReader(s, file_id, "bb_read_preview", rec, reader)) {
         return -1;
     }
+    const size_t previewCap = std::min<size_t>(cap, byteback::kImagePreviewMaxBytes);
     const byteback::FilePreviewResult preview =
-        byteback::readFilePreview(reader, rec, /*allowExternalTools=*/false);
+        byteback::readFilePreview(reader, rec, previewCap);
     if (!preview.success) {
         setError("bb_read_preview: " + preview.error);
         return -1;
@@ -789,4 +936,130 @@ int bb_read_prefix(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t 
     const uint32_t n = static_cast<uint32_t>(std::min<size_t>(bytes.size(), cap));
     std::memcpy(buf, bytes.data(), n);
     return static_cast<int>(n);
+}
+
+int bb_read_file_range(bb_scan_session* s, uint64_t file_id, uint64_t offset,
+                       uint32_t len, uint8_t* buf, uint32_t* out_len) {
+    if (!s || !buf || !out_len) {
+        setError("bb_read_file_range: null argument");
+        return -1;
+    }
+    *out_len = 0;
+    if (len == 0) return 0;
+    const uint32_t want = std::min<uint32_t>(len, static_cast<uint32_t>(byteback::kPreviewMaxBytes));
+    byteback::FileRecord rec;
+    byteback::DiskReader reader;
+    if (!bindFileReader(s, file_id, "bb_read_file_range", rec, reader)) {
+        return -1;
+    }
+    if (!rec.residentData.empty()) {
+        if (offset >= rec.residentData.size()) return 0;
+        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(want, rec.residentData.size() - offset));
+        std::memcpy(buf, rec.residentData.data() + offset, take);
+        *out_len = take;
+        return 0;
+    }
+    if (rec.sizeBytes > 0 && offset >= rec.sizeBytes) return 0;
+    const uint64_t remaining = rec.sizeBytes > 0 ? std::min<uint64_t>(want, rec.sizeBytes - offset) : want;
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+
+    if (!rec.runs.empty()) {
+        uint64_t logicalPos = 0;
+        uint32_t written = 0;
+        bool firstRun = true;
+        for (const auto& run : rec.runs) {
+            if (written >= remaining) break;
+            if (run.sectorCount > UINT64_MAX / sectorSize) {
+                setError("bb_read_file_range: run size overflow");
+                return -1;
+            }
+            uint64_t runBytes = run.byteCount > 0 ? run.byteCount : (run.sectorCount * sectorSize);
+            if (run.startSector != UINT64_MAX && run.startSector > UINT64_MAX / sectorSize) {
+                setError("bb_read_file_range: run start overflow");
+                return -1;
+            }
+            uint64_t runStart = (run.startSector == UINT64_MAX) ? 0 : (run.startSector * sectorSize);
+            if (firstRun && rec.startByteOffset > 0 && run.startSector != UINT64_MAX) {
+                const uint64_t skip = std::min<uint64_t>(rec.startByteOffset, runBytes);
+                if (runStart > UINT64_MAX - skip) {
+                    setError("bb_read_file_range: run offset overflow");
+                    return -1;
+                }
+                runStart += skip;
+                runBytes -= skip;
+            }
+            firstRun = false;
+            if (logicalPos > UINT64_MAX - runBytes) break;
+            if (logicalPos + runBytes <= offset) {
+                logicalPos += runBytes;
+                continue;
+            }
+            const uint64_t inRun = (offset > logicalPos) ? (offset - logicalPos) : 0;
+            const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(runBytes - inRun, remaining - written));
+            if (run.startSector == UINT64_MAX) {
+                std::memset(buf + written, 0, take);
+                written += take;
+            } else {
+                if (runStart > UINT64_MAX - inRun) {
+                    setError("bb_read_file_range: read offset overflow");
+                    return -1;
+                }
+                const auto res = reader.readBytes(runStart + inRun, take, buf + written);
+                if (!res.success || res.bytesRead == 0) {
+                    setError("bb_read_file_range: read failed");
+                    return -1;
+                }
+                const uint32_t got = static_cast<uint32_t>(std::min<size_t>(take, res.bytesRead));
+                written += got;
+                if (got < take) break;
+            }
+            logicalPos += runBytes;
+        }
+        *out_len = written;
+        return 0;
+    }
+
+    if (rec.startSector > UINT64_MAX / sectorSize) {
+        setError("bb_read_file_range: record start overflow");
+        return -1;
+    }
+    const uint64_t baseOff = rec.startSector * sectorSize;
+    if (baseOff > UINT64_MAX - rec.startByteOffset ||
+        baseOff + rec.startByteOffset > UINT64_MAX - offset) {
+        setError("bb_read_file_range: offset overflow");
+        return -1;
+    }
+    const uint64_t start = baseOff + rec.startByteOffset + offset;
+    if (rec.sizeBytes == 0 && start >= reader.getDiskSize()) {
+        *out_len = 0;
+        return 0;
+    }
+    const auto res = reader.readBytes(start, static_cast<uint32_t>(remaining), buf);
+    if (!res.success) {
+        setError("bb_read_file_range: read failed");
+        return -1;
+    }
+    *out_len = static_cast<uint32_t>(std::min<size_t>(remaining, res.bytesRead));
+    return 0;
+}
+
+int bb_recover_file_hashes(bb_scan_session* s, uint64_t file_id,
+                           char* md5_out, size_t md5_cap,
+                           char* sha256_out, size_t sha256_cap) {
+    if (!s || file_id == 0) {
+        setError("bb_recover_file_hashes: invalid argument");
+        return -1;
+    }
+    if (md5_out && md5_cap > 0) md5_out[0] = '\0';
+    if (sha256_out && sha256_cap > 0) sha256_out[0] = '\0';
+    std::lock_guard<std::mutex> hlock(s->recoverHashMu);
+    auto it = s->recoveredHashes.find(file_id);
+    if (it == s->recoveredHashes.end()) return 0;
+    if (md5_out && md5_cap > 0) {
+        byteback::api::copyTruncated(md5_out, md5_cap, it->second.first);
+    }
+    if (sha256_out && sha256_cap > 0) {
+        byteback::api::copyTruncated(sha256_out, sha256_cap, it->second.second);
+    }
+    return 1;
 }

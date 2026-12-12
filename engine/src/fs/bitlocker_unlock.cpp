@@ -85,6 +85,25 @@ struct PasswordKeyData {
     uint64_t count;
 };
 
+void scrubMemory(void* p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
+void stretchInitialHash(const uint8_t initialSha256[32], const uint8_t salt[16], uint8_t out[32]) {
+    PasswordKeyData data{};
+    std::memcpy(data.initialSha256, initialSha256, 32);
+    std::memcpy(data.salt, salt, 16);
+    for (uint64_t i = 0; i < 0xfffff; ++i) {
+        data.count = i;
+        crypto::sha256(reinterpret_cast<const uint8_t*>(&data), sizeof(data), data.lastSha256);
+    }
+    data.count = 0xfffff;
+    crypto::sha256(reinterpret_cast<const uint8_t*>(&data), sizeof(data), out);
+    scrubMemory(&data, sizeof(data));
+}
+
 bool decryptKeyBlob(const uint8_t key[32], const uint8_t* blob, size_t blobLen,
                     std::vector<uint8_t>& plain) {
     if (!blob || blobLen < 12 + 16 + 8) return false;
@@ -92,28 +111,55 @@ bool decryptKeyBlob(const uint8_t key[32], const uint8_t* blob, size_t blobLen,
     if (encSize < 28 || static_cast<size_t>(8 + encSize) > blobLen) return false;
     const uint8_t* enc = blob + 8;
     size_t ctLen = encSize;
-    if (ctLen < 28) return false;
-    plain.resize(ctLen - 16);
-    if (!crypto::aesCcmDecrypt(key, enc, enc + 12, ctLen - 12, plain.data(), plain.size())) {
-        plain.clear();
-        return false;
+    if (ctLen <= 28) return false;
+    const size_t ptLen = ctLen - 12 - 16;
+    plain.resize(ptLen);
+    // Real Microsoft BitLocker FVE_DATUM_AES_CCM: [nonce:12][tag:16][ct:ptLen].
+    if (crypto::aesCcmDecryptDetached(key, enc, enc + 12, enc + 28, ptLen, plain.data())) {
+        return true;
     }
-    return true;
+    // Compatibility fallback for trailing-tag RFC 3610 fixtures: [nonce:12][ct:ptLen][tag:16].
+    if (crypto::aesCcmDecrypt(key, enc, enc + 12, ctLen - 12, plain.data(), ptLen)) {
+        return true;
+    }
+    plain.clear();
+    return false;
 }
 
 bool decryptAesCcmValue(const uint8_t key[32], const uint8_t* val, size_t vlen,
                          std::vector<uint8_t>& plain) {
-    if (!val || vlen < 12 + 16 + 8) return false;
-    plain.resize(vlen - 12 - 16);
-    if (!crypto::aesCcmDecrypt(key, val, val + 12, vlen - 12, plain.data(), plain.size())) {
-        plain.clear();
-        return false;
+    if (!val || vlen <= 12 + 16) return false;
+    const size_t ptLen = vlen - 12 - 16;
+    plain.resize(ptLen);
+    // Real Microsoft BitLocker FVE_DATUM_AES_CCM: [nonce:12][tag:16][ct:ptLen].
+    if (crypto::aesCcmDecryptDetached(key, val, val + 12, val + 28, ptLen, plain.data())) {
+        return true;
     }
-    return true;
+    // Compatibility fallback for trailing-tag RFC 3610 fixtures.
+    if (crypto::aesCcmDecrypt(key, val, val + 12, vlen - 12, plain.data(), ptLen)) {
+        return true;
+    }
+    plain.clear();
+    return false;
 }
 
 bool parseDecryptedKey(const std::vector<uint8_t>& plain, uint32_t wantType,
                        std::vector<uint8_t>& keyOut) {
+    // Real Microsoft BitLocker FVE_DATUM_KEY (12-byte header):
+    //   u16 datum_size, u16 entry_type, u16 value_type (0x0001 = KEY),
+    //   u16 error_status, u32 encryption_method, raw key bytes at offset 12.
+    if (plain.size() >= 12 + 16) {
+        const uint16_t datumSize = le16(plain.data());
+        const uint16_t valueType = le16(plain.data() + 4);
+        if (valueType == 0x0001u && datumSize >= 12 + 16 && datumSize <= plain.size()) {
+            const size_t klen = datumSize - 12u;
+            if (klen == 16 || klen == 32 || klen == 64) {
+                keyOut.assign(plain.begin() + 12, plain.begin() + 12 + static_cast<ptrdiff_t>(klen));
+                return true;
+            }
+        }
+    }
+    // Legacy synthetic fixture format: u32 keySize, u32 keyType, key @16.
     if (plain.size() < 16) return false;
     uint32_t keySize = le32(plain.data());
     uint32_t keyType = le32(plain.data() + 4);
@@ -278,13 +324,16 @@ bool deriveKeyFromPassword(const std::string& passwordUtf8, const ProtectorMater
         deriveBitLockerPasswordKey(passwordUtf8, material.stretchSalt, out);
         return true;
     }
+    if (material.stretchSalt) {
+        return deriveBitLockerRecoveryKey(passwordUtf8, material.stretchSalt, out);
+    }
     stretchRecoveryPassword(passwordUtf8, out);
     return true;
 }
 
 bool decryptProtectorBlob(const uint8_t key[32], const ProtectorMaterial& material,
                           std::vector<uint8_t>& plain) {
-    if (material.passwordKdf) {
+    if (material.passwordKdf || material.stretchSalt != nullptr) {
         return decryptAesCcmValue(key, material.aesBlob, material.aesBlobLen, plain);
     }
     return decryptKeyBlob(key, material.aesBlob, material.aesBlobLen, plain);
@@ -322,26 +371,34 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
 
     uint8_t derived[32];
     if (!deriveKeyFromPassword(keyPhrase, material, derived)) {
+        scrubMemory(derived, sizeof(derived));
         result.error = "password key derivation failed";
         return result;
     }
 
     std::vector<uint8_t> vmkPlain;
     if (!decryptProtectorBlob(derived, material, vmkPlain)) {
+        scrubMemory(derived, sizeof(derived));
+        scrubMemory(vmkPlain.data(), vmkPlain.size());
         result.error = protectType == kProtectPassword ? "password rejected or corrupt VMK blob"
                                                        : "recovery password rejected or corrupt clear-key blob";
         return result;
     }
+    scrubMemory(derived, sizeof(derived));
 
     std::vector<uint8_t> vmk;
     if (!parseDecryptedKey(vmkPlain, kKeyTypeVmk, vmk) || vmk.size() != 32) {
+        scrubMemory(vmkPlain.data(), vmkPlain.size());
+        scrubMemory(vmk.data(), vmk.size());
         result.error = "VMK unwrap failed";
         return result;
     }
+    scrubMemory(vmkPlain.data(), vmkPlain.size());
 
     const uint8_t* fvekValue = nullptr;
     size_t fvekLen = 0;
-    if (!findLegacyEntry(meta, kEntryFvek, fvekValue, fvekLen)) {
+    // Standard FVE metadata walk first; fall back to legacy entry layout only if absent.
+    if (meta.size() >= 64 + 12) {
         uint32_t headerSize = le32(meta.data() + 64 + 8);
         size_t pos = 64 + headerSize;
         while (pos + 8 <= meta.size()) {
@@ -357,6 +414,10 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
         }
     }
     if (!fvekValue || fvekLen == 0) {
+        findLegacyEntry(meta, kEntryFvek, fvekValue, fvekLen);
+    }
+    if (!fvekValue || fvekLen == 0) {
+        scrubMemory(vmk.data(), vmk.size());
         result.error = "FVEK entry (0x0003) not found";
         return result;
     }
@@ -364,15 +425,21 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
     std::vector<uint8_t> fvekPlain;
     if (!decryptKeyBlob(vmk.data(), fvekValue, fvekLen, fvekPlain) &&
         !decryptAesCcmValue(vmk.data(), fvekValue, fvekLen, fvekPlain)) {
+        scrubMemory(vmk.data(), vmk.size());
+        scrubMemory(fvekPlain.data(), fvekPlain.size());
         result.error = "FVEK decrypt failed";
         return result;
     }
+    scrubMemory(vmk.data(), vmk.size());
 
     std::vector<uint8_t> fvek;
     if (!parseDecryptedKey(fvekPlain, kKeyTypeFvek, fvek) || (fvek.size() != 32 && fvek.size() != 64)) {
+        scrubMemory(fvekPlain.data(), fvekPlain.size());
+        scrubMemory(fvek.data(), fvek.size());
         result.error = "FVEK parse failed";
         return result;
     }
+    scrubMemory(fvekPlain.data(), fvekPlain.size());
 
     result.fvek = std::move(fvek);
     result.success = true;
@@ -385,16 +452,39 @@ void deriveBitLockerPasswordKey(const std::string& passwordUtf8, const uint8_t s
                                 uint8_t out[32]) {
     uint8_t passwordHash[32];
     hashPasswordUtf8(passwordUtf8, passwordHash);
+    stretchInitialHash(passwordHash, salt, out);
+    scrubMemory(passwordHash, sizeof(passwordHash));
+}
 
-    PasswordKeyData data{};
-    std::memcpy(data.initialSha256, passwordHash, 32);
-    std::memcpy(data.salt, salt, 16);
-    for (uint64_t i = 0; i < 0xfffff; ++i) {
-        data.count = i;
-        crypto::sha256(reinterpret_cast<const uint8_t*>(&data), sizeof(data), data.lastSha256);
+bool deriveBitLockerRecoveryKey(const std::string& recoveryDigits, const uint8_t salt[16],
+                                uint8_t out[32]) {
+    if (!salt || !out) return false;
+    const std::string digits = normalizeBitLockerRecoveryPassword(recoveryDigits);
+    if (digits.size() != 48) return false;
+    uint8_t raw16[16];
+    for (int g = 0; g < 8; ++g) {
+        uint32_t groupVal = 0;
+        for (int d = 0; d < 6; ++d) {
+            groupVal = groupVal * 10u + static_cast<uint32_t>(digits[static_cast<size_t>(g * 6 + d)] - '0');
+        }
+        if ((groupVal % 11u) != 0) {
+            scrubMemory(raw16, sizeof(raw16));
+            return false;
+        }
+        const uint32_t word = groupVal / 11u;
+        if (word > 0xFFFFu) {
+            scrubMemory(raw16, sizeof(raw16));
+            return false;
+        }
+        raw16[g * 2] = static_cast<uint8_t>(word & 0xFFu);
+        raw16[g * 2 + 1] = static_cast<uint8_t>((word >> 8) & 0xFFu);
     }
-    data.count = 0xfffff;
-    crypto::sha256(reinterpret_cast<const uint8_t*>(&data), sizeof(data), out);
+    uint8_t initialHash[32];
+    crypto::sha256(raw16, sizeof(raw16), initialHash);
+    scrubMemory(raw16, sizeof(raw16));
+    stretchInitialHash(initialHash, salt, out);
+    scrubMemory(initialHash, sizeof(initialHash));
+    return true;
 }
 
 void stretchBitLockerRecoveryKey(const std::string& recoveryDigits, uint8_t out[32]) {

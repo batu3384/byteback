@@ -157,7 +157,8 @@ bool descriptorParentHint(const uint8_t* d, size_t n, std::string& hint) {
 }
 
 bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                        std::string& err, const std::string& imagePath) {
+                        std::string& err, const std::string& imagePath,
+                        std::vector<std::string>& visited) {
     payload.clear();
     if (!image || n < 512 || std::memcmp(image, "KDMV", 4) != 0) {
         err = "not a VMDK sparse header";
@@ -170,7 +171,7 @@ bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pa
     const uint64_t descOff = readLe64(image + 28);
     const uint64_t descSize = readLe64(image + 36);
     const uint32_t gtesPerGt = readLe32(image + 44);
-    const uint64_t gdOff = readLe64(image + 56);
+    uint64_t gdOff = readLe64(image + 56);
     const uint16_t compress = readLe16(image + 77);
     if (version < 1 || version > 3) {
         err = "unsupported VMDK version";
@@ -189,12 +190,20 @@ bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pa
         err = "invalid VMDK grain table";
         return false;
     }
+    if (capacity > UINT64_MAX / 512) {
+        err = "VMDK capacity overflow";
+        return false;
+    }
     const uint64_t virtBytes = capacity * 512;
     if (virtBytes > kVhdFamilyMaxExpandBytes) {
         err = "VMDK virtual size exceeds 64 MiB cap";
         return false;
     }
     if (descSize > 0 && descOff > 0) {
+        if (descSize > UINT64_MAX / 512 || descOff > UINT64_MAX / 512) {
+            err = "VMDK descriptor out of range";
+            return false;
+        }
         const uint64_t descBytes = descSize * 512;
         const uint64_t descByteOff = descOff * 512;
         if (descByteOff > n || descBytes > n - descByteOff) {
@@ -210,6 +219,7 @@ bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pa
             std::string hint;
             if (!descriptorParentHint(image + static_cast<size_t>(descByteOff),
                                       static_cast<size_t>(descBytes), hint) ||
+                hint == "." || hint == ".." ||
                 hint.find('\\') != std::string::npos || hint.find('/') != std::string::npos ||
                 hint.find(':') != std::string::npos) {
                 err = "VMDK parentFileNameHint invalid";
@@ -221,13 +231,31 @@ bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pa
                 err = "VMDK parent path invalid";
                 return false;
             }
-            if (!extractVhdFile(parentPath, payload, err)) return false;
+            if (!extractVhdFileDepth(parentPath, payload, err, visited)) return false;
         }
     }
     const uint64_t numGrains = (capacity + grainSize - 1) / grainSize;
     const uint64_t numGts = (numGrains + gtesPerGt - 1) / gtesPerGt;
     if (numGts == 0 || numGts > 4096) {
         err = "invalid VMDK grain directory";
+        return false;
+    }
+    // StreamOptimized VMDK (OVA/ESXi): gdOffset == UINT64_MAX (GD_AT_END) stores
+    // the real SparseExtentHeader in the second-to-last 512B sector (before EOS marker).
+    if (gdOff == UINT64_MAX && n >= 1536) {
+        for (size_t back = 1024; back <= 2048 && back <= n; back += 512) {
+            const uint8_t* ftr = image + (n - back);
+            if (std::memcmp(ftr, "KDMV", 4) == 0) {
+                const uint64_t ftrGd = readLe64(ftr + 56);
+                if (ftrGd > 0 && ftrGd != UINT64_MAX) {
+                    gdOff = ftrGd;
+                    break;
+                }
+            }
+        }
+    }
+    if (gdOff > UINT64_MAX / 512) {
+        err = "VMDK grain directory out of range";
         return false;
     }
     const uint64_t gdByteOff = gdOff * 512;
@@ -260,9 +288,14 @@ bool extractVmdkPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pa
             if (grainIndex >= numGrains) break;
             const uint32_t grainSector = readLe32(gt + static_cast<size_t>(gte) * 4);
             if (grainSector == 0) continue;
-            const uint64_t srcOff = static_cast<uint64_t>(grainSector) * 512;
             const uint64_t dstOff = grainIndex * grainBytes;
             const size_t chunk = static_cast<size_t>(std::min(grainBytes, virtBytes - dstOff));
+            // VMDK v2/v3 zero-grain sentinel (flags bit 17): grainSector == 1 means explicit zeros.
+            if (grainSector == 1 && (flags & (1u << 17)) != 0) {
+                std::memset(payload.data() + static_cast<size_t>(dstOff), 0, chunk);
+                continue;
+            }
+            const uint64_t srcOff = static_cast<uint64_t>(grainSector) * 512;
             if (srcOff > n) {
                 err = "VMDK grain out of range";
                 payload.clear();
@@ -345,7 +378,8 @@ bool findVdiParentPath(const std::string& childPath, const uint8_t* parentUuid, 
 }
 
 bool extractVdiPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                       std::string& err, const std::string& imagePath) {
+                       std::string& err, const std::string& imagePath,
+                       std::vector<std::string>& visited) {
     payload.clear();
     if (!image || n < 400 || readLe32(image + 64) != 0xBEDA107Fu) {
         err = "not a VDI header";
@@ -373,7 +407,7 @@ bool extractVdiPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
             err = "VDI parent path invalid";
             return false;
         }
-        if (!extractVhdFile(parentPath, payload, err)) return false;
+        if (!extractVhdFileDepth(parentPath, payload, err, visited)) return false;
     } else if (type != 1 && type != 2) {
         err = "unsupported VDI type";
         return false;
@@ -425,7 +459,8 @@ constexpr uint64_t kQcowOffMask = 0x00fffffffffffe00ULL;
 constexpr uint64_t kQcowCompressed = 1ull << 62;
 
 bool extractQcow2Payload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                         std::string& err, const std::string& imagePath) {
+                         std::string& err, const std::string& imagePath,
+                         std::vector<std::string>& visited) {
     payload.clear();
     if (!image || n < 72 || std::memcmp(image, "QFI\xfb", 4) != 0) {
         err = "not a QCOW2 header";
@@ -452,7 +487,8 @@ bool extractQcow2Payload(const uint8_t* image, size_t n, std::vector<uint8_t>& p
                          backLen);
         const auto z = hint.find('\0');
         if (z != std::string::npos) hint.resize(z);
-        if (hint.empty() || hint.find('\\') != std::string::npos ||
+        if (hint.empty() || hint == "." || hint == ".." ||
+            hint.find('\\') != std::string::npos ||
             hint.find('/') != std::string::npos || hint.find(':') != std::string::npos) {
             err = "QCOW2 backing file name invalid";
             return false;
@@ -463,7 +499,7 @@ bool extractQcow2Payload(const uint8_t* image, size_t n, std::vector<uint8_t>& p
             err = "QCOW2 backing path invalid";
             return false;
         }
-        if (!extractVhdFile(parentPath, payload, err)) return false;
+        if (!extractVhdFileDepth(parentPath, payload, err, visited)) return false;
     }
     const uint32_t clusterBits = readBe32(image + 20);
     const uint64_t virt = readBe64(image + 24);
@@ -530,15 +566,16 @@ bool extractQcow2Payload(const uint8_t* image, size_t n, std::vector<uint8_t>& p
             const uint64_t cmask = (1ull << (clusterBits - 8u)) - 1u;
             const uint64_t nb = ((l2e >> cshift) & cmask) + 1u;
             const uint64_t host = l2e & ((1ull << cshift) - 1u);
-            const uint64_t nComp = nb * 512u;
-            if (host == 0 || nb == 0 || host > n || nComp > n - host) {
+            // QEMU QCOW2 spec: compressed cluster length is nb*512 - (host & 511).
+            const uint64_t nComp = nb * 512u - (host & 511u);
+            if (host == 0 || nb == 0 || nComp == 0 || host > n || nComp > n - host) {
                 err = "QCOW2 compressed cluster out of range";
                 payload.clear();
                 return false;
             }
             z_stream zs;
             std::memset(&zs, 0, sizeof(zs));
-            if (inflateInit2(&zs, -12) != Z_OK) {
+            if (inflateInit2(&zs, -15) != Z_OK) {
                 err = "QCOW2 compressed cluster inflate init failed";
                 payload.clear();
                 return false;
@@ -559,7 +596,11 @@ bool extractQcow2Payload(const uint8_t* image, size_t n, std::vector<uint8_t>& p
             std::memcpy(payload.data() + static_cast<size_t>(virtOff), plain.data(), chunk);
             continue;
         }
-        if (l2e & 1ull) continue;
+        if (l2e & 1ull) {
+            // QCOW2 v3 QCOW_OFLAG_ZERO explicitly masks backing-file data with zeros.
+            std::memset(payload.data() + static_cast<size_t>(virtOff), 0, chunk);
+            continue;
+        }
         const uint64_t host = l2e & kQcowOffMask;
         if (host == 0) continue;
         if (host > n || chunk > n - host) {
@@ -1186,18 +1227,20 @@ bool extractDmgPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
                 payload.clear();
                 return false;
             }
-            if (type == kDmgZero) continue;
+            // Standard UDIF zero-fill (0x00000000), sparse-zero (kDmgZero=2), and comment (0x7FFFFFFE).
+            if (type == 0u || type == kDmgZero || type == 0x7FFFFFFEu) continue;
             if (type != kDmgRaw && type != kDmgZlib && type != kDmgAdc) {
                 err = "UDIF compression not supported";
                 payload.clear();
                 return false;
             }
-            if (cOff > dataLen || cLen > dataLen - cOff) {
+            const uint64_t mishDataOff = readBe64(mish.data() + 24);
+            if (mishDataOff > dataLen || cOff > dataLen - mishDataOff || cLen > dataLen - mishDataOff - cOff) {
                 err = "UDIF run data fork out of range";
                 payload.clear();
                 return false;
             }
-            const uint8_t* src = image + dataOff + cOff;
+            const uint8_t* src = image + dataOff + mishDataOff + cOff;
             if (type == kDmgRaw) {
                 const size_t ncopy = static_cast<size_t>(std::min(cLen, destLen));
                 std::memcpy(payload.data() + static_cast<size_t>(destOff), src, ncopy);
@@ -1276,22 +1319,23 @@ std::vector<uint8_t> wrapDmg(const std::vector<uint8_t>& payload, uint32_t block
     return out;
 }
 
-bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                       std::string& err, const std::string& imagePath) {
+bool extractVhdPayloadDepth(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
+                            std::string& err, const std::string& imagePath,
+                            std::vector<std::string>& visited) {
     if (image && n >= 4 && std::memcmp(image, "QFI\xfb", 4) == 0) {
-        return extractQcow2Payload(image, n, payload, err, imagePath);
+        return extractQcow2Payload(image, n, payload, err, imagePath, visited);
     }
     if (image && n >= kDmgKoly && std::memcmp(image + (n - kDmgKoly), "koly", 4) == 0) {
         return extractDmgPayload(image, n, payload, err);
     }
     if (image && n >= 8 && std::memcmp(image, "vhdxfile", 8) == 0) {
-        return extractVhdxPayload(image, n, payload, err, imagePath);
+        return extractVhdxPayload(image, n, payload, err, imagePath, visited);
     }
     if (image && n >= 4 && std::memcmp(image, "KDMV", 4) == 0) {
-        return extractVmdkPayload(image, n, payload, err, imagePath);
+        return extractVmdkPayload(image, n, payload, err, imagePath, visited);
     }
     if (image && n >= 68 && readLe32(image + 64) == 0xBEDA107Fu) {
-        return extractVdiPayload(image, n, payload, err, imagePath);
+        return extractVdiPayload(image, n, payload, err, imagePath, visited);
     }
     payload.clear();
     if (!image || n < kVhdFooter) {
@@ -1335,7 +1379,7 @@ bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
         return false;
     }
     const uint64_t dataOffset = readBe64(f + 0x10);
-    if (dataOffset > n - kDynHeader) {
+    if (n < kDynHeader || dataOffset > n - kDynHeader) {
         err = "dynamic VHD header out of range";
         return false;
     }
@@ -1350,17 +1394,23 @@ bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
     }
     if (diskType == kVhdTypeDifferencing) {
         std::string hint;
+        // Real Microsoft VHD Dynamic Header +64 stores Parent Unicode Name in UTF-16BE
+        // (0x00, ch); also accept UTF-16LE (ch, 0x00) for legacy fixtures.
+        const bool isBe = (h[64] == 0 && h[65] != 0);
         for (size_t i = 0; i < 255; ++i) {
-            const uint8_t lo = h[64 + i * 2];
-            const uint8_t hi = h[64 + i * 2 + 1];
-            if (lo == 0 && hi == 0) break;
+            const uint8_t b0 = h[64 + i * 2];
+            const uint8_t b1 = h[64 + i * 2 + 1];
+            if (b0 == 0 && b1 == 0) break;
+            const uint8_t hi = isBe ? b0 : b1;
+            const uint8_t lo = isBe ? b1 : b0;
             if (hi != 0) {
                 err = "VHD parent name invalid";
                 return false;
             }
             hint.push_back(static_cast<char>(lo));
         }
-        if (hint.empty() || hint.find('\\') != std::string::npos ||
+        if (hint.empty() || hint == "." || hint == ".." ||
+            hint.find('\\') != std::string::npos ||
             hint.find('/') != std::string::npos || hint.find(':') != std::string::npos) {
             err = "VHD parent name invalid";
             return false;
@@ -1371,7 +1421,7 @@ bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
             err = "VHD parent path invalid";
             return false;
         }
-        if (!extractVhdFile(parentPath, payload, err)) return false;
+        if (!extractVhdFileDepth(parentPath, payload, err, visited)) return false;
     }
     const uint64_t tableOffset = readBe64(h + 16);
     const uint32_t entries = readBe32(h + 28);
@@ -1404,20 +1454,69 @@ bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
         const uint64_t virtOff = static_cast<uint64_t>(i) * blockSize;
         if (virtOff >= virtualSize) break;
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(blockSize, virtualSize - virtOff));
-        const uint64_t dataOff = static_cast<uint64_t>(sector) * 512 + bitmapBytes;
+        const uint64_t bmOff = static_cast<uint64_t>(sector) * 512;
+        const uint64_t dataOff = bmOff + bitmapBytes;
         if (dataOff > n || chunk > n - dataOff) {
             err = "dynamic VHD block out of range";
             payload.clear();
             return false;
         }
-        std::memcpy(payload.data() + static_cast<size_t>(virtOff), image + static_cast<size_t>(dataOff),
-                    chunk);
+        const uint8_t* bm = image + static_cast<size_t>(bmOff);
+        bool anyBitSet = false;
+        const size_t nSec = (chunk + 511) / 512;
+        for (size_t s = 0; s < (nSec + 7) / 8 && s < bitmapBytes; ++s) {
+            if (bm[s] != 0) { anyBitSet = true; break; }
+        }
+        if (anyBitSet || diskType == kVhdTypeDifferencing) {
+            for (size_t s = 0; s < nSec; ++s) {
+                const bool present = (s / 8 < bitmapBytes) &&
+                                     ((bm[s / 8] & (0x80u >> (s % 8))) != 0);
+                const size_t secOff = s * 512;
+                const size_t copyLen = std::min<size_t>(512, chunk - secOff);
+                if (present) {
+                    std::memcpy(payload.data() + static_cast<size_t>(virtOff) + secOff,
+                                image + static_cast<size_t>(dataOff) + secOff, copyLen);
+                } else if (diskType != kVhdTypeDifferencing) {
+                    std::memset(payload.data() + static_cast<size_t>(virtOff) + secOff, 0, copyLen);
+                }
+            }
+        } else {
+            std::memcpy(payload.data() + static_cast<size_t>(virtOff), image + static_cast<size_t>(dataOff),
+                        chunk);
+        }
     }
     return true;
 }
 
-bool extractVhdFile(const std::string& path, std::vector<uint8_t>& payload, std::string& err) {
+bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
+                       std::string& err, const std::string& imagePath) {
+    std::vector<std::string> visited;
+    if (!imagePath.empty()) {
+        std::error_code ec;
+        auto canon = std::filesystem::weakly_canonical(utf8Path(imagePath), ec);
+        visited.push_back(ec ? imagePath : pathToUtf8(canon));
+    }
+    return extractVhdPayloadDepth(image, n, payload, err, imagePath, visited);
+}
+
+bool extractVhdFileDepth(const std::string& path, std::vector<uint8_t>& payload, std::string& err,
+                         std::vector<std::string>& visited) {
     payload.clear();
+    if (visited.size() >= kMaxVirtualDiskChainDepth) {
+        err = "virtual disk parent chain exceeds maximum depth";
+        return false;
+    }
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(utf8Path(path), ec);
+    const std::string key = ec ? path : pathToUtf8(canon);
+    for (const auto& seen : visited) {
+        if (seen == key) {
+            err = "virtual disk parent cycle detected";
+            return false;
+        }
+    }
+    visited.push_back(key);
+
     std::ifstream in(utf8Path(path), std::ios::binary | std::ios::ate);
     if (!in) {
         err = "could not open VHD/VHDX/VMDK/VDI/QCOW2 file";
@@ -1436,7 +1535,163 @@ bool extractVhdFile(const std::string& path, std::vector<uint8_t>& payload, std:
         err = "could not read virtual disk file";
         return false;
     }
-    return extractVhdPayload(image.data(), image.size(), payload, err, path);
+    return extractVhdPayloadDepth(image.data(), image.size(), payload, err, path, visited);
+}
+
+bool extractVhdFile(const std::string& path, std::vector<uint8_t>& payload, std::string& err) {
+    std::vector<std::string> visited;
+    return extractVhdFileDepth(path, payload, err, visited);
+}
+
+namespace {
+
+class FixedVhdByteSource final : public ByteSource {
+public:
+    FixedVhdByteSource(std::unique_ptr<ByteSource> backing, uint64_t virtualSize)
+        : backing_(std::move(backing)), virtualSize_(virtualSize) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > virtualSize_ || len > virtualSize_ - offset) {
+            lastErr_ = "fixed VHD read out of range";
+            return false;
+        }
+        if (!backing_->read(offset, buf, len)) {
+            lastErr_ = backing_->lastError();
+            return false;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return virtualSize_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::unique_ptr<ByteSource> backing_;
+    uint64_t virtualSize_ = 0;
+    std::string lastErr_;
+};
+
+class DynamicVhdByteSource final : public ByteSource {
+public:
+    DynamicVhdByteSource(std::unique_ptr<ByteSource> backing, uint64_t virtualSize,
+                         uint32_t blockSize, uint32_t bitmapBytes, std::vector<uint32_t> bat)
+        : backing_(std::move(backing)),
+          virtualSize_(virtualSize),
+          blockSize_(blockSize),
+          bitmapBytes_(bitmapBytes),
+          bat_(std::move(bat)) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > virtualSize_ || len > virtualSize_ - offset) {
+            lastErr_ = "dynamic VHD read out of range";
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t pos = offset + done;
+            const uint64_t blkIdx = pos / blockSize_;
+            const uint64_t inBlk = pos % blockSize_;
+            const size_t chunk = static_cast<size_t>(
+                std::min<uint64_t>(len - done, blockSize_ - inBlk));
+            if (blkIdx >= bat_.size() || bat_[static_cast<size_t>(blkIdx)] == 0xFFFFFFFFu) {
+                std::memset(buf + done, 0, chunk);
+            } else {
+                const uint64_t dataOff =
+                    static_cast<uint64_t>(bat_[static_cast<size_t>(blkIdx)]) * 512ull +
+                    bitmapBytes_ + inBlk;
+                if (!backing_->read(dataOff, buf + done, chunk)) {
+                    lastErr_ = backing_->lastError();
+                    return false;
+                }
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return virtualSize_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::unique_ptr<ByteSource> backing_;
+    uint64_t virtualSize_ = 0;
+    uint32_t blockSize_ = 0;
+    uint32_t bitmapBytes_ = 0;
+    std::vector<uint32_t> bat_;
+    std::string lastErr_;
+};
+
+} // namespace
+
+std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err) {
+    err.clear();
+    std::string ioErr;
+    auto backing = openFileByteSource(path, ioErr);
+    if (!backing) return nullptr;
+    const uint64_t fileSize = backing->size();
+    if (fileSize < kVhdFooter) return nullptr;
+
+    uint8_t magic[8]{};
+    if (!backing->read(0, magic, sizeof(magic))) return nullptr;
+    if (std::memcmp(magic, "vhdxfile", 8) == 0) {
+        return openVhdxByteSource(path, err);
+    }
+
+    // Check Connectix VHD footer at EOF.
+    uint8_t footer[kVhdFooter]{};
+    if (!backing->read(fileSize - kVhdFooter, footer, kVhdFooter)) return nullptr;
+    if (std::memcmp(footer, "conectix", 8) != 0) return nullptr;
+    if (readBe32(footer + 0x40) != onesComplementSum(footer, kVhdFooter, 0x40, 4)) return nullptr;
+
+    const uint32_t diskType = readBe32(footer + 0x3C);
+    const uint64_t virtualSize = readBe64(footer + 0x30);
+    if (virtualSize == 0 || (virtualSize % 512) != 0) return nullptr;
+
+    if (diskType == kVhdTypeFixed) {
+        if (virtualSize > fileSize - kVhdFooter) return nullptr;
+        return std::make_unique<FixedVhdByteSource>(std::move(backing), virtualSize);
+    }
+    if (diskType != kVhdTypeDynamic) {
+        return nullptr; // Differencing VHD falls back to extractVhdFile()
+    }
+    const uint64_t dataOffset = readBe64(footer + 0x10);
+    if (fileSize < kDynHeader || dataOffset > fileSize - kDynHeader) return nullptr;
+    uint8_t dyn[kDynHeader]{};
+    if (!backing->read(dataOffset, dyn, kDynHeader)) return nullptr;
+    if (std::memcmp(dyn, "cxsparse", 8) != 0) return nullptr;
+    if (readBe32(dyn + 36) != onesComplementSum(dyn, kDynHeader, 36, 4)) return nullptr;
+
+    const uint64_t tableOffset = readBe64(dyn + 16);
+    const uint32_t entries = readBe32(dyn + 28);
+    const uint32_t blockSize = readBe32(dyn + 32);
+    if (blockSize < 512 || blockSize > (2u << 20) || (blockSize & (blockSize - 1)) != 0) return nullptr;
+    if (entries == 0 || entries > (4u << 20)) return nullptr;
+    const uint64_t batBytes = static_cast<uint64_t>(entries) * 4ull;
+    if (tableOffset > fileSize || batBytes > fileSize - tableOffset) return nullptr;
+
+    uint32_t bitmapBytes = ((blockSize / 512) + 7) / 8;
+    bitmapBytes = (bitmapBytes + 511) / 512 * 512;
+
+    std::vector<uint8_t> rawBat(static_cast<size_t>(batBytes));
+    if (!backing->read(tableOffset, rawBat.data(), rawBat.size())) return nullptr;
+    std::vector<uint32_t> bat(entries);
+    for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t sec = readBe32(rawBat.data() + static_cast<size_t>(i) * 4);
+        bat[i] = sec;
+        if (sec == 0xFFFFFFFFu) continue;
+        const uint64_t virtOff = static_cast<uint64_t>(i) * blockSize;
+        if (virtOff >= virtualSize) break;
+        const uint64_t chunk = std::min<uint64_t>(blockSize, virtualSize - virtOff);
+        const uint64_t dataOff = static_cast<uint64_t>(sec) * 512ull + bitmapBytes;
+        if (dataOff > fileSize || chunk > fileSize - dataOff) {
+            err = "dynamic VHD block out of range";
+            return nullptr;
+        }
+    }
+    return std::make_unique<DynamicVhdByteSource>(std::move(backing), virtualSize, blockSize,
+                                                  bitmapBytes, std::move(bat));
 }
 
 } // namespace byteback

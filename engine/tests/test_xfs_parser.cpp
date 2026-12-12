@@ -38,9 +38,10 @@ void Wb64(std::vector<uint8_t>& v, size_t o, uint64_t x) {
 // ---- fixture spec ------------------------------------------------------------
 //
 // 2 AGs x 64 blocks x 512 bytes = 65536-byte image; 256-byte inodes (2 per
-// block). Inode N lives at:
-//   agOffset(N >> 6) + ((agino >> 1) << 9) + ((agino & 1) << 8)   [agino = N & 63]
-// e.g. ino 0x45 (AG1, agino 5) -> 0x8000 + 0x400 + 0x100 = 0x8500.
+// block; agblklog=6, inopblog=1 -> aginoBits=7 per xfs_format.h XFS_INO_TO_AGNO).
+// Inode N lives at:
+//   agOffset(N >> 7) + ((agino >> 1) << 9) + ((agino & 1) << 8)   [agino = N & 127]
+// e.g. ino 0x85 (AG1, agino 5) -> 0x8000 + 0x400 + 0x100 = 0x8500.
 struct Spec {
     uint32_t blocksize = 512;
     uint8_t blocklog = 9;
@@ -50,7 +51,7 @@ struct Spec {
     uint32_t agblocks = 64;
     uint8_t agblklog = 6;
     uint32_t agcount = 2;
-    uint64_t rootino = 0x45;
+    uint64_t rootino = 0x85;
     bool v3 = false;
     uint32_t agsInImage = 2;
 };
@@ -58,8 +59,9 @@ struct Spec {
 uint64_t AgBytes(const Spec& s, uint64_t ag) { return ag * s.agblocks * s.blocksize; }
 
 uint64_t InoOff(const Spec& s, uint64_t ino) {
-    const uint64_t agno = ino >> s.agblklog;
-    const uint64_t agino = ino & ((1ull << s.agblklog) - 1);
+    const uint32_t aginoBits = static_cast<uint32_t>(s.agblklog) + static_cast<uint32_t>(s.inopblog);
+    const uint64_t agno = ino >> aginoBits;
+    const uint64_t agino = ino & ((1ull << aginoBits) - 1);
     return AgBytes(s, agno) + ((agino >> s.inopblog) << s.blocklog) +
            ((agino & ((1u << s.inopblog) - 1)) << s.inodelog);
 }
@@ -226,7 +228,7 @@ TEST(XfsParser, SuperblockAcceptAndFields) {
         const XfsSuperblock& sb = p.superblock();
         EXPECT_EQ(sb.blocksize, 512u);
         EXPECT_EQ(sb.dblocks, 128u);
-        EXPECT_EQ(sb.rootino, 0x45u);
+        EXPECT_EQ(sb.rootino, 0x85u);
         EXPECT_EQ(sb.agblocks, 64u);
         EXPECT_EQ(sb.agcount, 2u);
         EXPECT_EQ(sb.versionnum, v3 ? 0xA005 : 0x2004);
@@ -269,7 +271,7 @@ TEST(XfsParser, BackupAg1SuperblockUsedWhenPrimaryWiped) {
     Spec s;
     auto img = BuildImage(s);
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
-    WriteSfDir(img, s, 0x45, 0x45, {{"alfa", 7}}, false);
+    WriteSfDir(img, s, 0x85, 0x85, {{"alfa", 7}}, false);
     img[0] = 'X';
     img[3] = 'A';
     DiskReader reader;
@@ -313,7 +315,7 @@ TEST(XfsParser, UnreadSecondarySbIsNotMissingFilesystem) {
     Spec s;
     auto img = BuildImage(s);
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
-    WriteSfDir(img, s, 0x45, 0x45, {{"alfa", 7}}, false);
+    WriteSfDir(img, s, 0x85, 0x85, {{"alfa", 7}}, false);
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
     // AG 1 copy of the superblock starts at agblocks*blocksize → sector 64.
@@ -330,10 +332,10 @@ TEST(XfsParser, UnreadRootInodeIsSentinelNotEmptyTree) {
     Spec s;
     auto img = BuildImage(s);
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
-    WriteSfDir(img, s, 0x45, 0x45, {{"alfa", 7}}, false);
+    WriteSfDir(img, s, 0x85, 0x85, {{"alfa", 7}}, false);
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
-    // rootino 0x45 lives at 0x8500 → sector 66. SB + AG1 copy stay readable.
+    // rootino 0x85 lives at 0x8500 → sector 66. SB + AG1 copy stay readable.
     reader.setMemoryFaultRange(66, 1);
     XfsParser p;
     ASSERT_TRUE(p.open(reader, 0));
@@ -356,9 +358,9 @@ TEST(XfsParser, UnopenedParserFails) {
 // ---- inode location (golden offsets) ------------------------------------------
 
 TEST(XfsParser, ReadInodeV2GoldenOffset) {
-    // ino 0x45 = AG1, agino 5 -> byte 0x8000 + (5>>1)<<9 + (5&1)<<8 = 0x8500.
+    // ino 0x85 = AG1, agino 5 -> byte 0x8000 + (5>>1)<<9 + (5&1)<<8 = 0x8500.
     auto img = BuildImage(Spec{});
-    const size_t off = static_cast<size_t>(InoOff(Spec{}, 0x45));
+    const size_t off = static_cast<size_t>(InoOff(Spec{}, 0x85));
     ASSERT_EQ(off, 0x8500u); // hand-computed hex literal
     Wb16(img, off, 0x494E);  // di_magic 'IN' — placed ONLY at the golden offset
     Wb64(img, off + 56, 0x1122334455667788ull); // di_size sentinel
@@ -368,26 +370,26 @@ TEST(XfsParser, ReadInodeV2GoldenOffset) {
     XfsParser p;
     ASSERT_TRUE(p.open(reader, 0));
     std::vector<uint8_t> raw;
-    ASSERT_TRUE(p.readInode(0x45, raw));
+    ASSERT_TRUE(p.readInode(0x85, raw));
     EXPECT_EQ(raw.size(), 256u);
     EXPECT_EQ(raw[0], 0x49u);
     EXPECT_EQ(raw[1], 0x4Eu);
     uint64_t sz = 0; // di_size BE64 @56 read back through the parser's IO path
     for (int i = 0; i < 8; ++i) sz = (sz << 8) | raw[56 + i];
     EXPECT_EQ(sz, 0x1122334455667788ull);
-    // ino 0x44 maps to 0x8400, which has no 'IN' magic -> honest failure.
+    // ino 0x84 maps to 0x8400, which has no 'IN' magic -> honest failure.
     std::vector<uint8_t> raw2;
-    EXPECT_FALSE(p.readInode(0x44, raw2));
+    EXPECT_FALSE(p.readInode(0x84, raw2));
     // Out-of-range AG -> rejected before IO.
-    EXPECT_FALSE(p.readInode(0x45 + (1ull << 6) * 2, raw2));
+    EXPECT_FALSE(p.readInode(0x85 + (1ull << 7) * 2, raw2));
 }
 
 TEST(XfsParser, ReadInodeV3GoldenOffset) {
     Spec s;
     s.v3 = true;
-    s.rootino = 0x44; // AG1, agino 4 -> 0x8000 + (4>>1)<<9 + 0 = 0x8400
+    s.rootino = 0x84; // AG1, agino 4 -> 0x8000 + (4>>1)<<9 + 0 = 0x8400
     auto img = BuildImage(s);
-    const size_t off = static_cast<size_t>(InoOff(s, 0x44));
+    const size_t off = static_cast<size_t>(InoOff(s, 0x84));
     ASSERT_EQ(off, 0x8400u); // hand-computed hex literal
     Wb16(img, off, 0x494E);
     img[off + 4] = 3; // di_version = 3
@@ -397,7 +399,7 @@ TEST(XfsParser, ReadInodeV3GoldenOffset) {
     XfsParser p;
     ASSERT_TRUE(p.open(reader, 0));
     std::vector<uint8_t> raw;
-    ASSERT_TRUE(p.readInode(0x44, raw));
+    ASSERT_TRUE(p.readInode(0x84, raw));
     EXPECT_EQ(raw[4], 3u);
 }
 
@@ -419,8 +421,8 @@ TEST(XfsParser, ExtentDecodeFlagAndMultiExtent) {
     fork.resize(16);
     AppendExtRec(fork, 0, 10, 100, 1);
     WriteInode(img, Spec{}, 7, 0x81A4 /*S_IFREG|0644*/, 2 /*FMT_EXTENTS*/, 0xCAFEBABE, fork);
-    // Root dir (ino 0x45) shortform -> "note" -> 7.
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"note", 7}}, false);
+    // Root dir (ino 0x85) shortform -> "note" -> 7.
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"note", 7}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -439,7 +441,7 @@ TEST(XfsParser, ExtentDecodeFlagAndMultiExtent) {
     const Hit* root = FindHit(hits, "/");
     ASSERT_NE(root, nullptr);
     EXPECT_TRUE(root->isDir);
-    EXPECT_EQ(root->ino, 0x45u);
+    EXPECT_EQ(root->ino, 0x85u);
 }
 
 // ---- shortform dir walk --------------------------------------------------------
@@ -448,7 +450,7 @@ TEST(XfsParser, ShortformDirWalk) {
     auto img = BuildImage(Spec{});
     WriteInode(img, Spec{}, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1)); // run (30720, 512)
     WriteInode(img, Spec{}, 8, 0x81A4, 2, 4096, OneExtentFork(61, 1));
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"alfa", 7}, {"beta.txt", 8}}, false);
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"alfa", 7}, {"beta.txt", 8}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -470,14 +472,15 @@ TEST(XfsParser, ShortformDirWalk) {
 TEST(XfsParser, DiMtimeSetsHitMtime) {
     auto img = BuildImage(Spec{});
     WriteInode(img, Spec{}, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"alfa", 7}}, false);
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"alfa", 7}}, false);
     Wb32(img, static_cast<size_t>(InoOff(Spec{}, 7)) + 40, 1577923200u);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
     XfsParser p;
     ASSERT_TRUE(p.open(reader, 0));
-    const Hit* a = FindHit(Walk(&p), "/alfa");
+    const auto hits = Walk(&p);
+    const Hit* a = FindHit(hits, "/alfa");
     ASSERT_NE(a, nullptr);
     EXPECT_EQ(a->mtime, 1577923200);
 }
@@ -491,13 +494,13 @@ TEST(XfsParser, BlockDirWalk) {
     {
         std::vector<uint8_t> f;
         AppendExtRec(f, 0, 0, 20, 1);
-        WriteInode(img, s, 0x45, 0x41ED, 2, 512, f);
+        WriteInode(img, s, 0x85, 0x41ED, 2, 512, f);
     }
     const size_t blk = static_cast<size_t>(20 * 512);
     // xfs_dir2_data_hdr: magic 'XD2B' BE32@0, bestfree[3] @4..16.
     Wb32(img, blk, 0x58443242);
-    WriteDataEntry(img, blk + 16, 0x45, ".");
-    WriteDataEntry(img, blk + 32, 0x45, "..");
+    WriteDataEntry(img, blk + 16, 0x85, ".");
+    WriteDataEntry(img, blk + 32, 0x85, "..");
     WriteDataEntry(img, blk + 48, 7, "doc");
     // xfs_dir2_data_unused: freetag BE16@64=0xffff, length BE16@66, tag at its end.
     Wb16(img, blk + 64, 0xFFFF);
@@ -532,12 +535,12 @@ TEST(XfsParser, UnreadBlockDirIsSentinelNotEmptyDirectory) {
     {
         std::vector<uint8_t> f;
         AppendExtRec(f, 0, 0, 20, 1);
-        WriteInode(img, s, 0x45, 0x41ED, 2, 512, f);
+        WriteInode(img, s, 0x85, 0x41ED, 2, 512, f);
     }
     const size_t blk = static_cast<size_t>(20 * 512);
     Wb32(img, blk, 0x58443242);
-    WriteDataEntry(img, blk + 16, 0x45, ".");
-    WriteDataEntry(img, blk + 32, 0x45, "..");
+    WriteDataEntry(img, blk + 16, 0x85, ".");
+    WriteDataEntry(img, blk + 32, 0x85, "..");
     WriteDataEntry(img, blk + 48, 7, "doc");
     WriteInode(img, s, 7, 0x81A4, 2, 1, OneExtentFork(50, 1));
 
@@ -558,12 +561,12 @@ TEST(XfsScan, UnreadDirSurfacesDiscoverySource) {
     {
         std::vector<uint8_t> f;
         AppendExtRec(f, 0, 0, 20, 1);
-        WriteInode(img, s, 0x45, 0x41ED, 2, 512, f);
+        WriteInode(img, s, 0x85, 0x41ED, 2, 512, f);
     }
     const size_t blk = static_cast<size_t>(20 * 512);
     Wb32(img, blk, 0x58443242);
-    WriteDataEntry(img, blk + 16, 0x45, ".");
-    WriteDataEntry(img, blk + 32, 0x45, "..");
+    WriteDataEntry(img, blk + 16, 0x85, ".");
+    WriteDataEntry(img, blk + 32, 0x85, "..");
     WriteDataEntry(img, blk + 48, 7, "doc");
     WriteInode(img, s, 7, 0x81A4, 2, 1, OneExtentFork(50, 1));
 
@@ -591,7 +594,7 @@ TEST(XfsParser, LeafDirWalkSkipsIndexBlocks) {
         std::vector<uint8_t> f;
         AppendExtRec(f, 0, 0, 20, 1);
         AppendExtRec(f, 1, 1, 21, 1);
-        WriteInode(img, s, 0x45, 0x41ED, 2, 1024, f);
+        WriteInode(img, s, 0x85, 0x41ED, 2, 1024, f);
     }
     const size_t data = static_cast<size_t>(20 * 512);
     Wb32(img, data, 0x58443244); // 'XD2D' xfs_dir2_data_hdr.magic
@@ -669,7 +672,7 @@ void WriteBtreeFile(std::vector<uint8_t>& img, const Spec& s, uint64_t ino,
 TEST(XfsParser, BtreeFileWalkV2) {
     auto img = BuildImage(Spec{});
     WriteBtreeFile(img, Spec{}, 7, 30, 0x424D4150 /*'BMAP'*/);
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"big", 7}}, false);
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"big", 7}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -688,7 +691,7 @@ TEST(XfsParser, BtreeFileWalkV2) {
 TEST(XfsParser, UnreadBmapLeafIsSentinelNotEmptyRuns) {
     auto img = BuildImage(Spec{});
     WriteBtreeFile(img, Spec{}, 7, 30, 0x424D4150 /*'BMAP'*/);
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"big", 7}}, false);
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"big", 7}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -709,10 +712,10 @@ TEST(XfsParser, BtreeFileWalkV3) {
     // 'BMA3' leaf with the 72-byte CRC header. Proves all three v3 offsets at once.
     Spec s;
     s.v3 = true;
-    s.rootino = 0x44;
+    s.rootino = 0x84;
     auto img = BuildImage(s);
     WriteBtreeFile(img, s, 7, 30, 0x424D4133 /*'BMA3'*/);
-    WriteSfDir(img, s, 0x44, 0x44, {{"big", 7}}, true); // dir3 sf entry (filetype byte)
+    WriteSfDir(img, s, 0x84, 0x84, {{"big", 7}}, true); // dir3 sf entry (filetype byte)
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -730,9 +733,9 @@ TEST(XfsParser, BtreeFileWalkV3) {
 
 TEST(XfsParser, CycleGuardTerminates) {
     auto img = BuildImage(Spec{});
-    // Root 0x45 -> "b" -> 0x46; 0x46 -> "a" -> 0x45 (back edge) and "s" -> itself.
-    WriteSfDir(img, Spec{}, 0x45, 0x45, {{"b", 0x46}}, false);
-    WriteSfDir(img, Spec{}, 0x46, 0x45, {{"a", 0x45}, {"s", 0x46}}, false);
+    // Root 0x85 -> "b" -> 0x86; 0x86 -> "a" -> 0x85 (back edge) and "s" -> itself.
+    WriteSfDir(img, Spec{}, 0x85, 0x85, {{"b", 0x86}}, false);
+    WriteSfDir(img, Spec{}, 0x86, 0x85, {{"a", 0x85}, {"s", 0x86}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -794,10 +797,10 @@ TEST(XfsParser, V3InodeCrcOkAndMismatch) {
 TEST(XfsScan, V3CrcMismatchLowersConfidenceKeepsFile) {
     Spec s;
     s.v3 = true;
-    s.rootino = 0x44;
+    s.rootino = 0x84;
     auto img = BuildImage(s);
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
-    WriteSfDir(img, s, 0x44, 0x44, {{"note", 7}}, true);
+    WriteSfDir(img, s, 0x84, 0x84, {{"note", 7}}, true);
     const size_t o = static_cast<size_t>(InoOff(s, 7));
     img[o + 2] ^= 0; // keep mode
     img[o + 56] ^= 0;
@@ -827,7 +830,7 @@ TEST(XfsScan, UnlinkedInodeEmitsDeletedFile) {
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
     Wb32(img, static_cast<size_t>(InoOff(s, 7)) + 16, 0); // di_nlink = 0
     WriteAgiUnlinked0(img, s, 0, 7);
-    WriteSfDir(img, s, 0x45, 0x45, {}, false); // not in the live namespace
+    WriteSfDir(img, s, 0x85, 0x85, {}, false); // not in the live namespace
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
@@ -853,7 +856,7 @@ TEST(XfsScan, TreeFileOnUnlinkedListIsNotDuplicated) {
     auto img = BuildImage(s);
     WriteInode(img, s, 7, 0x81A4, 2, 4096, OneExtentFork(60, 1));
     WriteAgiUnlinked0(img, s, 0, 7);
-    WriteSfDir(img, s, 0x45, 0x45, {{"note", 7}}, false);
+    WriteSfDir(img, s, 0x85, 0x85, {{"note", 7}}, false);
 
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);

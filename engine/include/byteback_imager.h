@@ -43,9 +43,13 @@ public:
     // before startImaging/startImagingFromReader.
     void setChunkSectorsForTest(uint32_t sectors) { chunkSectorsOverride_ = sectors; }
 
-    // MD5 hex of the imaged data; valid after imaging completes (EWF only,
-    // computed on the fly for both formats but only surfaced for EWF).
+    // MD5 and SHA-256 hex of the imaged data; valid after imaging completes.
     std::string lastImageMd5() const { return lastImageMd5_; }
+    std::string lastImageSha256() const { return lastImageSha256_; }
+
+    // Control whether an existing RAW .part + sidecar is resumed (default true)
+    // or discarded to restart fresh from sector 0.
+    void setAllowResume(bool allow) { allowResume_.store(allow); }
 
     // True when the last run ended before its source was fully read. The
     // bridge reports this explicitly — a completed image whose digest is
@@ -74,7 +78,9 @@ private:
     std::thread parkedThread_;
     std::atomic<uint64_t> badSectorReads_{0};
     std::atomic<uint32_t> chunkSectorsOverride_{0};
+    std::atomic<bool> allowResume_{true};
     std::string lastImageMd5_;
+    std::string lastImageSha256_;
     std::atomic<bool> lastRunStopped_{false};
 };
 

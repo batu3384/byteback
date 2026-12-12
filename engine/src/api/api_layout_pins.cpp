@@ -92,6 +92,11 @@ static_assert(BB_RECOVER_OK == 0, "BB_RECOVER_OK value changed");
 static_assert(BB_RECOVER_SOURCE_GONE == 1, "BB_RECOVER_SOURCE_GONE value changed");
 static_assert(BB_RECOVER_WRITE_FAILED == 2, "BB_RECOVER_WRITE_FAILED value changed");
 static_assert(BB_RECOVER_ABORTED == 3, "BB_RECOVER_ABORTED value changed");
+static_assert(BB_RECOVER_SKIPPED == 4, "BB_RECOVER_SKIPPED value changed");
+static_assert(BB_CONFLICT_RENAME == 0 && BB_CONFLICT_SKIP == 1 && BB_CONFLICT_OVERWRITE == 2,
+              "bb_conflict_policy values changed");
+static_assert(BB_STATUS_ALL == -1 && BB_STATUS_DELETED == 0 && BB_STATUS_EXISTING == 1 &&
+              BB_STATUS_RECONSTRUCTED == 2, "bb_status_filter values changed");
 
 static_assert(sizeof(bb_preview_info) == 324, "bb_preview_info size changed");
 static_assert(offsetof(bb_preview_info, mime) == 4, "bb_preview_info.mime offset changed");
@@ -110,6 +115,49 @@ static_assert(offsetof(bb_raid_info, block_bytes) == 16, "bb_raid_info.block_byt
 static_assert(offsetof(bb_raid_info, confidence) == 32, "bb_raid_info.confidence offset changed");
 static_assert(offsetof(bb_raid_info, member_order) == 40, "bb_raid_info.member_order offset changed");
 static_assert(sizeof(bb_raid_info) == 104, "bb_raid_info size changed");
+static_assert(offsetof(bb_raid_layout_report, stripe_candidates) == 120,
+              "bb_raid_layout_report.stripe_candidates offset changed");
+static_assert(sizeof(bb_raid_layout_report) == 248, "bb_raid_layout_report size changed");
+
+static_assert(std::is_trivially_copyable<bb_recover_options>::value &&
+              std::is_standard_layout<bb_recover_options>::value,
+              "bb_recover_options ABI safety");
+static_assert(sizeof(bb_recover_options) == 8, "bb_recover_options size changed");
+
+static_assert(std::is_trivially_copyable<bb_file_filter>::value &&
+              std::is_standard_layout<bb_file_filter>::value,
+              "bb_file_filter ABI safety");
+static_assert(offsetof(bb_file_filter, include_duplicates) == 4, "bb_file_filter.include_duplicates offset changed");
+static_assert(offsetof(bb_file_filter, folder_prefix) == 64, "bb_file_filter.folder_prefix offset changed");
+static_assert(sizeof(bb_file_filter) == 72, "bb_file_filter size changed");
+
+static_assert(std::is_trivially_copyable<bb_folder_entry>::value &&
+              std::is_standard_layout<bb_folder_entry>::value,
+              "bb_folder_entry ABI safety");
+static_assert(offsetof(bb_folder_entry, file_count) == 512, "bb_folder_entry.file_count offset changed");
+static_assert(sizeof(bb_folder_entry) == 528, "bb_folder_entry size changed");
+
+static_assert(std::is_trivially_copyable<bb_timeline_event>::value &&
+              std::is_standard_layout<bb_timeline_event>::value,
+              "bb_timeline_event ABI safety");
+static_assert(offsetof(bb_timeline_event, action) == 16, "bb_timeline_event.action offset changed");
+static_assert(offsetof(bb_timeline_event, filename) == 48, "bb_timeline_event.filename offset changed");
+static_assert(sizeof(bb_timeline_event) == 432, "bb_timeline_event size changed");
+
+static_assert(std::is_trivially_copyable<bb_file_entry_ex>::value &&
+              std::is_standard_layout<bb_file_entry_ex>::value,
+              "bb_file_entry_ex ABI safety");
+static_assert(sizeof(bb_file_entry_ex) == 1456, "bb_file_entry_ex size changed");
+
+static_assert(std::is_trivially_copyable<bb_category_counts>::value &&
+              std::is_standard_layout<bb_category_counts>::value,
+              "bb_category_counts ABI safety");
+static_assert(sizeof(bb_category_counts) == 80, "bb_category_counts size changed");
+
+static_assert(std::is_trivially_copyable<bb_scan_options_ex>::value &&
+              std::is_standard_layout<bb_scan_options_ex>::value,
+              "bb_scan_options_ex ABI safety");
+static_assert(sizeof(bb_scan_options_ex) == 56, "bb_scan_options_ex size changed");
 static_assert(BB_IMAGE_RAW == 0 && BB_IMAGE_EWF == 1, "bb_image_format values changed");
 static_assert(BB_IMAGE_RUNNING == 0 && BB_IMAGE_COMPLETE == 1 && BB_IMAGE_STOPPED == 2 && BB_IMAGE_FAILED == 3,
               "bb_image_state values changed");
@@ -128,3 +176,11 @@ static_assert(sizeof(bb_drive_health_info) == 176, "bb_drive_health_info size ch
 
 static_assert(sizeof(bb_file_entry) > 0, "bb_content_match_cb entry type missing");
 static_assert(sizeof(bb_continue_cb) == sizeof(void*), "bb_continue_cb must be a plain function pointer");
+
+static_assert(std::is_trivially_copyable<bb_case_info>::value &&
+              std::is_standard_layout<bb_case_info>::value,
+              "bb_case_info ABI safety");
+static_assert(offsetof(bb_case_info, investigator) == 128, "bb_case_info.investigator offset changed");
+static_assert(offsetof(bb_case_info, agency) == 256, "bb_case_info.agency offset changed");
+static_assert(offsetof(bb_case_info, notes) == 384, "bb_case_info.notes offset changed");
+static_assert(sizeof(bb_case_info) == 1408, "bb_case_info size changed");

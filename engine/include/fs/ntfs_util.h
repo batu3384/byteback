@@ -198,9 +198,10 @@ inline int lznt1Decompress(const uint8_t* src, size_t srcSize,
         if (sp + chunkLen > srcSize) return -1; // truncated chunk
 
         if (!(hdr & 0x8000)) {
-            // Uncompressed chunk: literal copy.
-            size_t copy = (dp + chunkLen <= dstCapacity) ? chunkLen : (dstCapacity - dp);
-            if (copy > 0) {
+            // Uncompressed chunk: literal copy, capping writes to dstCapacity while
+            // advancing dp by full chunkLen without underflowing (dstCapacity - dp).
+            if (dp < dstCapacity) {
+                size_t copy = std::min<size_t>(chunkLen, dstCapacity - dp);
                 std::memmove(dst + dp, src + sp, copy);
             }
             dp += chunkLen;
@@ -305,19 +306,9 @@ inline bool parseUsnRecord(const uint8_t* data, size_t available, UsnRecord& out
 
     uint16_t majorVersion = static_cast<uint16_t>(data[4]) | (static_cast<uint16_t>(data[5]) << 8);
     if (majorVersion != 2 && majorVersion != 3) return false;
+    const size_t minHeader = (majorVersion == 3) ? 76u : 60u;
+    if (recordLength < minHeader || available < minHeader) return false;
 
-    // Layout (v2): offsets are absolute from the record start.
-    //   8  fileReferenceNumber (uint64)
-    //   16 parentFileReferenceNumber (uint64)
-    //   24 usn (uint64)
-    //   32 timestamp (FILETIME uint64)
-    //   40 reasonFlags (uint32)
-    //   44 sourceInfo (uint32)
-    //   48 securityId (uint32)
-    //   52 fileAttributes (uint32)
-    //   56 fileNameLength (uint16, bytes)
-    //   58 fileNameOffset (uint16, from record start)
-    //   60 fileName[] (UTF-16LE, fileNameLength bytes)
     auto readU64 = [&](size_t off) -> uint64_t {
         return static_cast<uint64_t>(data[off]) |
                (static_cast<uint64_t>(data[off + 1]) << 8) |
@@ -338,16 +329,30 @@ inline bool parseUsnRecord(const uint8_t* data, size_t available, UsnRecord& out
         return static_cast<uint16_t>(data[off]) | (static_cast<uint16_t>(data[off + 1]) << 8);
     };
 
-    out.fileReference = readU64(8);
-    out.parentFileReference = readU64(16);
-    out.usn = readU64(24);
-    out.timestamp = filetimeToUnix(readU64(32));
-    out.reasonFlags = readU32(40);
-    out.fileAttributes = readU32(52);
-
-    uint16_t nameLen = readU16(56);
-    uint16_t nameOff = readU16(58);
-    if (nameLen == 0 || nameOff < 60) { out.name.clear(); return true; }
+    uint16_t nameLen = 0;
+    uint16_t nameOff = 0;
+    if (majorVersion == 3) {
+        // USN_RECORD_V3: 128-bit file refs (low 64 bits carry NTFS MFT ref).
+        out.fileReference = readU64(8);
+        out.parentFileReference = readU64(24);
+        out.usn = readU64(40);
+        out.timestamp = filetimeToUnix(readU64(48));
+        out.reasonFlags = readU32(56);
+        out.fileAttributes = readU32(68);
+        nameLen = readU16(72);
+        nameOff = readU16(74);
+    } else {
+        // USN_RECORD_V2: 64-bit file refs.
+        out.fileReference = readU64(8);
+        out.parentFileReference = readU64(16);
+        out.usn = readU64(24);
+        out.timestamp = filetimeToUnix(readU64(32));
+        out.reasonFlags = readU32(40);
+        out.fileAttributes = readU32(52);
+        nameLen = readU16(56);
+        nameOff = readU16(58);
+    }
+    if (nameLen == 0 || nameOff < minHeader) { out.name.clear(); return true; }
     if (static_cast<size_t>(nameOff) + nameLen > recordLength) return false;
 
     size_t nameUnits = nameLen / sizeof(uint16_t);

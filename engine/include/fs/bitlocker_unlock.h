@@ -27,10 +27,14 @@ BitLockerUnlockResult unlockBitLockerWithRecoveryPassword(DiskReader& reader,
 void deriveBitLockerPasswordKey(const std::string& passwordUtf8, const uint8_t salt[16],
                                 uint8_t out[32]);
 
-// Recovery-password stretch: SHA-256 over UTF-16LE of the 48-digit string,
-// then 0x100000 further SHA-256 rounds (MS-BITLOCKER / libbde). Input here
-// must already be digits-only; unlockBitLockerWithRecoveryPassword strips
-// group separators before calling this.
+// MS-BITLOCKER / libbde recovery-password KDF: decodes 8×6-digit groups
+// (each divisible by 11, value/11 as LE uint16 -> 16-byte key), SHA-256,
+// then 0x100000 salted PasswordKeyData stretch iterations.
+bool deriveBitLockerRecoveryKey(const std::string& recoveryDigits, const uint8_t salt[16],
+                                uint8_t out[32]);
+
+// Legacy unsalted recovery-password stretch kept for compatibility with
+// pre-stretch synthetic fixtures.
 void stretchBitLockerRecoveryKey(const std::string& recoveryDigits, uint8_t out[32]);
 
 // Strip non-digits from a typed recovery password (groups are joined by

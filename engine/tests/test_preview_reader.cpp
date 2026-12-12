@@ -332,3 +332,62 @@ TEST(PreviewReader, AviRiffIsNotAudioKind) {
     EXPECT_TRUE(preview.success) << preview.error;
     EXPECT_NE(preview.kind, "audio");
 }
+
+TEST(PreviewReader, RawTiffEmbeddedJpegThumbnail) {
+    const auto jpeg = minimalJpeg();
+    std::vector<uint8_t> cr2(512, 0);
+    // Little-endian TIFF / CR2 header + embedded JPEG preview at offset 128.
+    cr2[0] = 'I'; cr2[1] = 'I'; cr2[2] = 0x2A; cr2[3] = 0x00;
+    cr2[4] = 0x10;
+    cr2[8] = 'C'; cr2[9] = 'R';
+    std::memcpy(cr2.data() + 128, jpeg.data(), jpeg.size());
+
+    DiskReader reader;
+    FileRecord rec;
+    rec.name = "IMG_0001.CR2";
+    rec.category = "Image";
+    rec.extension = "cr2";
+    rec.sizeBytes = cr2.size();
+    rec.residentData = cr2;
+
+    FilePreviewResult preview = readFilePreview(reader, rec);
+    EXPECT_TRUE(preview.success) << preview.error;
+    EXPECT_EQ(preview.kind, "image");
+    EXPECT_EQ(preview.mime, "image/jpeg");
+    EXPECT_EQ(preview.data, jpeg);
+}
+
+TEST(PreviewReader, OoxmlDocxTextPreview) {
+    // Minimal stored (method 0) ZIP local file header containing word/document.xml.
+    const std::string entryName = "word/document.xml";
+    const std::string xml = "<w:document><w:body><w:p><w:r><w:t>Hello Byteback DOCX</w:t></w:r></w:p></w:body></w:document>";
+    std::vector<uint8_t> zip;
+    auto push16 = [&](uint16_t v) { zip.push_back(v & 0xFF); zip.push_back((v >> 8) & 0xFF); };
+    auto push32 = [&](uint32_t v) {
+        zip.push_back(v & 0xFF); zip.push_back((v >> 8) & 0xFF);
+        zip.push_back((v >> 16) & 0xFF); zip.push_back((v >> 24) & 0xFF);
+    };
+    push32(0x04034B50); // PK\x03\x04
+    push16(20); push16(0); push16(0); // ver, flags, method=stored
+    push16(0); push16(0); push32(0);  // time, date, crc
+    push32(static_cast<uint32_t>(xml.size()));
+    push32(static_cast<uint32_t>(xml.size()));
+    push16(static_cast<uint16_t>(entryName.size()));
+    push16(0);
+    zip.insert(zip.end(), entryName.begin(), entryName.end());
+    zip.insert(zip.end(), xml.begin(), xml.end());
+
+    DiskReader reader;
+    FileRecord rec;
+    rec.name = "report.docx";
+    rec.category = "Document";
+    rec.extension = "docx";
+    rec.sizeBytes = zip.size();
+    rec.residentData = zip;
+
+    FilePreviewResult preview = readFilePreview(reader, rec);
+    EXPECT_TRUE(preview.success) << preview.error;
+    EXPECT_EQ(preview.kind, "text");
+    const std::string text(preview.data.begin(), preview.data.end());
+    EXPECT_NE(text.find("Hello Byteback DOCX"), std::string::npos) << text;
+}

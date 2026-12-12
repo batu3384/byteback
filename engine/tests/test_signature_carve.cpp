@@ -1,12 +1,18 @@
 #include "byteback_carver.h"
+#include "byteback_api.h"
 #include "byteback_io.h"
 #include "carver/file_validators.h"
+#include "carver/structural_parsers.h"
+#include "zlib.h"
 #include "crypto/byteback_md5.h"
 #include "fixtures/volume_fixtures.h"
+#include "recovery/path_util.h"
+#include "test_temp_path.h"
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -18,6 +24,41 @@ std::string md5Of(const uint8_t* p, size_t n) {
     m.update(p, n);
     return m.finalHex();
 }
+}
+
+TEST(SignatureCarve, ResourceSignaturesRequireAnExplicitDirectory) {
+    namespace fs = std::filesystem;
+    const auto dir = bytebackTestTemp("bb_signature_resources");
+    ASSERT_TRUE(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path cwd;
+        fs::path dir;
+        ~Cleanup() {
+            CarvingEngine::setResourceSignatureDir("");
+            std::error_code ec;
+            fs::current_path(cwd, ec);
+            fs::remove(dir / "signatures-extended.json", ec);
+            fs::remove(dir / "signatures-supplement.json", ec);
+            fs::remove(dir, ec);
+        }
+    } cleanup{fs::current_path(), dir};
+    for (const char* file : {"signatures-extended.json", "signatures-supplement.json"}) {
+        std::ofstream(dir / file) << R"([{"format":"Resource-only test","extension":".bbtest","category":"Other","header":"a1b2c3d4","footer":"","maxSize":1024}])";
+    }
+    fs::current_path(dir);
+    const auto loadedResources = [] {
+        CarvingEngine carver;
+        EXPECT_TRUE(carver.loadSignatures(""));
+        int found = 0;
+        for (const auto& signature : carver.getSignatures()) {
+            if (signature.extension == ".bbtest") ++found;
+        }
+        return found;
+    };
+    EXPECT_EQ(loadedResources(), 0);
+    EXPECT_EQ(bb_set_resource_dir(pathToUtf8(dir).c_str()), 2);
+    EXPECT_EQ(bb_set_resource_dir("."), -1);
+    EXPECT_EQ(loadedResources(), 2);
 }
 
 // P0-6 content dedup (Lane E sweep): contentHash must exist for footer-matched
@@ -309,4 +350,79 @@ TEST(SignatureCarve, OlympusOrfRawCarvesWithBoundedSize) {
     // Exactly one candidate, bounded by the strip extent (100 + 300 = 400).
     ASSERT_EQ(orfs.size(), 1u);
     EXPECT_EQ(orfs[0].sizeBytes, 400u);
+}
+
+TEST(StructuralParsers, ExactSizeBoundingForRevivedFormats) {
+    // 1. GZIP via real zlib deflate + trailing junk bytes.
+    {
+        std::string src = "Byteback gzip exact structural size test payload 1234567890!";
+        std::vector<uint8_t> gz(256, 0);
+        z_stream zs{};
+        ASSERT_EQ(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY), Z_OK);
+        zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(src.data()));
+        zs.avail_in = static_cast<uInt>(src.size());
+        zs.next_out = gz.data();
+        zs.avail_out = static_cast<uInt>(gz.size());
+        ASSERT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+        const uint64_t exactGz = zs.total_out;
+        deflateEnd(&zs);
+        gz.resize(exactGz + 64, 0xCC);
+
+        auto res = byteback::carver::parseGzip(gz.data(), gz.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, exactGz);
+    }
+
+    // 2. ELF 64-bit LE with section header table bounding size.
+    {
+        std::vector<uint8_t> elf(512, 0);
+        elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // LE
+        elf[6] = 1; // version
+        // e_shoff = 128, e_shentsize = 64, e_shnum = 3 -> 128 + 192 = 320
+        elf[40] = 128;
+        elf[58] = 64;
+        elf[60] = 3;
+        auto res = byteback::carver::parseElf(elf.data(), elf.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 320u);
+    }
+
+    // 3. PCAP (LE microsecond) with 2 packets (24B global + 2 * (16B hdr + 32B data) = 120B).
+    {
+        std::vector<uint8_t> pcap(512, 0);
+        pcap[0] = 0xD4; pcap[1] = 0xC3; pcap[2] = 0xB2; pcap[3] = 0xA1;
+        pcap[4] = 2; pcap[6] = 4; // v2.4
+        pcap[16] = 0xFF; pcap[17] = 0xFF; // snaplen 65535
+        size_t pos = 24;
+        for (int i = 0; i < 2; ++i) {
+            pcap[pos + 8] = 32; // incl_len = 32
+            pcap[pos + 12] = 32; // orig_len = 32
+            pos += 16 + 32;
+        }
+        auto res = byteback::carver::parsePcap(pcap.data(), pcap.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 120u);
+    }
+
+    // 4. MIDI (MThd + 1 MTrk of 12 bytes = 14 + 8 + 12 = 34B).
+    {
+        std::vector<uint8_t> mid(128, 0);
+        std::memcpy(mid.data(), "MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60", 14);
+        std::memcpy(mid.data() + 14, "MTrk\x00\x00\x00\x0C", 8);
+        auto res = byteback::carver::parseMidi(mid.data(), mid.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 34u);
+    }
+
+    // 5. WOFF header exact length field.
+    {
+        std::vector<uint8_t> woff(256, 0);
+        std::memcpy(woff.data(), "wOFF", 4);
+        woff[8] = 0; woff[9] = 0; woff[10] = 0; woff[11] = 180; // BE length = 180
+        auto res = byteback::carver::parseWoff(woff.data(), woff.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 180u);
+    }
 }

@@ -100,7 +100,8 @@ void walkMinistoreNode(DiskReader& reader, uint64_t partitionOffsetBytes, uint64
                        FileSystemParser::FileRecordCallback& callback,
                        std::unordered_set<uint64_t>& visitedBlocks,
                        std::unordered_set<std::string>& seenNames,
-                       bool& pageUnread) {
+                       bool& pageUnread, std::atomic<bool>* isRunning, int depth = 0) {
+    if (depth > 32 || (isRunning && !(*isRunning))) return;
     if (blockNum == 0 || blockNum >= blockCount || visitedBlocks.count(blockNum)) return;
     visitedBlocks.insert(blockNum);
 
@@ -119,12 +120,14 @@ void walkMinistoreNode(DiskReader& reader, uint64_t partitionOffsetBytes, uint64
     if (nkeys == 0 || nkeys > 256) return;
 
     for (uint32_t k = 0; k < nkeys; ++k) {
+        if (isRunning && !(*isRunning)) return;
         uint32_t recOff = 56 + k * 24;
         if (recOff + 24 > page.size()) break;
         uint64_t child = readLe64(page.data() + recOff + 16);
         if (child == 0 || child >= blockCount || child == blockNum) continue;
         walkMinistoreNode(reader, partitionOffsetBytes, blockSize, blockCount, child,
-                          sectorSize, fileIndex, callback, visitedBlocks, seenNames, pageUnread);
+                          sectorSize, fileIndex, callback, visitedBlocks, seenNames, pageUnread,
+                          isRunning, depth + 1);
     }
 }
 
@@ -206,7 +209,8 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 uint64_t chkBlock = readLe64(supb.data() + chkOff);
                 if (chkBlock > 0 && chkBlock < blockCount) {
                     walkMinistoreNode(reader, partitionOffsetBytes, clusterSize, blockCount, chkBlock,
-                                      sectorSize, fileIndex, callback, visitedBlocks, seenNames, pageUnread);
+                                      sectorSize, fileIndex, callback, visitedBlocks, seenNames,
+                                      pageUnread, isRunning);
                 }
             }
         }
@@ -224,7 +228,8 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 if (isRunning && !(*isRunning)) break;
                 if (b == kRefsSuperblockCluster) continue;
                 walkMinistoreNode(reader, partitionOffsetBytes, clusterSize, blockCount, b,
-                                  sectorSize, fileIndex, callback, visitedBlocks, seenNames, probeFail);
+                                  sectorSize, fileIndex, callback, visitedBlocks, seenNames,
+                                  probeFail, isRunning);
             }
             // Linear spray unread is empty-listing honesty, not a hit on a
             // non-metadata cluster after a page already parsed.

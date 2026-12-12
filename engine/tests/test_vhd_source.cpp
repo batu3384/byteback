@@ -550,6 +550,8 @@ TEST(VhdSource, AttachFileAndCloneListsTestTxt) {
         if (fr.name.find("TEST") != std::string::npos) found = true;
     }, &running));
     EXPECT_TRUE(found) << "attachVhdFile clone must expose FAT16 TEST.TXT";
+    clone.reset();
+    reader.closeDrive();
     std::filesystem::remove(path);
 }
 
@@ -796,4 +798,107 @@ TEST(DmgSource, AttachEvidenceImageListsTestTxt) {
 
 TEST(VhdFamilyLimits, MaxExpandBytesInSharedHeader) {
     EXPECT_EQ(kVhdFamilyMaxExpandBytes, 64ull << 20);
+}
+
+TEST(VhdSecurityAndStreaming, RejectsTruncatedDynamicVhdAndCycleAndStreamsOver64MiB) {
+    auto fat = testfix::buildFat16Volume();
+    auto fixed = wrapFixedVhd(fat);
+    std::vector<uint8_t> tinyDyn(fixed.end() - 512, fixed.end());
+    tinyDyn[0x3C] = 0; tinyDyn[0x3D] = 0; tinyDyn[0x3E] = 0; tinyDyn[0x3F] = 3;
+    tinyDyn[0x40] = 0; tinyDyn[0x41] = 0; tinyDyn[0x42] = 0; tinyDyn[0x43] = 0;
+    uint32_t sum = 0;
+    for (uint8_t b : tinyDyn) sum += b;
+    sum = ~sum;
+    tinyDyn[0x40] = static_cast<uint8_t>(sum >> 24);
+    tinyDyn[0x41] = static_cast<uint8_t>(sum >> 16);
+    tinyDyn[0x42] = static_cast<uint8_t>(sum >> 8);
+    tinyDyn[0x43] = static_cast<uint8_t>(sum);
+    std::vector<uint8_t> payload;
+    std::string err;
+    EXPECT_FALSE(extractVhdPayload(tinyDyn.data(), tinyDyn.size(), payload, err));
+
+    const auto dir = bytebackTestTemp("byteback_vhd_cycle", "");
+    std::filesystem::create_directories(dir);
+    const auto pA = dir / "a.vhd";
+    const auto pB = dir / "b.vhd";
+    auto dA = wrapDynamicVhd(fat, "b.vhd");
+    auto dB = wrapDynamicVhd(fat, "a.vhd");
+    {
+        std::ofstream(pA, std::ios::binary).write(reinterpret_cast<const char*>(dA.data()),
+                                                  static_cast<std::streamsize>(dA.size()));
+        std::ofstream(pB, std::ios::binary).write(reinterpret_cast<const char*>(dB.data()),
+                                                  static_cast<std::streamsize>(dB.size()));
+    }
+    EXPECT_FALSE(extractVhdFile(pathToUtf8(pA), payload, err));
+    EXPECT_NE(err.find("cycle"), std::string::npos) << err;
+    std::filesystem::remove_all(dir);
+
+    const uint64_t bigVirtual = 80ull << 20;
+    const uint32_t blkSize = 2u << 20;
+    const uint32_t entries = static_cast<uint32_t>(bigVirtual / blkSize);
+    const uint64_t batOff = 1536;
+    const uint64_t dataSecOff = 4096;
+    const uint32_t bitmapBytes = 512;
+    std::vector<uint8_t> bigVhd(dataSecOff + bitmapBytes + blkSize + 512, 0);
+    std::memcpy(bigVhd.data() + dataSecOff + bitmapBytes, fat.data(),
+                std::min<size_t>(fat.size(), blkSize));
+    std::memset(bigVhd.data() + dataSecOff, 0xFF, bitmapBytes);
+    bigVhd[batOff + 0] = 0; bigVhd[batOff + 1] = 0; bigVhd[batOff + 2] = 0; bigVhd[batOff + 3] = 8;
+    for (uint32_t i = 1; i < entries; ++i) {
+        std::memset(bigVhd.data() + batOff + i * 4, 0xFF, 4);
+    }
+    uint8_t* dh = bigVhd.data() + 512;
+    std::memcpy(dh, "cxsparse", 8);
+    std::memset(dh + 8, 0xFF, 8);
+    dh[22] = static_cast<uint8_t>((batOff >> 8) & 0xFF);
+    dh[23] = static_cast<uint8_t>(batOff & 0xFF);
+    dh[24] = 0; dh[25] = 1;
+    dh[31] = static_cast<uint8_t>(entries);
+    dh[33] = static_cast<uint8_t>((blkSize >> 16) & 0xFF);
+    uint32_t dsum = 0;
+    for (size_t i = 0; i < 1024; ++i) dsum += dh[i];
+    dsum = ~dsum;
+    dh[36] = static_cast<uint8_t>(dsum >> 24);
+    dh[37] = static_cast<uint8_t>(dsum >> 16);
+    dh[38] = static_cast<uint8_t>(dsum >> 8);
+    dh[39] = static_cast<uint8_t>(dsum);
+    uint8_t ftr[512]{};
+    std::memcpy(ftr, "conectix", 8);
+    ftr[11] = 2; ftr[13] = 1;
+    ftr[22] = 2; ftr[23] = 0;
+    for (int i = 0; i < 8; ++i) {
+        ftr[0x28 + i] = static_cast<uint8_t>(bigVirtual >> (56 - 8 * i));
+        ftr[0x30 + i] = static_cast<uint8_t>(bigVirtual >> (56 - 8 * i));
+    }
+    ftr[0x3F] = 3;
+    uint32_t fsum = 0;
+    for (size_t i = 0; i < 512; ++i) fsum += ftr[i];
+    fsum = ~fsum;
+    ftr[0x40] = static_cast<uint8_t>(fsum >> 24);
+    ftr[0x41] = static_cast<uint8_t>(fsum >> 16);
+    ftr[0x42] = static_cast<uint8_t>(fsum >> 8);
+    ftr[0x43] = static_cast<uint8_t>(fsum);
+    std::memcpy(bigVhd.data(), ftr, 512);
+    std::memcpy(bigVhd.data() + bigVhd.size() - 512, ftr, 512);
+
+    const auto bigPath = bytebackTestTemp("byteback_big_stream", ".vhd");
+    {
+        std::ofstream(bigPath, std::ios::binary).write(reinterpret_cast<const char*>(bigVhd.data()),
+                                                       static_cast<std::streamsize>(bigVhd.size()));
+    }
+    {
+        DiskReader r;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(bigPath), &err)) << err;
+        EXPECT_EQ(r.getDiskSize(), bigVirtual);
+        uint8_t boot[512]{};
+        auto rr = r.readSectors(0, 512, boot);
+        ASSERT_TRUE(rr.success) << rr.error;
+        EXPECT_EQ(boot[510], 0x55);
+        EXPECT_EQ(boot[511], 0xAA);
+        uint8_t tail[512]{};
+        auto rt = r.readSectors(70ull << 20, 512, tail);
+        ASSERT_TRUE(rt.success) << rt.error;
+        EXPECT_EQ(tail[0], 0u);
+    }
+    std::filesystem::remove(bigPath);
 }

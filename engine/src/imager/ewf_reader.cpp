@@ -115,7 +115,7 @@ bool EwfReader::parseSegment(ByteSource& src, bool firstSegment, SegmentMap& out
         char type[17] = {0};
         std::memcpy(type, sh.data(), 16);
         const uint64_t secSize = rdU64(sh.data() + 24);
-        if (secSize < kSectionHeaderSize || off + secSize > fileSize) {
+        if (secSize < kSectionHeaderSize || secSize > fileSize - off) {
             err = "invalid section size";
             return false;
         }
@@ -125,12 +125,14 @@ bool EwfReader::parseSegment(ByteSource& src, bool firstSegment, SegmentMap& out
             if (!readExact(src, off + kSectionHeaderSize, vol.data(), vol.size(), err)) return false;
             const uint32_t bps = rdU32(vol.data() + 8);
             const uint64_t sectors = rdU64(vol.data() + 12);
-            if (bps == 0) {
-                err = "invalid bytes per sector";
+            const uint32_t spc = rdU32(vol.data() + 4);
+            if (bps == 0 || (bps > 0 && sectors > UINT64_MAX / bps) ||
+                static_cast<uint64_t>(spc) * bps > (64ull << 20)) {
+                err = "invalid volume geometry";
                 return false;
             }
             bytesPerSector_ = bps;
-            sectorsPerChunk_ = rdU32(vol.data() + 4);
+            sectorsPerChunk_ = spc;
             imageBytes_ = sectors * bps;
         } else if (std::strcmp(type, "sectors") == 0) {
             out.sectorsDataOffset = off + kSectionHeaderSize;
@@ -296,7 +298,7 @@ bool EwfReader::read(uint64_t offsetBytes, uint8_t* buf, size_t len, std::string
         err = "ewf not open";
         return false;
     }
-    if (offsetBytes + len > imageBytes_) {
+    if (offsetBytes > imageBytes_ || len > imageBytes_ - offsetBytes) {
         err = "read past image end";
         return false;
     }

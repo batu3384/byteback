@@ -132,8 +132,12 @@ uint32_t mdadmSb1Csum(const uint8_t* sb, size_t n, uint32_t maxDev) {
 
 int superblockHits(const std::vector<uint8_t>& sec) {
     if (sec.size() < 512) return 0;
+    int s = 0;
+    if (std::memcmp(sec.data(), "XFSB", 4) == 0) return 6;
+    if (std::memcmp(sec.data() + 32, "NXSB", 4) == 0) return 6;
+    if (std::memcmp(sec.data() + 3, "EXFAT   ", 8) == 0) return 6;
     if (sec[510] != 0x55 || sec[511] != 0xAA) return 0;
-    int s = 2;
+    s = 2;
     const uint16_t bps = static_cast<uint16_t>(sec[11] | (static_cast<uint16_t>(sec[12]) << 8));
     if (bps != 512) return s;
     if (std::memcmp(sec.data() + 3, "NTFS", 4) == 0) s += 4;
@@ -143,7 +147,7 @@ int superblockHits(const std::vector<uint8_t>& sec) {
 }
 
 // Assemble a few sectors with the candidate geometry and score boot/superblock
-// magics, including MBR partition start LBAs. Breaks RAID5 stripe-size ties
+// magics, including MBR/GPT partition start LBAs. Breaks RAID5 stripe-size ties
 // that XOR identity cannot (aligned multiples stay parity-perfect).
 int fsSignatureScore(const std::vector<DiskReader*>& members, const RaidGeometry& g) {
     if (g.blockSize == 0) return 0;
@@ -156,28 +160,69 @@ int fsSignatureScore(const std::vector<DiskReader*>& members, const RaidGeometry
         wrap.emplace_back(m, [](DiskReader*) {});
     try {
         VirtualRaid raid(g.level, wrap, g.blockSize, g.dataOffsetSectors * kSector, g.raid5Algorithm);
+        auto scoreVolumeAt = [&](uint64_t baseOff) -> int {
+            if (baseOff + 512 > raid.capacity()) return 0;
+            int sc = superblockHits(raid.read(baseOff, 512));
+            if (baseOff + 1024 + 512 <= raid.capacity()) {
+                auto ext = raid.read(baseOff + 1024, 512);
+                if (ext.size() == 512) {
+                    if (ext[0x38] == 0x53 && ext[0x39] == 0xEF) sc += 6; // ext2/3/4
+                    if (ext[0] == 0x48 && (ext[1] == 0x2B || ext[1] == 0x58)) sc += 6; // HFS+
+                }
+            }
+            if (baseOff + 65536 + 512 <= raid.capacity()) {
+                auto btr = raid.read(baseOff + 65536, 512);
+                if (btr.size() == 512 && std::memcmp(btr.data() + 0x40, "_BHRfS_M", 8) == 0) sc += 6;
+            }
+            return sc;
+        };
+
         auto boot = raid.read(0, 512);
-        int s = superblockHits(boot);
-        if (raid.capacity() >= 1024 + 0x3A) {
-            auto ext = raid.read(1024, 512);
-            if (ext.size() == 512 && ext[0x38] == 0x53 && ext[0x39] == 0xEF) s += 6;
+        int s = scoreVolumeAt(0);
+        // GPT header at LBA 1
+        if (raid.capacity() >= 1024) {
+            auto gpt = raid.read(512, 512);
+            if (gpt.size() == 512 && std::memcmp(gpt.data(), "EFI PART", 8) == 0) {
+                s += 6;
+                uint64_t entryLba = 0;
+                std::memcpy(&entryLba, gpt.data() + 72, 8);
+                const uint32_t entryCount = std::min<uint32_t>(readLe32(gpt.data() + 80), 8u);
+                const uint32_t entrySize = readLe32(gpt.data() + 84);
+                if (entrySize >= 128 && entrySize <= 512 && entryLba >= 2 &&
+                    entryLba <= UINT64_MAX / kSector &&
+                    entryLba * kSector <= raid.capacity() &&
+                    static_cast<uint64_t>(entryCount) * entrySize <= raid.capacity() - entryLba * kSector) {
+                    auto ents = raid.read(entryLba * kSector, entryCount * entrySize);
+                    for (uint32_t i = 0; i < entryCount && (i + 1) * entrySize <= ents.size(); ++i) {
+                        const uint8_t* e = ents.data() + i * entrySize;
+                        bool empty = true;
+                        for (int k = 0; k < 16; ++k) if (e[k] != 0) { empty = false; break; }
+                        if (empty) continue;
+                        uint64_t startLba = 0;
+                        std::memcpy(&startLba, e + 32, 8);
+                        if (startLba > 0 && startLba <= UINT64_MAX / kSector) {
+                            s += scoreVolumeAt(startLba * kSector);
+                        }
+                    }
+                }
+            }
         }
         if (boot.size() == 512 && boot[510] == 0x55 && boot[511] == 0xAA) {
-            // Volume boot (FAT/NTFS superfloppy) is not an MBR; walking
+            // Volume boot (FAT/NTFS/exFAT superfloppy) is not an MBR; walking
             // bytes 446.. as partitions inflates wrong RAID5 rotations.
             const bool volumeBoot =
                 std::memcmp(boot.data() + 3, "NTFS", 4) == 0 ||
+                std::memcmp(boot.data() + 3, "EXFAT   ", 8) == 0 ||
                 std::memcmp(boot.data() + 0x36, "FAT", 3) == 0 ||
                 std::memcmp(boot.data() + 0x52, "FAT", 3) == 0;
             if (!volumeBoot) {
                 for (int p = 0; p < 4; ++p) {
                     const uint8_t* pe = boot.data() + 446 + p * 16;
-                    if (pe[4] == 0) continue;
+                    if (pe[4] == 0 || pe[4] == 0xEE) continue;
                     const uint32_t start = readLe32(pe + 8);
                     if (start == 0) continue;
                     const uint64_t off = static_cast<uint64_t>(start) * kSector;
-                    if (off + 512 > raid.capacity()) continue;
-                    s += superblockHits(raid.read(off, 512));
+                    s += scoreVolumeAt(off);
                 }
             }
         }
@@ -587,6 +632,12 @@ bool detectRaidGeometryFixedOrder(const std::vector<DiskReader*>& members, RaidG
                 }
             }
             out = best;
+            for (const auto& candidate : parityPass) {
+                auto& sizes = out.parityStripeCandidates;
+                if (std::find(sizes.begin(), sizes.end(), candidate.blockSize) == sizes.end()) {
+                    sizes.push_back(candidate.blockSize);
+                }
+            }
             out.fsConfirmed = bestFs > 0;
             if (bestFs == 0) {
                 // Nothing arbitrated the layout: vote on file-magic
@@ -805,6 +856,12 @@ bool tryMdadmGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out
     if (level == RaidLevel::RAID6 && members.size() < 4) return false;
     if (level == RaidLevel::RAID10 && (members.size() < 4 || (members.size() % 2) != 0))
         return false;
+    // VirtualRaid::read_raid10 implements near-2 (n2); refuse far/offset or !=2 copies.
+    if (level == RaidLevel::RAID10 && a.kernelLayout != 0) {
+        const uint32_t nearCopies = a.kernelLayout & 0xFFu;
+        const uint32_t farCopies = (a.kernelLayout >> 8) & 0xFFu;
+        if (nearCopies != 2 || farCopies > 1) return false;
+    }
 
     std::vector<size_t> order(members.size(), static_cast<size_t>(-1));
     std::vector<uint8_t> used(members.size(), 0);
@@ -887,7 +944,7 @@ bool readImsmSuper(DiskReader& reader, ImsmSuper& out) {
     const uint64_t disk = reader.getDiskSize();
     if (disk < 2048) return false;
     std::vector<uint8_t> buf(4096, 0);
-    const ReadResult res = reader.readSectors(disk - 1024, 512, buf.data());
+    const ReadResult res = reader.readBytes(disk - 1024, 512, buf.data());
     if (!res.success || res.bytesRead < 512) return false;
     if (std::memcmp(buf.data(), "Intel Raid ISM Cfg Sig. ", 24) != 0) return false;
     const uint32_t mpbSize = readLe32(buf.data() + 36);
@@ -898,7 +955,7 @@ bool readImsmSuper(DiskReader& reader, ImsmSuper& out) {
         const uint64_t extOff = disk - 512ull * (2 + extra);
         const uint32_t extraBytes = extra * 512;
         if (extOff + extraBytes > disk || extraBytes + 512 > buf.size()) return false;
-        const ReadResult r2 = reader.readSectors(extOff, extraBytes, buf.data() + 512);
+        const ReadResult r2 = reader.readBytes(extOff, extraBytes, buf.data() + 512);
         if (!r2.success || r2.bytesRead < extraBytes) return false;
     }
     return parseImsmSuper(buf.data(), buf.size(), out);
@@ -995,7 +1052,7 @@ bool readDdfSuper(DiskReader& reader, DdfSuper& out) {
     const uint64_t disk = reader.getDiskSize();
     if (disk < 4 * kSector || (disk % kSector) != 0) return false;
     std::vector<uint8_t> buf(512, 0);
-    const ReadResult anchorRes = reader.readSectors(disk - kSector, 512, buf.data());
+    const ReadResult anchorRes = reader.readBytes(disk - kSector, 512, buf.data());
     if (!anchorRes.success || anchorRes.bytesRead < 512) return false;
     DdfHeader anchor;
     if (!parseDdfHeader(buf.data(), 512, anchor)) return false;
@@ -1003,7 +1060,7 @@ bool readDdfSuper(DiskReader& reader, DdfSuper& out) {
     DdfHeader primary = anchor;
     if (anchor.type != 1) {
         if (anchor.primaryLba > lastLba || anchor.primaryLba == lastLba) return false;
-        const ReadResult pRes = reader.readSectors(anchor.primaryLba * kSector, 512, buf.data());
+        const ReadResult pRes = reader.readBytes(anchor.primaryLba * kSector, 512, buf.data());
         if (!pRes.success || pRes.bytesRead < 512) return false;
         if (!parseDdfHeader(buf.data(), 512, primary)) return false;
     }
@@ -1011,7 +1068,7 @@ bool readDdfSuper(DiskReader& reader, DdfSuper& out) {
     if (primary.configSectionLength == 0 || primary.configSectionLength > 1024) return false;
     const uint64_t cfgLba = primary.primaryLba + primary.configSectionOffset;
     if (cfgLba > lastLba) return false;
-    const ReadResult cRes = reader.readSectors(cfgLba * kSector, 512, buf.data());
+    const ReadResult cRes = reader.readBytes(cfgLba * kSector, 512, buf.data());
     if (!cRes.success || cRes.bytesRead < 512) return false;
     return parseDdfVd(buf.data(), 512, out);
 }

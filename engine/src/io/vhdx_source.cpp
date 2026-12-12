@@ -252,7 +252,7 @@ bool replayVhdxLog(std::vector<uint8_t>& file, const uint8_t* hdr, std::string& 
                     err = "VHDX log data sequence mismatch";
                     return false;
                 }
-                if (foff + 4096 > file.size()) {
+                if (foff > file.size() || 4096ull > file.size() - foff) {
                     err = "VHDX log write out of range";
                     return false;
                 }
@@ -264,7 +264,7 @@ bool replayVhdxLog(std::vector<uint8_t>& file, const uint8_t* hdr, std::string& 
                 ++dataI;
             } else if (std::memcmp(d, "zero", 4) == 0) {
                 const uint64_t zlen = readLe64(d + 8);
-                if ((zlen % 4096) != 0 || foff + zlen > file.size()) {
+                if ((zlen % 4096) != 0 || foff > file.size() || zlen > file.size() - foff) {
                     err = "VHDX log zero range invalid";
                     return false;
                 }
@@ -311,7 +311,8 @@ bool parseVhdxParentLocator(const uint8_t* loc, size_t len, std::string& rel, st
         const uint32_t vOff = readLe32(e + 4);
         const uint16_t kLen = readLe16(e + 8);
         const uint16_t vLen = readLe16(e + 10);
-        if (kOff + kLen > len || vOff + vLen > len) return false;
+        if (static_cast<uint64_t>(kOff) + kLen > len ||
+            static_cast<uint64_t>(vOff) + vLen > len) return false;
         if (utf16EqualsAscii(loc + kOff, kLen, "relative_win32_path")) {
             rel = utf16ToAscii(loc + vOff, vLen);
         } else if (utf16EqualsAscii(loc + kOff, kLen, "absolute_win32_path")) {
@@ -322,7 +323,8 @@ bool parseVhdxParentLocator(const uint8_t* loc, size_t len, std::string& rel, st
 }
 
 bool extractVhdxPayloadImpl(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                        std::string& err, const std::string& imagePath) {
+                        std::string& err, const std::string& imagePath,
+                        std::vector<std::string>& visited) {
     payload.clear();
     std::vector<uint8_t> scratch;
     if (n < 5 * k64KiB) {
@@ -491,20 +493,28 @@ bool extractVhdxPayloadImpl(const uint8_t* image, size_t n, std::vector<uint8_t>
             err = "VHDX parent locator invalid";
             return false;
         }
-        std::string parentPath = absPath;
-        if (parentPath.empty()) {
-            if (rel.find('\\') != std::string::npos || rel.find('/') != std::string::npos ||
-                rel.find(':') != std::string::npos) {
-                err = "VHDX parent relative path invalid";
-                return false;
-            }
-            parentPath = pathToUtf8(utf8Path(imagePath).parent_path() / utf8Path(rel));
+        // Security: never follow arbitrary absolute, UNC, or device paths from
+        // untrusted VHDX metadata (prevents local file disclosure and SMB NTLM
+        // leaks). Resolve only a plain sibling filename next to imagePath.
+        std::string candidateName = rel;
+        if (candidateName.empty()) {
+            err = "VHDX parent absolute path refused; place parent next to child with relative locator";
+            return false;
         }
+        if (candidateName == "." || candidateName == ".." ||
+            candidateName.find('\\') != std::string::npos ||
+            candidateName.find('/') != std::string::npos ||
+            candidateName.find(':') != std::string::npos) {
+            err = "VHDX parent relative path invalid";
+            return false;
+        }
+        const std::string parentPath =
+            pathToUtf8(utf8Path(imagePath).parent_path() / utf8Path(candidateName));
         if (parentPath.empty() || isHttpUrl(parentPath) || parentPath == imagePath) {
             err = "VHDX parent path invalid";
             return false;
         }
-        if (!extractVhdFile(parentPath, parentPayload, err)) return false;
+        if (!extractVhdFileDepth(parentPath, parentPayload, err, visited)) return false;
     }
     if (logicalSector != 512) {
         err = "VHDX logical sector size must be 512";
@@ -568,17 +578,244 @@ bool extractVhdxPayloadImpl(const uint8_t* image, size_t n, std::vector<uint8_t>
             payload.clear();
             return false;
         }
+        if (state == 7 && (fileParamBits & 2u)) {
+            // PAYLOAD_BLOCK_PARTIALLY_PRESENT (differencing VHDX): consult the
+            // chunk's sector bitmap BAT entry (one 1 MiB bitmap block per chunkRatio
+            // payload blocks, 1 bit per logical sector, LSB-first).
+            const uint64_t pIdx = payloadIndex - 1;
+            const uint64_t chunkIdx = pIdx / chunkRatio;
+            const uint64_t sbBatIdx = chunkIdx * (chunkRatio + 1) + chunkRatio;
+            const uint64_t sectorsPerBlock = blockSize / logicalSector;
+            if (sbBatIdx < batEntries && sectorsPerBlock > 0) {
+                const uint64_t sbEntry = readLe64(bat + static_cast<size_t>(sbBatIdx) * 8);
+                const uint32_t sbState = static_cast<uint32_t>(sbEntry & 7ull);
+                const uint64_t sbFileOff = (sbEntry >> 20) * k1MiB;
+                const uint64_t bitStart = (pIdx % chunkRatio) * sectorsPerBlock;
+                if (sbState == 6 && sbFileOff > 0 && sbFileOff + k1MiB <= n) {
+                    const uint8_t* sb = image + static_cast<size_t>(sbFileOff);
+                    const uint64_t nSec = (chunk + logicalSector - 1) / logicalSector;
+                    for (uint64_t s = 0; s < nSec; ++s) {
+                        const uint64_t bit = bitStart + s;
+                        if ((bit / 8) < k1MiB && (sb[static_cast<size_t>(bit / 8)] & (1u << (bit % 8))) != 0) {
+                            const size_t offInBlk = static_cast<size_t>(s * logicalSector);
+                            const size_t copyLen = std::min<size_t>(logicalSector, chunk - offInBlk);
+                            std::memcpy(payload.data() + static_cast<size_t>(virtOff) + offInBlk,
+                                        image + static_cast<size_t>(fileOff) + offInBlk, copyLen);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         std::memcpy(payload.data() + static_cast<size_t>(virtOff), image + static_cast<size_t>(fileOff),
                     chunk);
     }
     return true;
 }
 
+class VhdxByteSource final : public ByteSource {
+public:
+    VhdxByteSource(std::unique_ptr<ByteSource> backing, uint64_t virtualSize,
+                   uint32_t blockSize, std::vector<uint64_t> blockFileOffsets)
+        : backing_(std::move(backing)),
+          virtualSize_(virtualSize),
+          blockSize_(blockSize),
+          blockFileOffsets_(std::move(blockFileOffsets)) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > virtualSize_ || len > virtualSize_ - offset) {
+            lastErr_ = "VHDX read out of range";
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t pos = offset + done;
+            const uint64_t blkIdx = pos / blockSize_;
+            const uint64_t inBlk = pos % blockSize_;
+            const size_t chunk = static_cast<size_t>(
+                std::min<uint64_t>(len - done, blockSize_ - inBlk));
+            if (blkIdx >= blockFileOffsets_.size() || blockFileOffsets_[static_cast<size_t>(blkIdx)] == 0) {
+                std::memset(buf + done, 0, chunk);
+            } else {
+                const uint64_t fileOff = blockFileOffsets_[static_cast<size_t>(blkIdx)] + inBlk;
+                if (!backing_->read(fileOff, buf + done, chunk)) {
+                    lastErr_ = backing_->lastError();
+                    return false;
+                }
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return virtualSize_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::unique_ptr<ByteSource> backing_;
+    uint64_t virtualSize_ = 0;
+    uint32_t blockSize_ = 0;
+    std::vector<uint64_t> blockFileOffsets_; // 0 = sparse/zero, else physical byte offset
+    std::string lastErr_;
+};
+
 } // namespace
 
+std::unique_ptr<ByteSource> openVhdxByteSource(const std::string& path, std::string& err) {
+    err.clear();
+    std::string ioErr;
+    auto backing = openFileByteSource(path, ioErr);
+    if (!backing) return nullptr;
+    const uint64_t fileSize = backing->size();
+    if (fileSize < 5 * k64KiB) return nullptr;
+
+    std::vector<uint8_t> headBuf(5 * k64KiB);
+    if (!backing->read(0, headBuf.data(), headBuf.size())) return nullptr;
+    if (std::memcmp(headBuf.data(), "vhdxfile", 8) != 0) return nullptr;
+
+    const uint8_t* bestHdr = nullptr;
+    uint64_t bestSeq = 0;
+    const size_t hdrOffs[2] = {k64KiB, 2 * k64KiB};
+    for (size_t off : hdrOffs) {
+        const uint8_t* h = headBuf.data() + off;
+        if (std::memcmp(h, "head", 4) != 0) continue;
+        if (!crc32cOk(h, kVhdxHeader, 4)) continue;
+        if (readLe16(h + 66) != 1) continue;
+        const uint64_t seq = readLe64(h + 8);
+        if (!bestHdr || seq > bestSeq) {
+            bestHdr = h;
+            bestSeq = seq;
+        }
+    }
+    if (!bestHdr) return nullptr;
+    // If a VHDX log is pending replay, fall back to extractVhdFile() for log replay.
+    const uint32_t logLen = readLe32(bestHdr + 68);
+    bool logGuid = false;
+    for (int i = 0; i < 16; ++i) {
+        if (bestHdr[48 + i] != 0) logGuid = true;
+    }
+    if (logGuid && logLen != 0) return nullptr;
+
+    const uint8_t* region = nullptr;
+    const size_t regOffs[2] = {3 * k64KiB, 4 * k64KiB};
+    for (size_t off : regOffs) {
+        const uint8_t* t = headBuf.data() + off;
+        if (std::memcmp(t, "regi", 4) != 0) continue;
+        if (!crc32cOk(t, k64KiB, 4)) continue;
+        region = t;
+        break;
+    }
+    if (!region) return nullptr;
+
+    uint64_t batOff = 0, metaOff = 0;
+    uint32_t batLen = 0, metaLen = 0;
+    const uint32_t entryCount = readLe32(region + 8);
+    if (entryCount == 0 || entryCount > 2047) return nullptr;
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        const uint8_t* e = region + 16 + static_cast<size_t>(i) * 32;
+        if (e + 32 > region + k64KiB) return nullptr;
+        const uint64_t fOff = readLe64(e + 16);
+        const uint32_t length = readLe32(e + 24);
+        const uint32_t required = readLe32(e + 28) & 1u;
+        if ((fOff % k1MiB) != 0 || (length % k1MiB) != 0 || length == 0) return nullptr;
+        if (std::memcmp(e, kGuidBat, 16) == 0) {
+            batOff = fOff;
+            batLen = length;
+        } else if (std::memcmp(e, kGuidMeta, 16) == 0) {
+            metaOff = fOff;
+            metaLen = length;
+        } else if (required) {
+            return nullptr;
+        }
+    }
+    if (batOff == 0 || metaOff == 0 || batOff >= fileSize || metaOff >= fileSize ||
+        batLen > fileSize - batOff || metaLen > fileSize - metaOff ||
+        metaLen < k64KiB || metaLen > (16u << 20) || batLen > (64u << 20)) {
+        return nullptr;
+    }
+
+    std::vector<uint8_t> meta(metaLen);
+    if (!backing->read(metaOff, meta.data(), metaLen)) return nullptr;
+    if (std::memcmp(meta.data(), "metadata", 8) != 0) return nullptr;
+    const uint16_t metaCount = readLe16(meta.data() + 10);
+    if (metaCount == 0 || metaCount > 2047) return nullptr;
+
+    uint32_t blockSize = 0;
+    uint32_t fileParamBits = 0;
+    uint64_t virtualSize = 0;
+    uint32_t logicalSector = 0;
+    bool sawFile = false, sawSize = false, sawLogi = false, sawDiskId = false, sawPhys = false;
+    for (uint16_t i = 0; i < metaCount; ++i) {
+        const uint8_t* e = meta.data() + 32 + static_cast<size_t>(i) * 32;
+        if (e + 32 > meta.data() + k64KiB) return nullptr;
+        const uint32_t itemOff = readLe32(e + 16);
+        const uint32_t itemLen = readLe32(e + 20);
+        const uint32_t bits = readLe32(e + 24);
+        if (itemLen == 0 || itemOff < k64KiB ||
+            static_cast<uint64_t>(itemOff) + itemLen > metaLen) {
+            return nullptr;
+        }
+        const uint8_t* item = meta.data() + itemOff;
+        if (std::memcmp(e, kGuidFileParams, 16) == 0 && itemLen >= 8) {
+            blockSize = readLe32(item);
+            fileParamBits = readLe32(item + 4);
+            sawFile = true;
+        } else if (std::memcmp(e, kGuidVirtSize, 16) == 0 && itemLen >= 8) {
+            virtualSize = readLe64(item);
+            sawSize = true;
+        } else if (std::memcmp(e, kGuidLogiSec, 16) == 0 && itemLen >= 4) {
+            logicalSector = readLe32(item);
+            sawLogi = true;
+        } else if (std::memcmp(e, kGuidDiskId, 16) == 0 && itemLen >= 16) {
+            sawDiskId = true;
+        } else if (std::memcmp(e, kGuidPhysSec, 16) == 0 && itemLen >= 4) {
+            sawPhys = true;
+        } else if (bits & 4u) {
+            return nullptr;
+        }
+    }
+    if (!sawFile || !sawSize || !sawLogi || !sawDiskId || !sawPhys) return nullptr;
+    if (fileParamBits & 2u) return nullptr; // differencing VHDX -> fallback
+    if ((logicalSector != 512 && logicalSector != 4096) || virtualSize == 0 ||
+        (virtualSize % logicalSector) != 0) return nullptr;
+    if (blockSize < k1MiB || blockSize > (256u << 20) || (blockSize & (blockSize - 1)) != 0) return nullptr;
+
+    const uint64_t dataBlocks = (virtualSize + blockSize - 1) / blockSize;
+    const uint64_t chunkRatio = (1ull << 23) * static_cast<uint64_t>(logicalSector) / blockSize;
+    if (chunkRatio == 0 || dataBlocks == 0 || dataBlocks > (4ull << 20)) return nullptr;
+    const uint64_t batEntries = dataBlocks + (dataBlocks - 1) / chunkRatio;
+    const uint64_t batBytes = batEntries * 8;
+    if (batBytes > batLen) return nullptr;
+
+    std::vector<uint8_t> bat(static_cast<size_t>(batBytes));
+    if (!backing->read(batOff, bat.data(), bat.size())) return nullptr;
+    std::vector<uint64_t> blockOffsets(static_cast<size_t>(dataBlocks), 0);
+    uint64_t payloadIndex = 0;
+    for (uint64_t i = 0; i < batEntries && payloadIndex < dataBlocks; ++i) {
+        if (((i + 1) % (chunkRatio + 1)) == 0) continue; // sector bitmap entry
+        const uint64_t entry = readLe64(bat.data() + static_cast<size_t>(i) * 8);
+        const uint32_t state = static_cast<uint32_t>(entry & 7ull);
+        const uint64_t virtOff = payloadIndex * blockSize;
+        if (state == 6 || state == 7) {
+            const uint64_t fOff = (entry >> 20) * k1MiB;
+            const uint64_t chunk = std::min<uint64_t>(blockSize, virtualSize - virtOff);
+            if (fOff == 0 || fOff > fileSize || chunk > fileSize - fOff) {
+                err = "VHDX payload block out of range";
+                return nullptr;
+            }
+            blockOffsets[static_cast<size_t>(payloadIndex)] = fOff;
+        }
+        ++payloadIndex;
+    }
+    return std::make_unique<VhdxByteSource>(std::move(backing), virtualSize, blockSize,
+                                            std::move(blockOffsets));
+}
+
 bool extractVhdxPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
-                        std::string& err, const std::string& imagePath) {
-    return extractVhdxPayloadImpl(image, n, payload, err, imagePath);
+                        std::string& err, const std::string& imagePath,
+                        std::vector<std::string>& visited) {
+    return extractVhdxPayloadImpl(image, n, payload, err, imagePath, visited);
 }
 
 std::vector<uint8_t> wrapVhdx(const std::vector<uint8_t>& payload, bool hasParent,

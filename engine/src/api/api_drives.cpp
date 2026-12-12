@@ -117,6 +117,7 @@ int bb_list_drives(bb_drive_cb cb, void* user) {
                     info.is_removable = d.type == "USB" ? 1 : 0;
                     info.is_system = d.index == sysIndex ? 1 : 0;
                     info.is_ssd = queryIsSsd(d.index, info.is_removable != 0);
+                    if (info.is_ssd < 0 && d.type == "SSD") info.is_ssd = 1;
                     cb(&info, user);
                     ++count;
                 }

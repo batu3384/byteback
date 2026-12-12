@@ -46,11 +46,21 @@ bool aesKwpUnwrap(const uint8_t* kek, size_t kekLen,
             std::memcpy(r.data() + i * 8, dec + 8, 8);
         }
     }
+    auto scrub = [](void* p, size_t len) {
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+        for (size_t k = 0; k < len; ++k) vp[k] = 0;
+    };
     static const uint8_t kIv[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6};
-    if (std::memcmp(a, kIv, 8) != 0) return false;
-    std::memcpy(out, r.data() + 8, n * 8);
-    *outLen = n * 8;
-    return true;
+    uint8_t diff = 0;
+    for (int k = 0; k < 8; ++k) diff |= static_cast<uint8_t>(a[k] ^ kIv[k]);
+    const bool ok = (diff == 0);
+    if (ok) {
+        std::memcpy(out, r.data() + 8, n * 8);
+        *outLen = n * 8;
+    }
+    scrub(a, sizeof(a));
+    scrub(r.data(), r.size());
+    return ok;
 }
 
 bool aesKwpWrap(const uint8_t* kek, size_t kekLen,

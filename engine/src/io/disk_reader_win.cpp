@@ -26,6 +26,10 @@ DiskReader::DiskReader()
 
 DiskReader::~DiskReader() {
     closeDrive();
+    if (readEvent_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(readEvent_));
+        readEvent_ = nullptr;
+    }
 }
 
 std::vector<DriveInfo> DiskReader::enumerateDrives() {
@@ -62,25 +66,31 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
         query.PropertyId = StorageDeviceProperty;
         query.QueryType = PropertyStandardQuery;
 
-        uint8_t buffer[4096];
+        uint8_t buffer[4096] = {};
         if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
                 &query, sizeof(query), buffer, sizeof(buffer),
-                &bytesReturned, NULL)) {
+                &bytesReturned, NULL) && bytesReturned >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+            const size_t validBytes = std::min<size_t>(bytesReturned, sizeof(buffer));
+            auto readBoundedStr = [&](DWORD off) -> std::string {
+                if (off == 0 || off >= validBytes) return {};
+                const char* base = reinterpret_cast<const char*>(buffer + off);
+                const size_t maxLen = validBytes - off;
+                size_t len = 0;
+                while (len < maxLen && base[len] != '\0') ++len;
+                return std::string(base, len);
+            };
             auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buffer);
 
-            if (desc->VendorIdOffset > 0) {
-                std::string vendor(reinterpret_cast<char*>(buffer + desc->VendorIdOffset));
+            const std::string vendor = readBoundedStr(desc->VendorIdOffset);
+            if (!vendor.empty()) {
                 info.model = vendor;
             }
-            if (desc->ProductIdOffset > 0) {
-                std::string product(reinterpret_cast<char*>(buffer + desc->ProductIdOffset));
+            const std::string product = readBoundedStr(desc->ProductIdOffset);
+            if (!product.empty()) {
                 if (!info.model.empty()) info.model += " ";
                 info.model += product;
             }
-            if (desc->SerialNumberOffset > 0) {
-                info.serial = std::string(
-                    reinterpret_cast<char*>(buffer + desc->SerialNumberOffset));
-            }
+            info.serial = readBoundedStr(desc->SerialNumberOffset);
 
             // Detect bus type for SSD/HDD/USB
             switch (desc->BusType) {
@@ -121,6 +131,22 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
     return drives;
 }
 
+namespace {
+bool ioctlSyncOverlapped(HANDLE h, DWORD code, void* outBuf, DWORD outSize, DWORD* bytesOut) {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
+    DWORD br = 0;
+    BOOL ok = DeviceIoControl(h, code, nullptr, 0, outBuf, outSize, &br, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(h, &ov, &br, TRUE);
+    }
+    CloseHandle(ov.hEvent);
+    if (bytesOut) *bytesOut = br;
+    return ok != FALSE;
+}
+} // namespace
+
 bool DiskReader::openDrive(int driveIndex) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
@@ -159,13 +185,19 @@ bool DiskReader::openDrive(int driveIndex) {
     ewfPath_.clear();
     ewfPathIsHttp_ = false;
 
-    // Get geometry
-    DISK_GEOMETRY_EX geo;
+    // Get geometry via OVERLAPPED-safe IOCTL (handle_ is FILE_FLAG_OVERLAPPED).
+    DISK_GEOMETRY_EX geo{};
     DWORD bytesReturned = 0;
-    if (DeviceIoControl(handle_, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-            NULL, 0, &geo, sizeof(geo), &bytesReturned, NULL)) {
-        diskSize_ = geo.DiskSize.QuadPart;
-        sectorSize_ = geo.Geometry.BytesPerSector;
+    if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                            &geo, sizeof(geo), &bytesReturned)) {
+        diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
+        if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
+    } else {
+        GET_LENGTH_INFORMATION len{};
+        if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_LENGTH_INFO,
+                                &len, sizeof(len), &bytesReturned)) {
+            diskSize_ = static_cast<uint64_t>(len.Length.QuadPart);
+        }
     }
 
     return true;
@@ -180,7 +212,16 @@ bool DiskReader::openVolumePath(const std::string& path) {
         badSectorList_.clear();
     }
 
-    std::wstring wpath(path.begin(), path.end());
+    std::wstring wpath;
+    if (!path.empty()) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+        if (wlen > 0) {
+            wpath.resize(static_cast<size_t>(wlen));
+            MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wpath.data(), wlen);
+        } else {
+            return false;
+        }
+    }
     shareWrite_ = false;
     HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
         FILE_SHARE_READ,
@@ -208,17 +249,17 @@ bool DiskReader::openVolumePath(const std::string& path) {
 
     DISK_GEOMETRY_EX geo{};
     DWORD bytesReturned = 0;
-    if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-            nullptr, 0, &geo, sizeof(geo), &bytesReturned, nullptr)) {
-        diskSize_ = geo.DiskSize.QuadPart;
+    if (ioctlSyncOverlapped(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                            &geo, sizeof(geo), &bytesReturned)) {
+        diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
         if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
         return true;
     }
 
     GET_LENGTH_INFORMATION len{};
-    if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO,
-            nullptr, 0, &len, sizeof(len), &bytesReturned, nullptr)) {
-        diskSize_ = len.Length.QuadPart;
+    if (ioctlSyncOverlapped(h, IOCTL_DISK_GET_LENGTH_INFO,
+                            &len, sizeof(len), &bytesReturned)) {
+        diskSize_ = static_cast<uint64_t>(len.Length.QuadPart);
         return true;
     }
 
@@ -251,6 +292,11 @@ void DiskReader::closeDriveUnlocked() {
     ewfBackend_.reset();
     rawBackend_.reset();
     rawBackendIsHttp_ = false;
+    rawBackendIsVhd_ = false;
+    xtsKeyLen_ = 0;
+    SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
+    xtsFromBytes_ = 0;
+    xtsUnitBytes_ = 0;
 }
 
 void DiskReader::setRaidBackend(std::shared_ptr<VirtualRaid> raid) {
@@ -347,6 +393,23 @@ bool DiskReader::attachVhdMemory(std::vector<uint8_t> image, std::string* errOut
 }
 
 bool DiskReader::attachVhdFile(const std::string& path, std::string* errOut) {
+    std::string streamErr;
+    if (auto src = openVirtualDiskByteSource(path, streamErr)) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        closeDriveUnlocked();
+        rawBackend_ = std::move(src);
+        rawBackendIsHttp_ = false;
+        rawBackendIsVhd_ = true;
+        sectorSize_ = 512;
+        diskSize_ = rawBackend_->size();
+        currentDriveIndex_ = -1;
+        rawFilePath_ = path;
+        return true;
+    }
+    if (!streamErr.empty()) {
+        if (errOut) *errOut = streamErr;
+        return false;
+    }
     std::vector<uint8_t> payload;
     std::string err;
     if (!extractVhdFile(path, payload, err)) {
@@ -427,6 +490,11 @@ void DiskReader::setXtsDecryptFrom(uint64_t byteOffset) {
     xtsFromBytes_ = byteOffset;
 }
 
+void DiskReader::setXtsUnitBytes(uint32_t unitBytes) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    xtsUnitBytes_ = unitBytes;
+}
+
 uint64_t DiskReader::xtsDecryptFromBytes() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
     return xtsFromBytes_;
@@ -435,8 +503,9 @@ uint64_t DiskReader::xtsDecryptFromBytes() const {
 void DiskReader::clearXtsFvek() {
     std::lock_guard<std::mutex> lock(ioMutex_);
     xtsKeyLen_ = 0;
-    std::memset(xtsKey_, 0, sizeof(xtsKey_));
+    SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
     xtsFromBytes_ = 0;
+    xtsUnitBytes_ = 0;
 }
 
 bool DiskReader::hasXtsFvek() const {
@@ -451,27 +520,31 @@ size_t DiskReader::xtsFvekBytes() const {
 
 void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     if (this == &src) return;
-    uint8_t key[64];
+    uint8_t key[64]{};
     uint8_t len = 0;
     uint64_t from = 0;
+    uint32_t unit = 0;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
         from = src.xtsFromBytes_;
+        unit = src.xtsUnitBytes_;
         if (len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
     }
     if (len == 32 || len == 64) {
         setXtsFvek(key, len);
         setXtsDecryptFrom(from);
+        setXtsUnitBytes(unit);
     } else {
         clearXtsFvek();
     }
+    SecureZeroMemory(key, sizeof(key));
 }
 
 void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {
     if (xtsKeyLen_ != 32 && xtsKeyLen_ != 64) return;
     if (!buffer || sizeBytes == 0) return;
-    uint32_t ss = sectorSize_ ? sectorSize_ : 512;
+    uint32_t ss = xtsUnitBytes_ ? xtsUnitBytes_ : (sectorSize_ ? sectorSize_ : 512);
     if (ss == 0 || ss % 16 != 0) return;
     for (uint32_t o = 0; o + ss <= sizeBytes; o += ss) {
         const uint64_t abs = offsetBytes + o;
@@ -539,6 +612,10 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             result.error = "Read offset and size must be sector-aligned";
             return result;
         }
+        if (sizeBytes == 0) {
+            result.success = true;
+            return result;
+        }
         // Test hook: a read overlapping the injected fault range fails. The
         // range lives in the shared state (clones included) — snapshot it
         // under its own lock so (start,count) is consistent.
@@ -563,7 +640,7 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                 return result;
             }
         }
-        if (offsetBytes + sizeBytes > mv.data.size()) {
+        if (offsetBytes > mv.data.size() || sizeBytes > mv.data.size() - offsetBytes) {
             std::memset(buffer, 0, sizeBytes);
             if (offsetBytes < mv.data.size()) {
                 size_t avail = static_cast<size_t>(
@@ -605,7 +682,7 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             result.error = "Read offset and size must be sector-aligned";
             return result;
         }
-        if (offsetBytes + sizeBytes > rawBackend_->size()) {
+        if (offsetBytes > rawBackend_->size() || sizeBytes > rawBackend_->size() - offsetBytes) {
             result.error = "read past end of image";
             noteBadRead(offsetBytes, sizeBytes);
             return result;
@@ -664,11 +741,16 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         return result;
     }
 
-    HANDLE hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!hEvent) {
-        result.error = "Failed to create event";
-        return result;
+    if (readEvent_ == nullptr) {
+        readEvent_ = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!readEvent_) {
+            result.error = "Failed to create event";
+            return result;
+        }
+    } else {
+        ResetEvent(static_cast<HANDLE>(readEvent_));
     }
+    HANDLE hEvent = static_cast<HANDLE>(readEvent_);
 
     OVERLAPPED ol = {0};
     ol.Offset = static_cast<DWORD>(offsetBytes & 0xFFFFFFFF);
@@ -686,7 +768,6 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, TRUE);
             result.error = "Read timed out (5000ms)";
             result.success = false;
-            CloseHandle(hEvent);
             noteBadRead(offsetBytes, sizeBytes);
             return result;
         } else if (waitRes == WAIT_OBJECT_0) {
@@ -697,7 +778,6 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, TRUE);
             result.error = "Wait failed: " + std::to_string(GetLastError());
             result.success = false;
-            CloseHandle(hEvent);
             return result;
         }
     } else if (bRead) {
@@ -718,7 +798,6 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         noteBadRead(offsetBytes, sizeBytes);
     }
 
-    CloseHandle(hEvent);
     return result;
 }
 

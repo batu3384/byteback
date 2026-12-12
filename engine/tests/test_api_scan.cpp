@@ -2454,7 +2454,8 @@ TEST(ApiRaid, RaidSetPreviewsRecoversAndImagesAsOneVolume) {
     namespace fs = std::filesystem;
     const auto volume = raidTestVolume();
     const auto m = writeRaid5Members(volume, "byteback_api_raid_read");
-    const std::string set = "raid:" + m[0] + "|" + m[1] + "|" + m[2];
+    const std::string set = "raid:level=2;stripe=65536;offset=0;algorithm=0;order=0,1,2|" +
+                            m[0] + "|" + m[1] + "|" + m[2];
     const std::string plain = writeImage(volume, "byteback_api_raid_plain");
 
     std::vector<uint8_t> plainBytes;
@@ -2512,28 +2513,37 @@ TEST(ApiRaid, RaidSetPreviewsRecoversAndImagesAsOneVolume) {
     }
     EXPECT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE);
     bb_image_destroy(job);
-    // Layout detection cannot pin the stripe size when only the first stripe carries a
-    // filesystem signature: it can pick a multiple of the written 64 KiB stripe. Both
-    // interpretations agree on the first stripe, so only that part is compared.
     const auto image = readAllBytes(dest);
-    constexpr size_t kFirstStripe = 64 * 1024;
-    ASSERT_GE(image.size(), kFirstStripe);
-    EXPECT_LE(image.size(), 2 * fs::file_size(m[0]));
-    EXPECT_TRUE(std::equal(volume.begin(), volume.begin() + kFirstStripe, image.begin()))
-        << "the image's first stripe differs from the volume the set was written from";
+    auto expected = volume;
+    expected.resize(2 * fs::file_size(m[0]), 0);
+    EXPECT_TRUE(image == expected) << "assembled bytes differ from the source volume";
     fs::remove(dest, ec);
 }
 
-TEST(ApiRaid, Raid5SetScansTheAssembledVolumeInAnyMemberOrder) {
+TEST(ApiRaid, ParityGuessNeedsExplicitLayoutAndMemberOrder) {
     const auto volume = raidTestVolume();
     const auto m = writeRaid5Members(volume, "byteback_api_raid_scan");
-    EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[0] + "|" + m[1] + "|" + m[2], "byteback_api_raid_fwd"));
-    EXPECT_TRUE(raidScanFindsTestTxt("raid:" + m[1] + "|" + m[2] + "|" + m[0], "byteback_api_raid_rot"));
+    const char* members[] = {m[0].c_str(), m[1].c_str(), m[2].c_str()};
+    bb_raid_layout_report report{};
+    ASSERT_EQ(bb_raid_detect_ex(members, 3, &report), 0) << bb_last_error();
+    ASSERT_EQ(report.best.valid, 1);
+    EXPECT_EQ(report.manual_required, 1);
+    EXPECT_GE(report.stripe_candidate_count, 2);
+
+    const std::string list = m[1] + "|" + m[2] + "|" + m[0];
+    const std::string automatic = "raid:" + list;
+    PartitionsSeen seen;
+    EXPECT_EQ(bb_list_partitions(automatic.c_str(), collectPartition, &seen), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("manual RAID layout"), std::string::npos);
+    const std::string prefix = "raid:level=2;stripe=65536;offset=0;algorithm=0;order=";
+    EXPECT_TRUE(raidScanFindsTestTxt(prefix + "2,0,1|" + list, "byteback_api_raid_rot"));
+    EXPECT_EQ(bb_list_partitions((prefix + "2,0,0|" + list).c_str(), collectPartition, &seen), -1);
 }
 
 TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
     const auto m = writeRaid5Members(byteback::testfix::buildFat16Volume(), "byteback_api_raid_refuse");
-    const std::string set = "raid:" + m[0] + "|" + m[1] + "|" + m[2];
+    const std::string set = "raid:level=2;stripe=65536;offset=0;algorithm=0;order=0,1,2|" +
+                            m[0] + "|" + m[1] + "|" + m[2];
     PartitionsSeen seen;
     EXPECT_GE(bb_list_partitions(set.c_str(), collectPartition, &seen), 0) << bb_last_error();
     EXPECT_EQ(bb_detect_encryption(set.c_str()), -1);
@@ -2753,4 +2763,274 @@ TEST(ApiQuery, RetryBranchServesTheSettledGeneration) {
     EXPECT_LT(rcChurn, 0) << "a generation that never settles must fail";
     EXPECT_NE(std::string(bb_last_error()).find("retry"), std::string::npos) << bb_last_error();
     bb_scan_destroy(session);
+}
+
+TEST(ApiQuery, ExtendedQueryFiltersSortCountsAndIds) {
+    ApiScanTemp tmp("byteback_api_query_ex");
+    const std::string img = writeImage(byteback::testfix::buildFat16Volume(), "byteback_api_query_ex");
+    bb_scan_options opts{};
+    opts.source_id = img.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+
+    std::atomic<bool> done{false};
+    auto onEv = [](bb_scan_event_kind k, const char*, void* u) {
+        if (k == BB_SCAN_EVENT_COMPLETED || k == BB_SCAN_EVENT_STOPPED || k == BB_SCAN_EVENT_FAILED) {
+            static_cast<std::atomic<bool>*>(u)->store(true);
+        }
+    };
+    ASSERT_EQ(bb_scan_start(session, nullptr, nullptr, onEv, &done), 0) << bb_last_error();
+    for (int i = 0; i < 300 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_TRUE(done.load());
+
+    // Clear fixture rows and insert a known matrix covering categories, statuses, sizes, dates and wildcards.
+    ASSERT_TRUE(session->store.clearScanRecords(session->scanId));
+    std::vector<byteback::FileRecord> rows;
+    auto mk = [](const char* name, const char* path, const char* ext, const char* cat,
+                 const char* src, int status, uint64_t sz, int conf, int64_t mtime) {
+        byteback::FileRecord r;
+        r.name = name;
+        r.path = path;
+        r.extension = ext;
+        r.category = cat;
+        r.source = src;
+        r.status = status;
+        r.sizeBytes = sz;
+        r.confidence = conf;
+        r.createdAt = mtime;
+        r.modifiedAt = mtime;
+        return r;
+    };
+    rows.push_back(mk("photo_100%.jpg", "/DCIM/photo_100%.jpg", "jpg", "Image", "ntfs_mft", 0, 5000, 92, 1700000300));
+    rows.push_back(mk("report.pdf", "/Docs/report.pdf", "pdf", "Document", "ntfs_mft", 1, 2000, 88, 1700000100));
+    rows.push_back(mk("carved_01.jpg", "/Carved/carved_01.jpg", "jpg", "Image", "carver_jpg", 0, 9000, 70, 1700000200));
+    rows.push_back(mk("notes.bin", "/Misc/notes.bin", "bin", "File", "fat_dir", 0, 100, 40, 1700000050));
+    rows.push_back(mk("dup.jpg", "/Carved/dup.jpg", "jpg", "Image", "carver_duplicate", 0, 9000, 70, 1700000200));
+    rows.push_back(mk("sentinel", "/probe-unread/", "", "File", "probe_unread", 0, 0, 0, 0));
+    ASSERT_TRUE(session->store.insertFilesBatch(session->scanId, rows));
+
+    bb_category_counts counts{};
+    uint32_t gen = 99;
+    ASSERT_EQ(bb_query_category_counts(session, &counts, &gen), 0) << bb_last_error();
+    EXPECT_EQ(counts.total, 4u);
+    EXPECT_EQ(counts.image, 2u);
+    EXPECT_EQ(counts.document, 1u);
+    EXPECT_EQ(counts.other, 1u);
+    EXPECT_EQ(counts.deleted_count, 2u);
+    EXPECT_EQ(counts.existing_count, 1u);
+    EXPECT_EQ(counts.reconstructed_count, 1u);
+
+    // Filter by status = RECONSTRUCTED
+    bb_file_filter f{};
+    f.status = BB_STATUS_RECONSTRUCTED;
+    bb_file_entry_ex page[8]{};
+    uint32_t n = 0;
+    uint64_t total = 0;
+    ASSERT_EQ(bb_count_files_ex(session, &f, &total, &gen), 0) << bb_last_error();
+    EXPECT_EQ(total, 1u);
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 1u);
+    EXPECT_STREQ(page[0].base.name, "carved_01.jpg");
+    EXPECT_STREQ(page[0].source, "carver_jpg");
+
+    // Literal '%' wildcard escaping in query
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.query = "100%";
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 1u);
+    EXPECT_STREQ(page[0].base.name, "photo_100%.jpg");
+
+    // Category = Other + size filter + sort by size_desc
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.category = "Other";
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 1u);
+    EXPECT_STREQ(page[0].base.name, "notes.bin");
+
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.size_min = 1500;
+    f.order_by = "size_desc";
+    ASSERT_EQ(bb_query_files_ex(session, &f, 0, 8, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 3u);
+    EXPECT_EQ(page[0].base.size_bytes, 9000u);
+    EXPECT_EQ(page[1].base.size_bytes, 5000u);
+    EXPECT_EQ(page[2].base.size_bytes, 2000u);
+
+    // Date range + bulk id query
+    f = bb_file_filter{};
+    f.status = BB_STATUS_ALL;
+    f.date_from = 1700000150;
+    f.date_to = 1700000250;
+    uint64_t ids[8]{};
+    uint32_t idCount = 0;
+    ASSERT_EQ(bb_query_file_ids_ex(session, &f, ids, 8, &idCount, &gen), 0) << bb_last_error();
+    ASSERT_EQ(idCount, 1u);
+    EXPECT_EQ(ids[0], page[0].base.file_id);
+
+    bb_scan_destroy(session);
+}
+
+TEST(ApiSessionOpen, ReopensCompletedAndInterruptedSessionsAndScansPartition) {
+    ApiScanTemp tmp("byteback_api_open_session");
+    const auto fat = byteback::testfix::buildFat16Volume();
+    const auto mbr = byteback::testfix::buildMbrDiskWithFatPartition(fat, 64);
+    const std::string img = writeImage(mbr, "byteback_api_open_mbr");
+
+    // 1. Missing DB must fail and must not create a file.
+    int resumable = -1;
+    EXPECT_EQ(bb_scan_open(img.c_str(), tmp.dbPath.c_str(), nullptr, nullptr, nullptr, nullptr, &resumable),
+              nullptr);
+    EXPECT_FALSE(std::filesystem::exists(tmp.dbPath));
+
+    // 2. Partition-scoped scan via bb_scan_create_ex on partition at sector 64.
+    bb_scan_options_ex ex{};
+    ex.base.source_id = img.c_str();
+    ex.base.deep = 1;
+    ex.base.db_path = tmp.dbPath.c_str();
+    ex.partition_start_sector = 64;
+    ex.partition_size_sectors = fat.size() / 512;
+    EXPECT_EQ(bb_detect_encryption_at(img.c_str(), 64), BB_ENCRYPTION_NONE);
+
+    bb_scan_session* s1 = bb_scan_create_ex(&ex);
+    ASSERT_NE(s1, nullptr) << bb_last_error();
+    std::atomic<bool> done{false};
+    auto onEv = [](bb_scan_event_kind k, const char*, void* u) {
+        if (k == BB_SCAN_EVENT_COMPLETED || k == BB_SCAN_EVENT_STOPPED || k == BB_SCAN_EVENT_FAILED) {
+            static_cast<std::atomic<bool>*>(u)->store(true);
+        }
+    };
+    ASSERT_EQ(bb_scan_start(s1, nullptr, nullptr, onEv, &done), 0) << bb_last_error();
+    for (int i = 0; i < 400 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_TRUE(done.load());
+    bb_scan_destroy(s1);
+
+    // 3. Reopen completed DB: browsable immediately, not resumable.
+    bb_scan_session* s2 = bb_scan_open(img.c_str(), tmp.dbPath.c_str(), nullptr, nullptr, onEv, &done, &resumable);
+    ASSERT_NE(s2, nullptr) << bb_last_error();
+    EXPECT_EQ(resumable, 0);
+    bb_file_entry_ex rows[8]{};
+    uint32_t n = 0, gen = 0;
+    ASSERT_EQ(bb_query_files_ex(s2, nullptr, 0, 8, rows, &n, &gen), 0) << bb_last_error();
+    EXPECT_GE(n, 1u);
+    bb_scan_destroy(s2);
+
+    // 4. Mark scan row status=0 (simulated crash mid-deep-scan) -> reopen is resumable and completes.
+    {
+        byteback::MetadataStore store;
+        ASSERT_TRUE(store.open(tmp.dbPath));
+        const int64_t sid = store.getLatestScanId();
+        ASSERT_GT(sid, 0);
+        ASSERT_TRUE(store.setScanRunning(sid));
+        store.close();
+    }
+    done.store(false);
+    bb_scan_session* s3 = bb_scan_open(img.c_str(), tmp.dbPath.c_str(), nullptr, nullptr, onEv, &done, &resumable);
+    ASSERT_NE(s3, nullptr) << bb_last_error();
+    EXPECT_EQ(resumable, 1);
+    ASSERT_EQ(bb_scan_resume(s3), 0) << bb_last_error();
+    for (int i = 0; i < 400 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_TRUE(done.load());
+    bb_scan_destroy(s3);
+}
+
+TEST(ApiExpert, PhaseDEFExtendedFacadeEndToEnd) {
+    namespace fs = std::filesystem;
+    const auto fat = byteback::testfix::buildFat16Volume();
+    const std::string img = writeImage(fat, "byteback_api_def_ext");
+
+    // F1: raw source hex read, raw byte search, and Shannon entropy
+    uint8_t boot[512]{};
+    uint32_t got = 0;
+    ASSERT_EQ(bb_read_source_range(img.c_str(), 0, sizeof(boot), boot, &got), 0) << bb_last_error();
+    ASSERT_EQ(got, 512u);
+    EXPECT_EQ(boot[510], 0x55);
+    EXPECT_EQ(boot[511], 0xAA);
+    EXPECT_GT(bb_calc_entropy(boot, got), 0.0);
+
+    const uint8_t needle[5] = {'F', 'A', 'T', '1', '6'};
+    uint64_t hits[8]{};
+    uint32_t hitCount = 0;
+    ASSERT_EQ(bb_hex_search_source(img.c_str(), needle, sizeof(needle), hits, 8, &hitCount), 0) << bb_last_error();
+    EXPECT_GE(hitCount, 1u);
+
+    // F3: bb_image_start_ex with SHA-256 and bad sector counter
+    const std::string imgOut = (fs::temp_directory_path() / "byteback_api_def_copy.img").string();
+    std::error_code ec;
+    fs::remove(imgOut, ec);
+    fs::remove(imgOut + ".part", ec);
+    fs::remove(imgOut + ".part.json", ec);
+    bb_image_job* job = bb_image_start_ex(img.c_str(), imgOut.c_str(), BB_IMAGE_RAW, 0, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    for (int i = 0; i < 600 && bb_image_state(job) == BB_IMAGE_RUNNING; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE);
+    char md5[64]{}, sha256[128]{};
+    EXPECT_EQ(bb_image_md5(job, md5, sizeof(md5)), 32);
+    EXPECT_EQ(bb_image_sha256(job, sha256, sizeof(sha256)), 64);
+    EXPECT_EQ(bb_image_bad_sectors(job), 0u);
+    bb_image_destroy(job);
+    fs::remove(imgOut, ec);
+
+    // F5 + D2: case info persistence, recovery MD5+SHA-256 hashes, bb_scan_open_ex progress
+    ApiScanTemp tmp("byteback_api_def_db");
+    bb_scan_options opts{};
+    opts.source_id = img.c_str();
+    opts.deep = 0;
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* s = bb_scan_create(&opts);
+    ASSERT_NE(s, nullptr) << bb_last_error();
+    std::atomic<bool> done{false};
+    auto onEv = [](bb_scan_event_kind k, const char*, void* u) {
+        if (k == BB_SCAN_EVENT_COMPLETED || k == BB_SCAN_EVENT_STOPPED || k == BB_SCAN_EVENT_FAILED) {
+            static_cast<std::atomic<bool>*>(u)->store(true);
+        }
+    };
+    ASSERT_EQ(bb_scan_start(s, nullptr, nullptr, onEv, &done), 0) << bb_last_error();
+    for (int i = 0; i < 400 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_TRUE(done.load());
+
+    bb_case_info ci{};
+    std::snprintf(ci.case_number, sizeof(ci.case_number), "CASE-2026-42");
+    std::snprintf(ci.investigator, sizeof(ci.investigator), "Alice");
+    std::snprintf(ci.agency, sizeof(ci.agency), "Byteback Lab");
+    std::snprintf(ci.notes, sizeof(ci.notes), "Verified chain");
+    ASSERT_EQ(bb_case_info_set(s, &ci), 0) << bb_last_error();
+    bb_case_info loaded{};
+    ASSERT_EQ(bb_case_info_get(s, &loaded), 0) << bb_last_error();
+    EXPECT_STREQ(loaded.case_number, "CASE-2026-42");
+    EXPECT_STREQ(loaded.investigator, "Alice");
+    EXPECT_STREQ(loaded.notes, "Verified chain");
+
+    const uint64_t fid = namedFileId(s, "TEST.TXT");
+    ASSERT_NE(fid, 0u);
+    const fs::path recOut = fs::temp_directory_path() / "byteback_api_def_rec";
+    fs::remove_all(recOut, ec);
+    fs::create_directories(recOut);
+    RecoverSeen seen;
+    ASSERT_EQ(bb_recover_files(s, &fid, 1, recOut.string().c_str(), recoverProgressDone, collectRecovered, &seen), 0)
+        << bb_last_error();
+    for (int i = 0; i < 400 && !seen.finished; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(seen.recovered, 1);
+    char rmd5[64]{}, rsha[128]{};
+    EXPECT_EQ(bb_recover_file_hashes(s, fid, rmd5, sizeof(rmd5), rsha, sizeof(rsha)), 1);
+    EXPECT_EQ(std::strlen(rmd5), 32u);
+    EXPECT_EQ(std::strlen(rsha), 64u);
+    bb_scan_destroy(s);
+    fs::remove_all(recOut, ec);
+
+    // D2: bb_scan_open_ex reports completed progress=1.0
+    int resumable = -1;
+    double prog = -1.0;
+    bb_scan_session* s2 = bb_scan_open_ex(img.c_str(), tmp.dbPath.c_str(), BB_UNLOCK_NONE, nullptr,
+                                          nullptr, nullptr, onEv, &done, &resumable, &prog);
+    ASSERT_NE(s2, nullptr) << bb_last_error();
+    EXPECT_EQ(resumable, 0);
+    EXPECT_DOUBLE_EQ(prog, 1.0);
+    bb_scan_destroy(s2);
 }

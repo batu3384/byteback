@@ -94,35 +94,51 @@ bool aesCcmEncrypt(const uint8_t key[32], const uint8_t nonce[12],
     return true;
 }
 
-bool aesCcmDecrypt(const uint8_t key[32], const uint8_t nonce[12],
-                   const uint8_t* ct, size_t ctLen, uint8_t* pt, size_t ptLen) {
-    if (!key || !nonce || !ct || !pt || ctLen < 16 || ptLen + 16 != ctLen) return false;
+static void scrubCcm(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
 
-    const uint8_t* tag = ct + ptLen; // trailing 16-byte tag
+bool aesCcmDecryptDetached(const uint8_t key[32], const uint8_t nonce[12],
+                           const uint8_t tag[16], const uint8_t* ct, size_t len,
+                           uint8_t* pt) {
+    if (!key || !nonce || !tag || (!ct && len > 0) || (!pt && len > 0)) return false;
+
     uint8_t s0[kBlock], ctr[kBlock], ks[kBlock];
-
-    // Decrypt payload first (RFC 3610 §2.6: the MAC is over the PLAINTEXT).
     ccmFormatCounter(ctr, nonce, 12, 0);
     aes256EncryptBlock(key, ctr, s0);
     uint64_t counter = 1;
-    for (size_t off = 0; off < ptLen; off += kBlock) {
+    for (size_t off = 0; off < len; off += kBlock) {
         ccmFormatCounter(ctr, nonce, 12, counter++);
         aes256EncryptBlock(key, ctr, ks);
-        const size_t take = std::min<size_t>(kBlock, ptLen - off);
+        const size_t take = std::min<size_t>(kBlock, len - off);
         for (size_t i = 0; i < take; ++i) {
             pt[off + i] = static_cast<uint8_t>(ct[off + i] ^ ks[i]);
         }
     }
 
     uint8_t computed[kBlock];
-    ccmMac(key, nonce, 16, pt, ptLen, computed);
+    ccmMac(key, nonce, 16, pt, len, computed);
     uint8_t expected[kBlock];
     for (int i = 0; i < 16; ++i) expected[i] = static_cast<uint8_t>(tag[i] ^ s0[i]);
 
     // Constant-time compare — key-material authentication must not leak.
     uint8_t diff = 0;
     for (int i = 0; i < 16; ++i) diff |= static_cast<uint8_t>(computed[i] ^ expected[i]);
-    return diff == 0;
+    const bool ok = (diff == 0);
+    if (!ok && pt && len > 0) scrubCcm(pt, len); // RFC 3610: never release unauthenticated plaintext
+    scrubCcm(s0, sizeof(s0));
+    scrubCcm(ctr, sizeof(ctr));
+    scrubCcm(ks, sizeof(ks));
+    scrubCcm(computed, sizeof(computed));
+    scrubCcm(expected, sizeof(expected));
+    return ok;
+}
+
+bool aesCcmDecrypt(const uint8_t key[32], const uint8_t nonce[12],
+                   const uint8_t* ct, size_t ctLen, uint8_t* pt, size_t ptLen) {
+    if (!key || !nonce || !ct || !pt || ctLen < 16 || ptLen + 16 != ctLen) return false;
+    return aesCcmDecryptDetached(key, nonce, ct + ptLen, ct, ptLen, pt);
 }
 
 } // namespace crypto

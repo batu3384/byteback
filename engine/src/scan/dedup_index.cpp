@@ -12,6 +12,7 @@ void DedupIndex::clear() {
     metaPrefixMaxEnd_.clear();
     carvePrefixMaxEnd_.clear();
     storedCarves_.clear();
+    contentHashes_.clear();
     sorted_ = true;
     carveSorted_ = true;
 }
@@ -87,7 +88,7 @@ void DedupIndex::loadFromRecords(const std::vector<FileRecord>& records) {
             e.confidence = fr.confidence;
             e.path = fr.path;
             e.name = fr.name;
-            carveEntries_.push_back(std::move(e));
+            carvePending_.push_back(std::move(e));
             carveSorted_ = false;
             // Rehydrate exact-content dedup too: without the persisted hashes a
             // re-carved identical payload at disjoint sectors is stored twice.

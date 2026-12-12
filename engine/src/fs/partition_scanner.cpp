@@ -33,19 +33,19 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
         std::memcmp(boot.data() + 16, "FSRS", 4) == 0) {
         return VolumeFsKind::Refs;
     }
-    if (boot.size() >= 16 && std::memcmp(boot.data() + 3, "NTFS    ", 8) == 0 &&
+    if (boot.size() >= 512 && std::memcmp(boot.data() + 3, "NTFS    ", 8) == 0 &&
         boot[510] == 0x55 && boot[511] == 0xAA) {
         return VolumeFsKind::Ntfs;
     }
-    if (boot.size() >= 16 && std::memcmp(boot.data() + 3, "EXFAT   ", 8) == 0 &&
-        boot.size() >= 512 && boot[510] == 0x55 && boot[511] == 0xAA) {
+    if (boot.size() >= 512 && std::memcmp(boot.data() + 3, "EXFAT   ", 8) == 0 &&
+        boot[510] == 0x55 && boot[511] == 0xAA) {
         return VolumeFsKind::ExFat;
     }
-    if (boot.size() >= 90 && std::memcmp(boot.data() + 82, "FAT32   ", 8) == 0 &&
+    if (boot.size() >= 512 && std::memcmp(boot.data() + 82, "FAT32   ", 8) == 0 &&
         boot[510] == 0x55 && boot[511] == 0xAA) {
         return VolumeFsKind::Fat;
     }
-    if (boot.size() >= 62 && std::memcmp(boot.data() + 54, "FAT16   ", 8) == 0 &&
+    if (boot.size() >= 512 && std::memcmp(boot.data() + 54, "FAT16   ", 8) == 0 &&
         boot[510] == 0x55 && boot[511] == 0xAA) {
         return VolumeFsKind::Fat;
     }
@@ -89,8 +89,9 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
     if (!readComplete(reader.readSectors(partitionOffsetBytes, sbRead, extBuf.data()), sbRead)) {
         return VolumeFsKind::Unread;
     }
-    if (extBuf.size() >= 1026) {
-        uint16_t magic = *reinterpret_cast<uint16_t*>(extBuf.data() + 1024 + 0x38);
+    if (extBuf.size() >= 1024 + 0x3A) {
+        const uint16_t magic = static_cast<uint16_t>(
+            extBuf[1024 + 0x38] | (static_cast<uint16_t>(extBuf[1024 + 0x39]) << 8));
         if (magic == 0xEF53) return VolumeFsKind::Ext4;
     }
 
@@ -292,8 +293,9 @@ std::vector<PartitionInfo> PartitionScanner::parseGPT() {
     uint32_t partitionEntrySize = *reinterpret_cast<uint32_t*>(buffer.data() + 84);
     ReadResult res{};
 
-    if (partitionEntrySize < sizeof(GPTPartitionEntry) || partitionEntrySize == 0) return partitions;
+    if (partitionEntrySize < sizeof(GPTPartitionEntry) || partitionEntrySize > 4096) return partitions;
     if (numPartitionEntries == 0) return partitions;
+    if (numPartitionEntries > 4096) numPartitionEntries = 4096;
 
     auto consumeEntry = [&](const uint8_t* raw) {
         const GPTPartitionEntry* entry = reinterpret_cast<const GPTPartitionEntry*>(raw);
@@ -305,6 +307,7 @@ std::vector<PartitionInfo> PartitionScanner::parseGPT() {
             }
         }
         if (isEmpty) return;
+        if (entry->endingLBA < entry->startingLBA) return;
 
         PartitionInfo info;
         info.startSector = entry->startingLBA;
@@ -334,7 +337,7 @@ std::vector<PartitionInfo> PartitionScanner::parseGPT() {
     if (entriesPerSector == 0) {
         const uint64_t bytes = static_cast<uint64_t>(numPartitionEntries) * partitionEntrySize;
         const uint64_t aligned = ((bytes + sectorSize - 1) / sectorSize) * sectorSize;
-        if (aligned > UINT32_MAX) {
+        if (aligned > (16ULL << 20)) {
             tableUnread_ = true;
             return partitions;
         }
@@ -390,8 +393,10 @@ std::vector<PartitionInfo> PartitionScanner::scanForPartitions(uint32_t stepSect
     scanUnread_ = false;
     if (!reader_ || !reader_->isOpen()) return partitions;
 
-    uint64_t totalSectors = reader_->getDiskSize() / reader_->getSectorSize();
     uint32_t sectorSize = reader_->getSectorSize();
+    if (sectorSize == 0) sectorSize = 512;
+    if (stepSectors == 0) stepSectors = 1;
+    uint64_t totalSectors = reader_->getDiskSize() / sectorSize;
 
     std::vector<uint8_t> buffer(sectorSize);
     std::vector<uint8_t> extBuffer(2048); // For reading 2 sectors for EXT/HFS superblock
@@ -501,7 +506,7 @@ std::vector<PartitionInfo> PartitionScanner::scanForPartitions(uint32_t stepSect
                     info.type = "EXT";
                     const uint32_t blocks = rd32(sb + 1024 + 4);
                     const uint32_t logBlk = rd32(sb + 1024 + 24);
-                    const uint64_t blkSz = 1024ull << (logBlk & 0xFFFF);
+                    const uint64_t blkSz = (logBlk <= 6) ? (1024ull << logBlk) : 0;
                     info.sizeInSectors = blkSz >= sectorSize
                         ? (uint64_t)blocks * (blkSz / sectorSize) : 0;
                     return true;

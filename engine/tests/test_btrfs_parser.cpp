@@ -59,15 +59,17 @@ void leaf(std::vector<uint8_t>& b, size_t base, uint64_t bytenr, uint64_t gen, u
 }
 
 std::vector<uint8_t> inodeItem(uint64_t size, uint32_t mode, int64_t mtime, int64_t otime) {
-    std::vector<uint8_t> d(140, 0);
+    // Real struct btrfs_inode_item is 160 bytes (include/uapi/linux/btrfs_tree.h):
+    // atime@112, ctime@124, mtime@136, otime@148.
+    std::vector<uint8_t> d(160, 0);
     w64(d, 0, 7);        // generation
     w64(d, 16, size);
     w32(d, 40, 1);       // nlink
     w32(d, 52, mode);
-    w64(d, 92, 1700000001ull);  // atime
-    w64(d, 104, 1700000002ull); // ctime
-    w64(d, 116, static_cast<uint64_t>(mtime));
-    w64(d, 128, static_cast<uint64_t>(otime));
+    w64(d, 112, 1700000001ull); // atime
+    w64(d, 124, 1700000002ull); // ctime
+    w64(d, 136, static_cast<uint64_t>(mtime));
+    w64(d, 148, static_cast<uint64_t>(otime));
     return d;
 }
 
@@ -94,10 +96,11 @@ std::vector<uint8_t> extentData(uint64_t diskBytenr, uint64_t off, uint64_t numB
 }
 
 std::vector<uint8_t> rootItem(uint64_t bytenr, uint8_t level) {
-    std::vector<uint8_t> d(256, 0);
-    w64(d, 140, 7);        // generation (after 140B inode item)
-    w64(d, 156, bytenr);
-    d[218] = level;
+    // Real struct btrfs_root_item: 160B inode + generation@160 + root_dirid@168 + bytenr@176 + level@238.
+    std::vector<uint8_t> d(439, 0);
+    w64(d, 160, 7);        // generation (after 160B inode item)
+    w64(d, 176, bytenr);
+    d[238] = level;
     return d;
 }
 
@@ -268,4 +271,36 @@ TEST(BtrfsParser, MagicAbsentReturnsFalse) {
     BtrfsParser p;
     std::vector<FileRecord> recs;
     EXPECT_FALSE(p.scanAt(reader, [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, 0));
+}
+
+TEST(BtrfsParser, InlineExtentRecoveredIntoResidentData) {
+    auto v = makeVolume();
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xA0 + i);
+    const std::string inlineText = "tiny-btrfs-inline-payload";
+    std::vector<uint8_t> inlineExtent(21 + inlineText.size(), 0);
+    w64(inlineExtent, 0, 10);                       // generation
+    w64(inlineExtent, 8, inlineText.size());        // ram_bytes
+    inlineExtent[16] = 0;                           // compression = NONE
+    inlineExtent[20] = 0;                           // type = INLINE (0)
+    std::memcpy(inlineExtent.data() + 21, inlineText.data(), inlineText.size());
+
+    auto at = [&](uint64_t logical) { return Vol::kPhysBase + (logical - Vol::kLogBase); };
+    leaf(v.img, at(Vol::kLogBase + 0x1000), Vol::kLogBase + 0x1000, 10, 5,
+         {
+             {256, 1, 0, inodeItem(0, 0x4000 | 0755, 1700000100, 1700000100)},
+             {256, 12, 6, inodeRef("docs")},
+             {6, 84, 0, dirItem(256, "docs")},
+             {258, 1, 0, inodeItem(inlineText.size(), 0x8000 | 0644, 1700000300, 1700000300)},
+             {258, 12, 256, inodeRef("tiny.txt")},
+             {256, 84, 0, dirItem(258, "tiny.txt")},
+             {258, 108, 0, inlineExtent},
+         }, fsid);
+
+    auto recs = runScan(std::move(v.img));
+    const FileRecord* f = findByName(recs, "tiny.txt");
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(f->path, "/docs/tiny.txt");
+    EXPECT_EQ(f->sizeBytes, inlineText.size());
+    EXPECT_EQ(std::string(f->residentData.begin(), f->residentData.end()), inlineText);
 }

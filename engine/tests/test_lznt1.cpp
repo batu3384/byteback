@@ -135,6 +135,24 @@ TEST(Lznt1, OutputCappedAtCapacity) {
     EXPECT_EQ(std::memcmp(dst, "ABCDEFGH", 8), 0);
 }
 
+TEST(Lznt1, SecondChunkPastCapacityNeverUnderflowsOrOverwrites) {
+    // Two consecutive 16-byte uncompressed chunks into an 8-byte buffer:
+    // previously (dstCapacity - dp) underflowed on chunk 2 into huge memmove.
+    const uint8_t stream[] = {
+        0x0F, 0x00, 'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P',
+        0x0F, 0x00, '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f',
+        0x00, 0x00
+    };
+    uint8_t guarded[24];
+    std::memset(guarded, 0xCC, sizeof(guarded));
+    int n = lznt1Decompress(stream, sizeof(stream), guarded, 8);
+    EXPECT_EQ(n, 32);
+    EXPECT_EQ(std::memcmp(guarded, "ABCDEFGH", 8), 0);
+    for (size_t i = 8; i < sizeof(guarded); ++i) {
+        EXPECT_EQ(guarded[i], 0xCCu) << "canary overwritten at " << i;
+    }
+}
+
 // ---- Real-Windows fixture: ntdll!RtlCompressBuffer produces genuine LZNT1
 // streams (real chunk-header decisions, real displacement splits) — the gap
 // every prior test had to work around with hand-built streams. ----

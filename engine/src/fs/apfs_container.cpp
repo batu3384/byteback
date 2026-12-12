@@ -100,6 +100,7 @@ void emitCatalogUnread(FileSystemParser::FileRecordCallback& callback,
 constexpr uint64_t kApfsTypeDirRec = 9;
 constexpr uint64_t kApfsTypeFileExtent = 8;
 constexpr uint64_t kApfsTypeInode = 3;
+constexpr uint32_t kObjBtreeRoot = 2; // APFS_OBJECT_TYPE_BTREE
 constexpr uint32_t kObjBtreeNode = 3; // APFS_OBJECT_TYPE_BTREE_NODE
 
 void emitVolume(FileSystemParser::FileRecordCallback& callback, int volumeIndex,
@@ -176,6 +177,7 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
     const uint32_t tableLen = static_cast<uint16_t>(block[0x2A] | (block[0x2B] << 8));
     const uint64_t keysStart = 56ull + tableLen;
     const uint64_t valsStart = blockSize - ((btnFlags & kBtnRoot) ? 40 : 0);
+    if (keysStart > valsStart) return false;
 
     for (uint32_t i = 0; i < nkeys; ++i) {
         uint64_t keyOff = 0, valOff = 0, valLen = 0;
@@ -183,16 +185,18 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             const size_t e = 56 + static_cast<size_t>(i) * 4;
             const uint16_t k = static_cast<uint16_t>(block[e] | (block[e + 1] << 8));
             const uint16_t v = static_cast<uint16_t>(block[e + 2] | (block[e + 3] << 8));
+            if (v == 0xFFFF || v > valsStart) continue;
             keyOff = keysStart + k;
-            valOff = v != 0xFFFF ? valsStart - v : 0;
-            valLen = blockSize;
+            valOff = valsStart - v;
+            valLen = blockSize - valOff;
         } else { // kvloc {k{off,len}, v{off,len}}
             const size_t e = 56 + static_cast<size_t>(i) * 8;
             const uint16_t ko = static_cast<uint16_t>(block[e] | (block[e + 1] << 8));
             const uint16_t vo = static_cast<uint16_t>(block[e + 4] | (block[e + 5] << 8));
             const uint16_t vl = static_cast<uint16_t>(block[e + 6] | (block[e + 7] << 8));
+            if (vo == 0xFFFF || vo > valsStart) continue;
             keyOff = keysStart + ko;
-            valOff = vo != 0xFFFF ? valsStart - vo : 0;
+            valOff = valsStart - vo;
             valLen = vl;
         }
         if (keyOff + 8 > blockSize || valOff + 8 > blockSize) continue;
@@ -246,7 +250,8 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             if (run.sectorCount == 0) run.sectorCount = 1;
             acc.extents[oid].push_back({logical, run});
         } else if (typ == kApfsTypeInode) {
-            // j_inode_val: parent@0, create@16, mod@24, mode u16@80, usize@88
+            // Apple APFS j_inode_val_t: parent@0, create@16, mod@24, mode u16@80, pad1 u16@82,
+            // uncompressed_size u64@84 (92B total before xfields).
             ApfsInode ino;
             if (valOff + 8 <= blockSize) ino.parentId = readLe64(val);
             if (valOff + 32 <= blockSize) {
@@ -256,7 +261,7 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
                 if (mns >= 1000000000ull) ino.modified = static_cast<int64_t>(mns / 1000000000ull);
             }
             if (valOff + 82 <= blockSize) ino.mode = static_cast<uint16_t>(val[80] | (val[81] << 8));
-            if (valOff + 96 <= blockSize) ino.size = readLe64(val + 88);
+            if (valOff + 92 <= blockSize) ino.size = readLe64(val + 84);
             acc.inodes[oid] = ino;
         }
     }
@@ -265,7 +270,7 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
 
 // Emit accumulated catalog as FileRecords with real paths. Directory names
 // come from dir_rec values (inode id of the dir); parents from dir_rec keys.
-void flushApfsCatalog(ApfsAccum& acc, int& fileIndex,
+void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
                       FileSystemParser::FileRecordCallback& callback) {
     // inode -> (parent oid, own name) — only for inodes that are directories
     // named by a dir_rec.
@@ -307,6 +312,7 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex,
         std::vector<FileRecord::DataRun> runs;
         uint64_t size = ino ? ino->size : 0;
         auto eit = acc.extents.find(d.inodeId);
+        const uint64_t secBytes = sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull;
         if (eit != acc.extents.end()) {
             auto ordered = eit->second;
             std::sort(ordered.begin(), ordered.end(),
@@ -314,7 +320,7 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex,
             uint64_t end = 0;
             for (const auto& lr : ordered) {
                 runs.push_back(lr.second);
-                end = std::max<uint64_t>(end, lr.first + lr.second.sectorCount * 512ull);
+                end = std::max<uint64_t>(end, lr.first + lr.second.sectorCount * secBytes);
             }
             if (size == 0) size = end;
         }
@@ -367,7 +373,7 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex,
         if (fr.runs.empty()) continue;
         fr.startSector = fr.runs.front().startSector;
         fr.endSector = fr.startSector + total;
-        fr.sizeBytes = total * 512ull;
+        fr.sizeBytes = total * (sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull);
         fr.status = 0;
         fr.confidence = 60;
         fr.category = "Document";
@@ -376,9 +382,15 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex,
     }
 }
 
+struct ApfsVolRoots {
+    uint64_t omapPaddr = 0;
+    uint64_t rootTreeOid = 0;
+};
+
 bool tryApsbAt(DiskReader& reader, uint64_t off, uint32_t blockSize, uint32_t sectorSize,
                int& volumeIndex, std::unordered_set<uint64_t>& seenVol,
-               FileSystemParser::FileRecordCallback& callback, bool& unread) {
+               FileSystemParser::FileRecordCallback& callback, bool& unread,
+               std::vector<ApfsVolRoots>* outRoots = nullptr) {
     std::vector<uint8_t> block;
     if (!readBlock(reader, off, blockSize, block)) {
         unread = true;
@@ -387,11 +399,65 @@ bool tryApsbAt(DiskReader& reader, uint64_t off, uint32_t blockSize, uint32_t se
     if (std::strncmp(reinterpret_cast<char*>(block.data() + 32), "APSB", 4) != 0) return false;
     if (seenVol.count(off)) return true;
     seenVol.insert(off);
+    if (outRoots && block.size() >= 0x90) {
+        // Apple APFS apfs_superblock_t: apfs_omap_oid @0x80 (physical block),
+        // apfs_root_tree_oid @0x88 (virtual OID resolved through volume OMAP).
+        const uint64_t volOmap = readLe64(block.data() + 0x80);
+        const uint64_t volRootTree = readLe64(block.data() + 0x88);
+        if (volOmap != 0) outRoots->push_back({volOmap, volRootTree});
+    }
     std::string volName = readCString(block.data() + 0x240, 256);
     if (volName.empty()) volName = readCString(block.data() + 72, 128);
     if (volName.empty()) volName = "Volume_" + std::to_string(volumeIndex + 1);
     emitVolume(callback, volumeIndex++, volName, off, blockSize, sectorSize);
     return true;
+}
+
+// Walk an APFS catalog B-tree (root -> internal -> leaf) resolving virtual child
+// OIDs through the volume's OMAP oidMap.
+void walkCatalogBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t blockSize,
+                      uint64_t blockCount, uint32_t sectorSize, uint64_t paddr,
+                      const std::unordered_map<uint64_t, uint64_t>& oidMap,
+                      std::unordered_set<uint64_t>& visited, ApfsAccum& apfs,
+                      bool staleTree, bool& unread, int depth = 0) {
+    if (depth > 32 || paddr == 0 || paddr >= blockCount || !visited.insert(paddr).second) return;
+    std::vector<uint8_t> blk;
+    if (!readBlock(reader, partitionOffsetBytes + paddr * blockSize,
+                   static_cast<uint32_t>(blockSize), blk)) {
+        unread = true;
+        return;
+    }
+    if (blk.size() < 80) return;
+    const uint32_t otype = readLe32(blk.data() + 24) & 0xFFFFu;
+    if (otype != kObjBtreeNode && otype != kObjBtreeRoot) return;
+    const uint16_t level = static_cast<uint16_t>(blk[34] | (blk[35] << 8));
+    if (level == 0) {
+        collectCatalogNode(blk.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
+                           sectorSize, apfs, staleTree);
+        return;
+    }
+    const uint16_t btnFlags = static_cast<uint16_t>(blk[32] | (blk[33] << 8));
+    const uint16_t tableLen = static_cast<uint16_t>(blk[0x2A] | (blk[0x2B] << 8));
+    const uint32_t nkeys = readLe32(blk.data() + 36);
+    if (nkeys == 0 || nkeys > 4096) return;
+    const uint64_t valsStart = blockSize - ((btnFlags & kBtnRoot) ? 40 : 0);
+    const bool fixedKv = (btnFlags & 0x0004u) != 0; // BTNODE_FIXED_KV_SIZE
+    const size_t entrySize = fixedKv ? 4u : 8u;
+    for (uint32_t i = 0; i < nkeys; ++i) {
+        const size_t e = 56u + static_cast<size_t>(i) * entrySize;
+        if (e + entrySize > 56u + tableLen || e + entrySize > blockSize) break;
+        const uint16_t vo = fixedKv
+            ? static_cast<uint16_t>(blk[e + 2] | (blk[e + 3] << 8))
+            : static_cast<uint16_t>(blk[e + 4] | (blk[e + 5] << 8));
+        if (vo == 0xFFFF || vo < 8 || vo > valsStart) continue;
+        const uint64_t childOid = readLe64(blk.data() + (valsStart - vo));
+        auto it = oidMap.find(childOid);
+        uint64_t childPaddr = (it != oidMap.end()) ? it->second : childOid;
+        if (childPaddr > 0 && childPaddr < blockCount) {
+            walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
+                             childPaddr, oidMap, visited, apfs, staleTree, unread, depth + 1);
+        }
+    }
 }
 
 // Walk an omap b-tree: leaf entries fill oidMap (oid -> paddr), internal
@@ -400,8 +466,8 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
                    uint64_t blockCount, uint64_t blockNum,
                    std::unordered_map<uint64_t, uint64_t>& oidMap,
                    std::unordered_set<uint64_t>& visited, bool& unread,
-                   std::vector<uint64_t>& pendingChildren) {
-    if (blockNum == 0 || blockNum >= blockCount || visited.count(blockNum)) return;
+                   std::vector<uint64_t>& pendingChildren, int depth = 0) {
+    if (depth > 32 || blockNum == 0 || blockNum >= blockCount || visited.count(blockNum)) return;
     visited.insert(blockNum);
     std::vector<uint8_t> blk;
     if (!readBlock(reader, partitionOffsetBytes + blockNum * blockSize,
@@ -412,13 +478,17 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
     if (blk.size() < 80) return;
     uint32_t otype = readLe32(blk.data() + 24) & 0xFFFFu;
     if (otype != kObjBtreeNode) return;
+    const uint16_t btnFlags = static_cast<uint16_t>(blk[32] | (blk[33] << 8));
     const uint16_t tableLen = static_cast<uint16_t>(blk[0x2A] | (blk[0x2B] << 8));
     const uint64_t keysStart = 56ull + tableLen;
+    const uint64_t valsStart = blockSize - ((btnFlags & kBtnRoot) ? 40 : 0);
+    if (keysStart > valsStart) return;
     uint16_t level = static_cast<uint16_t>(blk[34] | (blk[35] << 8));
     uint32_t nkeys = readLe32(blk.data() + 36);
     if (nkeys == 0 || nkeys > 4096) return;
     // omap nodes are fixed-KV: TOC entries are kvoff {k u16, v u16}; keys
-    // forward from btn_data+table_space.len, values backward from node end.
+    // forward from btn_data+table_space.len, values backward from valsStart
+    // (node end minus 40 B btree_info_t when BTNODE_ROOT is set).
     // Leaf value = 16 B apfs_omap_val {flags u32, size u32, paddr u64};
     // non-leaf value = 8 B child oid.
     std::vector<uint64_t> children;
@@ -427,27 +497,33 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
         if (e + 4 > blockSize) break;
         const uint16_t ko = static_cast<uint16_t>(blk[e] | (blk[e + 1] << 8));
         const uint16_t vo = static_cast<uint16_t>(blk[e + 2] | (blk[e + 3] << 8));
-        if (vo < 8 || vo > blockSize) continue;
-        const uint64_t voff = blockSize - vo;
+        const uint64_t need = (level == 0) ? 16ull : 8ull;
+        if (vo == 0xFFFF || vo < need || vo > valsStart) continue;
+        const uint64_t voff = valsStart - vo;
         if (level == 0) {
-            if (voff + 16 > blockSize || keysStart + ko + 8 > blockSize) continue;
+            if (voff + 16 > valsStart || keysStart + ko + 8 > blockSize) continue;
             const uint64_t oid = readLe64(blk.data() + keysStart + ko); // omap_key.ok_oid
             const uint64_t paddr = readLe64(blk.data() + voff + 8);     // omap_val.ov_paddr
             if (oid != 0 && paddr > 0 && paddr < blockCount) oidMap[oid] = paddr;
         } else {
+            if (voff + 8 > valsStart) continue;
             const uint64_t childOid = readLe64(blk.data() + voff);
             if (childOid != 0) children.push_back(childOid);
         }
     }
-    // Resolve child oids through the map built so far; unresolved ones are
-    // retried by the caller after the whole tree is collected.
+    // In APFS omap B-trees, internal node values are physical block addresses
+    // (paddr) directly; also allow oidMap resolution for synthetic fixtures.
     for (uint64_t c : children) {
         auto it = oidMap.find(c);
-        if (it != oidMap.end())
+        if (it != oidMap.end()) {
             walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
-                          it->second, oidMap, visited, unread, pendingChildren);
-        else
+                          it->second, oidMap, visited, unread, pendingChildren, depth + 1);
+        } else if (c > 0 && c < blockCount) {
+            walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
+                          c, oidMap, visited, unread, pendingChildren, depth + 1);
+        } else {
             pendingChildren.push_back(c);
+        }
     }
 }
 
@@ -459,18 +535,20 @@ void collectOmapLeafPaddrs(const uint8_t* block, uint32_t blockSize, uint64_t bl
     if (!block || blockSize < 80) return;
     uint32_t otype = readLe32(block + 24) & 0xFFFFu;
     if (otype != kObjBtreeNode) return;
+    const uint16_t btnFlags = static_cast<uint16_t>(block[32] | (block[33] << 8));
     uint16_t level = static_cast<uint16_t>(block[34] | (block[35] << 8));
     if (level != 0) return;
     uint32_t nkeys = readLe32(block + 36);
     if (nkeys == 0 || nkeys > 4096) return;
+    const uint64_t valsStart = blockSize - ((btnFlags & kBtnRoot) ? 40 : 0);
     // fixed-KV kvoff: leaf value = apfs_omap_val, paddr at +8, backward
-    // from node end.
+    // from valsStart (node end minus 40 B btree_info_t on root nodes).
     for (uint32_t i = 0; i < nkeys; ++i) {
         const size_t e = 56 + static_cast<size_t>(i) * 4;
         if (e + 4 > blockSize) break;
         const uint16_t vo = static_cast<uint16_t>(block[e + 2] | (block[e + 3] << 8));
-        if (vo < 16 || vo > blockSize) continue;
-        uint64_t paddr = readLe64(block + blockSize - vo + 8);
+        if (vo == 0xFFFF || vo < 16 || vo > valsStart) continue;
+        uint64_t paddr = readLe64(block + valsStart - vo + 8);
         if (paddr > 0) paddrs.push_back(paddr);
     }
 }
@@ -514,11 +592,14 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
         uint64_t legacy = readLe64(nx.data() + 40);
         blockSize = (legacy >= 4096 && legacy <= 1024 * 1024) ? legacy : 4096;
     }
-    // nx_max_file_system_blocks lives at NXSB+48 (offset 40 is nx_xid);
-    // keep the legacy read for images written before the spec offset landed.
-    uint64_t blockCount = (nx.size() >= 56) ? readLe64(nx.data() + 48) : 0;
-    if (blockCount == 0) blockCount = readLe64(nx.data() + 40);
+    // Apple APFS nx_superblock_t: nx_block_count is at +40 (0x28);
+    // +48 is nx_features on real APFS, kept as fallback for legacy fixtures.
     uint64_t maxBlocks = (spanBytes - partitionOffsetBytes) / blockSize;
+    uint64_t blockCount = (nx.size() >= 48) ? readLe64(nx.data() + 40) : 0;
+    if (blockCount == 0 || blockCount > maxBlocks) {
+        uint64_t alt = (nx.size() >= 56) ? readLe64(nx.data() + 48) : 0;
+        if (alt > 0 && alt <= maxBlocks) blockCount = alt;
+    }
     if (blockCount == 0 || blockCount > maxBlocks) blockCount = maxBlocks;
     if (blockCount == 0) return false;
 
@@ -540,6 +621,7 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
     int volumeIndex = 0;
     int fileIndex = 1000;
     std::unordered_set<uint64_t> seenVol;
+    std::vector<ApfsVolRoots> volRoots;
     ApfsAccum apfs;
     bool blockUnread = false;
     bool catalogUnread = false;
@@ -550,7 +632,7 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
             uint64_t oid = readLe64(nx.data() + 184 + static_cast<size_t>(i) * 8);
             if (oid == 0 || oid >= blockCount) continue;
             tryApsbAt(reader, partitionOffsetBytes + oid * blockSize, static_cast<uint32_t>(blockSize),
-                      sectorSize, volumeIndex, seenVol, callback, blockUnread);
+                      sectorSize, volumeIndex, seenVol, callback, blockUnread, &volRoots);
         }
     }
 
@@ -562,26 +644,23 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
         if (isRunning && !(*isRunning)) break;
         uint64_t off = partitionOffsetBytes + i * blockSize;
         if (!readBlock(reader, off, static_cast<uint32_t>(blockSize), block)) {
-            // Spray of unknown clusters: missing APSB uses blockUnread only when
-            // no volume was found. After a volume exists, unread is catalog/FN
-            // honesty — not “no APSB”.
             if (seenVol.empty()) blockUnread = true;
             else catalogUnread = true;
             continue;
         }
         if (std::strncmp(reinterpret_cast<char*>(block.data() + 32), "APSB", 4) == 0) {
             tryApsbAt(reader, off, static_cast<uint32_t>(blockSize), sectorSize, volumeIndex, seenVol,
-                      callback, blockUnread);
+                      callback, blockUnread, &volRoots);
         }
         collectCatalogNode(block.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
                            sectorSize, apfs, false);
     }
 
-    // nx_omap_oid is at NXSB+64; 0xA0 was the pre-spec probe offset — keep it
-    // as a fallback so previously-carved images still resolve their omap.
-    uint64_t omapOid = (nx.size() >= 0x48) ? readLe64(nx.data() + 0x40) : 0;
+    // Apple APFS nx_superblock_t: nx_omap_oid is at +0xA0 (+0x40 is nx_incompatible_features);
+    // fall back to +0x40 only when +0xA0 is unset for compatibility with legacy fixtures.
+    uint64_t omapOid = (nx.size() >= 0xA8) ? readLe64(nx.data() + 0xA0) : 0;
     if (omapOid == 0 || omapOid >= blockCount) {
-        omapOid = (nx.size() >= 0xA8) ? readLe64(nx.data() + 0xA0) : 0;
+        omapOid = (nx.size() >= 0x48) ? readLe64(nx.data() + 0x40) : 0;
     }
     uint64_t oidTreeOid = (nx.size() >= 0xB0) ? readLe64(nx.data() + 0xA8) : 0;
     auto walkBtreeRoot = [&](uint64_t rootOid, bool staleTree) {
@@ -627,7 +706,7 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
             }
             if (std::strncmp(reinterpret_cast<char*>(block.data() + 32), "APSB", 4) == 0) {
                 tryApsbAt(reader, off, static_cast<uint32_t>(blockSize), sectorSize, volumeIndex, seenVol,
-                          callback, blockUnread);
+                          callback, blockUnread, &volRoots);
             }
             collectCatalogNode(block.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
                                sectorSize, apfs, staleTree);
@@ -635,6 +714,39 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
     };
     walkBtreeRoot(omapOid, false);
     if (oidTreeOid != 0 && oidTreeOid != omapOid) walkBtreeRoot(oidTreeOid, false);
+
+    // Walk each discovered volume's own OMAP and FS catalog B-tree so real APFS
+    // volumes with catalogs past block 255 are fully traversed.
+    std::unordered_set<uint64_t> walkedVolOmaps;
+    for (size_t vi = 0; vi < volRoots.size(); ++vi) {
+        if (isRunning && !(*isRunning)) break;
+        const ApfsVolRoots vr = volRoots[vi];
+        if (vr.omapPaddr == 0 || vr.omapPaddr >= blockCount) continue;
+        if (!walkedVolOmaps.insert(vr.omapPaddr).second) continue;
+        std::vector<uint8_t> omBlk;
+        if (!readBlock(reader, partitionOffsetBytes + vr.omapPaddr * blockSize,
+                       static_cast<uint32_t>(blockSize), omBlk)) {
+            catalogUnread = true;
+            continue;
+        }
+        uint64_t omTree = vr.omapPaddr;
+        if (omBlk.size() >= 56) {
+            const uint64_t named = readLe64(omBlk.data() + 48); // om_tree_oid
+            if (named > 0 && named < blockCount) omTree = named;
+        }
+        std::unordered_map<uint64_t, uint64_t> volOidMap;
+        std::unordered_set<uint64_t> volVisitedOmap;
+        std::vector<uint64_t> volPending;
+        walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount, omTree, volOidMap,
+                      volVisitedOmap, catalogUnread, volPending);
+        if (vr.rootTreeOid != 0) {
+            auto rit = volOidMap.find(vr.rootTreeOid);
+            const uint64_t rootPaddr = (rit != volOidMap.end()) ? rit->second : vr.rootTreeOid;
+            std::unordered_set<uint64_t> visitedCat;
+            walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
+                             rootPaddr, volOidMap, visitedCat, apfs, false, catalogUnread);
+        }
+    }
 
     // nx_xp_desc_blocks u32 @0x68, nx_xp_desc_base u64 @0x70 (apfs.h nx_superblock).
     const uint32_t descBlocks = (nx.size() >= 0x6C) ? readLe32(nx.data() + 0x68) : 0;
@@ -652,14 +764,14 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
             }
             if (desc.size() < 0xA8) continue;
             if (std::strncmp(reinterpret_cast<char*>(desc.data() + 32), "NXSB", 4) != 0) continue;
-            uint64_t stale = readLe64(desc.data() + 0x40);
-            if (stale == 0 || stale >= blockCount) stale = readLe64(desc.data() + 0xA0);
+            uint64_t stale = readLe64(desc.data() + 0xA0);
+            if (stale == 0 || stale >= blockCount) stale = readLe64(desc.data() + 0x40);
             if (stale == 0 || stale >= blockCount || stale == omapOid) continue;
             walkBtreeRoot(stale, true);
         }
     }
 
-    flushApfsCatalog(apfs, fileIndex, callback);
+    flushApfsCatalog(apfs, fileIndex, sectorSize, callback);
 
     if (nxUnread) emitNxsbUnread(callback, partitionOffsetBytes, sectorSize);
     if (blockUnread) emitBlockUnread(callback, partitionOffsetBytes, sectorSize);

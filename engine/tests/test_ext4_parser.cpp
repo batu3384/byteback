@@ -346,3 +346,16 @@ TEST(Ext4Parser, SlackDirentAndPathsPreserved) {
     EXPECT_TRUE(sawLiveRootDup);
     EXPECT_TRUE(sawDeletedSubdirDup);
 }
+
+TEST(Ext4Parser, RejectsInodeSizeBelow128Bytes) {
+    auto img = byteback::testfix::buildExt4SlackPathVolume();
+    // s_inode_size sits at superblock offset 88 (volume offset 1024 + 88).
+    const uint16_t tinyInode = 64;
+    std::memcpy(img.data() + 1024 + 88, &tinyInode, sizeof(tinyInode));
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+
+    std::atomic<bool> running{true};
+    Ext4Parser ext4;
+    EXPECT_FALSE(ext4.scan(reader, [](const FileRecord&) {}, &running));
+}

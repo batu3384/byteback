@@ -33,6 +33,8 @@ struct LdmPrt3 {
     uint64_t volumeOffset = 0;
     uint64_t parentId = 0;
     uint64_t diskId = 0;
+    uint64_t index = 0;
+    bool hasIndex = false;
 };
 
 bool parseLdmPrt3(const uint8_t* buf, size_t n, LdmPrt3& out);

@@ -5,11 +5,15 @@
 #include "api_common.h"
 #include "api_session.h"
 #include "byteback_imager.h"
+#include "imager/ewf_reader.h"
 #include "byteback_io.h"
 #include "byteback_smart.h"
 #include "fs/partition_scanner.h"
 #include "fs/raid_detect.h"
+#include "fs/virtual_raid.h"
+#include "math/entropy_calculator.h"
 #include "recovery/path_util.h"
+#include "search/hex_search.h"
 
 #include <atomic>
 #include <cstdio>
@@ -26,7 +30,8 @@ using byteback::api::setError;
 // the state it writes to goes away.
 struct bb_image_job {
     std::atomic<int> state{BB_IMAGE_RUNNING};
-    std::string md5; // written before state turns terminal
+    std::string md5;    // written before state turns terminal
+    std::string sha256; // written before state turns terminal
     std::unique_ptr<byteback::DiskReader> reader; // assembled RAID source; the writer reads through it
     std::unique_ptr<byteback::DiskImager> imager;
 };
@@ -122,11 +127,23 @@ int bb_find_lost_partitions(const char* source_id, uint32_t step_sectors, bb_con
 }
 
 int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out) {
+    if (!out) {
+        setError("bb_raid_detect: missing output");
+        return -1;
+    }
+    bb_raid_layout_report report{};
+    const int result = bb_raid_detect_ex(source_ids, count, &report);
+    *out = report.best;
+    return result;
+}
+
+int bb_raid_detect_ex(const char* const* source_ids, int count, bb_raid_layout_report* report) {
+    bb_raid_info* out = report ? &report->best : nullptr;
     if (!source_ids || !out || count < 2 || count > 16) {
         setError("bb_raid_detect: needs 2 to 16 members");
         return -1;
     }
-    std::memset(out, 0, sizeof(*out));
+    *report = {};
     out->level = -1;
     out->member_count = count;
     std::vector<std::unique_ptr<byteback::DiskReader>> owned;
@@ -162,6 +179,12 @@ int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out) 
     out->block_bytes = geometry.blockSize;
     out->data_offset_sectors = geometry.dataOffsetSectors;
     out->confidence = geometry.confidence;
+    report->algorithm = static_cast<int>(geometry.raid5Algorithm);
+    report->manual_required = !geometry.parityStripeCandidates.empty();
+    for (const size_t stripe : geometry.parityStripeCandidates) {
+        if (report->stripe_candidate_count == 16) break;
+        report->stripe_candidates[report->stripe_candidate_count++] = stripe;
+    }
     // An empty memberOrder means the input order is already the assembled order.
     for (size_t i = 0; i < geometry.memberOrder.size() && i < static_cast<size_t>(count); ++i) {
         out->member_order[i] = static_cast<int>(geometry.memberOrder[i]);
@@ -169,8 +192,109 @@ int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out) 
     return 0;
 }
 
+int bb_raid_preview_candidate(const char* const* source_ids, int count,
+                              int level, uint64_t stripe_bytes,
+                              uint64_t offset_sectors, int algorithm,
+                              const int* order, uint64_t read_offset,
+                              uint32_t read_len, uint8_t* out_buf,
+                              uint32_t* out_len, int* out_fs_confirmed) {
+    if (!source_ids || count < 2 || count > 16 || !out_buf || !out_len ||
+        stripe_bytes < 512 || stripe_bytes > (1ULL << 20) || (stripe_bytes & (stripe_bytes - 1)) != 0 ||
+        offset_sectors > UINT64_MAX / 512ULL ||
+        level < 0 || level > 6 || algorithm < 0 || algorithm > 3) {
+        setError("bb_raid_preview_candidate: invalid argument");
+        return -1;
+    }
+    *out_len = 0;
+    if (out_fs_confirmed) *out_fs_confirmed = 0;
+    auto isMissingToken = [](const char* s) {
+        std::string lo;
+        for (const char* p = s; p && *p; ++p) lo.push_back(byteback::api::asciiLower(*p));
+        return lo == "missing" || lo == "fail" || lo == "offline";
+    };
+    std::vector<std::string> rawPaths;
+    for (int i = 0; i < count; ++i) {
+        if (!source_ids[i] || source_ids[i][0] == '\0') {
+            setError("bb_raid_preview_candidate: empty member path");
+            return -1;
+        }
+        if (isMissingToken(source_ids[i])) {
+            rawPaths.emplace_back("missing");
+            continue;
+        }
+        if (byteback::api::isRaidSourceId(source_ids[i])) {
+            setError("bb_raid_preview_candidate: nested raid source rejected");
+            return -1;
+        }
+        byteback::ScanTarget target;
+        std::string drivePath;
+        int driveIndex = -1;
+        if (!byteback::api::resolveSource(source_ids[i], drivePath, target, driveIndex) ||
+            target.imagePath.empty()) {
+            setError("bb_raid_preview_candidate: member must be a validated evidence image path");
+            return -1;
+        }
+        rawPaths.emplace_back(target.imagePath);
+    }
+    std::vector<std::string> ordered(static_cast<size_t>(count));
+    std::vector<bool> seen(static_cast<size_t>(count), false);
+    for (int i = 0; i < count; ++i) {
+        const int idx = order ? order[i] : i;
+        if (idx < 0 || idx >= count || seen[static_cast<size_t>(idx)]) {
+            setError("bb_raid_preview_candidate: invalid member order permutation");
+            return -1;
+        }
+        seen[static_cast<size_t>(idx)] = true;
+        ordered[static_cast<size_t>(i)] = rawPaths[static_cast<size_t>(idx)];
+    }
+    try {
+        auto raid = std::make_shared<byteback::VirtualRaid>(byteback::VirtualRaid::fromEvidencePaths(
+            static_cast<byteback::RaidLevel>(level), ordered,
+            static_cast<size_t>(stripe_bytes), offset_sectors * 512ULL,
+            static_cast<byteback::raid_layout::Raid5Algorithm>(algorithm)));
+        if (raid->capacity() == 0) {
+            setError("bb_raid_preview_candidate: assembled capacity is zero");
+            return -1;
+        }
+        const uint32_t want = std::min<uint32_t>(read_len, 4096u);
+        if (want > 0 && read_offset < raid->capacity()) {
+            const auto bytes = raid->read(read_offset, want);
+            const uint32_t got = static_cast<uint32_t>(std::min<size_t>(bytes.size(), want));
+            if (got > 0) std::memcpy(out_buf, bytes.data(), got);
+            *out_len = got;
+        }
+        if (out_fs_confirmed) {
+            byteback::DiskReader r;
+            r.setRaidBackend(raid);
+            const auto kind = byteback::probeVolumeAt(r, 0, 512);
+            bool confirmed = (kind != byteback::VolumeFsKind::Unknown && kind != byteback::VolumeFsKind::Unread);
+            if (!confirmed) {
+                byteback::PartitionScanner ps(&r);
+                const auto parts = ps.parseTables();
+                for (const auto& p : parts) {
+                    const auto pk = byteback::probeVolumeAt(r, p.startSector * 512ULL, 512);
+                    if (pk != byteback::VolumeFsKind::Unknown && pk != byteback::VolumeFsKind::Unread) {
+                        confirmed = true;
+                        break;
+                    }
+                }
+            }
+            *out_fs_confirmed = confirmed ? 1 : 0;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        setError(std::string("bb_raid_preview_candidate: ") + e.what());
+        return -1;
+    }
+}
+
 bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int format,
                              bb_image_progress_cb cb, void* user) {
+    return bb_image_start_ex(source_id, dest_path, format, 1, cb, user);
+}
+
+bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, int format,
+                                int allow_resume, bb_image_progress_cb cb, void* user) {
     namespace fs = std::filesystem;
     if (!source_id || source_id[0] == '\0' || !dest_path || dest_path[0] == '\0' ||
         (format != BB_IMAGE_RAW && format != BB_IMAGE_EWF)) {
@@ -222,34 +346,46 @@ bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int f
     auto sourceReader = std::make_unique<byteback::DiskReader>();
     if (!openSource("bb_image_start", source_id, *sourceReader)) return nullptr;
     const uint64_t sourceBytes = sourceReader->getDiskSize();
+    uint64_t neededBytes = sourceBytes;
+    if (allow_resume != 0 && format == BB_IMAGE_RAW) {
+        std::error_code partEc;
+        const fs::path partFile = byteback::utf8Path(std::string(dest_path) + ".part");
+        if (fs::exists(partFile, partEc) && !partEc) {
+            const uint64_t existing = fs::file_size(partFile, partEc);
+            if (!partEc) neededBytes = (sourceBytes > existing) ? (sourceBytes - existing) : 0;
+        }
+    }
     const fs::space_info space = fs::space(dest.parent_path(), ec);
     // Conservative: an EWF image may be smaller than the source, but the full
-    // size is required up front so a run never fails half way for lack of room.
-    if (ec || space.available < sourceBytes) {
+    // remaining size is required up front so a run never fails half way.
+    if (ec || space.available < neededBytes) {
         setError("bb_image_start: not enough free space on the destination drive; the image needs " +
-                 std::to_string(sourceBytes) + " bytes");
+                 std::to_string(neededBytes) + " bytes");
         return nullptr;
     }
 
     auto job = std::make_unique<bb_image_job>();
     bb_image_job* raw = job.get();
     job->imager = std::make_unique<byteback::DiskImager>();
+    job->imager->setAllowResume(allow_resume != 0);
     const auto onProgress = [raw, cb, user](uint64_t current, uint64_t total) {
-            if (cb) cb(current, total, user);
             if (total == 0) {
-                raw->state.store(BB_IMAGE_FAILED);
+                raw->state.store(BB_IMAGE_FAILED, std::memory_order_release);
             } else if (current == total) {
                 raw->md5 = raw->imager->lastImageMd5();
-                raw->state.store(raw->imager->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE);
+                raw->sha256 = raw->imager->lastImageSha256();
+                raw->state.store(raw->imager->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE,
+                                 std::memory_order_release);
             }
+            if (cb) cb(current, total, user);
     };
     const auto imageFormat = format == BB_IMAGE_EWF ? byteback::ImageFormat::Ewf : byteback::ImageFormat::Raw;
     if (raidSource) {
         job->reader = std::move(sourceReader);
-        job->imager->startImagingFromReader(*job->reader, std::string(dest_path), onProgress, imageFormat,
+        job->imager->startImagingFromReader(*job->reader, canonicalDest, onProgress, imageFormat,
                                             byteback::EwfOptions());
     } else {
-        job->imager->startImaging(target.imagePath.empty() ? driveIndex : -1, std::string(dest_path), onProgress,
+        job->imager->startImaging(target.imagePath.empty() ? driveIndex : -1, canonicalDest, onProgress,
                                   imageFormat, byteback::EwfOptions(), target.imagePath);
     }
     return job.release();
@@ -266,13 +402,103 @@ int bb_image_state(const bb_image_job* job) {
 int bb_image_md5(const bb_image_job* job, char* out, size_t cap) {
     if (!job || !out || cap == 0) return 0;
     out[0] = '\0';
-    if (job->state.load() != BB_IMAGE_COMPLETE || job->md5.empty()) return 0;
+    if (job->state.load(std::memory_order_acquire) != BB_IMAGE_COMPLETE || job->md5.empty()) return 0;
     std::snprintf(out, cap, "%s", job->md5.c_str());
     return static_cast<int>(std::strlen(out));
 }
 
+int bb_image_sha256(const bb_image_job* job, char* out, size_t cap) {
+    if (!job || !out || cap == 0) return 0;
+    out[0] = '\0';
+    if (job->state.load(std::memory_order_acquire) != BB_IMAGE_COMPLETE || job->sha256.empty()) return 0;
+    std::snprintf(out, cap, "%s", job->sha256.c_str());
+    return static_cast<int>(std::strlen(out));
+}
+
+uint64_t bb_image_bad_sectors(const bb_image_job* job) {
+    if (!job || !job->imager) return 0;
+    return job->imager->badSectorReads();
+}
+
 void bb_image_destroy(bb_image_job* job) {
     delete job; // the imager's destructor stops and joins the writer first
+}
+
+int bb_ewf_verify(const char* ewf_path, char* md5_out, size_t md5_cap, int* out_verified) {
+    if (!ewf_path || ewf_path[0] == '\0' || !out_verified) {
+        setError("bb_ewf_verify: invalid argument");
+        return -1;
+    }
+    *out_verified = 0;
+    if (md5_out && md5_cap > 0) md5_out[0] = '\0';
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = -1;
+    if (!byteback::api::resolveSource(ewf_path, drivePath, target, driveIndex) ||
+        target.imagePath.empty()) {
+        setError("bb_ewf_verify: path must be a validated local image file");
+        return -1;
+    }
+    byteback::EwfReader reader;
+    std::string err;
+    if (!reader.open(target.imagePath, err)) {
+        setError("bb_ewf_verify: " + (err.empty() ? std::string("cannot open EWF image") : err));
+        return -1;
+    }
+    const std::string stored = reader.md5Hex();
+    if (md5_out && md5_cap > 0 && !stored.empty()) {
+        std::snprintf(md5_out, md5_cap, "%s", stored.c_str());
+    }
+    *out_verified = reader.verifyDigest() ? 1 : 0;
+    return 0;
+}
+
+int bb_read_source_range(const char* source_id, uint64_t offset, uint32_t len,
+                         uint8_t* buf, uint32_t* out_len) {
+    if (!source_id || source_id[0] == '\0' || !buf || !out_len) {
+        setError("bb_read_source_range: null argument");
+        return -1;
+    }
+    *out_len = 0;
+    if (len == 0) return 0;
+    byteback::DiskReader reader;
+    if (!openSource("bb_read_source_range", source_id, reader)) return -1;
+    const uint64_t diskSize = reader.getDiskSize();
+    if (offset >= diskSize) return 0;
+    const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>({
+        static_cast<uint64_t>(len), uint64_t{65536}, diskSize - offset}));
+    const auto res = reader.readBytes(offset, want, buf);
+    if (!res.success) {
+        setError("bb_read_source_range: read failed");
+        return -1;
+    }
+    *out_len = static_cast<uint32_t>(std::min<size_t>(want, res.bytesRead));
+    return 0;
+}
+
+int bb_hex_search_source(const char* source_id, const uint8_t* needle, uint32_t needle_len,
+                         uint64_t* out_offsets, uint32_t max_hits, uint32_t* out_count) {
+    if (!source_id || source_id[0] == '\0' || !needle || needle_len == 0 ||
+        needle_len > byteback::kHexSearchMaxNeedle || !out_offsets || max_hits == 0 || !out_count) {
+        setError("bb_hex_search_source: invalid argument");
+        return -1;
+    }
+    *out_count = 0;
+    byteback::DiskReader reader;
+    if (!openSource("bb_hex_search_source", source_id, reader)) return -1;
+    std::atomic<bool> running{true};
+    bool unread = false;
+    const auto hits = byteback::searchRawBytes(reader, needle, needle_len, max_hits, &running, &unread);
+    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(hits.size(), max_hits));
+    for (uint32_t i = 0; i < n; ++i) {
+        out_offsets[i] = hits[i].byteOffset;
+    }
+    *out_count = n;
+    return 0;
+}
+
+double bb_calc_entropy(const uint8_t* data, uint32_t len) {
+    return byteback::math::calculateEntropy(data, len);
 }
 
 int bb_drive_health(const char* source_id, bb_drive_health_info* out) {

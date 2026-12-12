@@ -58,7 +58,8 @@ bool HFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::ato
             const uint64_t abs = baseByte + i;
             if (abs < partitionOffsetBytes + 1024) continue;
             uint16_t magic = static_cast<uint16_t>((data[i] << 8) | data[i + 1]);
-            if (magic != 0x482B && magic != 0x5848) continue;
+            // 'H+' (0x482B) = HFS+, 'HX' (0x4858) = HFSX (keep 0x5848 for legacy fixtures).
+            if (magic != 0x482B && magic != 0x4858 && magic != 0x5848) continue;
             FileRecord fr;
             fr.id = -1;
             fr.name = "HFSPlus_VolumeHeader.bin";

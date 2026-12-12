@@ -1,5 +1,6 @@
 #include "byteback_memory.h"
 
+#include <algorithm>
 #include <cstring> // CA-056: std::memset — MSVC pulled it in transitively, g++ does not
 
 namespace byteback {
@@ -46,9 +47,25 @@ PoolBufferPtr MemoryPool::acquireBuffer(size_t size) {
 
 void MemoryPool::releaseBuffer(std::vector<uint8_t>* buffer) {
     if (!buffer) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    std::memset(buffer->data(), 0, buffer->size());
-    m_availableBuffers.insert({buffer->capacity(), buffer});
+    // Zero outside the mutex so parallel workers don't stall behind a 16 MiB memset.
+    if (!buffer->empty()) {
+        std::memset(buffer->data(), 0, buffer->size());
+    }
+    constexpr size_t kMaxPooledBytes = 128u * 1024u * 1024u;
+    std::vector<uint8_t>* toDelete = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        size_t pooledBytes = 0;
+        for (const auto& kv : m_availableBuffers) pooledBytes += kv.first;
+        if (pooledBytes + buffer->capacity() > kMaxPooledBytes) {
+            auto it = std::find(m_allAllocated.begin(), m_allAllocated.end(), buffer);
+            if (it != m_allAllocated.end()) m_allAllocated.erase(it);
+            toDelete = buffer;
+        } else {
+            m_availableBuffers.insert({buffer->capacity(), buffer});
+        }
+    }
+    delete toDelete;
 }
 
 } // namespace byteback

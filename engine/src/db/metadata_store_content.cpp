@@ -83,15 +83,27 @@ bool hashFromRuns(DiskReader* reader, const FileRecord& fr, std::string& out) {
     bool first = true;
     for (const auto& run : fr.runs) {
         if (got >= want) break;
+        if (run.startSector == UINT64_MAX) {
+            uint64_t runBytes = dataRunPayloadBytes(run, ss, 0);
+            const size_t take = static_cast<size_t>((std::min)(static_cast<uint64_t>(want - got), runBytes));
+            if (take > 0) {
+                std::memset(buf.data() + got, 0, take);
+                got += take;
+            }
+            first = false;
+            continue;
+        }
         uint64_t off = run.startSector * static_cast<uint64_t>(ss);
         uint64_t runBytes = run.sectorCount * static_cast<uint64_t>(ss);
-        if (first) {
-            if (fr.startByteOffset >= runBytes) return false;
-            off += fr.startByteOffset;
-            runBytes -= fr.startByteOffset;
-            first = false;
+        const uint64_t skip = run.byteOffset > 0 ? run.byteOffset : (first ? fr.startByteOffset : 0);
+        if (skip >= runBytes) return false;
+        off += skip;
+        runBytes -= skip;
+        first = false;
+        if (run.byteCount > 0) {
+            const uint64_t payload = run.byteCount > skip ? (run.byteCount - skip) : 0;
+            if (payload < runBytes) runBytes = payload;
         }
-        if (run.byteCount > 0 && run.byteCount < runBytes) runBytes = run.byteCount;
         const size_t take = static_cast<size_t>((std::min)(static_cast<uint64_t>(want - got), runBytes));
         if (take == 0) continue;
         auto res = reader->readBytes(off, static_cast<uint32_t>(take), buf.data() + got);

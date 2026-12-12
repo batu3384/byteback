@@ -22,6 +22,19 @@ namespace {
 // quantifier is applied to a group whose body contains a quantifier or an
 // alternation — the classic exponential-backtracking shape ("(a+)+$").
 bool regexLikelyBacktracking(const std::string& pattern) {
+    // Reject multiple unanchored wildcard quantifiers (e.g. ".*.*.*.*b") that
+    // trigger polynomial/exponential backtracking without parentheses.
+    int wildcardQuantifiers = 0;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] == '\\' && i + 1 < pattern.size()) {
+            ++i;
+            continue;
+        }
+        if (pattern[i] == '.' && i + 1 < pattern.size() &&
+            (pattern[i + 1] == '*' || pattern[i + 1] == '+' || pattern[i + 1] == '{')) {
+            if (++wildcardQuantifiers >= 3) return true;
+        }
+    }
     // Locate each quantifier applied to a ')'; inspect the matching group body.
     for (size_t i = 1; i < pattern.size(); ++i) {
         if (pattern[i] != ')' ) continue;
@@ -30,8 +43,6 @@ bool regexLikelyBacktracking(const std::string& pattern) {
         bool quantified = q == '*' || q == '+' ||
                           (q == '{' && pattern.find('}', i + 2) != std::string::npos);
         if (!quantified) continue;
-        // Find the matching '(' for this ')' (plain depth scan; character
-        // classes with parens degrade to literal — never a security loss).
         int depth = 0;
         size_t open = std::string::npos;
         for (size_t j = 0; j <= i; ++j) {
@@ -44,7 +55,8 @@ bool regexLikelyBacktracking(const std::string& pattern) {
         }
         if (open == std::string::npos) continue;
         for (size_t k = open + 1; k < i; ++k) {
-            if (pattern[k] == '*' || pattern[k] == '+' || pattern[k] == '|') return true;
+            if (pattern[k] == '*' || pattern[k] == '+' || pattern[k] == '|' ||
+                pattern[k] == '?' || pattern[k] == '{') return true;
         }
     }
     return false;
@@ -203,27 +215,33 @@ bool readFileRange(DiskReader& reader, const FileRecord& rec, uint64_t byteOff, 
         uint64_t filled = 0;
         uint64_t skippedLeading = 0;
         buf.assign(static_cast<size_t>(wantLen), 0);
+        bool firstRun = true;
         for (const auto& run : rec.runs) {
             if (filled >= wantLen) break;
-            uint64_t runBytes = run.sectorCount * sectorSize;
-            if (run.byteCount > 0 && run.byteCount < runBytes) runBytes = run.byteCount;
+            uint64_t leadSkip = 0;
+            if (firstRun && rec.startByteOffset > 0 && run.startSector != UINT64_MAX) {
+                const uint64_t phys = run.sectorCount * static_cast<uint64_t>(sectorSize);
+                leadSkip = std::min<uint64_t>(rec.startByteOffset, phys);
+            }
+            firstRun = false;
+            uint64_t runBytes = dataRunPayloadBytes(run, sectorSize, leadSkip);
             if (logical + runBytes <= wantOff) {
                 logical += runBytes;
                 continue;
             }
             uint64_t skipInRun = wantOff > logical ? wantOff - logical : 0;
             uint64_t avail = runBytes - skipInRun;
-            uint64_t take = std::min(avail, wantLen - filled);
+            uint64_t take = std::min<uint64_t>(avail, wantLen - filled);
             if (run.startSector == UINT64_MAX) {
                 // Sparse holes are file zeros, not unread I/O.
                 filled += take;
                 logical += runBytes;
                 continue;
             }
-            uint64_t readOff = run.startSector * sectorSize + skipInRun;
+            uint64_t readOff = run.startSector * static_cast<uint64_t>(sectorSize) + leadSkip + skipInRun;
             uint32_t readBytes = static_cast<uint32_t>(((take + sectorSize - 1) / sectorSize) * sectorSize);
             std::vector<uint8_t> tmp(readBytes, 0);
-            auto res = reader.readSectors(readOff, readBytes, tmp.data());
+            auto res = reader.readBytes(readOff, readBytes, tmp.data());
             if (ioUnread(res, readBytes)) {
                 if (unreadOut) *unreadOut = true;
                 if (filled > 0) break;
@@ -262,18 +280,17 @@ bool readFileRange(DiskReader& reader, const FileRecord& rec, uint64_t byteOff, 
 
     if (rec.endSector > rec.startSector) {
         uint64_t span = (rec.endSector - rec.startSector) * sectorSize;
+        if (rec.startByteOffset < span) span -= rec.startByteOffset;
         if (byteOff >= span) return false;
         uint64_t take = std::min(maxBytes, span - byteOff);
-        uint64_t readOff = rec.startSector * sectorSize + byteOff;
-        uint32_t readBytes = static_cast<uint32_t>(((take + sectorSize - 1) / sectorSize) * sectorSize);
-        buf.assign(readBytes, 0);
-        auto res = reader.readSectors(readOff, readBytes, buf.data());
-        if (ioUnread(res, readBytes)) {
+        uint64_t readOff = rec.startSector * sectorSize + rec.startByteOffset + byteOff;
+        buf.assign(static_cast<size_t>(take), 0);
+        auto res = reader.readBytes(readOff, static_cast<uint32_t>(take), buf.data());
+        if (ioUnread(res, static_cast<uint32_t>(take))) {
             if (unreadOut) *unreadOut = true;
             return false;
         }
-        uint64_t usable = take;
-        if (res.paddedZeros || res.bytesRead < take) usable = std::min(take, res.bytesRead);
+        uint64_t usable = std::min<uint64_t>(take, res.bytesRead);
         if (usable == 0) return false;
         buf.resize(static_cast<size_t>(usable));
         noteConsumed(usable);
@@ -382,6 +399,9 @@ int runContentSearch(MetadataStore& store, DiskReader& reader,
             ++processed;
             if (onProgress) onProgress(processed, static_cast<uint64_t>(ids.size()));
         }
+        if (isRunning && !(*isRunning)) {
+            return kContentSearchStopped;
+        }
         if (onProgress) onProgress(static_cast<uint64_t>(ids.size()), static_cast<uint64_t>(ids.size()));
         return store.getScanState(scanId).contentUnread
             ? kContentSearchReadIncomplete : kContentSearchComplete;
@@ -389,6 +409,9 @@ int runContentSearch(MetadataStore& store, DiskReader& reader,
 
     int64_t processed = 0;
     bool unread = false;
+    // Compile the literal/regex matcher ONCE per search instead of per file.
+    const QueryMatcher matcher = opts.useRegex ? QueryMatcher::regex(query)
+                                               : QueryMatcher::literal(query);
     const int page = 200;
     for (int64_t off = 0; off < total; off += page) {
         if (isRunning && !(*isRunning)) break;
@@ -427,8 +450,6 @@ int runContentSearch(MetadataStore& store, DiskReader& reader,
             }
 
             bool hit = false;
-            const QueryMatcher matcher = opts.useRegex ? QueryMatcher::regex(query)
-                                                       : QueryMatcher::literal(query);
             std::vector<std::string> chunks;
             bool flushed = false;
             auto flush = [&](bool force) {
@@ -467,7 +488,9 @@ int runContentSearch(MetadataStore& store, DiskReader& reader,
                     else o += std::max<uint64_t>(consumed, 1);
                 }
             }
-            flush(true);
+            if (!isRunning || *isRunning) {
+                flush(true);
+            }
             if (hit) {
                 tagContentMatch(f);
                 onMatch(f);

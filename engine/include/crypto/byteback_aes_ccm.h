@@ -15,6 +15,12 @@ namespace crypto {
 bool aesCcmDecrypt(const uint8_t key[32], const uint8_t nonce[12],
                    const uint8_t* ct, size_t ctLen, uint8_t* pt, size_t ptLen);
 
+// Detached-tag CCM decrypt for Microsoft BitLocker FVE_DATUM_AES_CCM payloads
+// where the 16-byte MAC precedes the ciphertext: [nonce:12][tag:16][ct:N].
+bool aesCcmDecryptDetached(const uint8_t key[32], const uint8_t nonce[12],
+                           const uint8_t tag[16], const uint8_t* ct, size_t len,
+                           uint8_t* pt);
+
 bool aesCcmEncrypt(const uint8_t key[32], const uint8_t nonce[12],
                    const uint8_t* pt, size_t ptLen, uint8_t* ct, size_t ctLen);
 

@@ -39,8 +39,8 @@ bool walkAtoms(const uint8_t* data, size_t size, AtomWalk& out) {
             atomSize = size - i;
         }
         if (atomSize < headerSize) break;
-        uint64_t atomEnd = i + atomSize;
-        if (atomEnd > size) atomEnd = size;
+        const bool truncated = atomSize > (size - i);
+        uint64_t atomEnd = truncated ? size : (i + atomSize);
 
         if (std::memcmp(type, "ftyp", 4) == 0) out.hasFtyp = true;
         if (std::memcmp(type, "moov", 4) == 0) out.hasMoov = true;
@@ -50,10 +50,25 @@ bool walkAtoms(const uint8_t* data, size_t size, AtomWalk& out) {
         }
         out.endOffset = std::max(out.endOffset, atomEnd);
 
-        if (atomSize == 0) break;
+        if (atomSize == 0 || truncated) break;
         i += static_cast<size_t>(atomSize);
     }
     return out.hasFtyp;
+}
+
+std::string extensionForIsobmffBrand(const uint8_t* data, size_t size) {
+    if (!data || size < 12 || std::memcmp(data + 4, "ftyp", 4) != 0) return "mp4";
+    const char* b = reinterpret_cast<const char*>(data + 8);
+    if (std::memcmp(b, "qt  ", 4) == 0) return "mov";
+    if (std::memcmp(b, "heic", 4) == 0 || std::memcmp(b, "heix", 4) == 0 ||
+        std::memcmp(b, "hevc", 4) == 0 || std::memcmp(b, "mif1", 4) == 0 ||
+        std::memcmp(b, "msf1", 4) == 0) return "heic";
+    if (std::memcmp(b, "avif", 4) == 0 || std::memcmp(b, "avis", 4) == 0) return "avif";
+    if (std::memcmp(b, "M4A ", 4) == 0 || std::memcmp(b, "M4B ", 4) == 0) return "m4a";
+    if (std::memcmp(b, "M4V ", 4) == 0) return "m4v";
+    if (std::memcmp(b, "crx ", 4) == 0) return "cr3";
+    if (std::memcmp(b, "3gp", 3) == 0 || std::memcmp(b, "3g2", 3) == 0) return "3gp";
+    return "mp4";
 }
 
 bool findTailMoov(const uint8_t* data, size_t size) {
@@ -79,7 +94,7 @@ StructuralParseResult parseMp4Mov(const uint8_t* data, size_t size) {
     if (!walkAtoms(data, size, walk)) return r;
 
     r.valid = true;
-    r.extension = "mp4";
+    r.extension = extensionForIsobmffBrand(data, size);
     r.confidence = 55;
     if (walk.hasMoov) r.confidence = 80;
     else if (findTailMoov(data, size)) r.confidence = 70;
@@ -177,7 +192,7 @@ StructuralParseResult parseIsobmffBounded(const uint8_t* probe, size_t probeSize
 
     if (!hasFtyp) return r;
     r.valid = true;
-    r.extension = "mp4";
+    r.extension = extensionForIsobmffBrand(probe, probeSize);
     r.confidence = 65;
     if (hasMdat) r.confidence = 80;
     if (hasMoov) r.confidence = 90;

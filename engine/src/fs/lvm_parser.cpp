@@ -24,20 +24,21 @@ uint64_t readLe64(const uint8_t* p) {
 }
 
 uint32_t lvmCrc(const uint8_t* p, size_t n) {
-    static uint32_t tab[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k)
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            tab[i] = c;
+    struct CrcTable {
+        uint32_t tab[256];
+        CrcTable() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k)
+                    c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                tab[i] = c;
+            }
         }
-        init = true;
-    }
+    };
+    static const CrcTable kTable;
     uint32_t crc = 0xF597A6CFu;
     for (size_t i = 0; i < n; ++i)
-        crc = tab[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+        crc = kTable.tab[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     return crc;
 }
 
@@ -289,11 +290,22 @@ bool parseLvm2LinearLvs(const char* text, size_t n, const Lvm2Pv& pv, std::vecto
     else if (asRaid5)
         lv.raid5Algorithm = raid_layout::Raid5Algorithm::LeftSymmetric;
     lv.extentSizeSectors = extentSec;
+    if (extentSec > (UINT64_MAX / 512) || extCount > (UINT64_MAX / (extentSec * 512))) return false;
     lv.sizeBytes = extCount * extentSec * 512;
     if (lv.sizeBytes < 512) return false;
 
     if (!asMirror && stripe == 1) {
-        lv.dataStartBytes = pv.peStartBytes + startExt * extentSec * 512;
+        // In LVM2 text metadata, start_extent is logical within the LV;
+        // the physical starting PE on the PV lives in `stripes = [ "pv0", <pe> ]`.
+        uint64_t physStartPe = startExt;
+        std::vector<Lvm2StripeCol> linCols;
+        if (parseStripeCols(s, "stripes = [", linCols) && !linCols.empty()) {
+            physStartPe = linCols[0].startPe;
+        }
+        if (physStartPe > (UINT64_MAX / (extentSec * 512)) ||
+            pv.peStartBytes > UINT64_MAX - physStartPe * extentSec * 512)
+            return false;
+        lv.dataStartBytes = pv.peStartBytes + physStartPe * extentSec * 512;
         if (lv.dataStartBytes < 512) return false;
         out.push_back(std::move(lv));
         return true;
@@ -329,15 +341,41 @@ bool listLvm2LinearLvs(DiskReader& reader, uint64_t pvOffsetBytes, std::vector<L
         reader.readBytes(pvOffsetBytes + pv.metaOffsetBytes, static_cast<uint32_t>(pv.metaSizeBytes),
                          meta.data());
     if (!res.success || res.bytesRead < 32) return false;
+    const size_t n = static_cast<size_t>(res.bytesRead);
+    // Real LVM2 MDA header (" LVM2 x[5A%r0N*>" at offset 4..19): read the active
+    // raw_locns[0] (offset @40, size @48, flags @60) and unwrap ring-buffer wrap.
+    static const char kMdaMagic[16] = {' ', 'L', 'V', 'M', '2', ' ', 'x', '[',
+                                       '5', 'A', '%', 'r', '0', 'N', '*', '>'};
+    if (n >= 512 && std::memcmp(meta.data() + 4, kMdaMagic, 16) == 0) {
+        auto rd64 = [&](size_t off) -> uint64_t {
+            uint64_t v = 0;
+            for (int i = 7; i >= 0; --i) v = (v << 8) | meta[off + static_cast<size_t>(i)];
+            return v;
+        };
+        const uint64_t mdaSize = std::min<uint64_t>(rd64(32), static_cast<uint64_t>(n));
+        const uint64_t locOff = rd64(40);
+        const uint64_t locSize = rd64(48);
+        if (mdaSize > 512 && locOff >= 512 && locOff < mdaSize &&
+            locSize >= 32 && locSize <= mdaSize - 512) {
+            std::string active;
+            active.resize(static_cast<size_t>(locSize));
+            const uint64_t firstPart = std::min<uint64_t>(locSize, mdaSize - locOff);
+            std::memcpy(active.data(), meta.data() + locOff, static_cast<size_t>(firstPart));
+            if (firstPart < locSize) {
+                std::memcpy(active.data() + firstPart, meta.data() + 512,
+                            static_cast<size_t>(locSize - firstPart));
+            }
+            if (parseLvm2LinearLvs(active.data(), active.size(), pv, out)) return true;
+        }
+    }
+    // Fallback for fixtures without an MDA header: take the latest commit in buffer.
     const char* key = "contents = \"Text Format Volume Group\"";
     const size_t keyLen = std::strlen(key);
-    const size_t n = static_cast<size_t>(res.bytesRead);
     size_t hit = static_cast<size_t>(-1);
     if (n >= keyLen) {
         for (size_t i = 0; i + keyLen <= n; ++i) {
             if (std::memcmp(meta.data() + i, key, keyLen) == 0) {
                 hit = i;
-                break;
             }
         }
     }
@@ -367,8 +405,15 @@ std::shared_ptr<VirtualRaid> assembleLvmStripedLv(const std::vector<Lvm2PvExtent
             if (std::memcmp(p.uuid, col.pvUuid, 32) != 0) continue;
             auto cloned = src.disk->clone();
             if (!cloned) return nullptr;
+            if (lv.extentSizeSectors > (UINT64_MAX / 512) ||
+                col.startPe > (UINT64_MAX / (lv.extentSizeSectors * 512)))
+                return nullptr;
+            const uint64_t peOff = col.startPe * lv.extentSizeSectors * 512;
+            if (src.offsetBytes > UINT64_MAX - p.peStartBytes ||
+                src.offsetBytes + p.peStartBytes > UINT64_MAX - peOff)
+                return nullptr;
             members.push_back(std::shared_ptr<DiskReader>(std::move(cloned)));
-            offs.push_back(src.offsetBytes + p.peStartBytes + col.startPe * lv.extentSizeSectors * 512);
+            offs.push_back(src.offsetBytes + p.peStartBytes + peOff);
             hit = true;
             break;
         }
@@ -417,25 +462,45 @@ void collectLvm2PvExtents(DiskReader& disk, std::vector<Lvm2PvExtent>& out) {
 }
 
 std::shared_ptr<VirtualRaid> assembleLvmFromOpenDisks(const std::vector<DiskReader*>& disks) {
-    if (disks.size() < 2 || disks.size() > 16) return nullptr;
+    if (disks.empty() || disks.size() > 16) return nullptr;
     std::vector<Lvm2PvExtent> extents;
     for (DiskReader* d : disks) {
         if (!d) return nullptr;
         collectLvm2PvExtents(*d, extents);
     }
-    if (extents.size() < 2) return nullptr;
+    if (extents.empty()) return nullptr;
     std::vector<Lvm2LinearLv> lvs;
+    size_t lvSourceIdx = 0;
     bool got = false;
-    for (const auto& ext : extents) {
+    for (size_t i = 0; i < extents.size(); ++i) {
+        const auto& ext = extents[i];
         if (!ext.disk) continue;
         if (listLvm2LinearLvs(*ext.disk, ext.offsetBytes, lvs)) {
+            lvSourceIdx = i;
             got = true;
             break;
         }
     }
     if (!got) return nullptr;
     for (const auto& lv : lvs) {
-        if (!lv.mirror && lv.stripeCount < 2) continue;
+        if (!lv.mirror && lv.stripeCount < 2) {
+            if (lv.stripeCount == 1 && lv.dataStartBytes > 0 && lv.sizeBytes >= 512) {
+                const auto& ext = extents[lvSourceIdx];
+                auto cloned = ext.disk->clone();
+                if (!cloned) continue;
+                std::vector<std::shared_ptr<DiskReader>> members{std::shared_ptr<DiskReader>(std::move(cloned))};
+                std::vector<uint64_t> offs{ext.offsetBytes + lv.dataStartBytes};
+                std::vector<uint64_t> lens{lv.sizeBytes};
+                try {
+                    return std::make_shared<VirtualRaid>(RaidLevel::JBOD, std::move(members), 0, 0,
+                                                         raid_layout::Raid5Algorithm::LeftAsymmetric,
+                                                         std::move(offs), std::move(lens));
+                } catch (...) {
+                    continue;
+                }
+            }
+            continue;
+        }
         auto raid = assembleLvmStripedLv(extents, lv);
         if (raid) return raid;
     }
@@ -443,7 +508,7 @@ std::shared_ptr<VirtualRaid> assembleLvmFromOpenDisks(const std::vector<DiskRead
 }
 
 std::shared_ptr<VirtualRaid> assembleLvmFromEvidencePaths(const std::vector<std::string>& paths) {
-    if (paths.size() < 2 || paths.size() > 16) return nullptr;
+    if (paths.empty() || paths.size() > 16) return nullptr;
     std::vector<std::shared_ptr<DiskReader>> owned;
     std::vector<DiskReader*> raw;
     owned.reserve(paths.size());

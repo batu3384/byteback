@@ -177,12 +177,14 @@ static_assert(offsetof(Ext4_SuperBlock, s_journal_inum) == 0xE0, "jbd2 s_journal
 namespace {
 constexpr uint16_t EXT4_EXT_MAGIC = 0xF30A;
 constexpr uint32_t EXT4_EXTENTS_FLAG = 0x80000;
+constexpr uint32_t EXT4_INLINE_DATA_FLAG = 0x10000000u;
 constexpr uint64_t EXT4_ROOT_INO = 2;
 
 // Metadata extracted in pass 1, consumed in pass 2.
 struct InodeMeta {
     uint64_t size = 0;
     std::vector<FileRecord::DataRun> runs;
+    std::vector<uint8_t> inlineData;
     int64_t crtime = 0;
     int64_t mtime = 0;
     bool deleted = false;
@@ -200,19 +202,51 @@ static void collectLegacyBlockRuns(DiskReader& reader, const uint32_t* i_block,
     const uint64_t sectorsPerBlock = blockSize / sectorSize;
     uint64_t bytesMapped = 0;
 
-    auto addBlock = [&](uint32_t blockNum) -> bool {
-        if (blockNum == 0) return false;
-        if (fileSize > 0 && bytesMapped >= fileSize) return false;
+    auto pushRun = [&](uint64_t startSec, uint64_t secCount) {
+        if (secCount == 0) return;
+        if (!runs.empty()) {
+            auto& back = runs.back();
+            if (startSec == UINT64_MAX && back.startSector == UINT64_MAX) {
+                back.sectorCount += secCount;
+                return;
+            }
+            if (startSec != UINT64_MAX && back.startSector != UINT64_MAX &&
+                back.startSector + back.sectorCount == startSec) {
+                back.sectorCount += secCount;
+                return;
+            }
+        }
         FileRecord::DataRun run;
-        run.startSector = (volumeOffsetBytes + static_cast<uint64_t>(blockNum) * blockSize) / sectorSize;
-        run.sectorCount = sectorsPerBlock;
+        run.startSector = startSec;
+        run.sectorCount = secCount;
         runs.push_back(run);
-        bytesMapped += blockSize;
-        return true;
     };
 
-    auto readBlockPtrs = [&](uint32_t blockNum, auto&& visitor) {
-        if (blockNum == 0 || ptrsPerBlock == 0) return;
+    auto addBlock = [&](uint32_t blockNum) -> bool {
+        if (fileSize > 0 && bytesMapped >= fileSize) return false;
+        if (blockNum == 0) {
+            if (fileSize == 0) return false;
+            pushRun(UINT64_MAX, sectorsPerBlock);
+            bytesMapped += blockSize;
+            return bytesMapped < fileSize;
+        }
+        const uint64_t startSec = (volumeOffsetBytes + static_cast<uint64_t>(blockNum) * blockSize) / sectorSize;
+        pushRun(startSec, sectorsPerBlock);
+        bytesMapped += blockSize;
+        return fileSize == 0 || bytesMapped < fileSize;
+    };
+
+    auto readBlockPtrs = [&](uint32_t blockNum, uint64_t spanBlocks, auto&& visitor) {
+        if (ptrsPerBlock == 0) return;
+        if (blockNum == 0) {
+            if (fileSize > 0 && bytesMapped < fileSize) {
+                const uint64_t remainBlocks = (fileSize - bytesMapped + blockSize - 1) / blockSize;
+                const uint64_t skipBlocks = std::min<uint64_t>(spanBlocks, remainBlocks);
+                pushRun(UINT64_MAX, skipBlocks * sectorsPerBlock);
+                bytesMapped += skipBlocks * blockSize;
+            }
+            return;
+        }
         std::vector<uint8_t> buf(blockSize);
         const uint64_t off = volumeOffsetBytes + static_cast<uint64_t>(blockNum) * blockSize;
         auto ptrRes = reader.readSectors(off, blockSize, buf.data());
@@ -221,38 +255,41 @@ static void collectLegacyBlockRuns(DiskReader& reader, const uint32_t* i_block,
             return;
         }
         for (uint32_t i = 0; i < ptrsPerBlock; ++i) {
+            if (fileSize > 0 && bytesMapped >= fileSize) break;
             const uint32_t ptr = buf[i * 4] | (buf[i * 4 + 1] << 8) | (buf[i * 4 + 2] << 16) |
                                  (buf[i * 4 + 3] << 24);
-            if (ptr == 0) break;
             if (!visitor(ptr)) break;
         }
     };
 
     for (int i = 0; i < 12; ++i) {
-        if (!addBlock(i_block[i])) break;
+        if (!addBlock(i_block[i])) {
+            if (fileSize == 0 || bytesMapped >= fileSize) break;
+        }
     }
     if (fileSize > 0 && bytesMapped >= fileSize) return;
 
-    if (i_block[12] != 0) {
-        readBlockPtrs(i_block[12], [&](uint32_t ptr) { return addBlock(ptr); });
+    const uint64_t singleSpan = ptrsPerBlock;
+    const uint64_t doubleSpan = singleSpan * ptrsPerBlock;
+    const uint64_t tripleSpan = doubleSpan * ptrsPerBlock;
+
+    if (i_block[12] != 0 || (fileSize > 0 && bytesMapped < fileSize && (i_block[13] != 0 || i_block[14] != 0))) {
+        readBlockPtrs(i_block[12], singleSpan, [&](uint32_t ptr) { return addBlock(ptr); });
     }
     if (fileSize > 0 && bytesMapped >= fileSize) return;
 
-    if (i_block[13] != 0) {
-        readBlockPtrs(i_block[13], [&](uint32_t indirect) {
-            if (indirect == 0) return false;
-            readBlockPtrs(indirect, [&](uint32_t ptr) { return addBlock(ptr); });
+    if (i_block[13] != 0 || (fileSize > 0 && bytesMapped < fileSize && i_block[14] != 0)) {
+        readBlockPtrs(i_block[13], doubleSpan, [&](uint32_t indirect) {
+            readBlockPtrs(indirect, singleSpan, [&](uint32_t ptr) { return addBlock(ptr); });
             return fileSize == 0 || bytesMapped < fileSize;
         });
     }
     if (fileSize > 0 && bytesMapped >= fileSize) return;
 
     if (i_block[14] != 0) {
-        readBlockPtrs(i_block[14], [&](uint32_t indirect1) {
-            if (indirect1 == 0) return false;
-            readBlockPtrs(indirect1, [&](uint32_t indirect2) {
-                if (indirect2 == 0) return false;
-                readBlockPtrs(indirect2, [&](uint32_t ptr) { return addBlock(ptr); });
+        readBlockPtrs(i_block[14], tripleSpan, [&](uint32_t indirect1) {
+            readBlockPtrs(indirect1, doubleSpan, [&](uint32_t indirect2) {
+                readBlockPtrs(indirect2, singleSpan, [&](uint32_t ptr) { return addBlock(ptr); });
                 return fileSize == 0 || bytesMapped < fileSize;
             });
             return fileSize == 0 || bytesMapped < fileSize;
@@ -266,28 +303,51 @@ static void collectLegacyBlockRuns(DiskReader& reader, const uint32_t* i_block,
 // capacity of nodeBytes (60 for the i_block root, blockSize for disk nodes):
 // eh_entries is attacker-controlled and is clamped to fit before any array
 // access — otherwise a crafted header reads past the node buffer.
-static void collectExtentRuns(DiskReader& reader, const uint8_t* nodeBytes, size_t nodeLen,
-                              uint32_t blockSize, uint32_t sectorSize,
-                              uint64_t volumeOffsetBytes,
-                              std::vector<FileRecord::DataRun>& runs,
-                              int depthBudget, bool& unread) {
+static void collectExtentRunsImpl(DiskReader& reader, const uint8_t* nodeBytes, size_t nodeLen,
+                                  uint32_t blockSize, uint32_t sectorSize,
+                                  uint64_t volumeOffsetBytes,
+                                  std::vector<FileRecord::DataRun>& runs,
+                                  uint64_t& expectedLogicalBlock,
+                                  int depthBudget, bool& unread) {
     if (nodeLen < sizeof(Ext4_ExtentHeader) + sizeof(Ext4_Extent)) return;
     const Ext4_ExtentHeader* hdr = reinterpret_cast<const Ext4_ExtentHeader*>(nodeBytes);
     if (hdr->eh_magic != EXT4_EXT_MAGIC) return;
     if (depthBudget <= 0) return; // corrupt/deep tree guard
     size_t maxEntries = (nodeLen - sizeof(Ext4_ExtentHeader)) / 12; // extent & idx are 12 bytes
     size_t entries = hdr->eh_entries > maxEntries ? maxEntries : hdr->eh_entries;
+    const uint64_t sectorsPerBlock = blockSize / sectorSize;
 
     if (hdr->eh_depth == 0) {
         const Ext4_Extent* ext = reinterpret_cast<const Ext4_Extent*>(nodeBytes + sizeof(Ext4_ExtentHeader));
         for (size_t i = 0; i < entries; ++i) {
-            uint64_t physBlock = (static_cast<uint64_t>(ext[i].ee_start_hi) << 32) | ext[i].ee_start_lo;
-            uint64_t len = ext[i].ee_len & 0x7FFF; // mask the unwritten bit
-            if (len == 0 || physBlock == 0) continue;
-            FileRecord::DataRun run;
-            run.startSector = (volumeOffsetBytes + physBlock * blockSize) / sectorSize;
-            run.sectorCount = len * blockSize / sectorSize;
-            runs.push_back(run);
+            const uint64_t logicalBlock = ext[i].ee_block;
+            const uint64_t physBlock = (static_cast<uint64_t>(ext[i].ee_start_hi) << 32) | ext[i].ee_start_lo;
+            // Per Linux ext4_extents.h: ee_len <= 32768 (EXT_INIT_MAX_LEN) is
+            // an initialized extent; ee_len > 32768 is unwritten (preallocated
+            // zeros) of length (ee_len - 32768).
+            const bool unwritten = (ext[i].ee_len > 32768u);
+            const uint64_t len = unwritten ? static_cast<uint64_t>(ext[i].ee_len - 32768u)
+                                           : static_cast<uint64_t>(ext[i].ee_len);
+            if (len == 0) continue;
+            if (logicalBlock > expectedLogicalBlock) {
+                const uint64_t holeBlocks = logicalBlock - expectedLogicalBlock;
+                FileRecord::DataRun hole;
+                hole.startSector = UINT64_MAX;
+                hole.sectorCount = holeBlocks * sectorsPerBlock;
+                runs.push_back(hole);
+            }
+            if (unwritten || physBlock == 0) {
+                FileRecord::DataRun zrun;
+                zrun.startSector = UINT64_MAX;
+                zrun.sectorCount = len * sectorsPerBlock;
+                runs.push_back(zrun);
+            } else {
+                FileRecord::DataRun run;
+                run.startSector = (volumeOffsetBytes + physBlock * blockSize) / sectorSize;
+                run.sectorCount = len * sectorsPerBlock;
+                runs.push_back(run);
+            }
+            expectedLogicalBlock = std::max<uint64_t>(expectedLogicalBlock, logicalBlock + len);
         }
         return;
     }
@@ -298,15 +358,24 @@ static void collectExtentRuns(DiskReader& reader, const uint8_t* nodeBytes, size
         uint64_t childBlock = (static_cast<uint64_t>(idx[i].ei_leaf_hi) << 32) | idx[i].ei_leaf_lo;
         if (childBlock == 0) continue;
         std::vector<uint8_t> child(blockSize);
-        // Read via the aligned helper pattern: block offsets are sector-
-        // aligned in practice (blockSize >= 1024, multiple of 512).
         auto childRes = reader.readSectors(volumeOffsetBytes + childBlock * blockSize, blockSize, child.data());
         if (!readComplete(childRes, blockSize)) {
             unread = true;
             continue;
         }
-        collectExtentRuns(reader, child.data(), child.size(), blockSize, sectorSize, volumeOffsetBytes, runs, depthBudget - 1, unread);
+        collectExtentRunsImpl(reader, child.data(), child.size(), blockSize, sectorSize,
+                              volumeOffsetBytes, runs, expectedLogicalBlock, depthBudget - 1, unread);
     }
+}
+
+static void collectExtentRuns(DiskReader& reader, const uint8_t* nodeBytes, size_t nodeLen,
+                              uint32_t blockSize, uint32_t sectorSize,
+                              uint64_t volumeOffsetBytes,
+                              std::vector<FileRecord::DataRun>& runs,
+                              int depthBudget, bool& unread) {
+    uint64_t expectedLogicalBlock = 0;
+    collectExtentRunsImpl(reader, nodeBytes, nodeLen, blockSize, sectorSize,
+                          volumeOffsetBytes, runs, expectedLogicalBlock, depthBudget, unread);
 }
 
 constexpr uint32_t kJbd2Magic = 0xC03B3998;
@@ -530,17 +599,21 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
     uint16_t inode_size = sb->s_inode_size;
     if (inode_size == 0) inode_size = 128;
+    if (inode_size < 128 || inode_size > block_size) return false;
 
     uint32_t desc_size = sb->s_desc_size;
     if ((sb->s_feature_incompat & 0x80) == 0 || desc_size < 32) {
         desc_size = 32;
     }
+    if (desc_size > 1024) return false;
 
     uint64_t gdt_block = (block_size == 1024) ? 2 : 1;
     uint64_t gdt_offset = volumeOffsetBytes + gdt_block * block_size;
 
     uint64_t gdt_bytes = static_cast<uint64_t>(num_groups) * desc_size;
-    uint32_t gdt_read_len = ((gdt_bytes + sectorSize - 1) / sectorSize) * sectorSize;
+    constexpr uint64_t kMaxGdtBytes = 64ull * 1024 * 1024;
+    if (gdt_bytes == 0 || gdt_bytes > kMaxGdtBytes) return false;
+    uint32_t gdt_read_len = static_cast<uint32_t>(((gdt_bytes + sectorSize - 1) / sectorSize) * sectorSize);
     std::vector<uint8_t> gdt_buffer(gdt_read_len, 0);
 
     // ---- Pass 1: inode tables -> metadata map (extent runs, sizes, times) ----
@@ -607,8 +680,10 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
         uint64_t inode_table_offset = volumeOffsetBytes + inode_table_block * block_size;
         uint64_t inode_table_bytes = static_cast<uint64_t>(inodes_per_group) * inode_size;
+        constexpr uint64_t kMaxInodeTableBytes = 256ull * 1024 * 1024;
+        if (inode_table_bytes == 0 || inode_table_bytes > kMaxInodeTableBytes) continue;
 
-        uint32_t inode_read_len = ((inode_table_bytes + sectorSize - 1) / sectorSize) * sectorSize;
+        uint32_t inode_read_len = static_cast<uint32_t>(((inode_table_bytes + sectorSize - 1) / sectorSize) * sectorSize);
 
         uint32_t chunk_size = 1024 * 1024;
         if (chunk_size % sectorSize != 0) chunk_size = (chunk_size / sectorSize) * sectorSize;
@@ -627,8 +702,17 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
             uint32_t inodes_in_chunk = std::min((uint32_t)(to_read / inode_size), inodes_per_group - (offset / inode_size));
 
+            auto readCrtime = [&](const uint8_t* rawInode) -> uint32_t {
+                constexpr size_t kCrtimeEnd = offsetof(Ext4_Inode, i_crtime) + sizeof(uint32_t);
+                if (inode_size < kCrtimeEnd) return 0;
+                uint32_t crtime = 0;
+                std::memcpy(&crtime, rawInode + offsetof(Ext4_Inode, i_crtime), sizeof(crtime));
+                return crtime;
+            };
+
             for (uint32_t i = 0; i < inodes_in_chunk; ++i) {
-                Ext4_Inode* inode = reinterpret_cast<Ext4_Inode*>(inode_buffer.data() + i * inode_size);
+                const uint8_t* rawInode = inode_buffer.data() + i * inode_size;
+                const Ext4_Inode* inode = reinterpret_cast<const Ext4_Inode*>(rawInode);
 
                 if (inode->i_mode == 0) continue;
 
@@ -645,10 +729,10 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
                 uint32_t inode_idx = (offset / inode_size) + i;
                 uint32_t inode_num = g * inodes_per_group + inode_idx + 1;
-                if (inode_num < 11) {
+                if (inode_num < 11 && inode_num != EXT4_ROOT_INO) {
                     if (journalIno != 0 && inode_num == journalIno && (is_regular || is_directory)) {
                         journalMeta.size = file_size;
-                        journalMeta.crtime = inode->i_crtime;
+                        journalMeta.crtime = readCrtime(rawInode);
                         journalMeta.mtime = inode->i_mtime;
                         if (inode->i_flags & EXT4_EXTENTS_FLAG) {
                             collectExtentRuns(reader, reinterpret_cast<const uint8_t*>(inode->i_block),
@@ -665,12 +749,15 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
                 InodeMeta meta;
                 meta.size = file_size;
-                meta.crtime = inode->i_crtime;
+                meta.crtime = readCrtime(rawInode);
                 meta.mtime = inode->i_mtime;
                 meta.deleted = !allocated;
                 meta.isDir = is_directory;
 
-                if (inode->i_flags & EXT4_EXTENTS_FLAG) {
+                if ((inode->i_flags & EXT4_INLINE_DATA_FLAG) && is_regular && file_size > 0 && file_size <= sizeof(inode->i_block)) {
+                    const uint8_t* rawInline = reinterpret_cast<const uint8_t*>(inode->i_block);
+                    meta.inlineData.assign(rawInline, rawInline + static_cast<size_t>(file_size));
+                } else if (inode->i_flags & EXT4_EXTENTS_FLAG) {
                     collectExtentRuns(reader, reinterpret_cast<const uint8_t*>(inode->i_block),
                                       sizeof(inode->i_block),
                                       block_size, sectorSize, volumeOffsetBytes, meta.runs, 5, dirUnread);
@@ -767,7 +854,11 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         const InodeMeta& dm = it->second;
 
         for (const auto& run : dm.runs) {
-            uint64_t runBytes = run.sectorCount * sectorSize;
+            uint64_t runBytes = run.sectorCount * static_cast<uint64_t>(sectorSize);
+            if (runBytes == 0 || runBytes > 64ull * 1024 * 1024) {
+                if (runBytes > 64ull * 1024 * 1024) dirUnread = true;
+                continue;
+            }
             dirBuf.resize(static_cast<size_t>(runBytes));
             auto dirRes = reader.readSectors(run.startSector * sectorSize,
                                             static_cast<uint32_t>(runBytes), dirBuf.data());
@@ -781,7 +872,7 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 const Ext4_Dirent* de = reinterpret_cast<const Ext4_Dirent*>(dirBuf.data() + pos);
                 if (de->rec_len < 8 || pos + de->rec_len > dirBuf.size()) break; // corrupt
 
-                if (de->name_len > 0 && de->name_len < de->rec_len) {
+                if (de->name_len > 0 && sizeof(Ext4_Dirent) + de->name_len <= de->rec_len) {
                     std::string name(reinterpret_cast<const char*>(dirBuf.data() + pos + sizeof(Ext4_Dirent)),
                                      de->name_len);
 
@@ -854,6 +945,10 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 fr.startSector = pe.meta.runs.front().startSector;
                 fr.endSector = pe.meta.runs.back().startSector + pe.meta.runs.back().sectorCount;
                 fr.runs = pe.meta.runs;
+            } else if (pe.hasMeta && !pe.meta.inlineData.empty()) {
+                fr.residentData = pe.meta.inlineData;
+                fr.startSector = 0;
+                fr.endSector = 0;
             } else {
                 fr.startSector = 0;
                 fr.endSector = 0;
@@ -889,7 +984,8 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             // cap silently disabled the only content-recovery path on almost
             // every real filesystem. Cap only by memory, and flag it.
             if (runBytes == 0) continue;
-            if (runBytes > 256ull * 1024 * 1024) {
+            if (runBytes > 256ull * 1024 * 1024 ||
+                jbuf.size() > 256ull * 1024 * 1024 - static_cast<size_t>(runBytes)) {
                 journalUnread = true;
                 continue;
             }
@@ -978,7 +1074,7 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             while (pos + sizeof(Ext4_Dirent) <= block_size) {
                 const Ext4_Dirent* de = reinterpret_cast<const Ext4_Dirent*>(p + pos);
                 if (de->rec_len < 8 || pos + de->rec_len > block_size) break;
-                if (de->name_len > 0 && de->name_len < de->rec_len) {
+                if (de->name_len > 0 && sizeof(Ext4_Dirent) + de->name_len <= de->rec_len) {
                     std::string name(reinterpret_cast<const char*>(p + pos + sizeof(Ext4_Dirent)),
                                      de->name_len);
                     if (namePrintable(p + pos + sizeof(Ext4_Dirent), de->name_len)
@@ -1006,7 +1102,7 @@ bool Ext4Parser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             while (pos + sizeof(Ext4_Dirent) <= block_size) {
                 const Ext4_Dirent* de = reinterpret_cast<const Ext4_Dirent*>(p + pos);
                 if (de->rec_len < 8 || pos + de->rec_len > block_size) break;
-                if (de->name_len > 0 && de->name_len < de->rec_len) {
+                if (de->name_len > 0 && sizeof(Ext4_Dirent) + de->name_len <= de->rec_len) {
                     std::string name(reinterpret_cast<const char*>(p + pos + sizeof(Ext4_Dirent)),
                                      de->name_len);
                     if (namePrintable(p + pos + sizeof(Ext4_Dirent), de->name_len)

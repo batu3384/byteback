@@ -240,3 +240,31 @@ TEST(DedupIndex, StoredCarveIsRecognisedAfterResumeHydrate) {
     idx.clear();
     EXPECT_FALSE(idx.isStoredCarve(again));
 }
+
+TEST(DedupIndex, LoadFromRecordsSortsUnsortedCarvesAndBuildsPrefixMaxEnd) {
+    // Load unsorted carves with a long-span carve preceding a short-span carve,
+    // verifying loadFromRecords sorts and populates prefixMaxEnd before lookup.
+    FileRecord late = makeRec("carver", 500, 520);
+    late.sizeBytes = 10240;
+    FileRecord wide = makeRec("carver", 100, 400);
+    wide.sizeBytes = 153600;
+    FileRecord narrow = makeRec("carver", 120, 130);
+    narrow.sizeBytes = 5120;
+
+    DedupIndex idx;
+    idx.loadFromRecords({late, narrow, wide});
+
+    FileRecord probe = makeRec("carver", 250, 260);
+    probe.sizeBytes = 5120;
+    EXPECT_TRUE(idx.markDuplicate(probe));
+    EXPECT_EQ(probe.source, "carver_duplicate");
+
+    // clear() must also drop rehydrated content hashes.
+    FileRecord withHash = makeRec("carver", 800, 810);
+    withHash.contentHash = "0123456789abcdef0123456789abcdef";
+    idx.loadFromRecords({withHash});
+    idx.clear();
+    FileRecord fresh = makeRec("carver", 900, 910);
+    fresh.contentHash = "0123456789abcdef0123456789abcdef";
+    EXPECT_FALSE(idx.markDuplicate(fresh));
+}

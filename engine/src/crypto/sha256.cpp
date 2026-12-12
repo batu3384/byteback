@@ -48,36 +48,85 @@ void transform(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+std::string digestToHex(const uint8_t digest[32]) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 32; ++i) {
+        out[i * 2] = kHex[digest[i] >> 4];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0F];
+    }
+    return out;
+}
+
 } // namespace
 
-void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
-    uint32_t state[8] = {
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    };
-    uint8_t block[64];
+Sha256::Sha256()
+    : state_{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19},
+      buf_{},
+      bufLen_(0),
+      totalBytes_(0) {}
+
+void Sha256::update(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return;
+    totalBytes_ += len;
     size_t off = 0;
+    if (bufLen_ > 0) {
+        const size_t take = std::min<size_t>(64 - bufLen_, len);
+        std::memcpy(buf_ + bufLen_, data, take);
+        bufLen_ += take;
+        off += take;
+        if (bufLen_ == 64) {
+            transform(state_, buf_);
+            bufLen_ = 0;
+        }
+    }
     while (off + 64 <= len) {
-        transform(state, data + off);
+        transform(state_, data + off);
         off += 64;
     }
-    size_t rem = len - off;
-    std::memset(block, 0, 64);
-    if (rem > 0) std::memcpy(block, data + off, rem);
-    block[rem] = 0x80;
-    if (rem >= 56) {
-        transform(state, block);
-        std::memset(block, 0, 64);
+    if (off < len) {
+        bufLen_ = len - off;
+        std::memcpy(buf_, data + off, bufLen_);
     }
-    uint64_t bits = static_cast<uint64_t>(len) * 8;
-    for (int i = 0; i < 8; ++i) block[63 - i] = static_cast<uint8_t>(bits >> (8 * i));
-    transform(state, block);
+}
+
+void Sha256::final(uint8_t out[32]) {
+    uint8_t pad[64];
+    std::memset(pad, 0, sizeof(pad));
+    if (bufLen_ > 0) std::memcpy(pad, buf_, bufLen_);
+    pad[bufLen_] = 0x80;
+    if (bufLen_ >= 56) {
+        transform(state_, pad);
+        std::memset(pad, 0, sizeof(pad));
+    }
+    const uint64_t bits = totalBytes_ * 8;
+    for (int i = 0; i < 8; ++i) pad[63 - i] = static_cast<uint8_t>(bits >> (8 * i));
+    transform(state_, pad);
     for (int i = 0; i < 8; ++i) {
-        out[i * 4] = static_cast<uint8_t>(state[i] >> 24);
-        out[i * 4 + 1] = static_cast<uint8_t>(state[i] >> 16);
-        out[i * 4 + 2] = static_cast<uint8_t>(state[i] >> 8);
-        out[i * 4 + 3] = static_cast<uint8_t>(state[i]);
+        out[i * 4] = static_cast<uint8_t>(state_[i] >> 24);
+        out[i * 4 + 1] = static_cast<uint8_t>(state_[i] >> 16);
+        out[i * 4 + 2] = static_cast<uint8_t>(state_[i] >> 8);
+        out[i * 4 + 3] = static_cast<uint8_t>(state_[i]);
     }
+}
+
+std::string Sha256::finalHex() {
+    uint8_t digest[32];
+    final(digest);
+    return digestToHex(digest);
+}
+
+void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+    Sha256 ctx;
+    ctx.update(data, len);
+    ctx.final(out);
+}
+
+std::string sha256Hex(const uint8_t* data, size_t len) {
+    Sha256 ctx;
+    ctx.update(data, len);
+    return ctx.finalHex();
 }
 
 void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t dataLen, uint8_t out[32]) {
@@ -97,15 +146,15 @@ void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t d
         ipad[i] = static_cast<uint8_t>(ipad[i] ^ k[i]);
         opad[i] = static_cast<uint8_t>(opad[i] ^ k[i]);
     }
-    std::vector<uint8_t> inner(64 + dataLen);
-    std::memcpy(inner.data(), ipad, 64);
-    if (data && dataLen) std::memcpy(inner.data() + 64, data, dataLen);
+    Sha256 inner;
+    inner.update(ipad, 64);
+    if (data && dataLen) inner.update(data, dataLen);
     uint8_t idig[32];
-    sha256(inner.data(), inner.size(), idig);
-    uint8_t outer[64 + 32];
-    std::memcpy(outer, opad, 64);
-    std::memcpy(outer + 64, idig, 32);
-    sha256(outer, sizeof(outer), out);
+    inner.final(idig);
+    Sha256 outer;
+    outer.update(opad, 64);
+    outer.update(idig, 32);
+    outer.final(out);
 }
 
 void pbkdf2HmacSha256(const uint8_t* pass, size_t passLen, const uint8_t* salt, size_t saltLen,
@@ -128,7 +177,7 @@ void pbkdf2HmacSha256(const uint8_t* pass, size_t passLen, const uint8_t* salt, 
             hmacSha256(pass, passLen, u, 32, u);
             for (int b = 0; b < 32; ++b) t[b] = static_cast<uint8_t>(t[b] ^ u[b]);
         }
-        const size_t n = std::min(outLen - done, static_cast<size_t>(32));
+        const size_t n = std::min<size_t>(outLen - done, 32);
         std::memcpy(out + done, t, n);
         done += n;
         ++block;

@@ -8,6 +8,7 @@
 #include <string>
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 
 #pragma pack(push, 1)
@@ -113,20 +114,48 @@ std::vector<FileRecord::DataRun> buildRunsFromChain(
     int fatBits, uint32_t firstCluster, uint32_t sectorsPerCluster,
     uint64_t dataStartSector, size_t maxClusters, bool* chainUnread = nullptr) {
 
+    // Cache the most recent FAT sector across cluster hops in this chain.
+    uint64_t cachedFatSec = UINT64_MAX;
+    std::vector<uint8_t> sec(bytesPerSector);
+    std::vector<uint8_t> nextSec(bytesPerSector);
+    uint64_t cachedNextSec = UINT64_MAX;
+
     fat::FatEntryReader readEntry = [&](uint32_t cluster) -> uint32_t {
+        if (bytesPerSector < 4) return fat::kFatUnread;
         uint64_t byteOffset = (fatBits == 12) ? (uint64_t)cluster * 3 / 2
                           : (fatBits == 16) ? (uint64_t)cluster * 2
                           : (uint64_t)cluster * 4;
         uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
         uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
-        if (off + 4 > bytesPerSector && fatBits == 32) return fat::kFatUnread;
-        std::vector<uint8_t> sec(bytesPerSector);
-        auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
-        if (!readComplete(res, bytesPerSector)) return fat::kFatUnread;
+        if (fatBits == 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
+        if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
+        if (sector != cachedFatSec) {
+            auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
+            if (!readComplete(res, bytesPerSector)) {
+                cachedFatSec = UINT64_MAX;
+                return fat::kFatUnread;
+            }
+            cachedFatSec = sector;
+        }
         if (fatBits == 32) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
         if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
-        // FAT12
-        uint32_t v = (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8);
+        // FAT12: a 12-bit entry can straddle the last byte of one sector and byte 0 of the next.
+        uint8_t b0 = sec[off];
+        uint8_t b1 = 0;
+        if (off + 1 < bytesPerSector) {
+            b1 = sec[off + 1];
+        } else {
+            if (sector + 1 != cachedNextSec) {
+                auto nextRes = reader.readSectors((sector + 1) * bytesPerSector, bytesPerSector, nextSec.data());
+                if (!readComplete(nextRes, bytesPerSector)) {
+                    cachedNextSec = UINT64_MAX;
+                    return fat::kFatUnread;
+                }
+                cachedNextSec = sector + 1;
+            }
+            b1 = nextSec[0];
+        }
+        uint32_t v = (uint32_t)b0 | ((uint32_t)b1 << 8);
         return (cluster & 1) ? (v >> 4) : (v & 0xFFF);
     };
 
@@ -137,9 +166,44 @@ std::vector<FileRecord::DataRun> buildRunsFromChain(
     std::vector<FileRecord::DataRun> runs;
     runs.reserve(chain.size());
     for (const auto& r : chain) {
-        runs.push_back({r.startSector, r.sectorCount});
+        if (!runs.empty() && runs.back().startSector + runs.back().sectorCount == r.startSector) {
+            runs.back().sectorCount += r.sectorCount;
+        } else {
+            runs.push_back({r.startSector, r.sectorCount});
+        }
     }
     return runs;
+}
+
+std::string fatExtension(const std::string& name) {
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos || dot + 1 >= name.size()) return "";
+    return name.substr(dot + 1);
+}
+
+std::string fatCategoryForName(const std::string& name) {
+    std::string ext = fatExtension(name);
+    for (char& c : ext) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    if (ext.empty()) return "Other";
+    auto in = [&](const char* list) {
+        std::string l(list);
+        size_t pos = 0;
+        while (pos < l.size()) {
+            size_t comma = l.find(',', pos);
+            std::string item = l.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (item == ext) return true;
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return false;
+    };
+    if (in("jpg,jpeg,png,gif,bmp,tif,tiff,webp,heic,heif,avif,svg,raf,jp2,cr2,cr3,nef,arw,dng,orf,rw2")) return "Image";
+    if (in("mp4,avi,mkv,mov,flv,wmv,mpg,mpeg,3gp,webm,m4v")) return "Video";
+    if (in("mp3,wav,flac,ogg,aac,wma,m4a,opus")) return "Audio";
+    if (in("doc,docx,pdf,txt,xls,xlsx,ppt,pptx,rtf,odt,ods,odp,csv,md,json,xml,html,htm")) return "Document";
+    if (in("zip,rar,7z,gz,bz2,xz,tar,iso,cab")) return "Archive";
+    if (in("exe,dll,sys,elf,msi")) return "Executable";
+    return "Other";
 }
 
 uint64_t fatRunBytes(const std::vector<FileRecord::DataRun>& runs, uint32_t bytesPerSector) {
@@ -150,20 +214,31 @@ uint64_t fatRunBytes(const std::vector<FileRecord::DataRun>& runs, uint32_t byte
 
 uint32_t readFatEntry(DiskReader& reader, uint64_t fatStartSector, uint32_t bytesPerSector,
                       int fatBits, uint32_t cluster) {
-    if (cluster < 2 || bytesPerSector == 0) return 0;
+    if (cluster < 2 || bytesPerSector < 4) return 0;
     uint64_t byteOffset = (fatBits == 12) ? (uint64_t)cluster * 3 / 2
                       : (fatBits == 16) ? (uint64_t)cluster * 2
                       : (uint64_t)cluster * 4;
     uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
     uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
-    if (off + 4 > bytesPerSector && fatBits == 32) return fat::kFatUnread;
+    if (fatBits == 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
+    if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
     std::vector<uint8_t> sec(bytesPerSector);
     auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
     if (!readComplete(res, bytesPerSector)) return fat::kFatUnread;
     if (fatBits == 32) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
                                ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
     if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
-    uint32_t v = (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8);
+    uint8_t b0 = sec[off];
+    uint8_t b1 = 0;
+    if (off + 1 < bytesPerSector) {
+        b1 = sec[off + 1];
+    } else {
+        std::vector<uint8_t> nextSec(bytesPerSector);
+        auto nextRes = reader.readSectors((sector + 1) * bytesPerSector, bytesPerSector, nextSec.data());
+        if (!readComplete(nextRes, bytesPerSector)) return fat::kFatUnread;
+        b1 = nextSec[0];
+    }
+    uint32_t v = (uint32_t)b0 | ((uint32_t)b1 << 8);
     return (cluster & 1) ? (v >> 4) : (v & 0xFFF);
 }
 
@@ -449,21 +524,28 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
     FAT_BPB* bpb = reinterpret_cast<FAT_BPB*>(buffer.data());
     
     uint16_t bps = bpb->bytesPerSector;
-    if (bps == 0 || (bps & (bps - 1)) != 0) return; // Invalid BPS
+    if (bps < 512 || bps > 4096 || (bps & (bps - 1)) != 0) return; // Invalid BPS
     if (bpb->sectorsPerCluster == 0) return; // div-by-zero on malformed BPB
     
     uint32_t rootDirSectors = ((bpb->rootEntryCount * 32) + (bps - 1)) / bps;
     uint32_t fatSize = (bpb->fatSize16 != 0) ? bpb->fatSize16 : bpb->fatSize32;
+    if (fatSize == 0) return;
     
     uint64_t fatStartSector = partitionOffset + bpb->reservedSectorCount;
-    uint64_t rootDirStartSector = fatStartSector + (bpb->numFATs * fatSize);
+    uint64_t rootDirStartSector = fatStartSector + (static_cast<uint64_t>(bpb->numFATs) * fatSize);
     uint64_t dataStartSector = rootDirStartSector + rootDirSectors;
     
-    uint32_t totalSectors = (bpb->totalSectors16 != 0) ? bpb->totalSectors16 : bpb->totalSectors32;
-    uint32_t dataSectors = totalSectors - (bpb->reservedSectorCount + (bpb->numFATs * fatSize) + rootDirSectors);
-    uint32_t countOfClusters = dataSectors / bpb->sectorsPerCluster;
+    uint64_t totalSectors = (bpb->totalSectors16 != 0) ? bpb->totalSectors16 : bpb->totalSectors32;
+    uint64_t overheadSectors = static_cast<uint64_t>(bpb->reservedSectorCount) +
+                               static_cast<uint64_t>(bpb->numFATs) * fatSize + rootDirSectors;
+    if (totalSectors <= overheadSectors) return;
+    uint64_t dataSectors = totalSectors - overheadSectors;
+    uint64_t countOfClusters = dataSectors / bpb->sectorsPerCluster;
     
-    bool isFat32 = countOfClusters >= 65525;
+    const bool isFat32 = countOfClusters >= 65525;
+    const int volumeFatBits = isFat32 ? 32 : ((countOfClusters < 4085) ? 12 : 16);
+    const uint32_t eocFloor = (volumeFatBits == 32) ? 0x0FFFFFF8u
+                            : (volumeFatBits == 16) ? 0xFFF8u : 0xFF8u;
     bool chainUnread = false;
     
     // {cluster, directory path} — path context rides with the cluster so
@@ -517,7 +599,8 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
             std::string name = lfnName.empty() ? formatFATName(entry->name) : lfnName;
             lfn.clear();
 
-            uint32_t firstCluster = entry->fstClusLO | (entry->fstClusHI << 16);
+            // FAT12/16 root directory entries reserve fstClusHI; only FAT32 uses it.
+            uint32_t firstCluster = static_cast<uint32_t>(entry->fstClusLO);
             if (entry->attr & 0x10) {
                 if (name != "." && name != "..") dirClusters.push_back({firstCluster, "/" + name});
             } else {
@@ -525,18 +608,26 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
                 // leaking the raw cluster number into startSector.
                 int fatBits = (countOfClusters < 4085) ? 12 : 16;
                 bool thisUnread = false;
+                const uint64_t clusterBytes = static_cast<uint64_t>(bps) * bpb->sectorsPerCluster;
+                const size_t needClusters = clusterBytes > 0
+                    ? std::max<size_t>(65536u, static_cast<size_t>((static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes) + 16u)
+                    : 65536u;
                 auto runs16 = buildRunsFromChain(reader, fatStartSector, bps, fatBits,
                                                  firstCluster, bpb->sectorsPerCluster,
-                                                 dataStartSector, 65536, &thisUnread);
+                                                 dataStartSector, needClusters, &thisUnread);
                 FileRecord fr;
                 fr.id = -1; // Will be set by DB
                 fr.parentId = 0;
                 fr.name = name;
+                fr.extension = fatExtension(name);
                 fr.sizeBytes = entry->fileSize;
                 fr.startSector = runs16.empty()
-                    ? dataStartSector + (uint64_t)(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
+                    ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
                     : runs16.front().startSector;
-                fr.endSector = fr.startSector + (uint32_t)((entry->fileSize + bps * bpb->sectorsPerCluster - 1) / (bps * bpb->sectorsPerCluster)) * bpb->sectorsPerCluster;
+                const uint64_t needClus = clusterBytes > 0
+                    ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
+                    : 0;
+                fr.endSector = fr.startSector + needClus * bpb->sectorsPerCluster;
                 fr.runs = std::move(runs16);
                 fr.path = "/" + name;
                 fr.status = status;
@@ -556,7 +647,7 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
                     chainUnread = true;
                     fr.confidence = std::min(fr.confidence, 35);
                 }
-                fr.category = "Unknown";
+                fr.category = fatCategoryForName(name);
                 fr.source = "fat";
                 fr.createdAt = fat::dosTimestampToUnix(entry->crtDate, entry->crtTime);
                 fr.modifiedAt = fat::dosTimestampToUnix(entry->wrtDate, entry->wrtTime);
@@ -565,26 +656,56 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
         }
     }
     
-    // Simplistic directory traversal for FAT32
-    // Normally we'd do a recursive traversal using the FAT table
-    // For brevity in this stub, we report it.
-    if (isFat32) {
+    // Traverse cluster-backed directories for FAT12, FAT16 subdirectories, and FAT32.
+    if (!dirClusters.empty()) {
         bool dirUnread = false;
-        // FAT table lookup lambda
-        auto getNextCluster = [&](uint32_t cluster) -> uint32_t {
-            if (cluster < 2) return 0x0FFFFFFF;
-            uint32_t fatOffset = cluster * 4;
-            uint32_t fatSector = fatStartSector + (fatOffset / bps);
-            uint32_t entOffset = fatOffset % bps;
-            
-            std::vector<uint8_t> secBuf(bps);
-            if (!readComplete(reader.readSectors(fatSector * bps, bps, secBuf.data()), bps)) {
-                dirUnread = true;
-                return 0x0FFFFFFF;
+        // Cache recently read FAT sectors (up to 512 sectors = 256 KiB) to avoid
+        // repeated 512B disk reads on every cluster hop.
+        std::unordered_map<uint64_t, std::vector<uint8_t>> fatSectorCache;
+        auto readCachedFatSector = [&](uint64_t fatSector) -> const std::vector<uint8_t>* {
+            auto cacheIt = fatSectorCache.find(fatSector);
+            if (cacheIt == fatSectorCache.end()) {
+                if (fatSectorCache.size() >= 512) fatSectorCache.clear();
+                std::vector<uint8_t> secBuf(bps);
+                if (!readComplete(reader.readSectors(fatSector * static_cast<uint64_t>(bps), bps, secBuf.data()), bps)) {
+                    dirUnread = true;
+                    return nullptr;
+                }
+                cacheIt = fatSectorCache.emplace(fatSector, std::move(secBuf)).first;
             }
-            
-            uint32_t next = *reinterpret_cast<uint32_t*>(secBuf.data() + entOffset);
-            return next & 0x0FFFFFFF;
+            return &cacheIt->second;
+        };
+        auto getNextCluster = [&](uint32_t cluster) -> uint32_t {
+            if (cluster < 2) return eocFloor;
+            const uint64_t fatOffset = (volumeFatBits == 12) ? (static_cast<uint64_t>(cluster) * 3 / 2)
+                                     : (volumeFatBits == 16) ? (static_cast<uint64_t>(cluster) * 2)
+                                                             : (static_cast<uint64_t>(cluster) * 4);
+            const uint64_t fatSector = fatStartSector + (fatOffset / bps);
+            const uint32_t entOffset = static_cast<uint32_t>(fatOffset % bps);
+            const auto* sec = readCachedFatSector(fatSector);
+            if (!sec) return eocFloor;
+            if (volumeFatBits == 32) {
+                if (entOffset + 4 > bps) return eocFloor;
+                uint32_t next = 0;
+                std::memcpy(&next, sec->data() + entOffset, sizeof(next));
+                return next & 0x0FFFFFFFu;
+            }
+            if (volumeFatBits == 16) {
+                if (entOffset + 2 > bps) return eocFloor;
+                return static_cast<uint32_t>((*sec)[entOffset]) |
+                       (static_cast<uint32_t>((*sec)[entOffset + 1]) << 8);
+            }
+            uint8_t b0 = (*sec)[entOffset];
+            uint8_t b1 = 0;
+            if (entOffset + 1 < bps) {
+                b1 = (*sec)[entOffset + 1];
+            } else {
+                const auto* nextSec = readCachedFatSector(fatSector + 1);
+                if (!nextSec) return eocFloor;
+                b1 = (*nextSec)[0];
+            }
+            const uint32_t v = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8);
+            return (cluster & 1u) ? (v >> 4) : (v & 0xFFFu);
         };
         
         uint32_t bytesPerCluster = bpb->sectorsPerCluster * bps;
@@ -599,17 +720,18 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
         // never enter a directory cluster we processed before.
         std::unordered_set<uint32_t> visitedDirs;
         while (!dirClusters.empty()) {
+            if (isRunning && !(*isRunning)) break;
             const auto [currentCluster, curPath] = dirClusters.back();
             dirClusters.pop_back();
-            if (!visitedDirs.insert(currentCluster).second) continue;
+            if (currentCluster < 2 || !visitedDirs.insert(currentCluster).second) continue;
 
-            std::vector<uint32_t> chainSeen;
+            std::unordered_set<uint32_t> chainSeen;
             uint32_t clus = currentCluster;
-            while (clus >= 2 && clus < 0x0FFFFFF8) {
-                if (std::find(chainSeen.begin(), chainSeen.end(), clus) != chainSeen.end()) break;
-                chainSeen.push_back(clus);
-                uint64_t sec = dataStartSector + (clus - 2) * bpb->sectorsPerCluster;
-                auto clusRes = reader.readSectors(sec * bps, bytesPerCluster, clusterBuf.data());
+            while (clus >= 2 && clus < eocFloor) {
+                if (isRunning && !(*isRunning)) break;
+                if (!chainSeen.insert(clus).second) break;
+                uint64_t sec = dataStartSector + static_cast<uint64_t>(clus - 2) * bpb->sectorsPerCluster;
+                auto clusRes = reader.readSectors(sec * static_cast<uint64_t>(bps), bytesPerCluster, clusterBuf.data());
                 if (!readComplete(clusRes, bytesPerCluster)) {
                     dirUnread = true;
                     clus = getNextCluster(clus);
@@ -649,35 +771,47 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
 
                     if (name == "." || name == "..") continue;
 
-                    uint32_t firstCluster = entry->fstClusLO | (entry->fstClusHI << 16);
+                    uint32_t firstCluster = isFat32
+                        ? (entry->fstClusLO | (static_cast<uint32_t>(entry->fstClusHI) << 16))
+                        : static_cast<uint32_t>(entry->fstClusLO);
                     if (entry->attr & 0x10) {
-                        dirClusters.push_back({firstCluster, curPath + "/" + name});
+                        if (firstCluster >= 2) dirClusters.push_back({firstCluster, curPath + "/" + name});
                     } else {
                         bool thisUnread = false;
-                        auto runs32 = buildRunsFromChain(reader, fatStartSector, bps, 32,
+                        const uint64_t clusterBytes = static_cast<uint64_t>(bps) * bpb->sectorsPerCluster;
+                        const size_t needClusters = clusterBytes > 0
+                            ? std::min<size_t>(
+                                  std::max<size_t>(65536u, static_cast<size_t>((static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes) + 16u),
+                                  std::max<size_t>(65536u, static_cast<size_t>(countOfClusters)))
+                            : 65536u;
+                        auto runs32 = buildRunsFromChain(reader, fatStartSector, bps, volumeFatBits,
                                                          firstCluster, bpb->sectorsPerCluster,
-                                                         dataStartSector, 65536, &thisUnread);
+                                                         dataStartSector, needClusters, &thisUnread);
                         FileRecord fr;
                         fr.id = -1;
                         fr.parentId = 0;
                         fr.name = name;
+                        fr.extension = fatExtension(name);
                         fr.sizeBytes = entry->fileSize;
                         fr.startSector = runs32.empty()
-                            ? dataStartSector + (uint64_t)(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
+                            ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
                             : runs32.front().startSector;
-                        fr.endSector = fr.startSector + (uint32_t)((entry->fileSize + bps * bpb->sectorsPerCluster - 1) / (bps * bpb->sectorsPerCluster)) * bpb->sectorsPerCluster;
+                        const uint64_t needClus = clusterBytes > 0
+                            ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
+                            : 0;
+                        fr.endSector = fr.startSector + needClus * bpb->sectorsPerCluster;
                         fr.runs = std::move(runs32);
                         fr.path = curPath + "/" + name;
                         fr.status = status;
                         fr.confidence = confidence;
                         if (deleted && fatRunBytes(fr.runs, bps) < entry->fileSize &&
-                            fatFirstClusterFreed(readFatEntry(reader, fatStartSector, bps, 32, firstCluster), 32)) {
+                            fatFirstClusterFreed(readFatEntry(reader, fatStartSector, bps, volumeFatBits, firstCluster), volumeFatBits)) {
                             if (!applyBackupFatChain(fr, reader, fatStartSector, fatSize, bpb->numFATs, bps,
-                                                     32, firstCluster, bpb->sectorsPerCluster,
+                                                     volumeFatBits, firstCluster, bpb->sectorsPerCluster,
                                                      dataStartSector, entry->fileSize, &thisUnread)) {
                                 fillDeletedFatRuns(fr, reader, fatStartSector, firstCluster,
                                                    entry->fileSize, bpb->sectorsPerCluster,
-                                                   dataStartSector, bps, 32);
+                                                   dataStartSector, bps, volumeFatBits);
                             }
                         }
                         applyFatDeletedChainHint(fr, entry->fileSize, bps, deleted);
@@ -685,7 +819,7 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
                             chainUnread = true;
                             fr.confidence = std::min(fr.confidence, 35);
                         }
-                        fr.category = "Unknown";
+                        fr.category = fatCategoryForName(name);
                         fr.source = "fat";
                         fr.createdAt = fat::dosTimestampToUnix(entry->crtDate, entry->crtTime);
                         fr.modifiedAt = fat::dosTimestampToUnix(entry->wrtDate, entry->wrtTime);
@@ -722,7 +856,8 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
 
     // Shift fields are attacker-controlled bytes; shifts >= 32 are UB and a
     // combined shift past ~25 makes clusterBuf absurdly large.
-    if (bpb->bytesPerSectorShift > 12 || bpb->sectorsPerClusterShift > 25 ||
+    if (bpb->bytesPerSectorShift < 9 || bpb->bytesPerSectorShift > 12 ||
+        bpb->sectorsPerClusterShift > 25 ||
         bpb->bytesPerSectorShift + bpb->sectorsPerClusterShift > 25) {
         return;
     }
@@ -754,8 +889,10 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
     struct DirJob {
         uint32_t cluster = 0;
         std::string path;
+        bool noFatChain = false;
+        uint64_t dataLength = 0;
     };
-    std::vector<DirJob> dirJobs = {{ bpb->rootDirectoryCluster, "/" }};
+    std::vector<DirJob> dirJobs = {{ bpb->rootDirectoryCluster, "/", false, 0 }};
     std::vector<uint8_t> clusterBuf(bytesPerCluster);
 
     // exFAT entry-set state: match members by SetChecksum (offset 2) so unrelated
@@ -764,6 +901,7 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         bool active = false;
         bool isDir = false;
         bool inUse = true;
+        bool noFatChain = false;
         uint64_t created = 0;
         uint64_t modified = 0;
         uint32_t firstCluster = 0;
@@ -800,28 +938,48 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                 if (child.empty() || child.back() != '/') child += '/';
                 child += name;
                 if (child.back() != '/') child += '/';
-                dirJobs.push_back({pending.firstCluster, std::move(child)});
+                dirJobs.push_back({pending.firstCluster, std::move(child), pending.noFatChain, pending.dataLength});
             }
         } else {
             bool thisUnread = false;
             const uint32_t spc = (1u << bpb->sectorsPerClusterShift);
-            auto runsex = buildRunsFromChain(reader, fatStartSector, bytesPerSector, 32,
-                                             pending.firstCluster, spc,
-                                             dataStartSector, 1 << 20, &thisUnread);
+            std::vector<FileRecord::DataRun> runsex;
+            const uint64_t needClus = (bytesPerCluster > 0 && pending.dataLength > 0)
+                ? (pending.dataLength + bytesPerCluster - 1) / bytesPerCluster
+                : 0;
+            if (pending.noFatChain && pending.firstCluster >= 2 && needClus > 0) {
+                const uint64_t maxAvail = (bpb->clusterCount > 0 && pending.firstCluster >= 2 &&
+                                           pending.firstCluster - 2 < bpb->clusterCount)
+                    ? static_cast<uint64_t>(bpb->clusterCount - (pending.firstCluster - 2))
+                    : needClus;
+                const uint64_t clusCount = std::min<uint64_t>(needClus, maxAvail);
+                if (clusCount > 0) {
+                    FileRecord::DataRun r;
+                    r.startSector = dataStartSector + static_cast<uint64_t>(pending.firstCluster - 2) * spc;
+                    r.sectorCount = clusCount * spc;
+                    runsex.push_back(r);
+                }
+            } else {
+                const size_t maxClus = std::max<size_t>(1u << 20, static_cast<size_t>(needClus) + 16u);
+                runsex = buildRunsFromChain(reader, fatStartSector, bytesPerSector, 32,
+                                            pending.firstCluster, spc,
+                                            dataStartSector, maxClus, &thisUnread);
+            }
             FileRecord fr;
             fr.id = -1;
             fr.parentId = 0;
             fr.name = name;
+            fr.extension = fatExtension(name);
             fr.sizeBytes = pending.dataLength;
             fr.startSector = runsex.empty()
-                ? dataStartSector + (uint64_t)(std::max<uint32_t>(pending.firstCluster, 2) - 2) * spc
+                ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(pending.firstCluster, 2) - 2) * spc
                 : runsex.front().startSector;
-            fr.endSector = fr.startSector + (uint32_t)((pending.dataLength + bytesPerCluster - 1) / bytesPerCluster) * spc;
+            fr.endSector = fr.startSector + needClus * spc;
             fr.runs = std::move(runsex);
             fr.path = currentPath;
             fr.status = pending.inUse ? 1 : 0;
             fr.confidence = pending.inUse ? 100 : 70;
-            if (!pending.inUse && fatRunBytes(fr.runs, bytesPerSector) < pending.dataLength) {
+            if (!pending.inUse && !pending.noFatChain && fatRunBytes(fr.runs, bytesPerSector) < pending.dataLength) {
                 const uint32_t fatVal = getNextCluster(pending.firstCluster);
                 if (fatVal == 0) {
                     if (!applyBackupFatChain(fr, reader, fatStartSector, bpb->fatLength, bpb->numFats,
@@ -838,7 +996,7 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                 chainUnread = true;
                 fr.confidence = std::min(fr.confidence, 35);
             }
-            fr.category = "Unknown";
+            fr.category = fatCategoryForName(name);
             fr.source = "exfat";
             fr.createdAt = pending.created;
             fr.modifiedAt = pending.modified;
@@ -864,16 +1022,21 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         if (!visitedDirs.insert(job.cluster).second) continue;
         const std::string currentPath = job.path;
 
-        std::vector<uint32_t> chainSeen;
+        std::unordered_set<uint32_t> chainSeen;
         uint32_t clus = job.cluster;
+        const uint64_t dirMaxClus = (job.noFatChain && bytesPerCluster > 0 && job.dataLength > 0)
+            ? (job.dataLength + bytesPerCluster - 1) / bytesPerCluster
+            : 0;
+        uint64_t dirClusIdx = 0;
         while (clus >= 2 && clus <= 0xFFFFFFF6) {
-            if (std::find(chainSeen.begin(), chainSeen.end(), clus) != chainSeen.end()) break;
-            chainSeen.push_back(clus);
-            uint64_t sec = dataStartSector + (clus - 2) * (1u << bpb->sectorsPerClusterShift);
+            if (!chainSeen.insert(clus).second) break;
+            if (job.noFatChain && dirMaxClus > 0 && dirClusIdx >= dirMaxClus) break;
+            ++dirClusIdx;
+            uint64_t sec = dataStartSector + static_cast<uint64_t>(clus - 2) * (1ull << bpb->sectorsPerClusterShift);
             auto clusRes = reader.readSectors(sec * bytesPerSector, bytesPerCluster, clusterBuf.data());
             if (!readComplete(clusRes, bytesPerCluster)) {
                 dirUnread = true;
-                clus = getNextCluster(clus);
+                clus = job.noFatChain ? (clus + 1) : getNextCluster(clus);
                 continue;
             }
 
@@ -940,9 +1103,10 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                         static_cast<uint16_t>(e[14]) | (static_cast<uint16_t>(e[15]) << 8));
                 } else if (typeCode == 0x40 && pending.active) {
                     // File Stream Extension dentry (0xC0 in-use / 0x40 deleted).
-                    // Secondary entries carry no SetChecksum; per spec:
+                    // GeneralSecondaryFlags is byte 1 (bit 1 = NoFatChain),
                     // FileNameLength is byte 3, FirstCluster 20..23, DataLength
                     // (LE64) 24..31.
+                    pending.noFatChain = (e[1] & 0x02) != 0;
                     pending.nameLength = e[3];
                     pending.firstCluster = static_cast<uint32_t>(e[20]) |
                                            (static_cast<uint32_t>(e[21]) << 8) |
@@ -965,7 +1129,7 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                     maybeEmitCompleteSet(currentPath);
                 }
             }
-            clus = getNextCluster(clus);
+            clus = job.noFatChain ? (clus + 1) : getNextCluster(clus);
         }
         emitPending(currentPath);
     }

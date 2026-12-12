@@ -24,6 +24,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -57,6 +59,8 @@ struct bb_scan_session {
     std::shared_ptr<byteback::VirtualRaid> raid;
     int64_t unlockPayloadSector = -1; // LUKS payload start; -1 when not LUKS
     uint64_t unlockSizeSectors = 0;
+    int64_t partitionStartSector = -1; // optional explicit partition scan start
+    uint64_t partitionSizeSectors = 0;
     std::atomic<bool> holdsScanSlot{false};
 
     byteback::MetadataStore store;
@@ -158,6 +162,9 @@ struct bb_scan_session {
     std::mutex recoverMu;
     std::thread recoverThread;
     std::atomic<bool> recoverActive{false};
+    std::atomic<bool> recoverContinue{false};
+    std::mutex recoverHashMu;
+    std::unordered_map<uint64_t, std::pair<std::string, std::string>> recoveredHashes;
 
     // Audit binding (N1): one hash-chained log per scan db. Sessions on the
     // same db path share one logger through the keyed registry in
@@ -188,6 +195,14 @@ struct bb_scan_session {
     // Set before the bump when a RESET clear fails: the rows of the dying
     // generation survive, so bb_query_files refuses every read from then on.
     std::atomic<bool> resetFailed{false};
+    // Bad-sector telemetry recorded during the scan leg.
+    // scanBadSectorsScratch is scan-worker-thread-only; snapshots copy into
+    // badSectorLbas under badSectorMu on progress/finish.
+    std::vector<uint64_t> scanBadSectorsScratch;
+    std::mutex badSectorMu;
+    uint64_t badSectorCount = 0;
+    std::vector<uint64_t> badSectorLbas;
+
     // Read-only scan-db connection for bb_query_files. Opened on first use,
     // closed by bb_scan_destroy. queryMu guards only this handle; the query
     // path takes no lifecycle lock.

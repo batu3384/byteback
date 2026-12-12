@@ -3,6 +3,7 @@
 #include <winioctl.h>
 #include <iostream>
 #include <cstring>
+#include <vector>
 
 #pragma pack(push, 1)
 struct SMART_ATTRIBUTE {
@@ -43,17 +44,20 @@ bool SmartMonitor::queryDescriptor(void* hDeviceRaw, std::string& modelOut, uint
     auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buffer);
     busTypeOut = desc->BusType;
 
-    auto stringAt = [&](DWORD offset) -> const char* {
-        if (offset == 0 || offset >= sizeof(buffer)) return nullptr;
-        return reinterpret_cast<const char*>(buffer + offset);
+    auto stringAt = [&](DWORD offset) -> std::string {
+        if (offset == 0 || offset >= returned || offset >= sizeof(buffer)) return {};
+        const size_t maxLen = std::min<size_t>(returned, sizeof(buffer)) - offset;
+        const char* p = reinterpret_cast<const char*>(buffer + offset);
+        size_t len = 0;
+        while (len < maxLen && p[len] != '\0') ++len;
+        return std::string(p, len);
     };
 
-    const char* product = stringAt(desc->ProductIdOffset);
-    const char* vendor = stringAt(desc->VendorIdOffset);
-    std::string model;
-    if (product) model = product;
-    if (vendor && *vendor) {
-        model = std::string(vendor) + (model.empty() ? "" : " ") + model;
+    std::string product = stringAt(desc->ProductIdOffset);
+    std::string vendor = stringAt(desc->VendorIdOffset);
+    std::string model = product;
+    if (!vendor.empty()) {
+        model = vendor + (model.empty() ? "" : " ") + model;
     }
     // Trim trailing/leading whitespace.
     while (!model.empty() && (model.back() == ' ' || model.back() == '\n')) model.pop_back();
@@ -82,39 +86,42 @@ bool SmartMonitor::querySeekPenalty(void* hDeviceRaw, bool& incursSeekPenaltyOut
 
 bool SmartMonitor::queryNvmeHealth(void* hDeviceRaw, SmartStatus& status) {
     HANDLE hDevice = static_cast<HANDLE>(hDeviceRaw);
-    // Query layout: STORAGE_PROPERTY_QUERY header followed by
-    // STORAGE_PROTOCOL_SPECIFIC_DATA followed by a 512-byte log buffer.
-    struct {
-        STORAGE_PROPERTY_QUERY query;
-        STORAGE_PROTOCOL_SPECIFIC_DATA protocol;
-        uint8_t log[512];
-    } in = {};
+    // Win32 StorageDeviceProtocolSpecificProperty expects STORAGE_PROTOCOL_SPECIFIC_DATA
+    // at FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) (offset 8, NOT sizeof = 12).
+    const size_t protoOff = FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters);
+    const size_t bufSize = protoOff + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 512;
+    std::vector<uint8_t> buf(bufSize, 0);
 
-    in.query.PropertyId = StorageDeviceProtocolSpecificProperty;
-    in.query.QueryType = PropertyStandardQuery;
-    in.protocol.ProtocolType = ProtocolTypeNvme;
-    in.protocol.DataType = NVMeDataTypeLogPage;
-    in.protocol.ProtocolDataRequestValue = 0x02; // Health Info log
-    in.protocol.ProtocolDataRequestSubValue = 0; // controller 0
-    in.protocol.ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
-    in.protocol.ProtocolDataLength = sizeof(in.log);
+    auto* query = reinterpret_cast<STORAGE_PROPERTY_QUERY*>(buf.data());
+    query->PropertyId = StorageDeviceProtocolSpecificProperty;
+    query->QueryType = PropertyStandardQuery;
+
+    auto* protocol = reinterpret_cast<STORAGE_PROTOCOL_SPECIFIC_DATA*>(buf.data() + protoOff);
+    protocol->ProtocolType = ProtocolTypeNvme;
+    protocol->DataType = NVMeDataTypeLogPage;
+    protocol->ProtocolDataRequestValue = 0x02; // Health Info log
+    protocol->ProtocolDataRequestSubValue = 0; // controller 0
+    protocol->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+    protocol->ProtocolDataLength = 512;
 
     DWORD returned = 0;
     if (!DeviceIoControl(hDevice, IOCTL_STORAGE_QUERY_PROPERTY,
-                         &in, sizeof(in),
-                         &in, sizeof(in), &returned, NULL)) {
+                         buf.data(), static_cast<DWORD>(buf.size()),
+                         buf.data(), static_cast<DWORD>(buf.size()), &returned, NULL)) {
         return false;
     }
-    const uint8_t* log = in.log;
-    if (returned < sizeof(STORAGE_PROPERTY_QUERY) + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 512) {
+    const auto* desc = reinterpret_cast<const STORAGE_PROTOCOL_DATA_DESCRIPTOR*>(buf.data());
+    const size_t dataBase = FIELD_OFFSET(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
+    if (returned < dataBase + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA)) return false;
+    const size_t logOff = dataBase + desc->ProtocolSpecificData.ProtocolDataOffset;
+    if (desc->ProtocolSpecificData.ProtocolDataLength < 512 || logOff + 512 > returned || logOff + 512 > buf.size()) {
         return false;
     }
+    const uint8_t* log = buf.data() + logOff;
 
     auto readU16 = [&](size_t off) -> uint16_t {
         return static_cast<uint16_t>(log[off]) | (static_cast<uint16_t>(log[off + 1]) << 8);
     };
-    // 128-bit counters (we keep the low 64 bits — the high half is zero for
-    // any realistic drive lifetime).
     auto readU128lo = [&](size_t off) -> uint64_t {
         uint64_t v = 0;
         for (int i = 7; i >= 0; --i) v = (v << 8) | log[off + i];
@@ -122,7 +129,6 @@ bool SmartMonitor::queryNvmeHealth(void* hDeviceRaw, SmartStatus& status) {
     };
 
     status.criticalWarning = log[0];
-    // Composite temperature is Kelvin (u16).
     int kelvin = readU16(1);
     status.temperatureC = kelvin > 273 ? kelvin - 273 : 0;
     status.availableSpare = log[3];
@@ -130,8 +136,8 @@ bool SmartMonitor::queryNvmeHealth(void* hDeviceRaw, SmartStatus& status) {
     status.percentageUsed = log[5];
 
     uint64_t duWritten = readU128lo(48);
-    // One data unit = 512,000 bytes (1000 * 512) per NVMe spec.
-    status.totalBytesWritten = duWritten * 500000ull;
+    // One data unit = 1000 * 512 = 512,000 bytes per NVMe spec.
+    status.totalBytesWritten = duWritten * 512000ull;
     status.unsafeShutdowns = readU128lo(144);
     status.powerOnHours = static_cast<int>(readU128lo(128));
     status.mediaErrors = readU128lo(160);
@@ -145,31 +151,35 @@ bool SmartMonitor::queryAtaSmart(void* hDeviceRaw, SmartStatus& status, std::str
     // ---- IDENTIFY DEVICE for the model string (words 27..46, byte-swapped) ----
     {
         SENDCMDINPARAMS cmdIn = {};
+        cmdIn.cBufferSize = IDENTIFY_BUFFER_SIZE;
         cmdIn.irDriveRegs.bCommandReg = 0xEC; // ID_CMD
-        uint8_t buffer[sizeof(SENDCMDOUTPARAMS) + 512] = {};
+        uint8_t buffer[sizeof(SENDCMDOUTPARAMS) + IDENTIFY_BUFFER_SIZE] = {};
         DWORD returned = 0;
         if (DeviceIoControl(hDevice, SMART_RCV_DRIVE_DATA,
                             &cmdIn, sizeof(SENDCMDINPARAMS),
                             buffer, sizeof(buffer), &returned, NULL)) {
             auto* pOut = reinterpret_cast<SENDCMDOUTPARAMS*>(buffer);
-            const uint8_t* id = pOut->bBuffer;
-            char model[41] = {};
-            for (int w = 0; w < 20; ++w) {
-                model[w * 2] = static_cast<char>(id[27 * 2 + w * 2 + 1]);
-                model[w * 2 + 1] = static_cast<char>(id[27 * 2 + w * 2]);
+            if (returned >= offsetof(SENDCMDOUTPARAMS, bBuffer) + 512 &&
+                pOut->DriverStatus.bDriverError == 0) {
+                const uint8_t* id = pOut->bBuffer;
+                char model[41] = {};
+                for (int w = 0; w < 20; ++w) {
+                    model[w * 2] = static_cast<char>(id[27 * 2 + w * 2 + 1]);
+                    model[w * 2 + 1] = static_cast<char>(id[27 * 2 + w * 2]);
+                }
+                std::string m(model, 40);
+                while (!m.empty() && m.back() == ' ') m.pop_back();
+                size_t s = m.find_first_not_of(' ');
+                if (s != std::string::npos && !m.empty()) modelOut = m.substr(s);
             }
-            std::string m(model, 40);
-            while (!m.empty() && m.back() == ' ') m.pop_back();
-            size_t s = m.find_first_not_of(' ');
-            if (s != std::string::npos && !m.empty()) modelOut = m.substr(s);
         }
     }
 
     // ---- SMART attribute table ----
     SENDCMDINPARAMS cmdIn = {};
-    SENDCMDOUTPARAMS cmdOut = {};
     DWORD returned = 0;
 
+    cmdIn.cBufferSize = READ_ATTRIBUTE_BUFFER_SIZE;
     cmdIn.irDriveRegs.bFeaturesReg = READ_ATTRIBUTES;
     cmdIn.irDriveRegs.bSectorCountReg = 1;
     cmdIn.irDriveRegs.bSectorNumberReg = 1;
@@ -186,6 +196,10 @@ bool SmartMonitor::queryAtaSmart(void* hDeviceRaw, SmartStatus& status, std::str
     }
 
     auto* pOut = reinterpret_cast<SENDCMDOUTPARAMS*>(buffer);
+    if (returned < offsetof(SENDCMDOUTPARAMS, bBuffer) + sizeof(SMART_DATA) ||
+        pOut->DriverStatus.bDriverError != 0) {
+        return false;
+    }
     auto* pSmart = reinterpret_cast<SMART_DATA*>(pOut->bBuffer);
 
     for (int i = 0; i < 30; ++i) {
@@ -218,8 +232,14 @@ SmartStatus SmartMonitor::getSmartStatus(int driveIndex) {
     wchar_t path[64];
     swprintf_s(path, L"\\\\.\\PhysicalDrive%d", driveIndex);
 
-    HANDLE hDevice = CreateFileW(path, GENERIC_READ,
+    // ATA SMART_RCV_DRIVE_DATA requires GENERIC_READ | GENERIC_WRITE; fall back
+    // to GENERIC_READ so NVMe and storage descriptor queries still work if denied.
+    HANDLE hDevice = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (hDevice == INVALID_HANDLE_VALUE) {
+        hDevice = CreateFileW(path, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    }
 
     if (hDevice == INVALID_HANDLE_VALUE) {
         return status;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 namespace byteback {
@@ -80,6 +81,23 @@ void checkSizeConsistency(RecoveryResult& result, const FileRecord& record) {
 
 void validateRecoveredStructure(RecoveryResult& result, const FileRecord& record) {
     const std::string& path = result.repairedPath.empty() ? result.destPath : result.repairedPath;
+    const std::string ext = extensionFromRecord(record);
+    if (!hasStructuralValidator(ext)) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(utf8Path(path), ec);
+        if (ec) {
+            result.validationScore = 0;
+            result.validationError = "could not reopen recovered file";
+            return;
+        }
+        if (sz == 0 && record.sizeBytes > 0) {
+            result.validationScore = 0;
+            result.validationError = "empty recovered file";
+            result.success = false;
+        }
+        return;
+    }
+
     std::ifstream in(utf8Path(path), std::ios::binary);
     if (!in) {
         result.validationScore = 0;
@@ -97,9 +115,6 @@ void validateRecoveredStructure(RecoveryResult& result, const FileRecord& record
         result.success = false;
         return;
     }
-
-    const std::string ext = extensionFromRecord(record);
-    if (!hasStructuralValidator(ext)) return;
 
     // ZIP EOCD / PDF %%EOF live at the file end. First-1-MiB-only used to
     // fail intact archives larger than the head window.

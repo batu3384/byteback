@@ -7,6 +7,15 @@ namespace byteback {
 
 namespace {
 
+void sanitizeWindowsComponent(std::string& component) {
+    for (char& c : component) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            c = '_';
+        }
+    }
+}
+
 // Win32 reserves CON/PRN/AUX/NUL/COM1-9/LPT1-9 as device names — including
 // names with an extension ("nul.bin" opens the NUL device), matched on the
 // part before the first dot. true => must not be used as a file/dir name.
@@ -46,12 +55,7 @@ std::string pathToUtf8(const std::filesystem::path& p) {
 
 std::string safeBasename(const std::string& name) {
     std::string base = pathToUtf8(utf8Path(name).filename());
-    for (char& c : base) {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
-            c = '_';
-        }
-    }
+    sanitizeWindowsComponent(base);
     // Win32 strips trailing dots/spaces on create — the recovered file would
     // silently get a different name than the record claims.
     while (!base.empty() && (base.back() == '.' || base.back() == ' ')) base.pop_back();
@@ -82,17 +86,17 @@ std::string safeRelativeDir(const std::string& fsPath) {
         if (seg.empty() || seg == "." || seg == "..") continue;
         // Drive prefix ("C:") — keep the rest only.
         if (seg.size() == 2 && seg[1] == ':' && std::isalpha(static_cast<unsigned char>(seg[0]))) continue;
-        for (char& c : seg) {
-            if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-                c = '_';
-            }
-        }
+        sanitizeWindowsComponent(seg);
         // Win32 strips trailing dots/spaces on create — the directory on disk
         // would diverge from the rebuilt tree. An all-dot/space segment
         // collapses away instead of onto the parent.
         while (!seg.empty() && (seg.back() == '.' || seg.back() == ' ')) seg.pop_back();
         if (seg.empty()) continue;
-        if (isReservedWindowsName(seg)) seg += "_dir";
+        if (isReservedWindowsName(seg)) {
+            const size_t dot = seg.find('.');
+            if (dot == std::string::npos) seg += "_dir";
+            else seg.insert(dot, "_dir");
+        }
         if (!out.empty()) out += '/';
         out += seg;
     }
@@ -106,15 +110,17 @@ std::string joinDestDir(const std::string& destDir, const std::string& relDir) {
 
 std::string uniqueDestPath(const std::string& destDir, const std::string& name) {
     const std::string base = safeBasename(name);
+    std::error_code ec;
     std::filesystem::path first = utf8Path(destDir) / utf8Path(base);
-    if (!std::filesystem::exists(first)) return pathToUtf8(first);
+    if (!std::filesystem::exists(first, ec) && !ec) return pathToUtf8(first);
 
     std::filesystem::path stem = first.stem();
     std::filesystem::path ext = first.extension();
     for (int n = 1; n < 10000; ++n) {
         std::filesystem::path candidate = utf8Path(destDir) /
             utf8Path(pathToUtf8(stem) + "_" + std::to_string(n) + pathToUtf8(ext));
-        if (!std::filesystem::exists(candidate)) return pathToUtf8(candidate);
+        ec.clear();
+        if (!std::filesystem::exists(candidate, ec) && !ec) return pathToUtf8(candidate);
     }
     return {};
 }

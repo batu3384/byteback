@@ -1,6 +1,7 @@
 #ifndef BYTEBACK_API_H
 #define BYTEBACK_API_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -122,6 +123,36 @@ typedef void (*bb_scan_event_cb)(bb_scan_event_kind kind, const char* error, voi
  */
 bb_scan_session* bb_scan_create(const bb_scan_options* opts);
 
+typedef struct {
+  bb_scan_options base;
+  int64_t         partition_start_sector; // -1 = whole source, >= 0 = start sector (512B)
+  uint64_t        partition_size_sectors; // 0 = until end of source
+} bb_scan_options_ex;
+
+/* Create a scan session scoped to an optional partition range. */
+bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* opts);
+
+/*
+ * Open an existing scan database for browsing, recovery, or resuming a paused
+ * or interrupted deep scan. Never creates a missing database file.
+ * Sets *out_resumable (when non-NULL) to 1 if bb_scan_resume can continue it.
+ */
+bb_scan_session* bb_scan_open(const char* source_id, const char* db_path,
+                              bb_progress_cb prog, bb_result_cb res,
+                              bb_scan_event_cb events, void* user,
+                              int* out_resumable);
+
+/*
+ * Extended session open: reclaims crash-orphaned scans, returns real progress
+ * ratio [0..1] in *out_progress (when non-NULL), and accepts optional unlock
+ * credentials for encrypted sources.
+ */
+bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
+                                 int unlock_kind, const char* unlock_secret,
+                                 bb_progress_cb prog, bb_result_cb res,
+                                 bb_scan_event_cb events, void* user,
+                                 int* out_resumable, double* out_progress);
+
 /*
  * Start a scan session.
  * prog, res and events fire on engine worker threads; user is caller-owned
@@ -193,9 +224,20 @@ typedef enum {
                                  // file is NOT in dest_dir (or is a
                                  // documented zero-filled stub)
   BB_RECOVER_WRITE_FAILED   = 2, // destination write failed mid-file
-  BB_RECOVER_ABORTED        = 3, // batch aborted before this file was
-                                 // attempted (e.g. worker exit)
+  BB_RECOVER_ABORTED        = 3, // batch stopped before or during this file
+  BB_RECOVER_SKIPPED        = 4  // existing destination file left untouched (BB_CONFLICT_SKIP)
 } bb_recover_status;
+
+typedef enum {
+  BB_CONFLICT_RENAME    = 0, // append _1, _2, ... when target file exists
+  BB_CONFLICT_SKIP      = 1, // leave existing file untouched and emit BB_RECOVER_SKIPPED
+  BB_CONFLICT_OVERWRITE = 2  // replace existing regular file at the target path
+} bb_conflict_policy;
+
+typedef struct {
+  int preserve_structure; // 0 = flat in dest_dir, 1 = recreate sanitized relative directories
+  int conflict_policy;    // bb_conflict_policy
+} bb_recover_options;
 
 /*
  * Per-file recovery outcome. file_id echoes the requested id. path is the
@@ -251,6 +293,30 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
                       bb_recover_result_cb result_cb, void* user);
 
 /*
+ * Extended recovery with folder-structure preservation and conflict policy.
+ * opts may be NULL (flat destination, BB_CONFLICT_RENAME).
+ */
+int  bb_recover_files_ex(bb_scan_session*, const uint64_t* file_ids, uint32_t count,
+                         const char* dest_dir, const bb_recover_options* opts,
+                         bb_recover_progress_cb cb, bb_recover_result_cb result_cb,
+                         void* user);
+
+/*
+ * Request a stop without waiting. Safe in recovery callbacks. Completed files
+ * remain; a partially written file may remain and is reported as ABORTED.
+ * A stopped batch still delivers every result and a final progress update.
+ */
+void bb_recover_cancel(bb_scan_session*);
+
+/*
+ * Retrieve MD5 and SHA-256 hex digests for a file recovered in this session.
+ * Returns 1 when found, 0 when not recorded, negative on invalid argument.
+ */
+int bb_recover_file_hashes(bb_scan_session*, uint64_t file_id,
+                           char* md5_out, size_t md5_cap,
+                           char* sha256_out, size_t sha256_cap);
+
+/*
  * Keyset page of scan rows in ascending file_id order, strictly after
  * after_file_id (pass 0 for the first page). Fills out[0..*count) with at
  * most limit rows; out must have room for limit entries. *generation is the
@@ -268,6 +334,97 @@ int  bb_recover_files(bb_scan_session*, const uint64_t* file_ids, uint32_t count
  */
 int  bb_query_files(bb_scan_session*, uint64_t after_file_id, uint32_t limit,
                     bb_file_entry* out, uint32_t* count, uint32_t* generation);
+
+typedef enum {
+  BB_STATUS_ALL           = -1,
+  BB_STATUS_DELETED       = 0, // deleted filesystem records (excludes carver%)
+  BB_STATUS_EXISTING      = 1, // allocated/existing filesystem records
+  BB_STATUS_RECONSTRUCTED = 2  // carved/reconstructed records (source LIKE 'carver%')
+} bb_status_filter;
+
+typedef struct {
+  int         status;             // bb_status_filter (-1 = all)
+  int         include_duplicates; // 0 = hide carver_duplicate, 1 = include
+  const char* category;           // NULL/"" = all; Image, Document, Video, Audio, Archive, Other
+  const char* query;              // NULL/"" = no name/path substring search
+  const char* order_by;           // NULL/"" = id; whitelisted: confidence_desc/asc, size_desc/asc, name_asc/desc, path_asc/desc, date_desc/asc
+  uint64_t    size_min;           // bytes; 0 = off
+  uint64_t    size_max;           // bytes; 0 = off
+  int64_t     date_from;          // unix seconds; 0 = off
+  int64_t     date_to;            // unix seconds; 0 = off
+  const char* folder_prefix;      // NULL/"" = all; e.g. "/Users/Alice"
+} bb_file_filter;
+
+typedef struct {
+  bb_file_entry base;
+  char          category[32];
+  char          extension[32];
+  char          source[64];
+  int           status;      // 0 = deleted/carved, 1 = existing
+  int           confidence;  // 0..100
+  int64_t       created_at;  // unix seconds
+  int64_t       modified_at; // unix seconds
+} bb_file_entry_ex;
+
+typedef struct {
+  uint64_t total;
+  uint64_t image;
+  uint64_t document;
+  uint64_t video;
+  uint64_t audio;
+  uint64_t archive;
+  uint64_t other;
+  uint64_t deleted_count;
+  uint64_t existing_count;
+  uint64_t reconstructed_count;
+} bb_category_counts;
+
+/*
+ * Filtered, sorted page of scan rows with full metadata. Read-only on the
+ * query connection; generation-scoped identically to bb_query_files.
+ * filter may be NULL (unfiltered, id order).
+ */
+int bb_query_files_ex(bb_scan_session*, const bb_file_filter* filter,
+                      uint32_t offset, uint32_t limit,
+                      bb_file_entry_ex* out, uint32_t* count, uint32_t* generation);
+
+/* Filtered total row count, generation-scoped. */
+int bb_count_files_ex(bb_scan_session*, const bb_file_filter* filter,
+                      uint64_t* total, uint32_t* generation);
+
+/* Category and status breakdown counts for the current scan generation. */
+int bb_query_category_counts(bb_scan_session*, bb_category_counts* out, uint32_t* generation);
+
+/* Collect up to max_count matching file_ids under filter for bulk selection. */
+int bb_query_file_ids_ex(bb_scan_session*, const bb_file_filter* filter,
+                         uint64_t* out, uint32_t max_count, uint32_t* count,
+                         uint32_t* generation);
+
+typedef struct {
+  char     path[512];
+  uint64_t file_count;
+  uint64_t total_bytes;
+} bb_folder_entry;
+
+/* Top directory prefixes and their file counts/sizes for the Explorer Folder Tree. */
+int bb_query_folders(bb_scan_session*, bb_folder_entry* out, uint32_t max_count,
+                     uint32_t* count, uint32_t* generation);
+
+typedef struct {
+  int64_t  timestamp;     // unix seconds
+  uint64_t file_ref;      // NTFS MFT ref / inode
+  char     action[32];    // DELETE, CREATE, RENAME, MODIFY, ...
+  char     filename[256];
+  char     reason[128];
+} bb_timeline_event;
+
+/* Query USN Journal / forensic timeline events recorded for this scan. */
+int bb_query_timeline(bb_scan_session*, uint32_t offset, uint32_t limit,
+                      bb_timeline_event* out, uint32_t* count);
+
+/* Bad-sector telemetry collected during this scan session. */
+int bb_scan_bad_sectors(bb_scan_session*, uint64_t* out_count,
+                        uint64_t* out_lbas, uint32_t max_lbas, uint32_t* out_lba_count);
 
 /*
  * Search the content of the files of a finished scan. The query is a literal
@@ -341,12 +498,26 @@ typedef void (*bb_image_progress_cb)(uint64_t current_sector, uint64_t total_sec
  */
 bb_image_job* bb_image_start(const char* source_id, const char* dest_path, int format,
                              bb_image_progress_cb cb, void* user);
+/* Extended imaging: allow_resume=1 resumes matching RAW .part, 0 starts fresh. */
+bb_image_job* bb_image_start_ex(const char* source_id, const char* dest_path, int format,
+                                int allow_resume, bb_image_progress_cb cb, void* user);
 void bb_image_stop(bb_image_job* job);
 int bb_image_state(const bb_image_job* job);
 /* Writes the MD5 hex digest of the imaged data (both formats) once the run completed; returns its length, 0 when none. */
 int bb_image_md5(const bb_image_job* job, char* out, size_t cap);
+/* Writes the SHA-256 hex digest of the imaged data once completed; returns its length, 0 when none. */
+int bb_image_sha256(const bb_image_job* job, char* out, size_t cap);
+/* Returns total bad-sector reads observed during this imaging job. */
+uint64_t bb_image_bad_sectors(const bb_image_job* job);
 /* Stops the run, waits for the writer to finish, and frees the job. */
 void bb_image_destroy(bb_image_job* job);
+
+/*
+ * Verify an Expert Witness (.E01) image file by recomputing its MD5 digest
+ * across all segments. Sets *out_verified to 1 on match, 0 on mismatch/no digest.
+ * Writes stored MD5 hex into md5_out when available. Returns 0 on check run, -1 on error.
+ */
+int bb_ewf_verify(const char* ewf_path, char* md5_out, size_t md5_cap, int* out_verified);
 
 typedef struct {
   int  valid;              // 1 when the drive reported SMART data
@@ -387,6 +558,39 @@ typedef struct {
 
 int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out);
 
+/*
+ * For heuristic parity layouts, manual_required is set even with a single
+ * stripe candidate: parity alone cannot prove the member order/algorithm.
+ * Candidates are stripe sizes passing parity checks in the best member order.
+ * All RAID consumers accept an explicit source id:
+ * raid:level=2;stripe=65536;offset=0;algorithm=0;order=0,1,2|image0|image1|image2
+ * Numeric level as above; offset in 512-byte sectors; algorithm 0..3 =
+ * left asymmetric, left symmetric, right asymmetric, right symmetric.
+ * Order is a permutation of zero-based input indices.
+ */
+typedef struct {
+  bb_raid_info best;
+  int manual_required;
+  int algorithm;
+  int stripe_candidate_count;
+  uint64_t stripe_candidates[16];
+} bb_raid_layout_report;
+
+int bb_raid_detect_ex(const char* const* source_ids, int count, bb_raid_layout_report* out);
+
+/*
+ * Assemble a candidate RAID layout in memory and read up to 4096 bytes at
+ * read_offset for live comparison before scanning. Sets *out_fs_confirmed
+ * (when non-NULL) to 1 if a known filesystem header is detected at offset 0
+ * or in a partition. Returns 0 on success or negative on error.
+ */
+int bb_raid_preview_candidate(const char* const* source_ids, int count,
+                              int level, uint64_t stripe_bytes,
+                              uint64_t offset_sectors, int algorithm,
+                              const int* order, uint64_t read_offset,
+                              uint32_t read_len, uint8_t* out_buf,
+                              uint32_t* out_len, int* out_fs_confirmed);
+
 // encryption detection
 typedef enum {
   BB_ENCRYPTION_NONE     = 0, // no BitLocker or LUKS1 container at the start of the source
@@ -400,6 +604,8 @@ typedef enum {
  * here. Returns a bb_encryption_kind or a negative error.
  */
 int bb_detect_encryption(const char* source_id);
+/* Detect BitLocker/LUKS1 starting at offset_sectors (512-byte sectors). */
+int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors);
 
 // preview
 typedef enum {
@@ -436,6 +642,41 @@ int bb_read_preview(bb_scan_session*, uint64_t file_id, uint8_t* buf,
  */
 int bb_read_prefix(bb_scan_session*, uint64_t file_id, uint8_t* buf, uint32_t cap);
 
+/*
+ * Read up to len bytes (clamped to 64 KiB) of a scanned file starting at
+ * byte offset. Stores actual bytes read in *out_len (0 when offset >= size).
+ */
+int bb_read_file_range(bb_scan_session*, uint64_t file_id, uint64_t offset,
+                       uint32_t len, uint8_t* buf, uint32_t* out_len);
+
+/*
+ * Read up to len bytes (clamped to 64 KiB) from a raw source (drive, image,
+ * or assembled raid:/lvm:/ldm: volume) at byte offset.
+ */
+int bb_read_source_range(const char* source_id, uint64_t offset, uint32_t len,
+                         uint8_t* buf, uint32_t* out_len);
+
+/*
+ * Search a raw source for up to max_hits byte occurrences of needle (1..64 bytes).
+ * Stores byte offsets in out_offsets and count in *out_count.
+ */
+int bb_hex_search_source(const char* source_id, const uint8_t* needle, uint32_t needle_len,
+                         uint64_t* out_offsets, uint32_t max_hits, uint32_t* out_count);
+
+/* Shannon entropy of data in bits/byte (0.0..8.0). */
+double bb_calc_entropy(const uint8_t* data, uint32_t len);
+
+/* Case metadata stored in the session database (metadata_store_case). */
+typedef struct {
+  char case_number[128];
+  char investigator[128];
+  char agency[128];
+  char notes[1024];
+} bb_case_info;
+
+int bb_case_info_get(bb_scan_session*, bb_case_info* out);
+int bb_case_info_set(bb_scan_session*, const bb_case_info* info);
+
 typedef struct {
   int  ok;           // 1 when every entry verified
   int  entries;      // entries verified before the walk ended
@@ -448,6 +689,13 @@ typedef struct {
  * Returns 0 when the check ran (read out->ok), or a negative error.
  */
 int bb_audit_verify(bb_scan_session*, bb_audit_result* out);
+
+/*
+ * Load the shipped extended and supplemental signatures from a trusted,
+ * absolute UTF-8 directory. Returns the added signature count or -1 on
+ * failure; a failed update leaves the previous configuration unchanged.
+ */
+int bb_set_resource_dir(const char* directory);
 
 // error strings
 /*

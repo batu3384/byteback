@@ -50,10 +50,12 @@ struct FileRecord {
         uint64_t startSector;
         uint64_t sectorCount;
         uint64_t byteCount = 0; // 0 = sectorCount * sectorSize (NTFS/FAT). ISO extents set exact.
+        uint64_t byteOffset = 0; // optional per-run in-sector byte offset (for unaligned multi-fragment carves)
     };
     std::vector<DataRun> runs;
     std::vector<uint8_t> residentData; // NTFS resident $DATA bytes (no runs)
     bool compressed = false; // NTFS: $DATA has a compression unit (LZNT1)
+    uint32_t compressionUnitBytes = 0; // NTFS CU size in bytes (0 = default 65536)
     uint64_t integrityChecksum = 0; // ReFS integrity stream CRC64-ECMA; 0 = not checked
     int status = 0;       // 0=deleted/unallocated, 1=in-use/allocated, 2=encrypted/other
     int confidence = 0;   // 0-100
@@ -163,6 +165,7 @@ public:
      *  makes id order identical to insertion order, so a batch inserted since
      *  afterId zips positionally onto the caller's buffered records. */
     std::vector<int64_t> getFileIdsAfter(int64_t scanId, int64_t afterId);
+    int64_t getMaxFileId(int64_t scanId);
     std::vector<FileRecord> getFiles(int64_t scanId, int offset, int limit,
                                      const FileListFilter& filter = {});
     int64_t getFileCount(int64_t scanId, const FileListFilter& filter = {});

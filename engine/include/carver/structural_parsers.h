@@ -81,6 +81,57 @@ StructuralParseResult parseSevenZip(const uint8_t* data, size_t size);
 // CAB: cbCabinet at offset 8 bounds the file.
 StructuralParseResult parseCab(const uint8_t* data, size_t size);
 
+// MS Office OLE2 Compound Binary (.doc/.xls/.ppt/.msg): FAT + directory walk.
+StructuralParseResult parseOle2(const uint8_t* data, size_t size);
+
+// RAR v4 & v5: block-header walk to ENDARC (or valid block chain end).
+StructuralParseResult parseRarBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+
+// GZIP: zlib inflate stream-end exact bound (supports concatenated members).
+StructuralParseResult parseGzip(const uint8_t* data, size_t size);
+
+// BZIP2: validates BZh[1-9] + block magic, locates 48-bit EOS magic + CRC.
+StructuralParseResult parseBz2(const uint8_t* data, size_t size);
+
+// XZ: verifies Stream Header + CRC-verified Stream Footer ("YZ").
+StructuralParseResult parseXz(const uint8_t* data, size_t size);
+
+// ZSTD: walks frame header + block headers (no decompression) to exact frame end.
+StructuralParseResult parseZstdBounded(const uint8_t* probe, size_t probeSize,
+                                       uint64_t probeAbsOffset, uint64_t maxBytes,
+                                       const BoxHeaderReader& readAt);
+
+// Photoshop PSD / PSB: walks Color Mode, Image Resources, Layer/Mask, Image Data.
+StructuralParseResult parsePsdBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+
+// Windows PE (.exe/.dll): validates MZ+PE headers and max raw section/cert end.
+StructuralParseResult parsePe(const uint8_t* data, size_t size);
+
+// Linux ELF: validates ELF32/ELF64 header and max program/section end.
+StructuralParseResult parseElf(const uint8_t* data, size_t size);
+
+// PCAP / PCAPNG: walks packet / block headers to exact capture end.
+StructuralParseResult parsePcap(const uint8_t* data, size_t size);
+StructuralParseResult parsePcapng(const uint8_t* data, size_t size);
+
+// Windows Event Log (.evtx): ElfFile header + numberOfChunks * 64 KiB.
+StructuralParseResult parseEvtx(const uint8_t* data, size_t size);
+
+// AIFF / MIDI / WOFF / WOFF2 / FLV / ASF(WMV) exact container bounds.
+StructuralParseResult parseAiff(const uint8_t* data, size_t size);
+StructuralParseResult parseMidi(const uint8_t* data, size_t size);
+StructuralParseResult parseWoff(const uint8_t* data, size_t size);
+StructuralParseResult parseFlvBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+StructuralParseResult parseAsfBounded(const uint8_t* probe, size_t probeSize,
+                                      uint64_t probeAbsOffset, uint64_t maxBytes,
+                                      const BoxHeaderReader& readAt);
+
 inline int validateSqlite(const uint8_t* data, size_t size) {
     return parseSqliteDb(data, size).confidence;
 }

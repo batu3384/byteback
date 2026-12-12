@@ -106,6 +106,8 @@ BB_ASSERT_EXACT_SIGNATURE(bb_scan_pause, bb_scan_pause_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_resume, bb_scan_resume_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_destroy, bb_scan_destroy_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_recover_files, bb_recover_files_fn);
+using bb_recover_cancel_fn = void (*)(bb_scan_session*);
+BB_ASSERT_EXACT_SIGNATURE(bb_recover_cancel, bb_recover_cancel_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_last_error, bb_last_error_fn);
 
 #undef BB_ASSERT_EXACT_SIGNATURE
@@ -182,6 +184,11 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(static_cast<int>(BB_RECOVER_SOURCE_GONE), 1);
     EXPECT_EQ(static_cast<int>(BB_RECOVER_WRITE_FAILED), 2);
     EXPECT_EQ(static_cast<int>(BB_RECOVER_ABORTED), 3);
+    EXPECT_EQ(static_cast<int>(BB_RECOVER_SKIPPED), 4);
+    EXPECT_EQ(sizeof(bb_case_info), 1408u);
+    EXPECT_EQ(sizeof(bb_file_filter), 72u);
+    EXPECT_EQ(sizeof(bb_folder_entry), 528u);
+    EXPECT_EQ(sizeof(bb_timeline_event), 432u);
 
     // The enums cross the ABI inside bb_recover_result and the event
     // callback; their representation must stay int-sized.

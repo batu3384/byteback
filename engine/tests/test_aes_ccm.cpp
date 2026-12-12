@@ -83,3 +83,22 @@ TEST(AesCcm, RejectsMalformedInputs) {
     EXPECT_FALSE(aesCcmDecrypt(kKey, kNonce, ct, 24, pt, 9));  // ptLen+16 != ctLen
     EXPECT_FALSE(aesCcmDecrypt(nullptr, kNonce, ct, 24, pt, 8));
 }
+
+TEST(AesCcm, DetachedTagLayoutRoundTripAndScrubsOnFailure) {
+    const std::vector<uint8_t> pt = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                     0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01};
+    std::vector<uint8_t> packed(pt.size() + 16, 0);
+    ASSERT_TRUE(aesCcmEncrypt(kKey, kNonce, pt.data(), pt.size(), packed.data(), packed.size()));
+    const uint8_t* ct = packed.data();
+    const uint8_t* tag = packed.data() + pt.size();
+
+    std::vector<uint8_t> out(pt.size(), 0xAA);
+    ASSERT_TRUE(aesCcmDecryptDetached(kKey, kNonce, tag, ct, pt.size(), out.data()));
+    EXPECT_EQ(out, pt);
+
+    std::vector<uint8_t> badTag(tag, tag + 16);
+    badTag[0] ^= 0x01;
+    std::fill(out.begin(), out.end(), 0xAA);
+    EXPECT_FALSE(aesCcmDecryptDetached(kKey, kNonce, badTag.data(), ct, pt.size(), out.data()));
+    for (uint8_t b : out) EXPECT_EQ(b, 0u);
+}

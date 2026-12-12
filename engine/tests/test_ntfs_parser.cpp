@@ -2479,7 +2479,12 @@ TEST(NtfsParser, StreamingScanPeakMemoryBelowBoundAt200K) {
     const double peakAfterMB = PeakWorkingSetMB();
 
     EXPECT_EQ(emitted.load(), kRecords);  // $MFT record (fallback name) + 199,999 named
+#if !defined(__SANITIZE_ADDRESS__)
     EXPECT_LT(peakAfterMB - peakBeforeMB, 150.0);
+#else
+    (void)peakBeforeMB;
+    (void)peakAfterMB;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2490,6 +2495,9 @@ TEST(NtfsParser, StreamingScanPeakMemoryBelowBoundAt200K) {
 // envelope. Own gtest_discover process: do not pair with the 200K TEST.
 // ---------------------------------------------------------------------------
 TEST(NtfsParser, StreamingScanPeakMemoryBelowBoundAt2M) {
+#if defined(__SANITIZE_ADDRESS__)
+    GTEST_SKIP() << "ASan shadow/quarantine memory exceeds working-set budget";
+#endif
     const uint64_t kRecords = 2000000;
     std::string path, err;
     ASSERT_TRUE(NtfsVolumeFile::write(kRecords, path, err)) << err;

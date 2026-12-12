@@ -52,11 +52,9 @@ public:
     size_t signatureCount() const { return signatures.size(); }
     const std::vector<FileSignature>& getSignatures() const { return signatures; }
 
-    // CA-010: absolute directory holding signatures-extended.json /
-    // signatures-supplement.json, resolved by the main process (asar cannot
-    // be read by std::ifstream). Empty string restores the dev CWD-relative
-    // probes. Process-wide; call once before the first scan.
-    static void setResourceSignatureDir(const std::string& dir);
+    // Load both shipped signature files from an absolute path. Empty clears
+    // the process-wide snapshot. Returns signature count or -1 on failure.
+    static int setResourceSignatureDir(const std::string& dir);
 
     // P0-3: optional user signature overlay (resource-format JSON) loaded on
     // top of built-ins for every scan; empty path disables. Returns false if
@@ -92,7 +90,9 @@ public:
 private:
     std::vector<FileSignature> signatures;
     std::vector<ACTrieNode> acNodes;
-    std::vector<int> acNext_; // compiled [state][256] transitions (CA-023)
+    std::vector<int> acNext_;      // compiled [state][256] transitions (fallback >=32k states)
+    std::vector<uint16_t> acNext16_; // compact L2-resident table; bit 15 = hasMatch
+    int zeroSinkState_ = -1;       // steady-state under repeated 0x00 with no matches
     uint32_t maxPatternBytes_ = 64;
     unsigned carveWorkers_ = 0;
     // CA-001: per-scan BGC budget — the rescue path is bounded so a stream of
@@ -162,4 +162,3 @@ inline bool bgcBudgetTryAcquire(std::atomic<int>& budget) {
 }
 
 } // namespace byteback
-

@@ -7,12 +7,18 @@ namespace byteback {
 std::string bitLockerMethodName(uint32_t method) {
     switch (method) {
         case 0: return "unknown";
-        case 1: return "AES-128-CBC-Elephant";
-        case 2: return "AES-256-CBC-Elephant";
-        case 3: return "AES-128-CBC";
-        case 4: return "AES-256-CBC";
-        case 5: return "AES-128-XTS";
-        case 6: return "AES-256-XTS";
+        case 1:
+        case 0x8000: return "AES-128-CBC-Elephant";
+        case 2:
+        case 0x8001: return "AES-256-CBC-Elephant";
+        case 3:
+        case 0x8002: return "AES-128-CBC";
+        case 4:
+        case 0x8003: return "AES-256-CBC";
+        case 5:
+        case 0x8006: return "AES-128-XTS";
+        case 6:
+        case 0x8007: return "AES-256-XTS";
         default: return "method_" + std::to_string(method);
     }
 }

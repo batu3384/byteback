@@ -109,8 +109,13 @@ struct CatalogCtx {
     std::atomic<bool>* isRunning = nullptr;
     std::unordered_map<uint32_t, std::string> paths;
     std::unordered_set<uint32_t> seenFileIds;
+    HfsFork catalogFileFork;
     HfsFork extentsFileFork;
     bool hasExtentsFile = false;
+    bool catalogForkMapped = false;
+    uint32_t catalogNodeSize = 4096;
+    bool extentsForkMapped = false;
+    uint32_t extentsNodeSize = 4096;
     int fileCount = 0;
     int maxFiles = 0;
     bool emittedLimit = false;
@@ -130,6 +135,33 @@ constexpr size_t kHfsMaxNodeVisits = 1u << 20;
 bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
                     uint32_t fileId, uint16_t forkType, HfsFork& fork);
 
+bool readForkNode(DiskReader& reader, uint64_t partitionOffset, uint32_t blockSize,
+                  const HfsFork& fork, uint32_t nodeNum, uint32_t nodeSize,
+                  std::vector<uint8_t>& out) {
+    if (nodeSize < 512 || nodeSize > 65536 || blockSize == 0) return false;
+    out.assign(nodeSize, 0);
+    uint64_t logicalOff = static_cast<uint64_t>(nodeNum) * nodeSize;
+    uint32_t filled = 0;
+    uint64_t cursor = 0;
+    for (const auto& e : fork.extents) {
+        const uint64_t extBytes = static_cast<uint64_t>(e.blockCount) * blockSize;
+        if (logicalOff + filled >= cursor + extBytes) {
+            cursor += extBytes;
+            continue;
+        }
+        const uint64_t inExt = (logicalOff + filled) - cursor;
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<uint64_t>(nodeSize - filled, extBytes - inExt));
+        const uint64_t diskOff = partitionOffset + static_cast<uint64_t>(e.startBlock) * blockSize + inExt;
+        auto res = reader.readBytes(diskOff, take, out.data() + filled);
+        if (!readComplete(res, take)) return false;
+        filled += take;
+        if (filled >= nodeSize) return true;
+        cursor += extBytes;
+    }
+    return filled >= nodeSize;
+}
+
 bool appendOverflowExtents(CatalogCtx& ctx, uint32_t fileId, uint16_t forkType, HfsFork& fork) {
     if (!ctx.hasExtentsFile || ctx.extentsFileFork.extents.empty()) return false;
     uint64_t mapped = 0;
@@ -140,6 +172,21 @@ bool appendOverflowExtents(CatalogCtx& ctx, uint32_t fileId, uint16_t forkType, 
 
     HfsFork extra;
     uint32_t root = ctx.extentsFileFork.extents.front().startBlock;
+    ctx.extentsForkMapped = false;
+    ctx.extentsNodeSize = ctx.blockSize;
+    std::vector<uint8_t> hdr0;
+    if (readAt(*ctx.reader, ctx.partitionOffset + static_cast<uint64_t>(root) * ctx.blockSize,
+               ctx.blockSize, hdr0) &&
+        hdr0.size() >= 36 && hdr0[8] == 1) {
+        // Real HFS+ kBTHeaderNode at node 0: BTHeaderRec @14 (rootNode @+2, nodeSize @+18).
+        const uint32_t rn = be32(hdr0.data() + 16);
+        const uint16_t ns = be16(hdr0.data() + 32);
+        if (rn > 0 && ns >= 512 && ns <= 65536) {
+            ctx.extentsForkMapped = true;
+            ctx.extentsNodeSize = ns;
+            root = rn;
+        }
+    }
     ctx.extentWalkNodes.clear();
     if (!walkExtentNode(ctx, root, 0, fileId, forkType, extra)) return false;
     for (const auto& e : extra.extents) {
@@ -177,8 +224,11 @@ bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
     if (++ctx.nodesVisited > kHfsMaxNodeVisits) return false;
 
     std::vector<uint8_t> node;
-    uint64_t off = ctx.partitionOffset + static_cast<uint64_t>(block) * ctx.blockSize;
-    if (!readAt(*ctx.reader, off, ctx.blockSize, node)) {
+    const uint32_t nsz = ctx.extentsForkMapped ? ctx.extentsNodeSize : ctx.blockSize;
+    bool readOk = ctx.extentsForkMapped
+        ? readForkNode(*ctx.reader, ctx.partitionOffset, ctx.blockSize, ctx.extentsFileFork, block, nsz, node)
+        : readAt(*ctx.reader, ctx.partitionOffset + static_cast<uint64_t>(block) * ctx.blockSize, nsz, node);
+    if (!readOk) {
         ctx.catalogUnread = true;
         return true;
     }
@@ -186,10 +236,10 @@ bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
     uint8_t kind = node[8];  // BTNodeDescriptor: forwardLink(4) backLink(4) kind(1) height(1) numRecords(2)
     uint16_t numRecords = be16(node.data() + 10);
     if (numRecords == 0) return true;
-    if (!hfsOffsetTableFits(ctx.blockSize, numRecords)) return true;
+    if (!hfsOffsetTableFits(nsz, numRecords)) return true;
 
     std::vector<uint16_t> offsets(numRecords + 1);
-    size_t offTable = ctx.blockSize - static_cast<size_t>(numRecords + 1) * 2;
+    size_t offTable = nsz - static_cast<size_t>(numRecords + 1) * 2;
     for (uint16_t i = 0; i <= numRecords; ++i) {
         offsets[i] = be16(node.data() + offTable + i * 2);
     }
@@ -198,7 +248,7 @@ bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
         for (uint16_t i = 0; i < numRecords; ++i) {
             uint16_t start = offsets[i];
             uint16_t end = offsets[i + 1];
-            if (end <= start || end > ctx.blockSize) continue;
+            if (end <= start || end > nsz) continue;
             if (!parseExtentRecord(node.data() + start, static_cast<uint16_t>(end - start),
                                    fileId, forkType, fork)) {
                 return false;
@@ -211,7 +261,7 @@ bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
         for (uint16_t i = 0; i < numRecords; ++i) {
             uint16_t start = offsets[i];
             uint16_t end = offsets[i + 1];
-            if (end <= start + 4 || end > ctx.blockSize) continue;
+            if (end <= start + 4 || end > nsz) continue;
             uint32_t child = be32(node.data() + end - 4);
             if (!walkExtentNode(ctx, child, depth + 1, fileId, forkType, fork)) return false;
         }
@@ -228,13 +278,24 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
     if (keyLen < 6 || keyLen + 2 > recLen) return true;
     uint32_t parentId = be32(rec + 2);
     uint16_t nameLen = be16(rec + 6);
-    if (6 + nameLen > keyLen || 6 + nameLen > recLen) return true;
-    std::string name = utf16BeToUtf8(rec + 8, static_cast<uint16_t>(nameLen / 2));
+    // Apple TN1150 HFSUniStr255.length is UTF-16 character count (keyLen == 6 + 2*nameLen).
+    // Also accept legacy byte-length fixtures where keyLen == 6 + nameLen.
+    uint16_t charCount = 0;
+    if (static_cast<uint32_t>(6) + static_cast<uint32_t>(nameLen) * 2u == keyLen &&
+        static_cast<uint32_t>(8) + static_cast<uint32_t>(nameLen) * 2u <= recLen) {
+        charCount = nameLen;
+    } else if (static_cast<uint32_t>(6) + nameLen <= keyLen &&
+               static_cast<uint32_t>(8) + nameLen <= recLen) {
+        charCount = static_cast<uint16_t>(nameLen / 2);
+    } else {
+        return true;
+    }
+    std::string name = utf16BeToUtf8(rec + 8, charCount);
     const uint8_t* val = rec + 2 + keyLen;
     uint16_t valLen = recLen - (2 + keyLen);
     if (valLen < 2) return true;
     uint16_t recType = be16(val);
-    if (recType != 1 && recType != 2 && recType != 4) return true;
+    if (recType != 1 && recType != 2 && recType != 3 && recType != 4) return true;
     if (unused && recType != 2) return true;
     if (ctx.maxFiles > 0 && recType == 2 && ctx.fileCount >= ctx.maxFiles) {
         if (!ctx.emittedLimit && ctx.callback) {
@@ -263,28 +324,24 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
     if (!fullPath.empty() && fullPath.back() != '/') fullPath += '/';
     fullPath += name;
 
-    if (recType == 1) {
-        // Folder thread record: the key's "parent" IS the folder CNID and the
-        // value carries the real parent + name. Register the folder's path
-        // from the value so files key'd under it resolve.
-        if (valLen < 8 + 2) return true;
+    auto registerFolderThread = [&]() {
+        if (valLen < 10) return;
         uint32_t realParent = be32(val + 4);
         uint16_t vNameLen = be16(val + 8);
-        if (10 + vNameLen > valLen || vNameLen == 0) return true;
-        std::string vName = utf16BeToUtf8(val + 10, static_cast<uint16_t>(vNameLen / 2));
-        if (vName.empty()) return true;
+        if (vNameLen == 0) return;
+        uint16_t vChars = (static_cast<uint32_t>(10) + static_cast<uint32_t>(vNameLen) * 2u <= valLen)
+            ? vNameLen
+            : ((static_cast<uint32_t>(10) + vNameLen <= valLen) ? static_cast<uint16_t>(vNameLen / 2) : 0);
+        if (vChars == 0) return;
+        std::string vName = utf16BeToUtf8(val + 10, vChars);
+        if (vName.empty()) return;
         std::string vp = ctx.paths.count(realParent) ? ctx.paths[realParent] : "/";
         if (!vp.empty() && vp.back() != '/') vp += '/';
-        ctx.paths[parentId] = vp + vName; // parentId here = folder CNID from the key
-        return true;
-    }
+        ctx.paths[parentId] = vp + vName;
+    };
 
-    // HFSPlusCatalogFolder (4) / HFSPlusCatalogFile (2): recordType(2)
-    // reserved(2) flags(4) reserved(4) fileID u32 @12.
-    if (valLen < 16) return true;
-
-    if (recType == 4) {
-        ctx.paths[be32(val + 12)] = fullPath;
+    auto registerFolderRecord = [&](uint32_t folderId) {
+        if (folderId != 0) ctx.paths[folderId] = fullPath;
         if (parentId == 1 && !name.empty() && !ctx.emittedVolName && ctx.callback) {
             FileRecord fr;
             fr.id = -1;
@@ -298,21 +355,51 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
             (*ctx.callback)(fr);
             ctx.emittedVolName = true;
         }
+    };
+
+    // Apple TN1150 record types:
+    //   1 = kHFSPlusFolderRecord (88 bytes, folderID @8)
+    //   2 = kHFSPlusFileRecord (248 bytes, fileID @8, dataFork @88, rsrcFork @168)
+    //   3 = kHFSPlusFolderThreadRecord (parentID @4, nodeName @8)
+    //   4 = kHFSPlusFileThreadRecord (also legacy synthetic folder in unit fixtures)
+    if (recType == 3) {
+        registerFolderThread();
+        return true;
+    }
+    if (recType == 1) {
+        if (ctx.catalogForkMapped || (valLen >= 88 && !name.empty())) {
+            registerFolderRecord(be32(val + 8));
+        } else {
+            registerFolderThread();
+        }
+        return true;
+    }
+    if (recType == 4) {
+        if (!ctx.catalogForkMapped && valLen >= 16 && !name.empty()) {
+            registerFolderRecord(be32(val + 12));
+        }
         return true;
     }
 
-    // File record — data fork at offset 92 (0x5C), resource fork at 172.
-    if (valLen < 92 + 80) return true;
+    // File record (recType == 2).
     if (name.empty()) return true;
-    uint32_t fileId = be32(val + 12);
+    const bool useTn1150 = ctx.catalogForkMapped ||
+        (valLen >= 88 + 80 && be32(val + 8) != 0 && be32(val + 12) != 0 && be64(val + 88) > 0 && be64(val + 92) == 0);
+    const size_t fileIdOff = useTn1150 ? 8u : 12u;
+    const size_t createOff = useTn1150 ? 12u : 16u;
+    const size_t modOff = useTn1150 ? 16u : 20u;
+    const size_t dataForkOff = useTn1150 ? 88u : 92u;
+    const size_t rsrcForkOff = useTn1150 ? 168u : 172u;
+    if (valLen < dataForkOff + 80) return true;
+    uint32_t fileId = be32(val + fileIdOff);
     if (fileId == 0 || ctx.seenFileIds.count(fileId)) return true;
     HfsFork dataFork;
-    const bool haveData = parseFork(val + 92, dataFork);
+    const bool haveData = parseFork(val + dataForkOff, dataFork);
     HfsFork rsrcFork;
-    const bool haveRsrc = valLen >= 92 + 80 + 80 && parseFork(val + 172, rsrcFork);
+    const bool haveRsrc = valLen >= rsrcForkOff + 80 && parseFork(val + rsrcForkOff, rsrcFork);
     if (!haveData && !haveRsrc) return true;
-    const int64_t createdAt = (valLen >= 20) ? hfsDateToUnix(be32(val + 16)) : 0;
-    const int64_t modifiedAt = (valLen >= 24) ? hfsDateToUnix(be32(val + 20)) : 0;
+    const int64_t createdAt = (valLen >= createOff + 4) ? hfsDateToUnix(be32(val + createOff)) : 0;
+    const int64_t modifiedAt = (valLen >= modOff + 4) ? hfsDateToUnix(be32(val + modOff)) : 0;
 
     auto emitFork = [&](HfsFork& fork, uint16_t forkType, const std::string& recName,
                         const std::string& recPath) {
@@ -398,18 +485,21 @@ bool walkCatalogNode(CatalogCtx& ctx, uint32_t block, int depth) {
     if (++ctx.nodesVisited > kHfsMaxNodeVisits) return false;
 
     std::vector<uint8_t> node;
-    uint64_t off = ctx.partitionOffset + static_cast<uint64_t>(block) * ctx.blockSize;
-    if (!readAt(*ctx.reader, off, ctx.blockSize, node)) {
+    const uint32_t nsz = ctx.catalogForkMapped ? ctx.catalogNodeSize : ctx.blockSize;
+    bool readOk = ctx.catalogForkMapped
+        ? readForkNode(*ctx.reader, ctx.partitionOffset, ctx.blockSize, ctx.catalogFileFork, block, nsz, node)
+        : readAt(*ctx.reader, ctx.partitionOffset + static_cast<uint64_t>(block) * ctx.blockSize, nsz, node);
+    if (!readOk) {
         ctx.catalogUnread = true;
         return true;
     }
 
     uint8_t kind = node[8];  // BTNodeDescriptor: kind at 8, numRecords at 10
     uint16_t numRecords = be16(node.data() + 10);
-    if (!hfsOffsetTableFits(ctx.blockSize, numRecords)) return true;
+    if (!hfsOffsetTableFits(nsz, numRecords)) return true;
 
     std::vector<uint16_t> offsets(numRecords + 1);
-    size_t offTable = ctx.blockSize - static_cast<size_t>(numRecords + 1) * 2;
+    size_t offTable = nsz - static_cast<size_t>(numRecords + 1) * 2;
     for (uint16_t i = 0; i <= numRecords; ++i) {
         offsets[i] = be16(node.data() + offTable + i * 2);
     }
@@ -418,17 +508,17 @@ bool walkCatalogNode(CatalogCtx& ctx, uint32_t block, int depth) {
         for (uint16_t i = 0; i < numRecords; ++i) {
             uint16_t start = offsets[i];
             uint16_t end = offsets[i + 1];
-            if (end <= start || end > ctx.blockSize) continue;
+            if (end <= start || end > nsz) continue;
             if (!parseCatalogRecord(ctx, node.data() + start, static_cast<uint16_t>(end - start))) return false;
         }
-        return scanUnusedLeafSlack(ctx, node.data(), ctx.blockSize, numRecords, offsets);
+        return scanUnusedLeafSlack(ctx, node.data(), nsz, numRecords, offsets);
     }
 
     if (kind == 0) {
         for (uint16_t i = 0; i < numRecords; ++i) {
             uint16_t start = offsets[i];
             uint16_t end = offsets[i + 1];
-            if (end <= start + 4 || end > ctx.blockSize) continue;
+            if (end <= start + 4 || end > nsz) continue;
             uint32_t child = be32(node.data() + end - 4);
             if (!walkCatalogNode(ctx, child, depth + 1)) return false;
         }
@@ -593,7 +683,8 @@ bool scanHfsPlusCatalog(DiskReader& reader, uint64_t partitionOffsetBytes,
     auto isHfsMagic = [](const std::vector<uint8_t>& s) {
         if (s.size() < 2) return false;
         const uint16_t m = be16(s.data());
-        return m == 0x482B || m == 0x5848;
+        // 'H+' (0x482B) = HFS+, 'HX' (0x4858) = HFSX (keep 0x5848 for legacy fixtures).
+        return m == 0x482B || m == 0x4858 || m == 0x5848;
     };
     const bool primaryOk = readAt(reader, partitionOffsetBytes + 1024, 512, hdrSector) && isHfsMagic(hdrSector);
     if (!primaryOk) {
@@ -621,6 +712,9 @@ bool scanHfsPlusCatalog(DiskReader& reader, uint64_t partitionOffsetBytes,
     ctx.maxFiles = maxFiles;
     ctx.paths[2] = "/";
 
+    ctx.catalogFileFork = catalogFork;
+    ctx.catalogNodeSize = blockSize;
+
     HfsFork extentsFork;
     if (parseFork(hdrSector.data() + kHfsExtentsForkOff, extentsFork) && !extentsFork.extents.empty()) {
         ctx.hasExtentsFile = true;
@@ -628,6 +722,20 @@ bool scanHfsPlusCatalog(DiskReader& reader, uint64_t partitionOffsetBytes,
     }
 
     uint32_t rootBlock = catalogFork.extents.front().startBlock;
+    // Check Node 0 of the catalog file: real HFS+ volumes start with a
+    // kBTHeaderNode (kind == 1) whose BTHeaderRec specifies rootNode and nodeSize.
+    std::vector<uint8_t> catHdrNode;
+    if (readAt(reader, partitionOffsetBytes + static_cast<uint64_t>(rootBlock) * blockSize,
+               blockSize, catHdrNode) &&
+        catHdrNode.size() >= 36 && catHdrNode[8] == 1) {
+        const uint32_t rn = be32(catHdrNode.data() + 16);
+        const uint16_t ns = be16(catHdrNode.data() + 32);
+        if (rn > 0 && ns >= 512 && ns <= 65536) {
+            ctx.catalogForkMapped = true;
+            ctx.catalogNodeSize = ns;
+            rootBlock = rn;
+        }
+    }
     const bool ok = walkCatalogNode(ctx, rootBlock, 0);
     replayHfsJournal(ctx, hdrSector.data());
     if (ctx.catalogUnread && ctx.callback) {

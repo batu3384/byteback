@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(byteback_engine LANGUAGES CXX)
+project(byteback_engine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,7 +40,6 @@ set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
 
 set(CORE_SOURCES
-  src/byteback_engine.cpp
   src/io/byte_source.cpp
   src/io/vhd_source.cpp
   src/io/vhdx_source.cpp
@@ -96,18 +95,15 @@ set(CORE_SOURCES
   src/carver/parsers/mp4_carver.cpp
   src/carver/parsers/bounded_size_parsers.cpp
   src/math/entropy.cpp
-  src/smart/smart_monitor.cpp
   src/memory/memory_pool.cpp
   src/scan_coordinator.cpp
   src/scan/dedup_index.cpp
   src/forensic/audit_logger.cpp
   src/forensic/nsrl_lookup.cpp
-  src/security/data_shredder.cpp
   src/recovery/recovery_engine.cpp
   src/recovery/path_util.cpp
   src/recovery/validation.cpp
   src/recovery/preview_reader.cpp
-  src/recovery/process_util.cpp
   src/api/api_drives.cpp
   src/api/api_expert.cpp
   src/api/api_scan.cpp
@@ -118,7 +114,7 @@ set(CORE_SOURCES
 )
 
 if(WIN32)
-  list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp)
+  list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp src/smart/smart_monitor.cpp)
 else()
   list(APPEND CORE_SOURCES src/io/disk_reader_posix.cpp)
 endif()
@@ -131,6 +127,23 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 add_library(byteback-core STATIC ${CORE_SOURCES})
 if(WIN32)
   target_link_libraries(byteback-core PUBLIC setupapi winhttp)
+endif()
+
+option(BYTEBACK_SANITIZERS "Enable compiler sanitizers for the recovery engine" OFF)
+if(BYTEBACK_SANITIZERS)
+  add_library(byteback-sanitizers INTERFACE)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # Use RelWithDebInfo: MSVC Debug's /RTC checks conflict with ASan.
+    target_compile_options(byteback-sanitizers INTERFACE /fsanitize=address)
+    target_link_options(byteback-sanitizers INTERFACE /INCREMENTAL:NO)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT WIN32)
+    target_compile_options(byteback-sanitizers INTERFACE
+      -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options(byteback-sanitizers INTERFACE -fsanitize=address,undefined)
+  else()
+    message(FATAL_ERROR "BYTEBACK_SANITIZERS requires MSVC or Clang/GCC on POSIX")
+  endif()
+  target_link_libraries(byteback-core PUBLIC byteback-sanitizers)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -154,6 +167,11 @@ if(BYTEBACK_BUILD_TESTS)
   # On Windows prevent the shared CRT linkage mismatch between gtest and the app.
   set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(googletest)
+  if(BYTEBACK_SANITIZERS AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # MSVC STL container annotations must match across all linked objects.
+    target_compile_options(gtest PRIVATE /fsanitize=address)
+    target_compile_options(gtest_main PRIVATE /fsanitize=address)
+  endif()
 
   enable_testing()
   add_executable(byteback_tests
@@ -209,6 +227,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_case_info.cpp
     tests/test_fuzz_runs_codec.cpp
     tests/test_fuzz_vhd_extract.cpp
+    tests/test_fuzz_parsers.cpp
     tests/test_virtual_raid_io.cpp
     tests/test_xfs_parser.cpp
     tests/test_btrfs_parser.cpp
@@ -218,6 +237,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_signature_hygiene.cpp
     tests/test_carve_policy.cpp
     tests/test_process_util.cpp
+    src/recovery/process_util.cpp
     tests/test_aes_ccm.cpp
     tests/test_aes_kwp.cpp
     tests/test_disk_imager.cpp
@@ -235,7 +255,6 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_ata_health.cpp
     tests/test_crypto_fve.cpp
     tests/test_luks.cpp
-    tests/test_shredder.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE
@@ -248,17 +267,30 @@ if(BYTEBACK_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests
   )
   if(WIN32)
-    target_sources(byteback_tests PRIVATE tests/test_volume_mapper.cpp)
+    target_sources(byteback_tests PRIVATE
+      tests/test_volume_mapper.cpp
+      tests/test_shredder.cpp
+      src/security/data_shredder.cpp
+    )
     target_link_libraries(byteback_tests PRIVATE setupapi winhttp)
   endif()
   include(GoogleTest)
   gtest_discover_tests(byteback_tests PROPERTIES TIMEOUT 1800)
 endif()
 
-
-
-
-
+option(BYTEBACK_BUILD_FUZZERS "Build libFuzzer parser targets (Clang POSIX)" OFF)
+if(BYTEBACK_BUILD_FUZZERS)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR WIN32)
+    message(FATAL_ERROR "BYTEBACK_BUILD_FUZZERS requires Clang on POSIX")
+  endif()
+  foreach(fuzzer_target fuzz_fs_parsers fuzz_preview_containers)
+    add_executable(${fuzzer_target} fuzz/${fuzzer_target}.cpp)
+    target_link_libraries(${fuzzer_target} PRIVATE byteback-core)
+    target_compile_options(${fuzzer_target} PRIVATE
+      -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options(${fuzzer_target} PRIVATE -fsanitize=fuzzer,address,undefined)
+  endforeach()
+endif()
 
 
 

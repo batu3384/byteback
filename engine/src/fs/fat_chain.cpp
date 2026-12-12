@@ -1,5 +1,6 @@
 // Pure FAT chain/timestamp math — see fs/fat_chain.h.
 #include "fs/fat_chain.h"
+#include <unordered_set>
 
 namespace byteback {
 namespace fat {
@@ -44,13 +45,12 @@ std::vector<ChainRun> chainRuns(FatEntryReader readEntry, int fatBits,
         return v == 0x0FFFFFF7;
     };
 
-    std::vector<uint32_t> seen;
+    std::unordered_set<uint32_t> seen;
     uint32_t clus = firstCluster;
-    while (clus >= 2 && !isEoc(clus) && runs.size() < maxClusters) {
-        for (uint32_t c : seen) {
-            if (c == clus) return runs; // cycle guard
-        }
-        seen.push_back(clus);
+    size_t visitedCount = 0;
+    while (clus >= 2 && !isEoc(clus) && visitedCount < maxClusters) {
+        if (!seen.insert(clus).second) return runs; // O(1) cycle guard
+        ++visitedCount;
 
         ChainRun run;
         run.startSector = dataStartSector + static_cast<uint64_t>(clus - 2) * sectorsPerCluster;

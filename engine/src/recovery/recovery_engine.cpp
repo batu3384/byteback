@@ -3,6 +3,7 @@
 #include "recovery/path_util.h"
 #include "recovery/validation.h"
 #include "crypto/byteback_md5.h"
+#include "crypto/byteback_sha256.h"
 #include "fs/ntfs_util.h"
 #include "fs/vss_scanner.h"
 #include "fs/virtual_raid.h"
@@ -63,14 +64,22 @@ void resilientRead(DiskReader& reader, uint64_t off, uint32_t want, uint8_t* dst
 }
 
 void finishRecoverWrite(RecoveryResult& result, uint64_t bytes, const std::string& md5,
-                        const FileRecord& record, bool cancelled) {
+                        const FileRecord& record, bool cancelled, bool writeFailed = false,
+                        const std::string& sha256 = {}) {
     result.bytesRecovered = bytes;
     result.md5Hash = md5;
+    result.sha256Hash = sha256;
+    if (writeFailed) {
+        result.success = false;
+        if (result.error.empty()) result.error = "destination write failed";
+        return;
+    }
     // A cancel (or a run table that ends short) must not masquerade as a
     // successful recovery: the partial file on disk is not the payload the
     // record describes.
     if (cancelled && bytes < record.sizeBytes) {
         result.success = false;
+        result.cancelled = true;
         if (result.error.empty()) result.error = "recovery cancelled; output is incomplete";
         return;
     }
@@ -228,11 +237,21 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         outFile.write(reinterpret_cast<const char*>(record.residentData.data()),
                       static_cast<std::streamsize>(n));
         crypto::Md5 md5ctx;
+        crypto::Sha256 sha256ctx;
         md5ctx.update(record.residentData.data(), static_cast<size_t>(n));
+        sha256ctx.update(record.residentData.data(), static_cast<size_t>(n));
+        outFile.flush();
+        const bool writeFailed = !outFile.good();
         outFile.close();
+        if (writeFailed || outFile.fail()) {
+            result.success = false;
+            result.error = "destination write failed";
+            return result;
+        }
         result.success = true;
         result.bytesRecovered = n;
         result.md5Hash = md5ctx.finalHex();
+        result.sha256Hash = sha256ctx.finalHex();
         if (onProgress) onProgress(n, n);
         applyPostRecoveryValidation(result, record);
         return result;
@@ -272,6 +291,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
     auto poolBuf = MemoryPool::getInstance().acquireBuffer(readChunk);
 
     crypto::Md5 md5ctx;
+    crypto::Sha256 sha256ctx;
 
     // CA-005 fix: LZNT1-compressed $DATA must be inflated before writing.
     // NTFS compresses each compression unit (16 clusters = 64 KiB at 4 KiB
@@ -280,93 +300,211 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
     // all-zero data. Concatenating runs and inflating once truncates at the
     // first unit's zero padding — each run is decoded separately here.
     if (record.compressed) {
-        const uint64_t cuBytes = 65536; // standard NTFS CU: log 4 × 4 KiB clusters
+        const uint64_t cuBytes = (record.compressionUnitBytes >= 4096 && record.compressionUnitBytes <= (16u << 20))
+            ? static_cast<uint64_t>(record.compressionUnitBytes)
+            : 65536ull;
         uint64_t bytesWritten = 0;
         std::vector<char> zeros(static_cast<size_t>(std::min<uint64_t>(cuBytes, 1u << 20)), 0);
-        for (const auto& run : record.runs) {
-            if (isRunning && !(*isRunning)) break;
-            if (bytesWritten >= totalBytes) break;
-            if (run.startSector == UINT64_MAX) {
-                uint64_t toZero = std::min<uint64_t>(
-                    dataRunPayloadBytes(run, sectorSize, 0), totalBytes - bytesWritten);
-                while (toZero > 0) {
-                    uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(toZero, zeros.size()));
-                    outFile.write(zeros.data(), n);
-                    md5ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()), n);
-                    bytesWritten += n;
-                    toZero -= n;
-                    if (onProgress) onProgress(bytesWritten, totalBytes);
-                }
-                continue;
-            }
-            const uint64_t runBytes = static_cast<uint64_t>(run.sectorCount) * sectorSize;
-            if (runBytes < cuBytes) {
-                // Allocated part of one compressed unit.
-                std::vector<uint8_t> compressed(static_cast<size_t>(runBytes) + sectorSize);
-                auto res = reader.readSectors(run.startSector * sectorSize,
-                                              static_cast<uint32_t>(runBytes),
-                                              compressed.data());
-                if (!res.success || res.bytesRead < runBytes || res.paddedZeros) {
-                    result.zeroFilled = true;
-                    continue;
-                }
-                const uint64_t wantOut = std::min<uint64_t>(cuBytes, totalBytes - bytesWritten);
-                std::vector<uint8_t> inflated(static_cast<size_t>(std::max<uint64_t>(wantOut, 4096)));
-                int outLen = ntfs::lznt1Decompress(compressed.data(), res.bytesRead,
-                                                   inflated.data(), inflated.size());
-                if (outLen < 0) {
+
+        auto writeZeros = [&](uint64_t count) -> bool {
+            while (count > 0) {
+                uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(count, zeros.size()));
+                outFile.write(zeros.data(), n);
+                if (!outFile.good()) {
                     outFile.close();
-                    result.error = "NTFS LZNT1 decompression failed";
+                    result.error = "Write failed (disk full or I/O error)";
                     result.success = false;
-                    return result;
+                    return false;
                 }
-                const uint64_t writeLen = std::min<uint64_t>(wantOut, static_cast<uint64_t>(outLen));
-                if (writeLen == 0) break;
-                if (std::any_of(inflated.begin(), inflated.begin() + writeLen,
+                md5ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()), n);
+                sha256ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()), n);
+                bytesWritten += n;
+                count -= n;
+                if (onProgress) onProgress(bytesWritten, totalBytes);
+            }
+            return true;
+        };
+
+        // Slice NTFS runs into exact cuBytes compression-unit windows.
+        // In NTFS, a compressed unit consists of 1..N allocated runs totaling
+        // < cuBytes followed by a sparse padding run filling the remainder of
+        // the cuBytes window; raw units occupy full cuBytes allocated; sparse
+        // units are entirely sparse.
+        struct Seg { bool sparse; uint64_t diskOff; uint64_t len; };
+        std::vector<Seg> unitSegs;
+        uint64_t unitVirtBytes = 0;
+
+        auto flushUnit = [&]() -> bool {
+            if (unitSegs.empty() || bytesWritten >= totalBytes) {
+                unitSegs.clear();
+                unitVirtBytes = 0;
+                return true;
+            }
+            uint64_t allocBytes = 0;
+            uint64_t sparseBytes = 0;
+            for (const auto& s : unitSegs) {
+                if (s.sparse) sparseBytes += s.len;
+                else allocBytes += s.len;
+            }
+            const uint64_t wantOut = std::min<uint64_t>(unitVirtBytes, totalBytes - bytesWritten);
+
+            if (allocBytes == 0) {
+                // Entire CU is sparse zeros.
+                unitSegs.clear();
+                unitVirtBytes = 0;
+                return writeZeros(wantOut);
+            }
+
+            if (sparseBytes == 0 && allocBytes >= cuBytes) {
+                // Full uncompressed CU: copy raw bytes from disk.
+                for (const auto& s : unitSegs) {
+                    uint64_t got = 0;
+                    while (got < s.len && bytesWritten < totalBytes) {
+                        if (isRunning && !(*isRunning)) break;
+                        const uint32_t want = static_cast<uint32_t>(
+                            std::min<uint64_t>(s.len - got, readChunk));
+                        auto res = reader.readBytes(s.diskOff + got, want, poolBuf->data());
+                        if (!res.success || res.bytesRead == 0) {
+                            result.zeroFilled = true;
+                            if (!writeZeros(std::min<uint64_t>(want, totalBytes - bytesWritten))) return false;
+                            got += want;
+                            continue;
+                        }
+                        if (res.paddedZeros) result.zeroFilled = true;
+                        const uint32_t writeSize = static_cast<uint32_t>(
+                            std::min<uint64_t>(res.bytesRead, totalBytes - bytesWritten));
+                        if (result.allZeros &&
+                            std::any_of(poolBuf->data(), poolBuf->data() + writeSize,
+                                        [](uint8_t b) { return b != 0; }))
+                            result.allZeros = false;
+                        outFile.write(reinterpret_cast<const char*>(poolBuf->data()), writeSize);
+                        if (!outFile.good()) {
+                            outFile.close();
+                            result.error = "Write failed (disk full or I/O error)";
+                            result.success = false;
+                            return false;
+                        }
+                        md5ctx.update(poolBuf->data(), writeSize);
+                        sha256ctx.update(poolBuf->data(), writeSize);
+                        bytesWritten += writeSize;
+                        got += res.bytesRead;
+                        if (onProgress) onProgress(bytesWritten, totalBytes);
+                    }
+                }
+                unitSegs.clear();
+                unitVirtBytes = 0;
+                return true;
+            }
+
+            // Compressed unit (allocated < cuBytes, optionally fragmented across
+            // multiple runs and followed by sparse padding to cuBytes).
+            std::vector<uint8_t> compressed(static_cast<size_t>(allocBytes));
+            size_t compPos = 0;
+            bool readOk = true;
+            for (const auto& s : unitSegs) {
+                if (s.sparse) continue;
+                auto res = reader.readBytes(s.diskOff, static_cast<uint32_t>(s.len), compressed.data() + compPos);
+                if (!res.success || res.bytesRead < s.len || res.paddedZeros) {
+                    readOk = false;
+                    break;
+                }
+                compPos += static_cast<size_t>(s.len);
+            }
+            const bool hasTrailingSparse = (sparseBytes > 0);
+            unitSegs.clear();
+            unitVirtBytes = 0;
+
+            if (!readOk) {
+                result.zeroFilled = true;
+                return writeZeros(wantOut);
+            }
+
+            const uint64_t targetOut = std::min<uint64_t>(cuBytes, totalBytes - bytesWritten);
+            std::vector<uint8_t> inflated(static_cast<size_t>(std::max<uint64_t>(targetOut, 4096ull)));
+            int outLen = ntfs::lznt1Decompress(compressed.data(), compressed.size(),
+                                               inflated.data(), inflated.size());
+            if (outLen < 0) {
+                // Partial EOF tail without sparse padding may be stored raw.
+                if (!hasTrailingSparse && allocBytes >= targetOut) {
+                    const uint64_t writeLen = targetOut;
+                    if (result.allZeros &&
+                        std::any_of(compressed.begin(), compressed.begin() + static_cast<size_t>(writeLen),
+                                    [](uint8_t b) { return b != 0; }))
+                        result.allZeros = false;
+                    outFile.write(reinterpret_cast<const char*>(compressed.data()),
+                                  static_cast<std::streamsize>(writeLen));
+                    if (!outFile.good()) {
+                        outFile.close();
+                        result.error = "Write failed (disk full or I/O error)";
+                        result.success = false;
+                        return false;
+                    }
+                    md5ctx.update(compressed.data(), static_cast<size_t>(writeLen));
+                    sha256ctx.update(compressed.data(), static_cast<size_t>(writeLen));
+                    bytesWritten += writeLen;
+                    if (onProgress) onProgress(bytesWritten, totalBytes);
+                    return true;
+                }
+                outFile.close();
+                result.error = "NTFS LZNT1 decompression failed";
+                result.success = false;
+                return false;
+            }
+
+            const uint64_t writeLen = std::min<uint64_t>(targetOut, static_cast<uint64_t>(outLen));
+            if (writeLen > 0) {
+                if (result.allZeros &&
+                    std::any_of(inflated.begin(), inflated.begin() + static_cast<size_t>(writeLen),
                                 [](uint8_t b) { return b != 0; }))
                     result.allZeros = false;
                 outFile.write(reinterpret_cast<const char*>(inflated.data()),
                               static_cast<std::streamsize>(writeLen));
+                if (!outFile.good()) {
+                    outFile.close();
+                    result.error = "Write failed (disk full or I/O error)";
+                    result.success = false;
+                    return false;
+                }
                 md5ctx.update(inflated.data(), static_cast<size_t>(writeLen));
+                sha256ctx.update(inflated.data(), static_cast<size_t>(writeLen));
                 bytesWritten += writeLen;
                 if (onProgress) onProgress(bytesWritten, totalBytes);
-            } else {
-                // One or more raw (uncompressed) units: copy clusters.
-                uint64_t got = 0;
-                while (got < runBytes && bytesWritten < totalBytes) {
-                    if (isRunning && !(*isRunning)) break;
-                    const uint32_t want = static_cast<uint32_t>(
-                        std::min<uint64_t>(runBytes - got, readChunk));
-                    auto res = reader.readSectors(run.startSector * sectorSize + got, want,
-                                                  poolBuf->data());
-                    if (!res.success || res.bytesRead == 0) {
-                        result.zeroFilled = true;
-                        const uint32_t zeroSize = want;
-                        outFile.write(zeros.data(), std::min<uint64_t>(zeroSize, zeros.size()));
-                        md5ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()),
-                                      std::min<uint64_t>(zeroSize, zeros.size()));
-                        bytesWritten += zeroSize;
-                        got += zeroSize;
-                        continue;
-                    }
-                    if (res.paddedZeros) result.zeroFilled = true;
-                    const uint32_t writeSize = static_cast<uint32_t>(
-                        std::min<uint64_t>(res.bytesRead, totalBytes - bytesWritten));
-                    if (result.allZeros &&
-                        std::any_of(poolBuf->data(), poolBuf->data() + writeSize,
-                                    [](uint8_t b) { return b != 0; }))
-                        result.allZeros = false;
-                    outFile.write(reinterpret_cast<const char*>(poolBuf->data()), writeSize);
-                    md5ctx.update(poolBuf->data(), writeSize);
-                    bytesWritten += writeSize;
-                    got += res.bytesRead;
-                    if (onProgress) onProgress(bytesWritten, totalBytes);
+            }
+            if (writeLen < targetOut && hasTrailingSparse) {
+                // Pad remainder of CU if stream terminated early before CU boundary.
+                if (!writeZeros(targetOut - writeLen)) return false;
+            }
+            return true;
+        };
+
+        for (const auto& run : record.runs) {
+            if (isRunning && !(*isRunning)) break;
+            if (bytesWritten >= totalBytes) break;
+            const bool isSparse = (run.startSector == UINT64_MAX);
+            uint64_t rem = dataRunPayloadBytes(run, sectorSize, 0);
+            uint64_t diskOff = isSparse ? 0 : run.startSector * sectorSize;
+            while (rem > 0 && bytesWritten < totalBytes) {
+                if (isRunning && !(*isRunning)) break;
+                const uint64_t spaceInUnit = cuBytes - unitVirtBytes;
+                const uint64_t take = std::min<uint64_t>(rem, spaceInUnit);
+                unitSegs.push_back({isSparse, diskOff, take});
+                unitVirtBytes += take;
+                rem -= take;
+                if (!isSparse) diskOff += take;
+                if (unitVirtBytes == cuBytes) {
+                    if (!flushUnit()) return result;
                 }
             }
         }
+        if (!unitSegs.empty() && bytesWritten < totalBytes && !(isRunning && !(*isRunning))) {
+            if (!flushUnit()) return result;
+        }
+        outFile.flush();
+        const bool writeFailed = !outFile.good();
         outFile.close();
         finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
-                           isRunning && !(*isRunning));
+                           isRunning && !(*isRunning), writeFailed || outFile.fail(),
+                           sha256ctx.finalHex());
         return result;
     }
 
@@ -381,9 +519,12 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         // scan time recovers with sector-floor garbage in front.
         uint64_t runOffsetBytes = run.startSector * sectorSize;
         uint64_t skip = 0;
-        if (firstRun && record.startByteOffset > 0 && run.startSector != UINT64_MAX) {
+        if (run.startSector != UINT64_MAX) {
             const uint64_t phys = run.sectorCount * static_cast<uint64_t>(sectorSize);
-            skip = std::min(record.startByteOffset, phys);
+            const uint64_t requestedSkip = run.byteOffset > 0
+                ? run.byteOffset
+                : (firstRun ? record.startByteOffset : 0);
+            skip = std::min<uint64_t>(requestedSkip, phys);
         }
         uint64_t runSizeBytes = dataRunPayloadBytes(run, sectorSize, skip);
         runOffsetBytes += skip;
@@ -403,7 +544,14 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 if (isRunning && !(*isRunning)) break;
                 uint32_t n = (uint32_t)std::min((uint64_t)zeroChunk, toZero - zeroed);
                 outFile.write(zeros.data(), n);
+                if (!outFile.good()) {
+                    outFile.close();
+                    result.error = "Write failed (disk full or I/O error)";
+                    result.success = false;
+                    return result;
+                }
                 md5ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()), n);
+                sha256ctx.update(reinterpret_cast<const uint8_t*>(zeros.data()), n);
                 zeroed += n;
                 bytesWritten += n;
                 if (onProgress) onProgress(bytesWritten, totalBytes);
@@ -416,31 +564,36 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
 
             const uint64_t remainRun = runSizeBytes - runBytesRead;
             const uint64_t remainFile = totalBytes - bytesWritten;
-            uint32_t toRead = (uint32_t)std::min((uint64_t)readChunk, remainRun);
-            // Align to sector
-            toRead = ((toRead + sectorSize - 1) / sectorSize) * sectorSize;
+            const uint32_t toRead = static_cast<uint32_t>(
+                std::min<uint64_t>(readChunk, std::min<uint64_t>(remainRun, remainFile)));
 
             resilientRead(reader, runOffsetBytes + runBytesRead, toRead,
                           poolBuf->data(), sectorSize, result.zeroFilled);
 
-            uint32_t writeSize = (uint32_t)std::min({(uint64_t)toRead, remainFile, remainRun});
+            uint32_t writeSize = toRead;
             if (result.allZeros &&
                 std::any_of(poolBuf->data(), poolBuf->data() + writeSize,
                             [](uint8_t b) { return b != 0; }))
                 result.allZeros = false;
             outFile.write(reinterpret_cast<const char*>(poolBuf->data()), writeSize);
+            if (!outFile.good()) break;
             md5ctx.update(poolBuf->data(), writeSize);
+            sha256ctx.update(poolBuf->data(), writeSize);
             
             bytesWritten += writeSize;
             runBytesRead += writeSize;
 
             if (onProgress) onProgress(bytesWritten, totalBytes);
         }
+        if (!outFile.good()) break;
     }
 
+    outFile.flush();
+    const bool writeFailed = !outFile.good();
     outFile.close();
     finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
-                       isRunning && !(*isRunning));
+                       isRunning && !(*isRunning), writeFailed || outFile.fail(),
+                       sha256ctx.finalHex());
     return result;
 }
 
@@ -494,6 +647,7 @@ RecoveryResult RecoveryEngine::recoverCarvedFile(DiskReader& reader, const FileR
     auto poolBuf = MemoryPool::getInstance().acquireBuffer(readChunk);
 
     crypto::Md5 md5ctx;
+    crypto::Sha256 sha256ctx;
 
     while (bytesWritten < totalBytes) {
         if (isRunning && !(*isRunning)) break;
@@ -511,15 +665,20 @@ RecoveryResult RecoveryEngine::recoverCarvedFile(DiskReader& reader, const FileR
                         [](uint8_t b) { return b != 0; }))
             result.allZeros = false;
         outFile.write(reinterpret_cast<const char*>(poolBuf->data()), writeSize);
+        if (!outFile.good()) break;
         md5ctx.update(poolBuf->data(), writeSize);
+        sha256ctx.update(poolBuf->data(), writeSize);
 
         bytesWritten += writeSize;
         if (onProgress) onProgress(bytesWritten, totalBytes);
     }
 
+    outFile.flush();
+    const bool writeFailed = !outFile.good();
     outFile.close();
     finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record,
-                       isRunning && !(*isRunning));
+                       isRunning && !(*isRunning), writeFailed || outFile.fail(),
+                       sha256ctx.finalHex());
     return result;
 }
 

@@ -18,11 +18,13 @@ struct RecoveryResult {
     uint64_t bytesRecovered = 0;
     std::string error;
     std::string md5Hash;
+    std::string sha256Hash;
     bool zeroFilled = false; // at least one read was padded/failed
     bool allZeros = true;    // no non-zero byte recovered yet (TRIM/overwrite hint)
     int validationScore = -1; // -1 = not checked; 0..100 when carve validation ran
     std::string validationError;
     std::string repairedPath; // sidecar; destPath stays the recovered bytes
+    bool cancelled = false;
 };
 
 inline bool countsAsRecovered(const RecoveryResult& r) {

@@ -817,6 +817,11 @@ void runQuickScan(DiskReader& reader,
                 }
                 break;
             }
+            case VolumeFsKind::Btrfs: {
+                BtrfsParser btrfs;
+                btrfs.scanAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
+                break;
+            }
             case VolumeFsKind::Iso9660: {
                 Iso9660Parser iso;
                 iso.scanAt(reader, callbackWrapper, isRunning, 0);
@@ -1105,14 +1110,19 @@ void runCarveScanRangesImpl(DiskReader& reader,
             // block, which would skip a plain trailing fetch_sub.
             struct LiveWorkersGuard {
                 std::atomic<int>& counter;
-                ~LiveWorkersGuard() { counter.fetch_sub(1, std::memory_order_release); }
+                BoundedRecordQueue& queue;
+                ~LiveWorkersGuard() {
+                    if (counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        queue.close();
+                    }
+                }
             };
             std::atomic<int> liveWorkers(static_cast<int>(clones.size()));
             std::vector<std::thread> workers;
             workers.reserve(clones.size());
             for (size_t w = 0; w < clones.size(); ++w) {
                 workers.emplace_back([&, w]() {
-                    LiveWorkersGuard guard{liveWorkers};
+                    LiveWorkersGuard guard{liveWorkers, queue};
                     try {
                         for (;;) {
                             if (consumerGone.load(std::memory_order_relaxed)) return;
@@ -1182,6 +1192,7 @@ void runCarveScanRangesImpl(DiskReader& reader,
                         consume(item);
                         continue;
                     }
+                    if (st == BoundedRecordQueue::PopStatus::ClosedAndDrained) break;
                     if (liveWorkers.load(std::memory_order_acquire) == 0 && queue.empty()) break;
                 }
                 for (auto& t : workers) t.join();

@@ -56,6 +56,12 @@ void DiskReader::closeDriveUnlocked() {
     ewfBackend_.reset();
     rawBackend_.reset();
     rawBackendIsHttp_ = false;
+    rawBackendIsVhd_ = false;
+    xtsKeyLen_ = 0;
+    volatile uint8_t* p = xtsKey_;
+    for (size_t i = 0; i < sizeof(xtsKey_); ++i) p[i] = 0;
+    xtsFromBytes_ = 0;
+    xtsUnitBytes_ = 0;
 }
 
 void DiskReader::setRaidBackend(std::shared_ptr<VirtualRaid> raid) {
@@ -153,6 +159,22 @@ bool DiskReader::attachVhdMemory(std::vector<uint8_t> image, std::string* errOut
 }
 
 bool DiskReader::attachVhdFile(const std::string& path, std::string* errOut) {
+    std::string streamErr;
+    if (auto src = openVirtualDiskByteSource(path, streamErr)) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        closeDriveUnlocked();
+        rawBackend_ = std::move(src);
+        rawBackendIsHttp_ = false;
+        rawBackendIsVhd_ = true;
+        sectorSize_ = 512;
+        diskSize_ = rawBackend_->size();
+        rawFilePath_ = path;
+        return true;
+    }
+    if (!streamErr.empty()) {
+        if (errOut) *errOut = streamErr;
+        return false;
+    }
     std::vector<uint8_t> payload;
     std::string err;
     if (!extractVhdFile(path, payload, err)) {
@@ -215,6 +237,11 @@ void DiskReader::setXtsDecryptFrom(uint64_t byteOffset) {
     xtsFromBytes_ = byteOffset;
 }
 
+void DiskReader::setXtsUnitBytes(uint32_t unitBytes) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    xtsUnitBytes_ = unitBytes;
+}
+
 uint64_t DiskReader::xtsDecryptFromBytes() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
     return xtsFromBytes_;
@@ -223,8 +250,10 @@ uint64_t DiskReader::xtsDecryptFromBytes() const {
 void DiskReader::clearXtsFvek() {
     std::lock_guard<std::mutex> lock(ioMutex_); // parity with disk_reader_win.cpp
     xtsKeyLen_ = 0;
-    std::memset(xtsKey_, 0, sizeof(xtsKey_));
+    volatile uint8_t* p = xtsKey_;
+    for (size_t i = 0; i < sizeof(xtsKey_); ++i) p[i] = 0;
     xtsFromBytes_ = 0;
+    xtsUnitBytes_ = 0;
 }
 
 bool DiskReader::hasXtsFvek() const {
@@ -239,27 +268,32 @@ size_t DiskReader::xtsFvekBytes() const {
 
 void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     if (this == &src) return; // parity with disk_reader_win.cpp: self-copy would deadlock
-    uint8_t key[64];
+    uint8_t key[64]{};
     uint8_t len = 0;
     uint64_t from = 0;
+    uint32_t unit = 0;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
         from = src.xtsFromBytes_;
+        unit = src.xtsUnitBytes_;
         if (len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
     }
     if (len == 32 || len == 64) {
         setXtsFvek(key, len);
         setXtsDecryptFrom(from);
+        setXtsUnitBytes(unit);
     } else {
         clearXtsFvek();
     }
+    volatile uint8_t* p = key;
+    for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;
 }
 
 void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {
     if (xtsKeyLen_ != 32 && xtsKeyLen_ != 64) return;
     if (!buffer || sizeBytes == 0) return;
-    uint32_t ss = sectorSize_ ? sectorSize_ : 512;
+    uint32_t ss = xtsUnitBytes_ ? xtsUnitBytes_ : (sectorSize_ ? sectorSize_ : 512);
     if (ss == 0 || ss % 16 != 0) return;
     for (uint32_t o = 0; o + ss <= sizeBytes; o += ss) {
         const uint64_t abs = offsetBytes + o;
@@ -288,6 +322,10 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             result.error = "No drive opened";
             return result;
         }
+        if (sizeBytes == 0) {
+            result.success = true;
+            return result;
+        }
         const MemoryVolumeState& mv = *memoryVolume_;
         // Test hook: a read overlapping the injected fault range fails. The
         // range lives in the shared state (clones included) — snapshot it
@@ -313,10 +351,11 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                 return result;
             }
         }
-        if (offsetBytes + sizeBytes <= mv.data.size()) {
+        if (offsetBytes <= mv.data.size() && sizeBytes <= mv.data.size() - offsetBytes) {
             std::memcpy(buffer, mv.data.data() + offsetBytes, sizeBytes);
             result.success = true;
             result.bytesRead = sizeBytes;
+            maybeDecryptXts(offsetBytes, sizeBytes, buffer);
         }
         return result;
     }
@@ -325,6 +364,7 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         if (ewfBackend_->read(offsetBytes, buffer, sizeBytes, err)) {
             result.success = true;
             result.bytesRead = sizeBytes;
+            maybeDecryptXts(offsetBytes, sizeBytes, buffer);
         } else {
             result.error = err;
             noteBadRead(offsetBytes, sizeBytes); // parity with disk_reader_win.cpp
@@ -336,6 +376,11 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             result.error = "Read offset and size must be sector-aligned";
             return result;
         }
+        if (offsetBytes > rawBackend_->size() || sizeBytes > rawBackend_->size() - offsetBytes) {
+            result.error = "read past end of image";
+            noteBadRead(offsetBytes, sizeBytes);
+            return result;
+        }
         if (!rawBackend_->read(offsetBytes, buffer, sizeBytes)) {
             result.error = rawBackend_->lastError();
             noteBadRead(offsetBytes, sizeBytes); // parity with disk_reader_win.cpp
@@ -343,6 +388,7 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         }
         result.success = true;
         result.bytesRead = sizeBytes;
+        maybeDecryptXts(offsetBytes, sizeBytes, buffer);
         return result;
     }
     if (raidBackend_) {
