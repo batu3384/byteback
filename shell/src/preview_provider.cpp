@@ -1,6 +1,8 @@
 #include "preview_provider.h"
 
 #include "byteback_api.h"
+#include "file_reader.h"
+#include "pdf_preview.h"
 
 #include <QMetaObject>
 #include <QPointer>
@@ -76,10 +78,11 @@ PreviewRead readPreview(PreviewGate& gate, uint64_t fileId)
     return read;
 }
 
-PreviewImageProvider::PreviewImageProvider(std::shared_ptr<PreviewGate> gate)
+PreviewImageProvider::PreviewImageProvider(std::shared_ptr<PreviewGate> gate, bool pdfMode)
     : gate_(std::move(gate))
     , cache_(std::make_shared<ThumbnailCache>())
     , completer_(new QObject(this))
+    , pdfMode_(pdfMode)
 {
     pool_.setMaxThreadCount(4);
 }
@@ -92,6 +95,11 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
 
     bool idOk = false;
     const uint64_t fileId = id.section(QLatin1Char('/'), 0, 0).toULongLong(&idOk);
+    bool pageOk = true;
+    int page = 0;
+    if (pdfMode_) {
+        page = id.section(QLatin1Char('/'), 1, 1).toInt(&pageOk);
+    }
     const int requested = qMax(requestedSize.width(), requestedSize.height());
     const int maxEdge = requested > 0 ? qMin(requested, kMaxEdge) : kDefaultEdge;
     uint64_t sessionToken = 0;
@@ -104,15 +112,23 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
 
     // The job is moved into the queued call, so its last reference (and its
     // QPointer) is released on the GUI thread, never on a worker.
-    pool_.start([job, key, fileId, idOk, maxEdge, gate = gate_,
-                 cache = cache_, completer = completer_]() mutable {
+    pool_.start([job, key, fileId, idOk, page, pageOk, maxEdge, gate = gate_,
+                 cache = cache_, completer = completer_, pdfMode = pdfMode_]() mutable {
         QImage image;
-        if (!idOk) {
+        if (!idOk || !pageOk) {
             job->error = kNoPreview;
         } else if (!cache->get(key, image)) {
-            const PreviewRead read = readPreview(*gate, fileId);
-            if (read.ok && read.image) {
-                image = decodeThumbnail(read.bytes, maxEdge);
+            if (pdfMode) {
+                constexpr qsizetype kPdfCap = 16 * 1024 * 1024;
+                const QByteArray pdf = readWholeFile(*gate, fileId, kPdfCap);
+                if (!pdf.isEmpty()) {
+                    image = renderPdfPage(pdf, page, maxEdge);
+                }
+            } else {
+                const PreviewRead read = readPreview(*gate, fileId);
+                if (read.ok && read.image) {
+                    image = decodeThumbnail(read.bytes, maxEdge);
+                }
             }
             if (image.isNull()) {
                 job->error = kNoPreview;

@@ -119,6 +119,10 @@ qt_add_qml_module(byteback-shell
     src/thumbnail_decoder.cpp
     src/preview_provider.h
     src/preview_provider.cpp
+    src/pdf_preview.h
+    src/pdf_preview.cpp
+    src/file_reader.h
+    src/file_reader.cpp
     src/recovery_model.h
     src/recovery_model.cpp
     src/expert_format.h
@@ -140,6 +144,7 @@ target_link_libraries(byteback-shell PRIVATE
   Qt6::Quick
   Qt6::QuickControls2
   Qt6::QuickDialogs2
+  WindowsApp
 )
 if(WIN32)
   target_link_libraries(byteback-shell PRIVATE dwmapi)
@@ -163,6 +168,8 @@ add_executable(shell-scan-controller-lifecycle
   src/unlock_policy.cpp
   src/expert_tools.cpp
   src/scan_controller.cpp
+  src/pdf_preview.cpp
+  src/file_reader.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -174,6 +181,8 @@ target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   byteback-core
   Qt6::Core
   Qt6::Qml
+  Qt6::Gui
+  WindowsApp
 )
 
 enable_testing()
@@ -320,6 +329,26 @@ set_tests_properties(shell_preview_decode PROPERTIES
   TIMEOUT 30
   PASS_REGULAR_EXPRESSION "THUMBNAIL_DECODE_OK"
 )
+add_executable(shell-pdf-preview
+  tests/pdf_preview.cpp
+  src/pdf_preview.cpp
+)
+target_include_directories(shell-pdf-preview PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(shell-pdf-preview PRIVATE
+  Qt6::Core
+  Qt6::Gui
+  WindowsApp
+)
+add_test(NAME shell_pdf_preview
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-pdf-preview>
+)
+set_tests_properties(shell_pdf_preview PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "PDF_PREVIEW_OK"
+)
+
 
 add_executable(shell-expert-format
   tests/expert_format.cpp

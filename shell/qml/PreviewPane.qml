@@ -34,20 +34,40 @@ Rectangle {
                e === "docx" || e === "xlsx" || e === "pptx" || e === "odt" || e === "ods" || e === "odp"
     }
 
+    function isPdfFile() {
+        if (!pane.hasSelection) return false
+        return (pane.row.extension || "").toLowerCase() === "pdf"
+    }
+
     function requestTextPreview() {
-        if (pane.hasSelection && !pane.showImage && pane.isTextFile() && pane.scan && pane.scan.loadTextPreviewAsync) {
+        if (pane.hasSelection && !pane.showImage && !pane.showPdf && pane.isTextFile() && pane.scan && pane.scan.loadTextPreviewAsync) {
             pane.scan.loadTextPreviewAsync(pane.row.fileId)
+        }
+        if (pane.hasSelection && pane.isPdfFile() && pane.scan && pane.scan.loadPdfPageCountAsync) {
+            pane.scan.loadPdfPageCountAsync(pane.row.fileId)
         }
     }
 
-    readonly property bool showImage: pane.isImageFile()
+    property int pdfPage: 0
+    readonly property bool showPdf: pane.isPdfFile()
+    readonly property int pdfPageCount: (pane.showPdf && pane.scan && pane.scan.pdfPageCount) ? pane.scan.pdfPageCount : 0
+    readonly property bool showImage: pane.isImageFile() && !pane.showPdf
     readonly property bool showText: pane.hasSelection && !pane.showImage && pane.isTextFile()
     readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
     readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
         ? pane.scan.textPreview
         : ""
 
-    onRowChanged: pane.requestTextPreview()
+    onPdfPageCountChanged: {
+        if (pane.pdfPageCount > 0 && pane.pdfPage >= pane.pdfPageCount) {
+            pane.pdfPage = pane.pdfPageCount - 1
+        }
+    }
+
+    onRowChanged: {
+        pane.pdfPage = 0
+        pane.requestTextPreview()
+    }
     Component.onCompleted: pane.requestTextPreview()
 
     radius: Theme.radius.panel
@@ -126,9 +146,25 @@ Rectangle {
                     Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
                 }
 
+                Image {
+                    id: pdfImage
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
+                    sourceSize.width: 1024
+                    sourceSize.height: 1024
+                    visible: pane.showPdf
+                    source: visible ? ("image://preview-pdf/" + pane.row.fileId + "/" + pane.pdfPage + "/" + (pane.scan ? pane.scan.sessionToken : 0)) : ""
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
+                }
+
                 BusyIndicator {
                     anchors.centerIn: parent
-                    running: (pane.showImage && large.status === Image.Loading) || pane.textLoading
+                    running: (pane.showImage && large.status === Image.Loading) ||
+                             (pane.showPdf && pdfImage.status === Image.Loading) || pane.textLoading
                     visible: running
                 }
 
@@ -150,7 +186,8 @@ Rectangle {
                     width: parent.width - 24
                     spacing: 6
                     visible: (pane.showImage && large.status === Image.Error) ||
-                             (!pane.showImage && !pane.textLoading && pane.textSnippet.length === 0)
+                             (pane.showPdf && pdfImage.status === Image.Error) ||
+                             (!pane.showImage && !pane.showPdf && !pane.textLoading && pane.textSnippet.length === 0)
 
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -166,8 +203,43 @@ Rectangle {
                         font.pixelSize: Theme.fontSize.caption
                         color: pane.tokens.textMuted
                         textFormat: Text.PlainText
-                        text: qsTr("No preview is available for this file.")
+                        text: pane.showPdf
+                              ? qsTr("This PDF cannot be previewed. It may be damaged or locked with a password.")
+                              : qsTr("No preview is available for this file.")
                     }
+                }
+            }
+
+            // PDF page navigation
+            Row {
+                width: parent.width
+                spacing: 8
+                visible: pane.showPdf && pane.pdfPageCount > 1
+
+                AppButton {
+                    tokens: pane.tokens
+                    compact: true
+                    text: "‹"
+                    enabled: pane.pdfPage > 0
+                    onClicked: pane.pdfPage = Math.max(0, pane.pdfPage - 1)
+                    Accessible.name: qsTr("Previous page")
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: Theme.fontSize.caption
+                    color: pane.tokens.textSecondary
+                    textFormat: Text.PlainText
+                    text: qsTr("Page %1 of %2").arg(pane.pdfPage + 1).arg(pane.pdfPageCount)
+                }
+
+                AppButton {
+                    tokens: pane.tokens
+                    compact: true
+                    text: "›"
+                    enabled: pane.pdfPage < pane.pdfPageCount - 1
+                    onClicked: pane.pdfPage = Math.min(pane.pdfPageCount - 1, pane.pdfPage + 1)
+                    Accessible.name: qsTr("Next page")
                 }
             }
 

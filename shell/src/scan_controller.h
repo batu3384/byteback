@@ -84,6 +84,8 @@ class ScanController : public QObject
     Q_PROPERTY(QString hexError READ hexError NOTIFY hexChanged)
     Q_PROPERTY(QString textPreview READ textPreview NOTIFY textPreviewChanged)
     Q_PROPERTY(bool textPreviewLoading READ textPreviewLoading NOTIFY textPreviewChanged)
+    Q_PROPERTY(int pdfPageCount READ pdfPageCount NOTIFY pdfPageCountChanged)
+    Q_PROPERTY(bool pdfPageCountLoading READ pdfPageCountLoading NOTIFY pdfPageCountChanged)
     Q_PROPERTY(QVariantList timelineEvents READ timelineEvents NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(qulonglong scanBadSectorCount READ scanBadSectorCount NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(QVariantList scanBadSectorLbas READ scanBadSectorLbas NOTIFY forensicTelemetryChanged)
@@ -127,6 +129,8 @@ public:
     QString hexError() const;
     QString textPreview() const;
     bool textPreviewLoading() const;
+    int pdfPageCount() const;
+    bool pdfPageCountLoading() const;
     QVariantList timelineEvents() const;
     qulonglong scanBadSectorCount() const;
     QVariantList scanBadSectorLbas() const;
@@ -175,6 +179,7 @@ public:
     Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
     Q_INVOKABLE QString readTextPreview(qulonglong fileId);
     Q_INVOKABLE void loadTextPreviewAsync(qulonglong fileId);
+    Q_INVOKABLE void loadPdfPageCountAsync(qulonglong fileId);
     Q_INVOKABLE void refreshForensicTelemetry();
     Q_INVOKABLE QString verifyActivityLog();
     Q_INVOKABLE void verifyActivityLogAsync();
@@ -247,6 +252,7 @@ signals:
     void expertBusyChanged();
     void hexChanged();
     void textPreviewChanged();
+    void pdfPageCountChanged();
     void forensicTelemetryChanged();
 
 protected:
@@ -350,6 +356,10 @@ private:
     QString textPreview_;
     bool textPreviewLoading_ = false;
     int textPreviewGeneration_ = 0;
+    QFuture<int> pdfPageCountFuture_;
+    int pdfPageCount_ = 0;
+    bool pdfPageCountLoading_ = false;
+    int pdfPageCountGeneration_ = 0;
     QVariantList timelineEvents_;
     qulonglong scanBadSectorCount_ = 0;
     QVariantList scanBadSectorLbas_;

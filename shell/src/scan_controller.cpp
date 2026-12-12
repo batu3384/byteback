@@ -37,7 +37,9 @@
 #include "diagnostics.h"
 #include "expert_format.h"
 #include "language_manager.h"
+#include "pdf_preview.h"
 #include "preview_gate.h"
+#include "file_reader.h"
 #include "recovery/path_util.h"
 #include "unlock_policy.h"
 
@@ -309,6 +311,8 @@ QVariantList ScanController::hexSearchHits() const { return hexSearchHits_; }
 QString ScanController::hexError() const { return hexError_; }
 QString ScanController::textPreview() const { return textPreview_; }
 bool ScanController::textPreviewLoading() const { return textPreviewLoading_; }
+int ScanController::pdfPageCount() const { return pdfPageCount_; }
+bool ScanController::pdfPageCountLoading() const { return pdfPageCountLoading_; }
 QVariantList ScanController::timelineEvents() const { return timelineEvents_; }
 qulonglong ScanController::scanBadSectorCount() const { return scanBadSectorCount_; }
 QVariantList ScanController::scanBadSectorLbas() const { return scanBadSectorLbas_; }
@@ -339,6 +343,9 @@ void ScanController::waitBackgroundFutures()
     }
     if (textPreviewFuture_.isRunning()) {
         textPreviewFuture_.waitForFinished();
+    }
+    if (pdfPageCountFuture_.isRunning()) {
+        pdfPageCountFuture_.waitForFinished();
     }
     for (auto& f : pendingHexFutures_) {
         if (f.isRunning()) f.waitForFinished();
@@ -1816,6 +1823,39 @@ void ScanController::loadTextPreviewAsync(qulonglong fileId)
         return QString::fromUtf8(utf8SafePrefix(buf, 16384));
     });
     watcher->setFuture(textPreviewFuture_);
+}
+
+void ScanController::loadPdfPageCountAsync(qulonglong fileId)
+{
+    const int gen = ++pdfPageCountGeneration_;
+    if (session_ == nullptr || fileId == 0) {
+        pdfPageCount_ = 0;
+        pdfPageCountLoading_ = false;
+        emit pdfPageCountChanged();
+        return;
+    }
+    pdfPageCount_ = 0;
+    pdfPageCountLoading_ = true;
+    emit pdfPageCountChanged();
+
+    auto gate = previewGate_;
+    auto* watcher = new QFutureWatcher<int>(this);
+    connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher, gen] {
+        const int count = watcher->result();
+        watcher->deleteLater();
+        if (gen != pdfPageCountGeneration_) return;
+        pdfPageCount_ = count;
+        pdfPageCountLoading_ = false;
+        emit pdfPageCountChanged();
+    });
+    pdfPageCountFuture_ = QtConcurrent::run([gate, fileId] {
+        if (!gate) return 0;
+        constexpr qsizetype kPdfCap = 16 * 1024 * 1024;
+        const QByteArray pdf = byteback::shell::readWholeFile(*gate, fileId, kPdfCap);
+        if (pdf.isEmpty()) return 0;
+        return byteback::shell::probePdfPageCount(pdf);
+    });
+    watcher->setFuture(pdfPageCountFuture_);
 }
 
 void ScanController::refreshForensicTelemetry()

@@ -28,10 +28,12 @@ PreviewRead readPreview(PreviewGate& gate, uint64_t fileId);
 // Serves image://preview/<fileId>/<generation>. Reads and decodes run on the
 // global thread pool. Results are delivered on the GUI thread, and a response
 // that was destroyed meanwhile is simply dropped.
+// With pdfMode the scheme is image://preview-pdf/<fileId>/<page>/<token> and
+// pages are rendered through the built-in WinRT PDF rasterizer.
 class PreviewImageProvider : public QQuickAsyncImageProvider
 {
 public:
-    explicit PreviewImageProvider(std::shared_ptr<PreviewGate> gate);
+    explicit PreviewImageProvider(std::shared_ptr<PreviewGate> gate, bool pdfMode = false);
 
     QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
 
@@ -40,7 +42,12 @@ private:
     std::shared_ptr<ThumbnailCache> cache_;
     QThreadPool pool_;
     QObject* completer_ = nullptr; // GUI-thread receiver of worker results
+    bool pdfMode_ = false;
 };
+
+// Reads up to maxBytes of one scanned file through chunked facade range reads.
+// Empty when the session is gone, the id is dead, or the file exceeds maxBytes.
+
 
 } // namespace byteback::shell
 
