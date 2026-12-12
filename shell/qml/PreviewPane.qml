@@ -39,6 +39,13 @@ Rectangle {
         return (pane.row.extension || "").toLowerCase() === "pdf"
     }
 
+    function isVideoFile() {
+        if (!pane.hasSelection) return false
+        var e = (pane.row.extension || "").toLowerCase()
+        return e === "mp4" || e === "mov" || e === "m4v" || e === "avi" ||
+               e === "wmv" || e === "mkv" || e === "mts" || e === "m2ts" || e === "3gp"
+    }
+
     function requestTextPreview() {
         if (pane.hasSelection && !pane.showImage && !pane.showPdf && pane.isTextFile() && pane.scan && pane.scan.loadTextPreviewAsync) {
             pane.scan.loadTextPreviewAsync(pane.row.fileId)
@@ -51,7 +58,8 @@ Rectangle {
     property int pdfPage: 0
     readonly property bool showPdf: pane.isPdfFile()
     readonly property int pdfPageCount: (pane.showPdf && pane.scan && pane.scan.pdfPageCount) ? pane.scan.pdfPageCount : 0
-    readonly property bool showImage: pane.isImageFile() && !pane.showPdf
+    readonly property bool showVideo: !pane.showPdf && pane.isVideoFile()
+    readonly property bool showImage: pane.isImageFile() && !pane.showPdf && !pane.showVideo
     readonly property bool showText: pane.hasSelection && !pane.showImage && pane.isTextFile()
     readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
     readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
@@ -161,10 +169,26 @@ Rectangle {
                     Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
                 }
 
+                Image {
+                    id: videoImage
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
+                    sourceSize.width: 1024
+                    sourceSize.height: 1024
+                    visible: pane.showVideo
+                    source: visible ? ("image://preview-video/" + pane.row.fileId + "/" + pane.row.sizeBytes + "/" + (pane.scan ? pane.scan.sessionToken : 0)) : ""
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
+                }
+
                 BusyIndicator {
                     anchors.centerIn: parent
                     running: (pane.showImage && large.status === Image.Loading) ||
-                             (pane.showPdf && pdfImage.status === Image.Loading) || pane.textLoading
+                             (pane.showPdf && pdfImage.status === Image.Loading) ||
+                             (pane.showVideo && videoImage.status === Image.Loading) || pane.textLoading
                     visible: running
                 }
 
@@ -187,7 +211,8 @@ Rectangle {
                     spacing: 6
                     visible: (pane.showImage && large.status === Image.Error) ||
                              (pane.showPdf && pdfImage.status === Image.Error) ||
-                             (!pane.showImage && !pane.showPdf && !pane.textLoading && pane.textSnippet.length === 0)
+                             (pane.showVideo && videoImage.status === Image.Error) ||
+                             (!pane.showImage && !pane.showPdf && !pane.showVideo && !pane.textLoading && pane.textSnippet.length === 0)
 
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter

@@ -8,6 +8,7 @@
 #include "imager/ewf_reader.h"
 #include "byteback_io.h"
 #include "byteback_smart.h"
+#include "forensic/hex_templates.h"
 #include "fs/partition_scanner.h"
 #include "fs/raid_detect.h"
 #include "fs/virtual_raid.h"
@@ -476,7 +477,32 @@ int bb_read_source_range(const char* source_id, uint64_t offset, uint32_t len,
     return 0;
 }
 
+int bb_hex_decode_template(const uint8_t* data, uint32_t len, const char* template_name,
+                           char* json_out, uint32_t json_cap) {
+    if (!data || len == 0 || !json_out || json_cap == 0) {
+        setError("bb_hex_decode_template: invalid argument");
+        return -1;
+    }
+    const byteback::HexTemplateResult result =
+        (template_name && template_name[0] != '\0')
+            ? byteback::decodeHexTemplate(data, len, template_name)
+            : byteback::detectHexTemplate(data, len);
+    if (!result.matched) {
+        setError("bb_hex_decode_template: no structure recognized");
+        return -1;
+    }
+    const std::string json = byteback::hexTemplateToJson(result);
+    if (json.size() + 1 > json_cap) {
+        setError("bb_hex_decode_template: output buffer too small");
+        return -2;
+    }
+    std::memcpy(json_out, json.data(), json.size());
+    json_out[json.size()] = '\0';
+    return static_cast<int>(json.size());
+}
+
 int bb_hex_search_source(const char* source_id, const uint8_t* needle, uint32_t needle_len,
+
                          uint64_t* out_offsets, uint32_t max_hits, uint32_t* out_count) {
     if (!source_id || source_id[0] == '\0' || !needle || needle_len == 0 ||
         needle_len > byteback::kHexSearchMaxNeedle || !out_offsets || max_hits == 0 || !out_count) {

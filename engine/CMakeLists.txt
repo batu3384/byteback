@@ -100,6 +100,7 @@ set(CORE_SOURCES
   src/scan_coordinator.cpp
   src/scan/dedup_index.cpp
   src/forensic/audit_logger.cpp
+  src/forensic/hex_templates.cpp
   src/forensic/nsrl_lookup.cpp
   src/recovery/recovery_engine.cpp
   src/recovery/path_util.cpp
@@ -248,6 +249,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_structural_parsers.cpp
     tests/test_video_reconstructor.cpp
     tests/test_media_repair.cpp
+    tests/test_hex_templates.cpp
     tests/test_carve_parallel.cpp
     tests/test_dedup_index.cpp
     tests/test_discovery_sources.cpp

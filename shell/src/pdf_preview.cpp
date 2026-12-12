@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
-#include <future>
+#include <mutex>
+#include <thread>
 
 namespace wrt = winrt::Windows;
 
@@ -102,15 +104,42 @@ QImage renderPdfPage(const QByteArray& pdfBytes, int pageIndex, int maxEdge,
     if (!pdfBytes.startsWith("%PDF-")) return {};
     if (maxEdge <= 0) maxEdge = 1024;
 
-    // Watchdog: render on a nested task so a wedged WinRT call cannot pin the
-    // preview pool forever. The abandoned task ends when the async op ends.
-    auto task = std::async(std::launch::async, [&] {
-        return renderImpl(pdfBytes, pageIndex, maxEdge, pageCountOut);
+    // Watchdog: render on a joinable-or-detached thread. std::async is wrong
+    // here — its future destructor blocks, so a wedged WinRT call would pin
+    // the preview worker despite the timeout. On timeout the thread is
+    // detached; WinRT async operations unwind on their own eventually.
+    struct RenderState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        QImage image;
+        int pageCount = 0;
+    };
+    auto state = std::make_shared<RenderState>();
+    const QByteArray bytesCopy(pdfBytes); // detached worker must own its input
+    std::thread worker([state, bytesCopy, pageIndex, maxEdge] {
+        int pageCount = 0;
+        const QImage img = renderImpl(bytesCopy, pageIndex, maxEdge, &pageCount);
+        {
+            std::lock_guard lock(state->mutex);
+            state->image = img;
+            state->pageCount = pageCount;
+            state->done = true;
+        }
+        state->cv.notify_one();
     });
-    if (task.wait_for(std::chrono::milliseconds(kRenderTimeoutMs)) != std::future_status::ready) {
-        return {};
+    {
+        std::unique_lock lock(state->mutex);
+        if (state->cv.wait_for(lock, std::chrono::milliseconds(kRenderTimeoutMs),
+                               [&] { return state->done; })) {
+            if (pageCountOut) *pageCountOut = state->pageCount;
+            lock.unlock();
+            worker.join();
+            return state->image;
+        }
     }
-    return task.get();
+    worker.detach();
+    return {};
 }
 
 int probePdfPageCount(const QByteArray& pdfBytes)

@@ -548,122 +548,137 @@
 <context>
     <name>ExpertPage</name>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="48"/>
+        <location filename="../qml/ExpertPage.qml" line="82"/>
         <source>Choose where to save the CSV file</source>
         <translation>CSV dosyasının kaydedileceği yeri seçin</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="80"/>
+        <location filename="../qml/ExpertPage.qml" line="114"/>
         <source>Expert hex inspector</source>
         <translation>Uzman hex inceleyici</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="90"/>
+        <location filename="../qml/ExpertPage.qml" line="124"/>
         <source>Raw source: %1</source>
         <translation>Ham kaynak: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="90"/>
+        <location filename="../qml/ExpertPage.qml" line="124"/>
         <source>No active source</source>
         <translation>Etkin kaynak yok</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="91"/>
+        <location filename="../qml/ExpertPage.qml" line="125"/>
         <source>Select a file in the results to inspect its bytes.</source>
         <translation>Baytlarını incelemek için sonuçlardan bir dosya seçin.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="106"/>
+        <location filename="../qml/ExpertPage.qml" line="140"/>
         <source>Selected file</source>
         <translation>Seçili dosya</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="120"/>
+        <location filename="../qml/ExpertPage.qml" line="154"/>
         <source>Raw source</source>
         <translation>Ham kaynak</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="152"/>
+        <location filename="../qml/ExpertPage.qml" line="186"/>
         <source>Prev</source>
         <translation>Önceki</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="162"/>
+        <location filename="../qml/ExpertPage.qml" line="196"/>
         <source>Next</source>
         <translation>Sonraki</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="173"/>
+        <location filename="../qml/ExpertPage.qml" line="207"/>
         <source>Hex page size</source>
         <translation>Hex sayfa boyutu</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="185"/>
+        <location filename="../qml/ExpertPage.qml" line="219"/>
         <source>0x0</source>
         <translation>0x0</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="186"/>
+        <location filename="../qml/ExpertPage.qml" line="220"/>
         <source>Hex byte offset</source>
         <translation>Onaltılık bayt konumu</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="197"/>
+        <location filename="../qml/ExpertPage.qml" line="231"/>
         <source>Jump</source>
         <translation>Git</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="215"/>
+        <location filename="../qml/ExpertPage.qml" line="249"/>
         <source>Entropy: %1 / 8.00 (%2 B)</source>
         <translation>Entropi: %1 / 8.00 (%2 B)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="252"/>
+        <location filename="../qml/ExpertPage.qml" line="286"/>
         <source>Search raw source hex pattern (e.g. 50 4B 03 04)</source>
         <translation>Ham kaynakta hex deseni ara (örn. 50 4B 03 04)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="253"/>
+        <location filename="../qml/ExpertPage.qml" line="287"/>
         <source>Search raw source ASCII text</source>
         <translation>Ham kaynakta ASCII metin ara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="254"/>
+        <location filename="../qml/ExpertPage.qml" line="288"/>
         <source>Raw source search pattern</source>
         <translation>Ham kaynak arama deseni</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="267"/>
+        <location filename="../qml/ExpertPage.qml" line="301"/>
         <source>Hex bytes</source>
         <translation>Hex baytlar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="275"/>
+        <location filename="../qml/ExpertPage.qml" line="309"/>
         <source>Search source</source>
         <translation>Kaynağı ara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="294"/>
+        <location filename="../qml/ExpertPage.qml" line="328"/>
         <source>%1 match(es):</source>
         <translation>%1 eşleşme:</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="360"/>
+        <location filename="../qml/ExpertPage.qml" line="394"/>
         <source>No bytes to show.</source>
         <translation>Gösterilecek bayt yok.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="383"/>
+        <location filename="../qml/ExpertPage.qml" line="426"/>
+        <source>STRUCTURE</source>
+        <translation>YAPI</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertPage.qml" line="446"/>
+        <source>Structure template</source>
+        <translation>Yapı kalıbı</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertPage.qml" line="468"/>
+        <source>No structure recognized at this offset.</source>
+        <translation>Bu konumda tanınan bir yapı yok.</translation>
+    </message>
+    <message>
+        <location filename="../qml/ExpertPage.qml" line="568"/>
         <source>Verify activity log</source>
         <translation>Etkinlik günlüğünü doğrula</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="393"/>
+        <location filename="../qml/ExpertPage.qml" line="578"/>
         <source>Export results to CSV</source>
         <translation>Sonuçları CSV&apos;ye aktar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertPage.qml" line="443"/>
+        <location filename="../qml/ExpertPage.qml" line="628"/>
         <source>Back to files</source>
         <translation>Dosyalara dön</translation>
     </message>
@@ -1015,83 +1030,84 @@
 <context>
     <name>PreviewPane</name>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="107"/>
+        <location filename="../qml/PreviewPane.qml" line="115"/>
         <source>Select a file to see its preview.</source>
         <translation>Önizlemesini görmek için bir dosya seçin.</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="146"/>
-        <location filename="../qml/PreviewPane.qml" line="161"/>
+        <location filename="../qml/PreviewPane.qml" line="154"/>
+        <location filename="../qml/PreviewPane.qml" line="169"/>
+        <location filename="../qml/PreviewPane.qml" line="184"/>
         <source>Preview of %1</source>
         <translation>%1 önizlemesi</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="207"/>
+        <location filename="../qml/PreviewPane.qml" line="232"/>
         <source>This PDF cannot be previewed. It may be damaged or locked with a password.</source>
         <translation>Bu PDF önizlenemiyor. Dosya hasarlı ya da parola korumalı olabilir.</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="208"/>
+        <location filename="../qml/PreviewPane.qml" line="233"/>
         <source>No preview is available for this file.</source>
         <translation>Bu dosya için önizleme kullanılamıyor.</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="225"/>
+        <location filename="../qml/PreviewPane.qml" line="250"/>
         <source>Previous page</source>
         <translation>Önceki sayfa</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="233"/>
+        <location filename="../qml/PreviewPane.qml" line="258"/>
         <source>Page %1 of %2</source>
         <translation>Sayfa %1/%2</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="242"/>
+        <location filename="../qml/PreviewPane.qml" line="267"/>
         <source>Next page</source>
         <translation>Sonraki sayfa</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="263"/>
+        <location filename="../qml/PreviewPane.qml" line="288"/>
         <source>Good chance</source>
         <translation>Yüksek şans</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="264"/>
+        <location filename="../qml/PreviewPane.qml" line="289"/>
         <source>Fair chance</source>
         <translation>Orta şans</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="264"/>
+        <location filename="../qml/PreviewPane.qml" line="289"/>
         <source>Low chance</source>
         <translation>Düşük şans</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="277"/>
+        <location filename="../qml/PreviewPane.qml" line="302"/>
         <source>Deleted</source>
         <translation>Silinmiş</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="277"/>
+        <location filename="../qml/PreviewPane.qml" line="302"/>
         <source>Existing</source>
         <translation>Mevcut</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="305"/>
+        <location filename="../qml/PreviewPane.qml" line="330"/>
         <source>SIZE</source>
         <translation>BOYUT</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="328"/>
+        <location filename="../qml/PreviewPane.qml" line="353"/>
         <source>LOCATION</source>
         <translation>KONUM</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="352"/>
+        <location filename="../qml/PreviewPane.qml" line="377"/>
         <source>DETAILS</source>
         <translation>AYRINTILAR</translation>
     </message>
     <message>
-        <location filename="../qml/PreviewPane.qml" line="276"/>
+        <location filename="../qml/PreviewPane.qml" line="301"/>
         <source>Reconstructed</source>
         <translation>Yeniden oluşturulmuş</translation>
     </message>
@@ -1754,203 +1770,203 @@
 <context>
     <name>ScanController</name>
     <message>
-        <location filename="../src/scan_controller.cpp" line="484"/>
+        <location filename="../src/scan_controller.cpp" line="486"/>
         <source>No drive selected</source>
         <translation>Sürücü seçilmedi</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="535"/>
+        <location filename="../src/scan_controller.cpp" line="537"/>
         <source>Cannot verify where scan metadata would be written</source>
         <translation>Tarama verilerinin yazılacağı yer doğrulanamadı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="570"/>
+        <location filename="../src/scan_controller.cpp" line="572"/>
         <source>Cannot create scan metadata directory</source>
         <translation>Tarama veri klasörü oluşturulamadı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="607"/>
+        <location filename="../src/scan_controller.cpp" line="609"/>
         <source>Enter the password to scan this encrypted drive.</source>
         <translation>Bu şifreli sürücüyü taramak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="915"/>
+        <location filename="../src/scan_controller.cpp" line="917"/>
         <source>Scan failed</source>
         <translation>Tarama başarısız oldu</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1083"/>
+        <location filename="../src/scan_controller.cpp" line="1085"/>
         <source>Search stopped. Start it again to search the content.</source>
         <translation>Arama durduruldu. İçeriği aramak için yeniden başlatın.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1257"/>
+        <location filename="../src/scan_controller.cpp" line="1259"/>
         <source>Finish or stop the active operation before opening another session.</source>
         <translation>Başka bir oturum açmadan önce etkin işlemi tamamlayın veya durdurun.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1261"/>
+        <location filename="../src/scan_controller.cpp" line="1263"/>
         <source>Invalid session identifier.</source>
         <translation>Geçersiz oturum kimliği.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1269"/>
+        <location filename="../src/scan_controller.cpp" line="1271"/>
         <source>This saved session is missing or unreadable.</source>
         <translation>Bu kayıtlı oturum eksik veya okunamıyor.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1275"/>
+        <location filename="../src/scan_controller.cpp" line="1277"/>
         <source>This saved session metadata is incomplete.</source>
         <translation>Bu kayıtlı oturumun bilgileri eksik.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1289"/>
+        <location filename="../src/scan_controller.cpp" line="1291"/>
         <source>Enter the password to open this encrypted session.</source>
         <translation>Bu şifreli oturumu açmak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1486"/>
+        <location filename="../src/scan_controller.cpp" line="1488"/>
         <source>Not enough free space in the chosen folder. Free up space or pick another drive.</source>
         <translation>Seçilen klasörde yeterli boş alan yok. Yer açın veya başka bir sürücü seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1488"/>
+        <location filename="../src/scan_controller.cpp" line="1490"/>
         <source>The chosen folder could not be found. Pick an existing folder on another drive.</source>
         <translation>Seçilen klasör bulunamadı. Başka bir sürücüde var olan bir klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1491"/>
+        <location filename="../src/scan_controller.cpp" line="1493"/>
         <source>This folder is on the drive you are recovering from. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma yapılan sürücü üzerinde. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1493"/>
+        <location filename="../src/scan_controller.cpp" line="1495"/>
         <source>This folder cannot be used for recovery. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma için kullanılamaz. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1542"/>
+        <location filename="../src/scan_controller.cpp" line="1544"/>
         <source>Recovered</source>
         <translation>Kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1542"/>
+        <location filename="../src/scan_controller.cpp" line="1544"/>
         <source>Recovered (repaired)</source>
         <translation>KurtarÄ±ldÄ± (onarÄ±ldÄ±)</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1545"/>
+        <location filename="../src/scan_controller.cpp" line="1547"/>
         <source>Not recovered. The file&apos;s data is no longer on this drive.</source>
         <translation>Kurtarılamadı. Dosyanın verisi artık bu sürücüde değil.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1548"/>
+        <location filename="../src/scan_controller.cpp" line="1550"/>
         <source>Not recovered. The file could not be saved to this folder.</source>
         <translation>Kurtarılamadı. Dosya bu klasöre kaydedilemedi.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1551"/>
+        <location filename="../src/scan_controller.cpp" line="1553"/>
         <source>Skipped. A file with the same name already exists.</source>
         <translation>Atlandı. Aynı adlı bir dosya zaten var.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1554"/>
+        <location filename="../src/scan_controller.cpp" line="1556"/>
         <source>Not recovered. Recovery stopped. Any partial copy is incomplete.</source>
         <translation>Kurtarılamadı. Kurtarma durduruldu. Kısmi kopyalar eksiktir.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1601"/>
+        <location filename="../src/scan_controller.cpp" line="1603"/>
         <source>Could not read this file. %1</source>
         <translation>Bu dosya okunamadı. %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1611"/>
-        <location filename="../src/scan_controller.cpp" line="1635"/>
+        <location filename="../src/scan_controller.cpp" line="1613"/>
+        <location filename="../src/scan_controller.cpp" line="1637"/>
         <source>No scan session is active.</source>
         <translation>Etkin bir tarama oturumu yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1640"/>
+        <location filename="../src/scan_controller.cpp" line="1642"/>
         <source>No source drive or image is loaded.</source>
         <translation>Yüklü bir kaynak sürücü veya imaj yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1703"/>
+        <location filename="../src/scan_controller.cpp" line="1760"/>
         <source>Enter a hex or text pattern to search.</source>
         <translation>Aramak için bir onaltılık desen veya metin girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1715"/>
+        <location filename="../src/scan_controller.cpp" line="1772"/>
         <source>Enter an even number of valid hexadecimal characters (e.g. 89 50 4E 47).</source>
         <translation>Çift sayıda geçerli onaltılık karakter girin (örn. 89 50 4E 47).</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1721"/>
-        <location filename="../src/scan_controller.cpp" line="1728"/>
+        <location filename="../src/scan_controller.cpp" line="1778"/>
+        <location filename="../src/scan_controller.cpp" line="1785"/>
         <source>Pattern must be between 1 and 64 bytes.</source>
         <translation>Desen 1 ile 64 bayt arasında olmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1900"/>
+        <location filename="../src/scan_controller.cpp" line="1957"/>
         <source>Start a scan first; there is no activity log yet.</source>
         <translation>Önce bir tarama başlatın; henüz etkinlik günlüğü yok.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1907"/>
-        <location filename="../src/scan_controller.cpp" line="1942"/>
+        <location filename="../src/scan_controller.cpp" line="1964"/>
+        <location filename="../src/scan_controller.cpp" line="1999"/>
         <source>Activity log verified: %1 entries, no changes detected.</source>
         <translation>Etkinlik günlüğü doğrulandı: %1 kayıt, değişiklik saptanmadı.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1910"/>
-        <location filename="../src/scan_controller.cpp" line="1945"/>
+        <location filename="../src/scan_controller.cpp" line="1967"/>
+        <location filename="../src/scan_controller.cpp" line="2002"/>
         <source>Activity log check failed at line %1: %2</source>
         <translation>Etkinlik günlüğü denetimi %1. satırda başarısız: %2</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1914"/>
-        <location filename="../src/scan_controller.cpp" line="1949"/>
+        <location filename="../src/scan_controller.cpp" line="1971"/>
+        <location filename="../src/scan_controller.cpp" line="2006"/>
         <source>Activity log check failed: %1</source>
         <translation>Etkinlik günlüğü denetimi başarısız: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1923"/>
+        <location filename="../src/scan_controller.cpp" line="1980"/>
         <source>Checking activity log…</source>
         <translation>Etkinlik günlüğü denetleniyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2035"/>
+        <location filename="../src/scan_controller.cpp" line="2092"/>
         <source>Export failed. Choose a folder on a different drive and try again.</source>
         <translation>Dışa aktarma başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2042"/>
+        <location filename="../src/scan_controller.cpp" line="2099"/>
         <source>Exporting CSV…</source>
         <translation>CSV dışa aktarılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2053"/>
+        <location filename="../src/scan_controller.cpp" line="2110"/>
         <source>Export failed. Choose another folder and try again.</source>
         <translation>Dışa aktarma başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2054"/>
-        <location filename="../src/scan_controller.cpp" line="2209"/>
+        <location filename="../src/scan_controller.cpp" line="2111"/>
+        <location filename="../src/scan_controller.cpp" line="2266"/>
         <source>Saved %1</source>
         <translation>Kaydedildi: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2189"/>
+        <location filename="../src/scan_controller.cpp" line="2246"/>
         <source>Report failed. Choose a folder on a different drive and try again.</source>
         <translation>Rapor başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2196"/>
+        <location filename="../src/scan_controller.cpp" line="2253"/>
         <source>Writing report…</source>
         <translation>Rapor yazılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2208"/>
+        <location filename="../src/scan_controller.cpp" line="2265"/>
         <source>Report failed. Choose another folder and try again.</source>
         <translation>Rapor başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>

@@ -82,6 +82,8 @@ class ScanController : public QObject
     Q_PROPERTY(double hexEntropy READ hexEntropy NOTIFY hexChanged)
     Q_PROPERTY(QVariantList hexSearchHits READ hexSearchHits NOTIFY hexChanged)
     Q_PROPERTY(QString hexError READ hexError NOTIFY hexChanged)
+    Q_PROPERTY(QString hexTemplateJson READ hexTemplateJson NOTIFY hexTemplateChanged)
+    Q_PROPERTY(bool hexTemplateLoading READ hexTemplateLoading NOTIFY hexTemplateChanged)
     Q_PROPERTY(QString textPreview READ textPreview NOTIFY textPreviewChanged)
     Q_PROPERTY(bool textPreviewLoading READ textPreviewLoading NOTIFY textPreviewChanged)
     Q_PROPERTY(int pdfPageCount READ pdfPageCount NOTIFY pdfPageCountChanged)
@@ -128,6 +130,8 @@ public:
     QVariantList hexSearchHits() const;
     QString hexError() const;
     QString textPreview() const;
+    QString hexTemplateJson() const;
+    bool hexTemplateLoading() const;
     bool textPreviewLoading() const;
     int pdfPageCount() const;
     bool pdfPageCountLoading() const;
@@ -177,6 +181,7 @@ public:
     Q_INVOKABLE void loadHexPageAsync(qulonglong fileId, qulonglong offset, int pageSize = 512,
                                       bool rawSource = false);
     Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
+    Q_INVOKABLE void decodeHexTemplateAsync(const QString& templateName);
     Q_INVOKABLE QString readTextPreview(qulonglong fileId);
     Q_INVOKABLE void loadTextPreviewAsync(qulonglong fileId);
     Q_INVOKABLE void loadPdfPageCountAsync(qulonglong fileId);
@@ -251,6 +256,7 @@ signals:
     void encryptionProbeChanged();
     void expertBusyChanged();
     void hexChanged();
+    void hexTemplateChanged();
     void textPreviewChanged();
     void pdfPageCountChanged();
     void forensicTelemetryChanged();
@@ -349,6 +355,12 @@ private:
     double hexEntropy_ = 0.0;
     QVariantList hexSearchHits_;
     QString hexError_;
+    QString hexTemplateJson_;
+    bool hexTemplateLoading_ = false;
+    int hexTemplateGeneration_ = 0;
+    qulonglong hexFileId_ = 0;
+    int hexPageSize_ = 512;
+    bool hexRawSource_ = false;
     int hexGeneration_ = 0;
     QVector<QFuture<QVariantMap>> pendingHexFutures_;
     QVector<QFuture<int>> pendingEncFutures_;

@@ -676,6 +676,16 @@ int bb_hex_search_source(const char* source_id, const uint8_t* needle, uint32_t 
 /* Shannon entropy of data in bits/byte (0.0..8.0). */
 double bb_calc_entropy(const uint8_t* data, uint32_t len);
 
+/*
+ * Decodes a binary structure template at the start of data into JSON
+ * {"template":name,"fields":[{name,offset,length,hex,value}]}.
+ * template_name NULL/empty auto-detects. Returns the JSON byte count
+ * written (excluding the null terminator), -1 when nothing matches or
+ * the template is unknown, -2 when json_cap is too small.
+ */
+int bb_hex_decode_template(const uint8_t* data, uint32_t len, const char* template_name,
+                           char* json_out, uint32_t json_cap);
+
 /* Case metadata stored in the session database (metadata_store_case). */
 typedef struct {
   char case_number[128];

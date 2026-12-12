@@ -309,6 +309,8 @@ int ScanController::hexBytesRead() const { return hexBytesRead_; }
 double ScanController::hexEntropy() const { return hexEntropy_; }
 QVariantList ScanController::hexSearchHits() const { return hexSearchHits_; }
 QString ScanController::hexError() const { return hexError_; }
+QString ScanController::hexTemplateJson() const { return hexTemplateJson_; }
+bool ScanController::hexTemplateLoading() const { return hexTemplateLoading_; }
 QString ScanController::textPreview() const { return textPreview_; }
 bool ScanController::textPreviewLoading() const { return textPreviewLoading_; }
 int ScanController::pdfPageCount() const { return pdfPageCount_; }
@@ -1642,6 +1644,9 @@ void ScanController::loadHexPageAsync(qulonglong fileId, qulonglong offset, int 
         return;
     }
     const int gen = ++hexGeneration_;
+    hexFileId_ = fileId;
+    hexPageSize_ = pageSize;
+    hexRawSource_ = rawSource;
     hexLoading_ = true;
     hexError_.clear();
     emit hexChanged();
@@ -1694,6 +1699,58 @@ void ScanController::loadHexPageAsync(qulonglong fileId, qulonglong offset, int 
         return out;
     });
     pendingHexFutures_.append(fut);
+    watcher->setFuture(fut);
+}
+
+void ScanController::decodeHexTemplateAsync(const QString& templateName)
+{
+    if (!hexRawSource_ && session_ == nullptr) {
+        hexTemplateJson_.clear();
+        hexTemplateLoading_ = false;
+        emit hexTemplateChanged();
+        return;
+    }
+    const int gen = ++hexTemplateGeneration_;
+    hexTemplateLoading_ = true;
+    emit hexTemplateChanged();
+
+    bb_scan_session* sess = session_;
+    const QByteArray srcUtf8 = driveId_.toUtf8();
+    const qulonglong fileId = hexFileId_;
+    const qulonglong offset = hexOffset_;
+    const bool rawSource = hexRawSource_;
+    const QByteArray nameUtf8 = templateName.toUtf8();
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, gen] {
+        const QString json = watcher->result();
+        watcher->deleteLater();
+        if (gen != hexTemplateGeneration_) return;
+        hexTemplateJson_ = json;
+        hexTemplateLoading_ = false;
+        emit hexTemplateChanged();
+    });
+    const QFuture<QString> fut = QtConcurrent::run(
+        [sess, srcUtf8, fileId, offset, rawSource, nameUtf8] {
+            // Templates run past one sector rarely; 4 KiB covers every decoder.
+            constexpr uint32_t kCap = 4096;
+            QByteArray buffer(static_cast<qsizetype>(kCap), Qt::Uninitialized);
+            uint32_t got = 0;
+            const int rc = rawSource
+                ? bb_read_source_range(srcUtf8.constData(), offset, kCap,
+                                       reinterpret_cast<uint8_t*>(buffer.data()), &got)
+                : bb_read_file_range(sess, fileId, offset, kCap,
+                                     reinterpret_cast<uint8_t*>(buffer.data()), &got);
+            if (rc != 0 || got == 0) return QString();
+            // bb_read_file_range clamps each call to 64 KiB, so one read is enough.
+            QByteArray json(32768, Qt::Uninitialized);
+            const int n = bb_hex_decode_template(
+                reinterpret_cast<const uint8_t*>(buffer.constData()), got,
+                nameUtf8.isEmpty() ? nullptr : nameUtf8.constData(),
+                json.data(), static_cast<uint32_t>(json.size()));
+            if (n <= 0) return QString();
+            json.truncate(n);
+            return QString::fromUtf8(json);
+        });
     watcher->setFuture(fut);
 }
 

@@ -33,7 +33,7 @@ PreviewRead readPreview(PreviewGate& gate, uint64_t fileId);
 class PreviewImageProvider : public QQuickAsyncImageProvider
 {
 public:
-    explicit PreviewImageProvider(std::shared_ptr<PreviewGate> gate, bool pdfMode = false);
+    explicit PreviewImageProvider(std::shared_ptr<PreviewGate> gate, int mode = 0);
 
     QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
 
@@ -42,7 +42,7 @@ private:
     std::shared_ptr<ThumbnailCache> cache_;
     QThreadPool pool_;
     QObject* completer_ = nullptr; // GUI-thread receiver of worker results
-    bool pdfMode_ = false;
+    int mode_ = 0; // 0 = image, 1 = pdf, 2 = video
 };
 
 // Reads up to maxBytes of one scanned file through chunked facade range reads.

@@ -38,7 +38,8 @@ void installPreviewProvider(QQmlApplicationEngine& engine)
     static const auto gate = std::make_shared<byteback::shell::PreviewGate>();
     ScanController::bindPreviewGate(gate);
     engine.addImageProvider(QStringLiteral("preview"), new byteback::shell::PreviewImageProvider(gate));
-    engine.addImageProvider(QStringLiteral("preview-pdf"), new byteback::shell::PreviewImageProvider(gate, true));
+    engine.addImageProvider(QStringLiteral("preview-pdf"), new byteback::shell::PreviewImageProvider(gate, 1));
+    engine.addImageProvider(QStringLiteral("preview-video"), new byteback::shell::PreviewImageProvider(gate, 2));
 }
 
 bool firstDrivePayloadRoundTripped(const DrivesModel& model)

@@ -90,7 +90,9 @@ if (Test-Path $QmakePath) {
     $QtVersion,
     $QtArch,
     '-O',
-    $QtRoot
+    $QtRoot,
+    '--modules',
+    'qtimageformats'
   )
   & $python @installArgs
   if ($LASTEXITCODE -ne 0) {

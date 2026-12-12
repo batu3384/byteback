@@ -1,0 +1,475 @@
+// Structure templates for the expert hex view. Pure byte decoding — no disk
+// access, no allocation beyond the result vector. Every template bounds-checks
+// its fields against the input length, so truncated or hostile input decodes
+// to fewer fields, never to a crash.
+#include "forensic/hex_templates.h"
+
+#include <cstdio>
+#include <cstring>
+
+namespace byteback {
+
+namespace {
+
+uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t le32(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+uint64_t le64(const uint8_t* p)
+{
+    return static_cast<uint64_t>(le32(p)) | (static_cast<uint64_t>(le32(p + 4)) << 32);
+}
+uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+uint32_t be32(const uint8_t* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+uint64_t be64(const uint8_t* p)
+{
+    return (static_cast<uint64_t>(be32(p)) << 32) | be32(p + 4);
+}
+
+std::string hexOf(const uint8_t* data, uint32_t len)
+{
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (uint32_t i = 0; i < len; ++i) {
+        out += digits[data[i] >> 4];
+        out += digits[data[i] & 0xF];
+    }
+    return out;
+}
+
+std::string asciiOf(const uint8_t* data, uint32_t len)
+{
+    std::string out;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (data[i] == 0) break;
+        out += (data[i] >= 32 && data[i] < 127) ? static_cast<char>(data[i]) : '.';
+    }
+    // Trim trailing spaces for the fixed-padded OEM fields.
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+enum class FieldType { U8, U16LE, U32LE, U64LE, I8, U16BE, U32BE, U64BE, Ascii, Hex, Guid };
+
+struct FieldDef {
+    const char* name;
+    uint32_t offset;
+    uint32_t length; // byte length in the structure (int types ignore over-length)
+    FieldType type;
+};
+
+// Reads field bytes when fully inside the input, formats hex + decoded value.
+bool decodeField(const uint8_t* data, uint32_t len, const FieldDef& def, HexTemplateField& out)
+{
+    if (def.offset >= len || len - def.offset < def.length) return false;
+    const uint8_t* p = data + def.offset;
+    out.name = def.name;
+    out.offset = def.offset;
+    out.length = def.length;
+    out.rawHex = hexOf(p, def.length > 32 ? 32 : def.length);
+
+    char num[48];
+    switch (def.type) {
+    case FieldType::U8:
+        std::snprintf(num, sizeof num, "%u", p[0]);
+        out.decoded = num;
+        break;
+    case FieldType::I8:
+        std::snprintf(num, sizeof num, "%d", static_cast<int8_t>(p[0]));
+        out.decoded = num;
+        break;
+    case FieldType::U16LE:
+        std::snprintf(num, sizeof num, "%u", le16(p));
+        out.decoded = num;
+        break;
+    case FieldType::U32LE:
+        std::snprintf(num, sizeof num, "%u", le32(p));
+        out.decoded = num;
+        break;
+    case FieldType::U64LE:
+        std::snprintf(num, sizeof num, "%llu", static_cast<unsigned long long>(le64(p)));
+        out.decoded = num;
+        break;
+    case FieldType::U16BE:
+        std::snprintf(num, sizeof num, "%u", be16(p));
+        out.decoded = num;
+        break;
+    case FieldType::U32BE:
+        std::snprintf(num, sizeof num, "%u", be32(p));
+        out.decoded = num;
+        break;
+    case FieldType::U64BE:
+        std::snprintf(num, sizeof num, "%llu", static_cast<unsigned long long>(be64(p)));
+        out.decoded = num;
+        break;
+    case FieldType::Ascii:
+        out.decoded = asciiOf(p, def.length);
+        break;
+    case FieldType::Hex:
+        out.decoded = hexOf(p, def.length);
+        break;
+    case FieldType::Guid: {
+        if (def.length < 16) return false;
+        std::snprintf(num, sizeof num,
+                      "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                      le32(p), le16(p + 4), le16(p + 6), p[8], p[9],
+                      p[10], p[11], p[12], p[13], p[14], p[15]);
+        out.decoded = num;
+        break;
+    }
+    }
+    return true;
+}
+
+HexTemplateResult decodeFields(const char* name, const uint8_t* data, uint32_t len,
+                               const FieldDef* defs, size_t count)
+{
+    HexTemplateResult result;
+    result.matched = true;
+    result.templateName = name;
+    for (size_t i = 0; i < count; ++i) {
+        HexTemplateField field;
+        if (decodeField(data, len, defs[i], field)) {
+            result.fields.push_back(std::move(field));
+        }
+    }
+    return result;
+}
+
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+const FieldDef kNtfsBoot[] = {
+    {"Jump instruction", 0, 3, FieldType::Hex},
+    {"OEM ID", 3, 8, FieldType::Ascii},
+    {"Bytes per sector", 11, 2, FieldType::U16LE},
+    {"Sectors per cluster", 13, 1, FieldType::U8},
+    {"Media descriptor", 21, 1, FieldType::Hex},
+    {"Total sectors", 40, 8, FieldType::U64LE},
+    {"MFT cluster", 48, 8, FieldType::U64LE},
+    {"MFT mirror cluster", 56, 8, FieldType::U64LE},
+    {"Clusters per MFT record", 64, 1, FieldType::I8},
+    {"Clusters per index record", 68, 1, FieldType::I8},
+    {"Volume serial", 72, 8, FieldType::Hex},
+    {"Boot signature", 510, 2, FieldType::Hex},
+};
+
+const FieldDef kMftRecord[] = {
+    {"Signature", 0, 4, FieldType::Ascii},
+    {"Fixup array offset", 4, 2, FieldType::U16LE},
+    {"Fixup entries", 6, 2, FieldType::U16LE},
+    {"Log file sequence", 8, 8, FieldType::U64LE},
+    {"Sequence number", 16, 2, FieldType::U16LE},
+    {"Hard link count", 18, 2, FieldType::U16LE},
+    {"Attributes offset", 20, 2, FieldType::U16LE},
+    {"Flags", 22, 2, FieldType::Hex},
+    {"Used size", 24, 4, FieldType::U32LE},
+    {"Allocated size", 28, 4, FieldType::U32LE},
+    {"Base record reference", 32, 8, FieldType::U64LE},
+    {"Next attribute id", 40, 2, FieldType::U16LE},
+};
+
+const FieldDef kFat32Bpb[] = {
+    {"Jump instruction", 0, 3, FieldType::Hex},
+    {"OEM ID", 3, 8, FieldType::Ascii},
+    {"Bytes per sector", 11, 2, FieldType::U16LE},
+    {"Sectors per cluster", 13, 1, FieldType::U8},
+    {"Reserved sectors", 14, 2, FieldType::U16LE},
+    {"FAT count", 16, 1, FieldType::U8},
+    {"Media descriptor", 21, 1, FieldType::Hex},
+    {"Hidden sectors", 28, 4, FieldType::U32LE},
+    {"Total sectors", 32, 4, FieldType::U32LE},
+    {"Sectors per FAT", 36, 4, FieldType::U32LE},
+    {"Root cluster", 44, 4, FieldType::U32LE},
+    {"FS info sector", 48, 2, FieldType::U16LE},
+    {"Volume serial", 67, 4, FieldType::Hex},
+    {"Boot signature", 510, 2, FieldType::Hex},
+};
+
+const FieldDef kExfatBoot[] = {
+    {"Jump instruction", 0, 3, FieldType::Hex},
+    {"File system name", 3, 8, FieldType::Ascii},
+    {"Partition offset", 64, 8, FieldType::U64LE},
+    {"Volume length", 72, 8, FieldType::U64LE},
+    {"FAT offset", 80, 4, FieldType::U32LE},
+    {"FAT length", 84, 4, FieldType::U32LE},
+    {"Cluster heap offset", 88, 4, FieldType::U32LE},
+    {"Cluster count", 92, 4, FieldType::U32LE},
+    {"Root cluster", 96, 4, FieldType::U32LE},
+    {"Volume serial", 100, 4, FieldType::Hex},
+    {"Bytes per sector shift", 108, 1, FieldType::U8},
+    {"Sectors per cluster shift", 109, 1, FieldType::U8},
+};
+
+const FieldDef kExt4Superblock[] = {
+    {"Inode count", 0, 4, FieldType::U32LE},
+    {"Block count", 4, 4, FieldType::U32LE},
+    {"Reserved blocks", 8, 4, FieldType::U32LE},
+    {"Free blocks", 12, 4, FieldType::U32LE},
+    {"Free inodes", 16, 4, FieldType::U32LE},
+    {"First data block", 20, 4, FieldType::U32LE},
+    {"Block size shift", 24, 4, FieldType::U32LE},
+    {"Blocks per group", 32, 4, FieldType::U32LE},
+    {"Inodes per group", 40, 4, FieldType::U32LE},
+    {"Magic", 56, 2, FieldType::Hex},
+    {"State", 58, 2, FieldType::Hex},
+    {"Revision level", 76, 4, FieldType::U32LE},
+    {"Inode size", 88, 2, FieldType::U16LE},
+    {"UUID", 104, 16, FieldType::Hex},
+    {"Volume name", 120, 16, FieldType::Ascii},
+};
+
+const FieldDef kXfsSuperblock[] = {
+    {"Magic", 0, 4, FieldType::Ascii},
+    {"Block size", 4, 4, FieldType::U32BE},
+    {"Total blocks", 8, 8, FieldType::U64BE},
+    {"UUID", 32, 16, FieldType::Hex},
+    {"Root inode", 56, 8, FieldType::U64BE},
+    {"Allocation group count", 88, 4, FieldType::U32BE},
+    {"Blocks per allocation group", 92, 4, FieldType::U32BE},
+    {"Inodes per block", 104, 1, FieldType::U8},
+    {"Filesystem version", 108, 2, FieldType::U16BE},
+    {"Sector size", 112, 2, FieldType::U16BE},
+    {"Inode size", 114, 2, FieldType::U16BE},
+};
+
+const FieldDef kBtrfsSuperblock[] = {
+    {"Checksum", 0, 32, FieldType::Hex},
+    {"FSID", 32, 16, FieldType::Hex},
+    {"Superblock address", 48, 8, FieldType::U64LE},
+    {"Magic", 64, 8, FieldType::Ascii},
+    {"Generation", 72, 8, FieldType::U64LE},
+    {"Root tree root", 80, 8, FieldType::U64LE},
+    {"Chunk tree root", 88, 8, FieldType::U64LE},
+    {"Total bytes", 112, 8, FieldType::U64LE},
+    {"Bytes used", 120, 8, FieldType::U64LE},
+    {"Sector size", 128, 4, FieldType::U32LE},
+    {"Node size", 132, 4, FieldType::U32LE},
+};
+
+const FieldDef kApfsNxsb[] = {
+    {"Checksum", 0, 8, FieldType::Hex},
+    {"Object id", 8, 8, FieldType::U64LE},
+    {"Transaction id", 16, 8, FieldType::U64LE},
+    {"Object type", 24, 4, FieldType::Hex},
+    {"Magic", 32, 4, FieldType::Ascii},
+    {"Block size", 36, 4, FieldType::U32LE},
+    {"Block count", 40, 8, FieldType::U64LE},
+    {"Container features", 48, 8, FieldType::Hex},
+    {"Next object id", 104, 8, FieldType::U64LE},
+    {"Next transaction id", 112, 8, FieldType::U64LE},
+};
+
+const FieldDef kBitlockerFve[] = {
+    {"Jump instruction", 0, 3, FieldType::Hex},
+    {"Signature", 3, 8, FieldType::Ascii},
+    {"Bytes per sector", 11, 2, FieldType::U16LE},
+    {"Sectors per cluster", 13, 1, FieldType::U8},
+    {"Metadata LCN block 1", 104, 8, FieldType::U64LE},
+    {"Metadata LCN block 2", 112, 8, FieldType::U64LE},
+    {"Metadata LCN block 3", 120, 8, FieldType::U64LE},
+};
+
+const FieldDef kLuks[] = {
+    {"Magic", 0, 6, FieldType::Hex},
+    {"Version", 6, 2, FieldType::U16BE},
+    {"Cipher name", 8, 32, FieldType::Ascii},
+    {"Cipher mode", 40, 32, FieldType::Ascii},
+    {"Hash spec", 72, 32, FieldType::Ascii},
+    {"Payload offset", 104, 4, FieldType::U32BE},
+    {"Key bytes", 108, 4, FieldType::U32BE},
+    {"Master key digest", 112, 20, FieldType::Hex},
+    {"UUID", 168, 40, FieldType::Ascii},
+};
+
+const FieldDef kGpt[] = {
+    {"Signature", 0, 8, FieldType::Ascii},
+    {"Revision", 8, 4, FieldType::Hex},
+    {"Header size", 12, 4, FieldType::U32LE},
+    {"Header CRC32", 16, 4, FieldType::Hex},
+    {"Current LBA", 24, 8, FieldType::U64LE},
+    {"Backup LBA", 32, 8, FieldType::U64LE},
+    {"First usable LBA", 40, 8, FieldType::U64LE},
+    {"Last usable LBA", 48, 8, FieldType::U64LE},
+    {"Disk GUID", 56, 16, FieldType::Guid},
+    {"Entries LBA", 72, 8, FieldType::U64LE},
+    {"Entry count", 80, 4, FieldType::U32LE},
+    {"Entry size", 84, 4, FieldType::U32LE},
+};
+
+const FieldDef kMbr[] = {
+    {"Partition 1 status", 446, 1, FieldType::Hex},
+    {"Partition 1 type", 450, 1, FieldType::Hex},
+    {"Partition 1 LBA start", 454, 4, FieldType::U32LE},
+    {"Partition 1 sectors", 458, 4, FieldType::U32LE},
+    {"Partition 2 status", 462, 1, FieldType::Hex},
+    {"Partition 2 type", 466, 1, FieldType::Hex},
+    {"Partition 2 LBA start", 470, 4, FieldType::U32LE},
+    {"Partition 2 sectors", 474, 4, FieldType::U32LE},
+    {"Partition 3 type", 482, 1, FieldType::Hex},
+    {"Partition 4 type", 498, 1, FieldType::Hex},
+    {"Boot signature", 510, 2, FieldType::Hex},
+};
+
+const FieldDef kElf[] = {
+    {"Magic", 0, 4, FieldType::Hex},
+    {"Class", 4, 1, FieldType::U8},
+    {"Endianness", 5, 1, FieldType::U8},
+    {"Type", 16, 2, FieldType::U16LE},
+    {"Machine", 18, 2, FieldType::U16LE},
+    {"Entry point", 24, 8, FieldType::U64LE},
+};
+
+bool bytesAt(const uint8_t* data, uint32_t len, uint32_t off, const char* sig, uint32_t sigLen)
+{
+    return off + sigLen <= len && std::memcmp(data + off, sig, sigLen) == 0;
+}
+
+} // namespace
+
+HexTemplateResult decodeHexTemplate(const uint8_t* data, uint32_t len, const char* templateName)
+{
+    if (data == nullptr || templateName == nullptr) return {};
+    const std::string name = templateName;
+
+    if (name == "ntfs_boot") return decodeFields(name.c_str(), data, len, kNtfsBoot, ARRAY_LEN(kNtfsBoot));
+    if (name == "mft_record") return decodeFields(name.c_str(), data, len, kMftRecord, ARRAY_LEN(kMftRecord));
+    if (name == "fat32_bpb") return decodeFields(name.c_str(), data, len, kFat32Bpb, ARRAY_LEN(kFat32Bpb));
+    if (name == "exfat_boot") return decodeFields(name.c_str(), data, len, kExfatBoot, ARRAY_LEN(kExfatBoot));
+    if (name == "ext4_superblock") return decodeFields(name.c_str(), data, len, kExt4Superblock, ARRAY_LEN(kExt4Superblock));
+    if (name == "xfs_superblock") return decodeFields(name.c_str(), data, len, kXfsSuperblock, ARRAY_LEN(kXfsSuperblock));
+    if (name == "btrfs_superblock") return decodeFields(name.c_str(), data, len, kBtrfsSuperblock, ARRAY_LEN(kBtrfsSuperblock));
+    if (name == "apfs_nxsb") return decodeFields(name.c_str(), data, len, kApfsNxsb, ARRAY_LEN(kApfsNxsb));
+    if (name == "bitlocker_fve") return decodeFields(name.c_str(), data, len, kBitlockerFve, ARRAY_LEN(kBitlockerFve));
+    if (name == "luks") return decodeFields(name.c_str(), data, len, kLuks, ARRAY_LEN(kLuks));
+    if (name == "gpt") return decodeFields(name.c_str(), data, len, kGpt, ARRAY_LEN(kGpt));
+    if (name == "mbr") return decodeFields(name.c_str(), data, len, kMbr, ARRAY_LEN(kMbr));
+    if (name == "elf") return decodeFields(name.c_str(), data, len, kElf, ARRAY_LEN(kElf));
+    if (name == "pe") {
+        // The PE header lives at the offset stored at 0x3C; decode it as a
+        // shifted view so field offsets read naturally for the user.
+        static const FieldDef kDos[] = {
+            {"MZ signature", 0, 2, FieldType::Ascii},
+            {"PE header offset", 0x3C, 4, FieldType::U32LE},
+        };
+        HexTemplateResult result = decodeFields(name.c_str(), data, len, kDos, ARRAY_LEN(kDos));
+        if (len >= 0x40) {
+            const uint32_t peOff = le32(data + 0x3C);
+            if (peOff + 24 <= len && bytesAt(data, len, peOff, "PE\0\0", 4)) {
+                const uint8_t* pe = data + peOff;
+                const uint32_t base = peOff;
+                auto add = [&](const char* fname, uint32_t rel, uint32_t flen, FieldType type) {
+                    HexTemplateField field;
+                    FieldDef def{fname, base + rel, flen, type};
+                    if (decodeField(data, len, def, field)) result.fields.push_back(std::move(field));
+                };
+                add("PE signature", 0, 4, FieldType::Hex);
+                add("Machine", 4, 2, FieldType::U16LE);
+                add("Section count", 6, 2, FieldType::U16LE);
+                add("Timestamp", 8, 4, FieldType::U32LE);
+                add("Characteristics", 22, 2, FieldType::Hex);
+                add("Optional header magic", 24, 2, FieldType::Hex);
+                add("Entry point RVA", 40, 4, FieldType::U32LE);
+            }
+        }
+        return result;
+    }
+    return {};
+}
+
+HexTemplateResult detectHexTemplate(const uint8_t* data, uint32_t len)
+{
+    if (data == nullptr || len < 4) return {};
+
+    // Distinctive magics first, then positional filesystem signatures, with
+    // the weakest discriminator (MBR boot signature) last.
+    if (len >= 8 && bytesAt(data, len, 0, "LUKS\xba\xbe", 6))
+        return decodeHexTemplate(data, len, "luks");
+    if (bytesAt(data, len, 0, "XFSB", 4))
+        return decodeHexTemplate(data, len, "xfs_superblock");
+    if (bytesAt(data, len, 0, "\x7f" "ELF", 4))
+        return decodeHexTemplate(data, len, "elf");
+    if (bytesAt(data, len, 64, "_BHRfS_M", 8))
+        return decodeHexTemplate(data, len, "btrfs_superblock");
+    if (bytesAt(data, len, 32, "NXSB", 4))
+        return decodeHexTemplate(data, len, "apfs_nxsb");
+    if (bytesAt(data, len, 0, "FILE", 4) || bytesAt(data, len, 0, "BAAD", 4))
+        return decodeHexTemplate(data, len, "mft_record");
+    if (bytesAt(data, len, 3, "NTFS    ", 8))
+        return decodeHexTemplate(data, len, "ntfs_boot");
+    if (bytesAt(data, len, 3, "EXFAT   ", 8))
+        return decodeHexTemplate(data, len, "exfat_boot");
+    if (bytesAt(data, len, 3, "-FVE-FS-", 8))
+        return decodeHexTemplate(data, len, "bitlocker_fve");
+    if (bytesAt(data, len, 0, "EFI PART", 8))
+        return decodeHexTemplate(data, len, "gpt");
+    if (len >= 0x40 && bytesAt(data, len, 0, "MZ", 2)) {
+        const uint32_t peOff = le32(data + 0x3C);
+        if (peOff + 4 <= len && bytesAt(data, len, peOff, "PE\0\0", 4))
+            return decodeHexTemplate(data, len, "pe");
+    }
+    if (len >= 58 && le16(data + 56) == 0xEF53)
+        return decodeHexTemplate(data, len, "ext4_superblock");
+    if (bytesAt(data, len, 82, "FAT32   ", 8))
+        return decodeHexTemplate(data, len, "fat32_bpb");
+    if (len >= 512 && data[510] == 0x55 && data[511] == 0xAA)
+        return decodeHexTemplate(data, len, "mbr");
+    return {};
+}
+
+namespace {
+
+std::string jsonEscape(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.size() + 2);
+    for (const char c : in) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char esc[8];
+                std::snprintf(esc, sizeof esc, "\\u%04x", c);
+                out += esc;
+            } else {
+                out += c;
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::string hexTemplateToJson(const HexTemplateResult& result)
+{
+    std::string out = "{\"template\":\"";
+    out += jsonEscape(result.templateName);
+    out += "\",\"fields\":[";
+    bool first = true;
+    for (const HexTemplateField& field : result.fields) {
+        if (!first) out += ',';
+        first = false;
+        char head[160];
+        std::snprintf(head, sizeof head, "{\"name\":\"%s\",\"offset\":%u,\"length\":%u,\"hex\":\"%s\",\"value\":\"",
+                      jsonEscape(field.name).c_str(), field.offset, field.length,
+                      jsonEscape(field.rawHex).c_str());
+        out += head;
+        out += jsonEscape(field.decoded);
+        out += "\"}";
+    }
+    out += "]}";
+    return out;
+}
+
+} // namespace byteback

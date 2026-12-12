@@ -3,6 +3,7 @@
 #include "byteback_api.h"
 #include "file_reader.h"
 #include "pdf_preview.h"
+#include "video_preview.h"
 
 #include <QMetaObject>
 #include <QPointer>
@@ -10,7 +11,9 @@
 #include <QQuickTextureFactory>
 #include <QThreadPool>
 
+#include <algorithm>
 #include <mutex>
+#include <shared_mutex>
 
 namespace byteback::shell {
 
@@ -78,11 +81,11 @@ PreviewRead readPreview(PreviewGate& gate, uint64_t fileId)
     return read;
 }
 
-PreviewImageProvider::PreviewImageProvider(std::shared_ptr<PreviewGate> gate, bool pdfMode)
+PreviewImageProvider::PreviewImageProvider(std::shared_ptr<PreviewGate> gate, int mode)
     : gate_(std::move(gate))
     , cache_(std::make_shared<ThumbnailCache>())
     , completer_(new QObject(this))
-    , pdfMode_(pdfMode)
+    , mode_(mode)
 {
     pool_.setMaxThreadCount(4);
 }
@@ -97,8 +100,13 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
     const uint64_t fileId = id.section(QLatin1Char('/'), 0, 0).toULongLong(&idOk);
     bool pageOk = true;
     int page = 0;
-    if (pdfMode_) {
+    if (mode_ == 1) {
         page = id.section(QLatin1Char('/'), 1, 1).toInt(&pageOk);
+    }
+    bool sizeOk = true;
+    uint64_t videoSize = 0;
+    if (mode_ == 2) {
+        videoSize = id.section(QLatin1Char('/'), 1, 1).toULongLong(&sizeOk);
     }
     const int requested = qMax(requestedSize.width(), requestedSize.height());
     const int maxEdge = requested > 0 ? qMin(requested, kMaxEdge) : kDefaultEdge;
@@ -113,17 +121,45 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
     // The job is moved into the queued call, so its last reference (and its
     // QPointer) is released on the GUI thread, never on a worker.
     pool_.start([job, key, fileId, idOk, page, pageOk, maxEdge, gate = gate_,
-                 cache = cache_, completer = completer_, pdfMode = pdfMode_]() mutable {
+                 cache = cache_, completer = completer_, mode = mode_,
+                 videoSize, sizeOk]() mutable {
         QImage image;
-        if (!idOk || !pageOk) {
+        if (!idOk || !pageOk || !sizeOk) {
             job->error = kNoPreview;
         } else if (!cache->get(key, image)) {
-            if (pdfMode) {
+            if (mode == 1) {
                 constexpr qsizetype kPdfCap = 16 * 1024 * 1024;
                 const QByteArray pdf = readWholeFile(*gate, fileId, kPdfCap);
                 if (!pdf.isEmpty()) {
                     image = renderPdfPage(pdf, page, maxEdge);
                 }
+            } else if (mode == 2) {
+                // Lazy reads: the demuxer pulls only the ranges it touches.
+                // The gate lock is taken per chunk so a session reset can
+                // always squeeze in between reads.
+                VideoReadFn readFn = [gate, fileId](uint64_t offset, uint32_t len,
+                                                    uint8_t* outBuf) -> int64_t {
+                    int64_t total = 0;
+                    while (total < static_cast<int64_t>(len)) {
+                        const uint32_t want = static_cast<uint32_t>(
+                            (std::min)(static_cast<int64_t>(64 * 1024),
+                                       static_cast<int64_t>(len) - total));
+                        uint32_t got = 0;
+                        int rc;
+                        {
+                            std::shared_lock lock(gate->mutex);
+                            if (gate->session == nullptr) return total > 0 ? total : -1;
+                            rc = bb_read_file_range(gate->session, fileId,
+                                                    offset + static_cast<uint64_t>(total), want,
+                                                    outBuf + total, &got);
+                        }
+                        if (rc < 0) return total > 0 ? total : -1;
+                        if (got == 0) break;
+                        total += got;
+                    }
+                    return total;
+                };
+                image = renderVideoFrame(readFn, videoSize, maxEdge);
             } else {
                 const PreviewRead read = readPreview(*gate, fileId);
                 if (read.ok && read.image) {

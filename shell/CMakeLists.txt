@@ -123,6 +123,8 @@ qt_add_qml_module(byteback-shell
     src/pdf_preview.cpp
     src/file_reader.h
     src/file_reader.cpp
+    src/video_preview.h
+    src/video_preview.cpp
     src/recovery_model.h
     src/recovery_model.cpp
     src/expert_format.h
@@ -347,6 +349,25 @@ add_test(NAME shell_pdf_preview
 set_tests_properties(shell_pdf_preview PROPERTIES
   TIMEOUT 30
   PASS_REGULAR_EXPRESSION "PDF_PREVIEW_OK"
+)
+
+add_executable(shell-video-preview
+  tests/video_preview.cpp
+  src/video_preview.cpp
+)
+target_include_directories(shell-video-preview PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(shell-video-preview PRIVATE
+  Qt6::Core
+  Qt6::Gui
+)
+add_test(NAME shell_video_preview
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-video-preview>
+)
+set_tests_properties(shell_video_preview PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "VIDEO_PREVIEW_OK"
 )
 
 

@@ -18,6 +18,14 @@ Item {
     property bool rawMode: !hasSelection
     property int hexPageSize: 512
     property var currentOffset: 0
+    property string hexTemplate: ""
+    property var hexTemplateFields: page.parseTemplateJson()
+
+    function redecodeTemplate() {
+        if (page.scan && page.scan.decodeHexTemplateAsync) {
+            page.scan.decodeHexTemplateAsync(page.hexTemplate)
+        }
+    }
 
     function loadHexAt(off) {
         var target = Math.max(0, Math.floor(off))
@@ -28,6 +36,32 @@ Item {
         } else if (page.hasSelection) {
             page.scan.loadHexPageAsync(page.row.fileId, target, page.hexPageSize, false)
         }
+        page.redecodeTemplate()
+    }
+
+    function parseTemplateJson() {
+        var raw = page.scan.hexTemplateJson
+        if (!raw || raw.length === 0) return []
+        try {
+            var obj = JSON.parse(raw)
+            return obj.fields || []
+        } catch (e) {
+            return []
+        }
+    }
+
+    // TextEdit character span covering [fo, fo+len) file bytes in the dump.
+    function selectFieldBytes(fo, len) {
+        var base = page.scan.hexOffset
+        var idx = fo - base
+        if (idx < 0 || idx >= page.scan.hexBytesRead) return
+        var row = Math.floor(idx / 16)
+        var col = idx % 16
+        var lineLen = 10 + 16 * 3 + 1 + 1 + 16 + 1 // prefix + hex + mid pad + space + ascii + newline
+        var lineStart = row * lineLen
+        var start = lineStart + 10 + col * 3 + (col >= 8 ? 1 : 0)
+        var span = Math.max(2, len * 3 - 1)
+        dumpText.select(start, Math.min(dumpText.length, start + span))
     }
 
     function parseOffset(raw) {
@@ -325,11 +359,11 @@ Item {
     Rectangle {
         id: dumpFrame
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.right: inspectorPanel.left
         anchors.top: heading.bottom
         anchors.bottom: actions.top
         anchors.leftMargin: Theme.space.lg
-        anchors.rightMargin: Theme.space.lg
+        anchors.rightMargin: 6
         anchors.topMargin: 10
         anchors.bottomMargin: 10
         radius: Theme.radius.panel
@@ -358,6 +392,157 @@ Item {
                 color: page.tokens.text
                 textFormat: TextEdit.PlainText
                 text: page.scan.hexDumpText.length > 0 ? page.scan.hexDumpText : qsTr("No bytes to show.")
+            }
+        }
+    }
+
+    // Structure Inspector — decodes the bytes at the current hex offset
+    Rectangle {
+        id: inspectorPanel
+        anchors.right: parent.right
+        anchors.top: heading.bottom
+        anchors.bottom: actions.top
+        anchors.rightMargin: Theme.space.lg
+        anchors.topMargin: 10
+        anchors.bottomMargin: 10
+        width: 300
+        radius: Theme.radius.panel
+        color: page.tokens.surface
+        border.width: 1
+        border.color: page.tokens.border
+        clip: true
+
+        Column {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 8
+
+            Text {
+                font.pixelSize: 10
+                font.bold: true
+                font.letterSpacing: 0.5
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: qsTr("STRUCTURE")
+            }
+
+            AppCombo {
+                id: templateBox
+                tokens: page.tokens
+                compact: true
+                width: parent.width
+                model: [
+                    "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
+                    "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "XFS Superblock",
+                    "Btrfs Superblock", "APFS Container", "BitLocker FVE",
+                    "LUKS", "PE Executable", "ELF"
+                ]
+                property var values: [
+                    "", "mbr", "gpt", "ntfs_boot", "mft_record",
+                    "fat32_bpb", "exfat_boot", "ext4_superblock", "xfs_superblock",
+                    "btrfs_superblock", "apfs_nxsb", "bitlocker_fve",
+                    "luks", "pe", "elf"
+                ]
+                Accessible.name: qsTr("Structure template")
+                onActivated: function(idx) {
+                    page.hexTemplate = templateBox.values[idx]
+                    page.redecodeTemplate()
+                }
+            }
+
+            BusyIndicator {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 22
+                height: 22
+                running: page.scan.hexTemplateLoading
+                visible: running
+            }
+
+            Text {
+                width: parent.width
+                visible: !page.scan.hexTemplateLoading && page.hexTemplateFields.length === 0
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.caption
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: qsTr("No structure recognized at this offset.")
+            }
+
+            Flickable {
+                width: parent.width
+                height: parent.height - y
+                clip: true
+                contentHeight: fieldCol.implicitHeight
+                visible: page.hexTemplateFields.length > 0
+                ScrollBar.vertical: ScrollBar {}
+
+                Column {
+                    id: fieldCol
+                    width: parent.width
+                    spacing: 2
+
+                    Repeater {
+                        model: page.hexTemplateFields
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: fieldCol.width
+                            height: fieldRow.implicitHeight + 8
+                            radius: 4
+                            color: fieldMouse.containsMouse ? page.tokens.surfaceHover : "transparent"
+
+                            MouseArea {
+                                id: fieldMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: page.selectFieldBytes(modelData.offset, modelData.length)
+                            }
+
+                            Column {
+                                id: fieldRow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                spacing: 1
+
+                                Row {
+                                    width: parent.width
+                                    spacing: 6
+
+                                    Text {
+                                        font.pixelSize: Theme.fontSize.micro
+                                        font.family: "Consolas"
+                                        color: page.tokens.textMuted
+                                        textFormat: Text.PlainText
+                                        text: "+0x" + modelData.offset.toString(16)
+                                    }
+
+                                    Text {
+                                        width: parent.width - 60
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        font.weight: Font.DemiBold
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.name
+                                    }
+                                }
+
+                                Text {
+                                    width: parent.width
+                                    elide: Text.ElideMiddle
+                                    font.pixelSize: Theme.fontSize.micro
+                                    font.family: "Consolas"
+                                    color: page.tokens.textSecondary
+                                    textFormat: Text.PlainText
+                                    text: modelData.value
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
