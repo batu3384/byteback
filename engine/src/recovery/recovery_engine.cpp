@@ -214,7 +214,7 @@ bool loadRecoverRecord(MetadataStore& store, int64_t scanId, int64_t fileId,
 struct ReconParams {
     uint32_t width = 0, height = 0, timescale = 90000, frameDuration = 3000;
     std::vector<uint8_t> spsPps;
-    struct Frame { uint64_t off; uint32_t len; bool key; };
+    struct Frame { uint64_t off; uint32_t len; bool key; int track = 0; };
     std::vector<Frame> frames;
     uint64_t srcByteOff = 0;
     uint64_t mdatPayloadOff = 0;
@@ -278,8 +278,13 @@ bool parseReconJson(const std::string& j, ReconParams& p) {
         if (end == cur || *end != ',') break;
         cur = end + 1;
         const long key = std::strtol(cur, &end, 10);
+        int track = 0;
+        if (end && *end == (char)0x2c) {
+            char* tend = nullptr;
+            track = static_cast<int>(std::strtol(end + 1, &tend, 10));
+        }
         if (len == 0 || len > (64u << 20)) return false;
-        p.frames.push_back({off, static_cast<uint32_t>(len), key != 0});
+        p.frames.push_back({off, static_cast<uint32_t>(len), key != 0, track});
         while (*cur && *cur != ']') ++cur;
         if (*cur == ']') ++cur;
     }
@@ -388,6 +393,7 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
         vf.offset = packedOff;
         vf.length = f.len;
         vf.keyframe = f.key;
+        vf.track = f.track;
         frames.push_back(vf);
         packedOff += f.len;
     }

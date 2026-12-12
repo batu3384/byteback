@@ -16,6 +16,7 @@ struct VideoFrame {
     uint64_t offset = 0;  // byte offset inside the mdat payload stream
     uint32_t length = 0;  // total access-unit bytes (length prefixes included)
     bool keyframe = false;
+    int track = 0;        // 0 = video, 1 = audio (ADTS-framed AAC)
 };
 
 struct CodecProfile {
@@ -43,6 +44,10 @@ public:
     // Test/verification hook: read frame `index` back out of an assembled movie
     // using its own stsz/co64 tables. Empty when the tables are inconsistent.
     std::vector<uint8_t> extractFrameBytes(const std::vector<uint8_t>& movie, size_t index) const;
+
+    // Test/verification hook for the audio track: read audio sample `index`
+    // back using the audio trak stsz/co64 tables (second trak).
+    std::vector<uint8_t> extractAudioBytes(const std::vector<uint8_t>& movie, size_t index) const;
 };
 
 } // namespace carver

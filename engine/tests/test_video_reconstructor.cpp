@@ -1002,3 +1002,209 @@ TEST(VideoReconstructor, ReferenceSiblingKeysMoovlessStreamEndToEnd) {
     store.close();
     std::filesystem::remove(dbPath);
 }
+
+// --- ADTS audio track ------------------------------------------------------
+
+namespace {
+
+// ADTS fixed header per ISO/IEC 13818-7 8.1.1: sync 0xFFF, layer 0,
+// protection_absent 1, then profile/SR-index/channel/frame-length fields.
+std::vector<uint8_t> buildAdtsFrame(uint32_t payloadLen, uint8_t fill,
+                                    uint8_t srIndex = 3 /* 48000 */, uint8_t chan = 2) {
+    const uint32_t total = payloadLen + 7;
+    std::vector<uint8_t> f;
+    f.push_back(0xFF);
+    f.push_back(0xF1); // sync continued, MPEG-4, layer 0, protection_absent 1
+    f.push_back(static_cast<uint8_t>((1 << 6) | ((srIndex & 0xF) << 2) | ((chan >> 2) & 1))); // AAC LC
+    f.push_back(static_cast<uint8_t>(((chan & 3) << 6) | ((total >> 11) & 0x3)));
+    f.push_back(static_cast<uint8_t>((total >> 3) & 0xFF));
+    f.push_back(static_cast<uint8_t>(((total & 7) << 5) | 0x1F));
+    f.push_back(0xFC);
+    f.insert(f.end(), payloadLen, fill);
+    return f;
+}
+
+} // namespace
+
+TEST(VideoReconstructor, InterleavedAdtsAudioIsCollected) {
+    // Video NAL, then ADTS audio frames, then more video — the walk must skip
+    // the audio region instead of stopping at it, and tag frames by track.
+    std::vector<uint8_t> stream;
+    appendNalt(stream, 0x67, 10, 0x42); // SPS
+    appendNalt(stream, 0x68, 4, 0x43);  // PPS
+    auto pushVideo = [&](bool key, uint32_t len, uint8_t fill) {
+        appendNalt(stream, key ? 0x65 : 0x41, len, fill);
+    };
+    pushVideo(true, 20000, 0x11);
+    const size_t audio1At = stream.size() - 0; // audio start after first video frame
+    (void)audio1At;
+    const auto a1 = buildAdtsFrame(200, 0xA1);
+    const auto a2 = buildAdtsFrame(210, 0xA2);
+    stream.insert(stream.end(), a1.begin(), a1.end());
+    stream.insert(stream.end(), a2.begin(), a2.end());
+    pushVideo(false, 300, 0x22);
+    const auto a3 = buildAdtsFrame(205, 0xA3);
+    stream.insert(stream.end(), a3.begin(), a3.end());
+    pushVideo(true, 18000, 0x33);
+
+    const auto walk = walkAvcStream(stream.data(), stream.size(), true);
+    size_t videoCount = 0, audioCount = 0;
+    for (const auto& f : walk.frames) {
+        if (f.track == 1) ++audioCount; else ++videoCount;
+    }
+    EXPECT_EQ(videoCount, 3u) << "audio region must not stop the video walk";
+    EXPECT_EQ(audioCount, 3u);
+    for (size_t i = 1; i < walk.frames.size(); ++i) {
+        EXPECT_GT(walk.frames[i].offset, walk.frames[i - 1].offset) << "stream order preserved";
+    }
+}
+
+TEST(VideoReconstructor, AdtsMovieRecoversBothTracksByteExact) {
+    // End-to-end at the assembler level: video + interleaved ADTS produce a
+    // two-track movie whose audio frames extract byte-exact.
+    std::vector<uint8_t> stream;
+    auto spsPps = buildSpsPps();
+    stream.insert(stream.end(), spsPps.begin(), spsPps.end());
+    std::vector<std::pair<size_t, size_t>> videoSpans;
+    std::vector<std::pair<size_t, size_t>> audioSpans;
+    auto pushVideo = [&](bool key, uint32_t len, uint8_t fill) {
+        const size_t at = stream.size();
+        appendNalt(stream, key ? 0x65 : 0x41, len, fill);
+        videoSpans.emplace_back(at, stream.size() - at);
+    };
+    auto pushAudio = [&](uint32_t len, uint8_t fill) {
+        const size_t at = stream.size();
+        const auto adts = buildAdtsFrame(len, fill);
+        stream.insert(stream.end(), adts.begin(), adts.end());
+        audioSpans.emplace_back(at, stream.size() - at);
+    };
+    pushVideo(true, 8000, 0x11);
+    pushAudio(200, 0xA1);
+    pushAudio(210, 0xA2);
+    pushVideo(false, 300, 0x22);
+    pushAudio(205, 0xA3);
+    pushVideo(true, 7000, 0x33);
+
+    CodecProfile profile;
+    profile.codec = CodecProfile::Avc;
+    profile.width = 1280;
+    profile.height = 720;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000;
+    profile.spsPps = spsPps;
+
+    const auto walk = walkAvcStream(stream.data(), stream.size(), true);
+    ASSERT_EQ(walk.frames.size(), 6u);
+    VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(profile, walk.frames, stream);
+    ASSERT_FALSE(movie.empty()) << "assembly failed — audio track support missing?";
+
+    // Video frames byte-exact by video-track index.
+    for (size_t i = 0; i < videoSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), videoSpans[i].second) << "video frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + videoSpans[i].first, bytes.size()), 0);
+    }
+    // Audio frames byte-exact by audio-track index. ADTS headers are stripped:
+    // MP4 audio samples carry raw AAC payload only (esds holds the config).
+    for (size_t i = 0; i < audioSpans.size(); ++i) {
+        const auto bytes = rec.extractAudioBytes(movie, i);
+        ASSERT_EQ(bytes.size(), audioSpans[i].second - 7) << "audio frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + audioSpans[i].first + 7, bytes.size()), 0);
+    }
+}
+
+TEST(VideoReconstructor, AdtsStreamRecoversEndToEnd) {
+    // Scan-to-recovery round trip for an audio+video stream: the 4-element
+    // frame index (with track) must survive JSON serialization and the
+    // recovered movie must carry both tracks byte-exact.
+    std::vector<uint8_t> stream;
+    auto spsPps = buildSpsPps();
+    stream.insert(stream.end(), spsPps.begin(), spsPps.end());
+    std::vector<std::pair<size_t, size_t>> videoSpans;
+    std::vector<std::pair<size_t, size_t>> audioSpans;
+    auto pushVideo = [&](bool key, uint32_t len, uint8_t fill) {
+        const size_t at = stream.size();
+        appendNalt(stream, key ? 0x65 : 0x41, len, fill);
+        videoSpans.emplace_back(at, stream.size() - at);
+    };
+    auto pushAudio = [&](uint32_t len, uint8_t fill) {
+        const size_t at = stream.size();
+        const auto adts = buildAdtsFrame(len, fill);
+        stream.insert(stream.end(), adts.begin(), adts.end());
+        audioSpans.emplace_back(at, stream.size() - at);
+    };
+    pushVideo(true, 20000, 0x11);
+    pushAudio(200, 0xA1);
+    pushAudio(210, 0xA2);
+    pushVideo(false, 300, 0x22);
+    pushAudio(205, 0xA3);
+    pushVideo(true, 18000, 0x33);
+
+    std::vector<uint8_t> disk(1024 * 1024, 0);
+    const uint64_t carveAbs = 128 * 1024;
+    std::vector<uint8_t> head;
+    appendBe32t(head, 24); head.insert(head.end(), {'f', 't', 'y', 'p', 'i', 's', 'o', 'm'});
+    head.insert(head.end(), 12, 0);
+    appendBe32t(head, 100000);
+    head.insert(head.end(), {'m', 'd', 'a', 't'});
+    std::memcpy(disk.data() + carveAbs, head.data(), head.size());
+    std::memcpy(disk.data() + carveAbs + head.size(), stream.data(), stream.size());
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    byteback::MetadataStore store;
+    const auto dbPath = bytebackTestTemp("bb_video_adts", ".db").string();
+    std::filesystem::remove(dbPath);
+    ASSERT_TRUE(store.open(dbPath));
+    const int64_t scanId = store.createScan(0, "deep", reader.getDiskSize() / sectorSize);
+    ASSERT_GT(scanId, 0);
+
+    std::vector<byteback::FileRecord> found;
+    std::atomic<bool> running{true};
+    byteback::ScanBounds bounds;
+    byteback::ScanTarget target;
+    byteback::runDeepScan(reader, [&](const byteback::FileRecord& fr) {
+        if (!fr.name.empty()) {
+            found.push_back(fr);
+            store.insertFile(scanId, fr);
+        }
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr, bounds, target, nullptr);
+
+    const byteback::FileRecord* recon = nullptr;
+    for (const auto& fr : found) {
+        if (fr.reconstructed && fr.source == "video_reconstructed") { recon = &fr; break; }
+    }
+    ASSERT_NE(recon, nullptr) << "no reconstruction emitted for the audio+video stream";
+
+    const auto destDir = bytebackTestTemp("bb_video_adts_out").string();
+    std::filesystem::remove_all(destDir);
+    byteback::RecoveryEngine engine;
+    auto result = engine.recoverFile(reader, *recon, destDir);
+    ASSERT_TRUE(result.success) << result.error;
+
+    std::ifstream in(result.destPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::vector<uint8_t> movie((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_FALSE(movie.empty());
+
+    byteback::carver::VideoReconstructor rec;
+    ASSERT_EQ(videoSpans.size(), 3u);
+    for (size_t i = 0; i < videoSpans.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(bytes.size(), videoSpans[i].second) << "video frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + videoSpans[i].first, bytes.size()), 0);
+    }
+    ASSERT_EQ(audioSpans.size(), 3u);
+    for (size_t i = 0; i < audioSpans.size(); ++i) {
+        const auto bytes = rec.extractAudioBytes(movie, i);
+        ASSERT_EQ(bytes.size(), audioSpans[i].second - 7) << "audio frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), stream.data() + audioSpans[i].first + 7, bytes.size()), 0);
+    }
+
+    std::filesystem::remove_all(destDir);
+    store.close();
+    std::filesystem::remove(dbPath);
+}

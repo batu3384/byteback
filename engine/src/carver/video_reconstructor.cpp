@@ -264,15 +264,46 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
     fourcc(out, "mp41");
     w.end(ftyp);
 
+    // Split by track: video keeps stream order, audio frames are ADTS-framed
+    // in the source but stored headerless (raw AAC) behind mp4a/esds.
+    std::vector<size_t> videoIdx, audioIdx;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (frames[i].track == 1) audioIdx.push_back(i); else videoIdx.push_back(i);
+    }
+    if (videoIdx.empty()) return {};
+
+    // Audio codec config from the first ADTS header (sample-rate index and
+    // channel configuration feed both the esds descriptor and mdhd timescale).
+    uint8_t aacObjectType = 2, aacSrIdx = 3, aacChan = 2;
+    if (!audioIdx.empty()) {
+        const auto& a0 = frames[audioIdx.front()];
+        if (a0.length >= 7 && a0.offset + 7 <= mdatPayload.size() &&
+            mdatPayload[a0.offset] == 0xFF) {
+            const uint8_t* h = mdatPayload.data() + a0.offset;
+            aacObjectType = static_cast<uint8_t>(((h[2] >> 6) & 0x3) + 1);
+            aacSrIdx = static_cast<uint8_t>((h[2] >> 2) & 0xF);
+            aacChan = static_cast<uint8_t>(((h[2] & 1) << 2) | ((h[3] >> 6) & 3));
+        }
+    }
+    static const uint32_t kAacRates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                           22050, 16000, 12000, 11025, 8000, 7350};
+    const uint32_t audioRate = aacSrIdx < 13 ? kAacRates[aacSrIdx] : 48000;
+
     const size_t mdat = w.begin("mdat");
-    std::vector<uint64_t> chunkOffsets;
+    std::vector<uint64_t> chunkOffsets; // per input frame index, stream order
     for (const auto& f : frames) {
         chunkOffsets.push_back(out.size());
-        out.insert(out.end(), mdatPayload.begin() + f.offset, mdatPayload.begin() + f.offset + f.length);
+        if (f.track == 1) {
+            // Strip the 7-byte ADTS header: MP4 audio samples are raw AAC.
+            out.insert(out.end(), mdatPayload.begin() + f.offset + 7, mdatPayload.begin() + f.offset + f.length);
+        } else {
+            out.insert(out.end(), mdatPayload.begin() + f.offset, mdatPayload.begin() + f.offset + f.length);
+        }
     }
     w.end(mdat);
 
-    const uint32_t duration = static_cast<uint32_t>(frames.size()) * profile.frameDuration;
+    const uint32_t videoFrames = static_cast<uint32_t>(videoIdx.size());
+    const uint32_t duration = videoFrames * profile.frameDuration;
     const size_t moov = w.begin("moov");
     {
         const size_t mvhd = w.begin("mvhd");
@@ -346,7 +377,7 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
                         const size_t stts = w.begin("stts");
                         fullBoxHeader(out, 0, 0);
                         be32(out, 1);
-                        be32(out, static_cast<uint32_t>(frames.size()));
+                        be32(out, videoFrames);
                         be32(out, profile.frameDuration);
                         w.end(stts);
 
@@ -362,21 +393,25 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
                         const size_t stsz = w.begin("stsz");
                         fullBoxHeader(out, 0, 0);
                         be32(out, 0); // variable sizes
-                        be32(out, static_cast<uint32_t>(frames.size()));
-                        for (const auto& f : frames) be32(out, f.length);
+                        be32(out, videoFrames);
+                        for (size_t vi : videoIdx) be32(out, frames[vi].length);
                         w.end(stsz);
 
                         const size_t co64 = w.begin("co64");
                         fullBoxHeader(out, 0, 0);
-                        be32(out, static_cast<uint32_t>(frames.size()));
-                        for (uint64_t o : chunkOffsets) be64(out, o);
+                        be32(out, videoFrames);
+                        for (size_t vi : videoIdx) be64(out, chunkOffsets[vi]);
                         w.end(co64);
 
                         const size_t stss = w.begin("stss");
                         fullBoxHeader(out, 0, 0);
-                        be32(out, static_cast<uint32_t>(keyCount));
-                        for (size_t i = 0; i < frames.size(); ++i) {
-                            if (frames[i].keyframe) be32(out, static_cast<uint32_t>(i + 1));
+                        uint32_t keyEntries = 0;
+                        for (size_t vi : videoIdx) {
+                            if (frames[vi].keyframe) ++keyEntries;
+                        }
+                        be32(out, keyEntries);
+                        for (size_t k = 0; k < videoIdx.size(); ++k) {
+                            if (frames[videoIdx[k]].keyframe) be32(out, static_cast<uint32_t>(k + 1));
                         }
                         w.end(stss);
                     }
@@ -387,6 +422,124 @@ std::vector<uint8_t> VideoReconstructor::assembleMovie(const CodecProfile& profi
             w.end(mdia);
         }
         w.end(trak);
+
+        if (!audioIdx.empty()) {
+            // ISO/IEC 14496-12 sound track: mp4a sample entry with an esds
+            // carrying the AudioSpecificConfig recovered from the ADTS header.
+            const uint32_t audioFrames = static_cast<uint32_t>(audioIdx.size());
+            const uint32_t audioDuration = audioFrames * 1024; // AAC frame = 1024 samples
+            const size_t atrak = w.begin("trak");
+            {
+                const size_t tkhd = w.begin("tkhd");
+                writeTkhd(out, 2, 0, 0, audioDuration);
+                w.end(tkhd);
+
+                const size_t mdia = w.begin("mdia");
+                {
+                    const size_t mdhd = w.begin("mdhd");
+                    writeMdhd(out, audioRate, audioDuration);
+                    w.end(mdhd);
+                    const size_t hdlr = w.begin("hdlr");
+                    writeHdlr(out, "soun", "SoundHandler");
+                    w.end(hdlr);
+
+                    const size_t minf = w.begin("minf");
+                    {
+                        const size_t smhd = w.begin("smhd");
+                        fullBoxHeader(out, 0, 0);
+                        be16(out, 0); be16(out, 0);
+                        w.end(smhd);
+
+                        const size_t dinf = w.begin("dinf");
+                        {
+                            const size_t dref = w.begin("dref");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, 1);
+                            const size_t url = w.begin("url ");
+                            fullBoxHeader(out, 0, 1);
+                            w.end(url);
+                            w.end(dref);
+                        }
+                        w.end(dinf);
+
+                        const size_t stbl = w.begin("stbl");
+                        {
+                            const size_t stsd = w.begin("stsd");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, 1);
+                            {
+                                const size_t mp4a = w.begin("mp4a");
+                                for (int i = 0; i < 6; ++i) out.push_back(0);
+                                be16(out, 1); // data reference index
+                                be32(out, 0); be32(out, 0); // reserved
+                                be16(out, static_cast<uint16_t>(aacChan));
+                                be16(out, 16); // sample size
+                                be16(out, 0); be16(out, 0);
+                                be32(out, audioRate << 16); // 16.16 fixed point
+                                {
+                                    // esds per ISO/IEC 14496-1: ES_Descriptor(0x03)
+                                    // -> DecoderConfigDescriptor(0x04)
+                                    // -> DecoderSpecificInfo(0x05, AudioSpecificConfig)
+                                    const size_t esds = w.begin("esds");
+                                    fullBoxHeader(out, 0, 0);
+                                    // AudioSpecificConfig: objectType(5) srIdx(4) chan(4)
+                                    const uint16_t asc = static_cast<uint16_t>(
+                                        ((aacObjectType & 0x1F) << 11) |
+                                        ((aacSrIdx & 0xF) << 7) |
+                                        ((aacChan & 0xF) << 3));
+                                    out.push_back(0x03); out.push_back(23); // ES_Descriptor
+                                    be16(out, 2);  // ES_ID = track 2
+                                    out.push_back(0); // flags
+                                    out.push_back(0x04); out.push_back(15); // DecoderConfigDescriptor
+                                    out.push_back(0x40); // objectTypeIndication: AAC
+                                    out.push_back(0x15); // streamType audio(5)<<3 | upstream 0 | reserved 1
+                                    out.push_back(0); out.push_back(0); out.push_back(0); // bufferSizeDB
+                                    be32(out, 0); be32(out, 0); // max/avg bitrate unknown
+                                    out.push_back(0x05); out.push_back(2); // DecoderSpecificInfo
+                                    be16(out, asc);
+                                    out.push_back(0x06); out.push_back(1); out.push_back(2); // SLConfig predefined
+                                    w.end(esds);
+                                }
+                                w.end(mp4a);
+                            }
+                            w.end(stsd);
+
+                            const size_t stts = w.begin("stts");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, 1);
+                            be32(out, audioFrames);
+                            be32(out, 1024);
+                            w.end(stts);
+
+                            const size_t stsc = w.begin("stsc");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, 1);
+                            be32(out, 1);
+                            be32(out, 1);
+                            be32(out, 1);
+                            w.end(stsc);
+
+                            const size_t stsz = w.begin("stsz");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, 0);
+                            be32(out, audioFrames);
+                            for (size_t ai : audioIdx) be32(out, frames[ai].length - 7); // ADTS stripped
+                            w.end(stsz);
+
+                            const size_t co64 = w.begin("co64");
+                            fullBoxHeader(out, 0, 0);
+                            be32(out, audioFrames);
+                            for (size_t ai : audioIdx) be64(out, chunkOffsets[ai]);
+                            w.end(co64);
+                        }
+                        w.end(stbl);
+                    }
+                    w.end(minf);
+                }
+                w.end(mdia);
+            }
+            w.end(atrak);
+        }
     }
     w.end(moov);
 
@@ -411,6 +564,42 @@ std::vector<uint8_t> VideoReconstructor::extractFrameBytes(const std::vector<uin
     size_t stszAt = 0, co64At = 0;
     uint32_t stszLen = 0, co64Len = 0;
     if (!findBox("stsz", stszAt, stszLen) || !findBox("co64", co64At, co64Len)) return {};
+    const uint8_t* stsz = movie.data() + stszAt + 4;
+    const uint32_t count = rdBe32(stsz + 4);
+    if (index >= count) return {};
+    const uint32_t frameLen = rdBe32(stsz + 8 + 4 * index);
+    const uint8_t* co64 = movie.data() + co64At + 4;
+    const uint32_t chunks = rdBe32(co64);
+    if (index >= chunks) return {};
+    const uint8_t* p = co64 + 4 + 8 * index;
+    const uint64_t off = (static_cast<uint64_t>(rdBe32(p)) << 32) | rdBe32(p + 4);
+    if (off + frameLen > movie.size()) return {};
+    return std::vector<uint8_t>(movie.begin() + off, movie.begin() + off + frameLen);
+}
+
+std::vector<uint8_t> VideoReconstructor::extractAudioBytes(const std::vector<uint8_t>& movie, size_t index) const {
+    // Same stsz/co64 walk as extractFrameBytes, but on the SECOND occurrence
+    // of each table: the video trak is written first, the audio trak second.
+    auto findBoxNth = [&](const char type[4], int nth, size_t& payloadAt, uint32_t& payloadLen) -> bool {
+        int seen = 0;
+        for (size_t i = 0; i + 8 <= movie.size(); ++i) {
+            if (std::memcmp(movie.data() + i + 4, type, 4) == 0) {
+                const uint32_t sz = rdBe32(movie.data() + i);
+                if (sz >= 8 && i + sz <= movie.size()) {
+                    if (++seen == nth) {
+                        payloadAt = i + 8;
+                        payloadLen = sz - 8;
+                        return true;
+                    }
+                    i += sz - 1; // skip past this box (loop ++i finishes the step)
+                }
+            }
+        }
+        return false;
+    };
+    size_t stszAt = 0, co64At = 0;
+    uint32_t stszLen = 0, co64Len = 0;
+    if (!findBoxNth("stsz", 2, stszAt, stszLen) || !findBoxNth("co64", 2, co64At, co64Len)) return {};
     const uint8_t* stsz = movie.data() + stszAt + 4;
     const uint32_t count = rdBe32(stsz + 4);
     if (index >= count) return {};
@@ -456,7 +645,8 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size,
     if (!payload || size < 32) return out;
 
     VideoReconstructor rec;
-    const auto frames = rec.classifyAvc(payload, size);
+    const auto walkRes = walkAvcStream(payload, size, true);
+    const auto& frames = walkRes.frames;
     if (frames.empty()) return out;
 
     // Inline SPS/PPS harvest: the reconstructor needs a codec profile; when
@@ -545,7 +735,7 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size,
     for (size_t i = 0; i < frames.size(); ++i) {
         if (i) json += ",";
         json += "[" + std::to_string(frames[i].offset) + "," + std::to_string(frames[i].length) +
-                (frames[i].keyframe ? ",1]" : ",0]");
+                (frames[i].keyframe ? ",1" : ",0") + "," + std::to_string(frames[i].track) + "]";
     }
     json += "]}";
 
@@ -558,6 +748,54 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size,
     out.paramsJson = std::move(json);
     return out;
 }
+
+// --- ADTS audio interleave -------------------------------------------------
+//
+// Length-prefixed video NAL walking stops at the first invalid header — but
+// cameras that write audio interleave AAC frames between video access units.
+// When the AAC frames are ADTS-framed (ISO/IEC 13818-7 8.1.1: 0xFFF sync,
+// self-delimiting frame_length) the region is recoverable without moov.
+// Raw AAC samples (no ADTS) have no boundaries without stsz and are honestly
+// skipped: detection failure is a silent gap, never corrupted bytes.
+
+// Consume consecutive ADTS frames at *pos inside [data,size). Appends them to
+// frames as track-1 entries and advances pos past the run. Returns true when
+// at least one valid frame was consumed.
+bool consumeAdtsRun(const uint8_t* data, size_t size, size_t& pos, std::vector<VideoFrame>& frames) {
+    bool consumed = false;
+    while (pos + 8 <= size && data[pos] == 0xFF && (data[pos + 1] & 0xF6) == 0xF0) {
+        const uint8_t srIdx = (data[pos + 2] >> 2) & 0xF;
+        if (srIdx == 15) break; // explicit-rate form: rare, not self-similar enough
+        const uint32_t flen = (static_cast<uint32_t>(data[pos + 3] & 3) << 11) |
+                              (static_cast<uint32_t>(data[pos + 4]) << 3) |
+                              (static_cast<uint32_t>(data[pos + 5] >> 5) & 7);
+        if (flen < 7 || flen > 8192 || pos + flen > size) break;
+        // Continuation check: the next frame must either re-sync or hand back
+        // a plausible length-prefixed video NAL. Rejecting single stray syncs
+        // keeps entropy-rich video payload from masquerading as audio.
+        const size_t next = pos + flen;
+        bool nextOk = false;
+        if (next + 2 <= size && data[next] == 0xFF && (data[next + 1] & 0xF6) == 0xF0) {
+            nextOk = true;
+        } else if (next + 5 <= size) {
+            const uint32_t vlen = rdBe32(data + next);
+            if (vlen >= 2 && vlen <= (64u << 20) && next + 4 + vlen <= size) nextOk = true;
+        } else if (next == size) {
+            nextOk = true; // run ends exactly at the stream end
+        }
+        if (!nextOk) break;
+        VideoFrame af;
+        af.offset = pos;
+        af.length = flen;
+        af.keyframe = false;
+        af.track = 1;
+        frames.push_back(af);
+        pos = next;
+        consumed = true;
+    }
+    return consumed;
+}
+
 
 // --- fragmented walking ---------------------------------------------------
 
@@ -577,11 +815,32 @@ AvcWalkResult walkAvcStream(const uint8_t* data, size_t size, bool lenientFinal)
     bool curOpen = false;
     while (off + 5 <= size) {
         const uint32_t len = rdBe32(data + off);
-        if (len == 0 || len > (64u << 20)) break;
+        // Audio interleave: probe first, close the video frame only when an
+        // ADTS run really follows. A failed probe must leave the strict walk
+        // untouched or the fragmented chain anchors inside junk.
+        auto tryAudio = [&]() {
+            std::vector<VideoFrame> af;
+            size_t adtsPos = off;
+            if (!consumeAdtsRun(data, size, adtsPos, af)) return false;
+            if (curOpen && cur.length > 0) { res.frames.push_back(cur); curOpen = false; }
+            res.frames.insert(res.frames.end(), af.begin(), af.end());
+            off = adtsPos;
+            return true;
+        };
+        if (len == 0 || len > (64u << 20)) {
+            if (tryAudio()) continue;
+            break;
+        }
         const uint8_t hdr = data[off + 4];
-        if (hdr & 0x80) break;
+        if (hdr & 0x80) {
+            if (tryAudio()) continue;
+            break;
+        }
         const uint8_t type = hdr & 0x1F;
-        if (type == 0 || type > 12) break;
+        if (type == 0 || type > 12) {
+            if (tryAudio()) continue;
+            break;
+        }
         if (off + 4 + len > size) {
             // A slice NAL header closes the previous frame even when this
             // NAL itself is cut: the previous frame's bytes are complete.
@@ -644,10 +903,28 @@ AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal
     auto isSlice = [](uint8_t t) { return t <= 21; };
     while (off + 6 <= size) {
         const uint32_t len = rdBe32(data + off);
-        if (len == 0 || len > (64u << 20)) break;
-        if (!hdrValid(off + 4)) break;
+        auto tryAudio = [&]() {
+            std::vector<VideoFrame> af;
+            size_t adtsPos = off;
+            if (!consumeAdtsRun(data, size, adtsPos, af)) return false;
+            if (curOpen && cur.length > 0) { res.frames.push_back(cur); curOpen = false; }
+            res.frames.insert(res.frames.end(), af.begin(), af.end());
+            off = adtsPos;
+            return true;
+        };
+        if (len == 0 || len > (64u << 20)) {
+            if (tryAudio()) continue;
+            break;
+        }
+        if (!hdrValid(off + 4)) {
+            if (tryAudio()) continue;
+            break;
+        }
         const uint8_t type = nalType(off + 4);
-        if (type > 34) break; // beyond defined VCL/parameter range
+        if (type > 34) {
+            if (tryAudio()) continue;
+            break;
+        }
         if (off + 4 + len > size) {
             if (isSlice(type) && curOpen) {
                 cur.length = static_cast<uint32_t>(off - cur.offset);
@@ -964,7 +1241,7 @@ ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size
     for (size_t i = 0; i < walk.frames.size(); ++i) {
         if (i) json += ",";
         json += "[" + std::to_string(walk.frames[i].offset) + "," + std::to_string(walk.frames[i].length) +
-                (walk.frames[i].keyframe ? ",1]" : ",0]");
+                (walk.frames[i].keyframe ? ",1" : ",0") + "," + std::to_string(walk.frames[i].track) + "]";
     }
     json += "]}";
 
