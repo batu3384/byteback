@@ -4,28 +4,15 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
-      - name: lb-probe
+      - uses: actions/checkout@v4
+      - name: Build engine tests
         run: |
-          set +e
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq live-build > /dev/null 2>&1
-          mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          echo "--- valid options from man page ---"
-          zcat /usr/share/man/man1/lb_config.1.gz 2>/dev/null | grep -oE -- '--[a-z][a-z0-9-]+' | sort -u | tr '\n' ' ' | head -c 3000
-          echo
-          echo "--- bootloader variants ---"
-          for opt in bootloader bootloaders binary-images; do
-            rm -rf config
-            sudo lb config --$opt x >/dev/null 2>&1
-            echo "$opt rc=$?"
-          done
-          rm -rf config
-          echo "--- exact full config test (no bootloaders) ---"
-          sudo lb config --distribution bookworm --architectures amd64 --binary-images iso-hybrid --debian-installer none --mirror-bootstrap http://deb.debian.org/debian --mirror-binary http://deb.debian.org/debian --archive-areas "main contrib non-free-firmware" --linux-flavours amd64 --iso-application "Byteback" --iso-preparer "test" --bootappend-live "boot=live components console=ttyS0" --apt-recommends false --firmware-binary false --firmware-chroot false > /tmp/lbout.txt 2>&1
-          echo "fullconfig rc=$?"
-          tail -5 /tmp/lbout.txt
-          echo "--- distributions data dir ---"
-          ls /usr/share/live/build/data/distributions/ 2>/dev/null | tr '\n' ' '
-          echo
+          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build engine/build --parallel 4 2>&1 | tail -3
+      - name: Repro under lldb
+        run: |
+          cd engine/build
+          ulimit -c 0
+          lldb -o 'run --gtest_filter=ApiExpert.ImageStopLeavesNoFinalFile' -o bt -o quit -- ./byteback_tests 2>&1 | grep -vE '^\(lldb\)' | tail -45
