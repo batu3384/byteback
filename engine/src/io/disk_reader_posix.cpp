@@ -558,12 +558,27 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                 return result;
             }
         }
-        if (offsetBytes <= mv.data.size() && sizeBytes <= mv.data.size() - offsetBytes) {
-            std::memcpy(buffer, mv.data.data() + offsetBytes, sizeBytes);
+        if (offsetBytes > mv.data.size() || sizeBytes > mv.data.size() - offsetBytes) {
+            // Overrun parity with disk_reader_win.cpp: zero-fill the tail,
+            // report success with paddedZeros and count the bad read — the
+            // imaging pipeline depends on reads at the volume edge not
+            // failing outright.
+            std::memset(buffer, 0, sizeBytes);
+            if (offsetBytes < mv.data.size()) {
+                const size_t avail = static_cast<size_t>(
+                    std::min<uint64_t>(sizeBytes, mv.data.size() - offsetBytes));
+                std::memcpy(buffer, mv.data.data() + offsetBytes, avail);
+                result.bytesRead = static_cast<uint64_t>(avail);
+            }
+            noteBadRead(offsetBytes, sizeBytes);
             result.success = true;
-            result.bytesRead = sizeBytes;
-            maybeDecryptXts(offsetBytes, sizeBytes, buffer);
+            result.paddedZeros = true;
+            return result;
         }
+        std::memcpy(buffer, mv.data.data() + offsetBytes, sizeBytes);
+        result.success = true;
+        result.bytesRead = sizeBytes;
+        maybeDecryptXts(offsetBytes, sizeBytes, buffer);
         return result;
     }
     if (ewfBackend_) {

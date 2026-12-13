@@ -54,7 +54,16 @@ std::string pathToUtf8(const std::filesystem::path& p) {
 }
 
 std::string safeBasename(const std::string& name) {
-    std::string base = pathToUtf8(utf8Path(name).filename());
+    // The paths byteback parses come from the SOURCE filesystem (NTFS/ReFS
+    // use backslash separators) — std::filesystem on POSIX treats '\' as an
+    // ordinary character, so "..\\..\\evil" would survive as one filename
+    // component there. Normalise first: the recovered tree must have the
+    // same shape on every host platform.
+    std::string unified = name;
+    for (char& c : unified) {
+        if (c == '\\') c = '/';
+    }
+    std::string base = pathToUtf8(utf8Path(unified).filename());
     sanitizeWindowsComponent(base);
     // Win32 strips trailing dots/spaces on create — the recovered file would
     // silently get a different name than the record claims.
@@ -128,18 +137,35 @@ std::string uniqueDestPath(const std::string& destDir, const std::string& name) 
 bool destDirIsSafe(const std::string& destDir) {
     if (destDir.empty()) return false;
     try {
-        std::filesystem::path p = utf8Path(destDir);
-        if (!p.is_absolute()) return false;
+        // Host-independent shape semantics: the policy pins behaviour on the
+        // path VALUE, so windows-shaped input must classify identically on
+        // posix hosts (std::filesystem there neither treats '\' as a
+        // separator nor 'C:' as a root — both checks would be bypassed).
+        std::string unified = destDir;
+        for (char& c : unified) {
+            if (c == '\\') c = '/';
+        }
+        const bool driveAbs = unified.size() >= 3 &&
+                              std::isalpha(static_cast<unsigned char>(unified[0])) &&
+                              unified[1] == ':' && unified[2] == '/';
+        const bool posixAbs = unified[0] == '/';
+        if (!driveAbs && !posixAbs) return false;
+        std::filesystem::path p = utf8Path(unified);
         for (const auto& part : p) {
             if (part == "..") return false;
         }
         std::string norm = pathToUtf8(p.lexically_normal());
+        // lexically_normal emits the host-preferred separator — unified
+        // again so the prefix checks below are literal on every host.
+        for (char& c : norm) {
+            if (c == '\\') c = '/';
+        }
         std::string lower;
         lower.reserve(norm.size());
         for (unsigned char c : norm) lower += static_cast<char>(std::tolower(c));
-        if (lower.rfind("c:\\windows", 0) == 0) return false;
-        if (lower.rfind("c:\\program files", 0) == 0) return false;
-        if (lower.rfind("c:\\program files (x86)", 0) == 0) return false;
+        if (lower.rfind("c:/windows", 0) == 0) return false;
+        if (lower.rfind("c:/program files", 0) == 0) return false;
+        if (lower.rfind("c:/program files (x86)", 0) == 0) return false;
         return true;
     } catch (...) {
         return false;
