@@ -6,22 +6,29 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: linux_gcc_64
       - name: deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev ninja-build > /dev/null 2>&1
+      - name: repro-baseline
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev > /dev/null 2>&1
-          mkdir -p /tmp/gltest && cd /tmp/gltest
-          L1='cmake_minimum_required(VERSION 3.20)'
-          L2='project(gltest C CXX)'
-          L3='find_package(OpenGL REQUIRED)'
-          L4='get_property(loc TARGET OpenGL::GLX PROPERTY IMPORTED_LOCATION)'
-          L5='message(STATUS "GLX plain loc: ${loc}")'
-          L6='get_property(loc2 TARGET OpenGL::OpenGL PROPERTY IMPORTED_LOCATION)'
-          L7='message(STATUS "OpenGL plain loc: ${loc2}")'
-          L8='add_executable(t main.cpp)'
-          L9='target_link_libraries(t PRIVATE OpenGL::OpenGL OpenGL::GLX)'
-          printf '%s\n' "$L1" "$L2" "$L3" "$L4" "$L5" "$L6" "$L7" "$L8" "$L9" > CMakeLists.txt
+          mkdir -p /tmp/qt1 && cd /tmp/qt1
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qt1 CXX)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
           printf 'int main(){return 0;}\n' > main.cpp
-          cmake -B build 2>&1 | grep -iE 'plain loc|error' | head -8
-          echo "---generate-test---"
-          cmake -B build 2>&1 | tail -4
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -4
+        continue-on-error: true
+        id: baseline
+      - name: repro-preseed
+        run: |
+          mkdir -p /tmp/qt2 && cd /tmp/qt2
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qt2 CXX)\nfind_package(OpenGL QUIET)\nmessage(STATUS "preseed OpenGL_FOUND=${OpenGL_FOUND} glx=${OPENGL_glx_LIBRARY}")\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
+          printf 'int main(){return 0;}\n' > main.cpp
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -6
+        continue-on-error: true
+        id: preseed
+      - name: report
+        if: always()
+        run: echo "baseline=${{ steps.baseline.outcome }} preseed=${{ steps.preseed.outcome }}"
