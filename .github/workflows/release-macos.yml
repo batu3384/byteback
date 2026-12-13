@@ -84,6 +84,21 @@ jobs:
             fi
           done
 
+      - name: Smoke-test the bundled application
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          # macdeployqt ships cocoa only; borrow the SDK offscreen plugin for the headless probe.
+          export QT_QPA_PLATFORM_PLUGIN_PATH="$QT_ROOT_DIR/plugins/platforms"
+          unset QT_PLUGIN_PATH QML2_IMPORT_PATH
+          out="$("$APP/Contents/MacOS/byteback-shell" --smoke 2>&1)" || true
+          echo "$out"
+          echo "$out" | grep -Eq '^RESOURCE_SIGNATURES=[1-9][0-9]*$' || { echo "signature resources missing from bundle"; exit 1; }
+          echo "$out" | grep -q '^SMOKE_OK' || { echo "bundled application failed its smoke test"; exit 1; }
+
       - name: Sign (when certificates configured)
         if: ${{ env.APPLE_CERTIFICATE != '' }}
         run: |
