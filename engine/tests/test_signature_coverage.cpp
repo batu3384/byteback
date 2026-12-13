@@ -7,12 +7,20 @@
 using namespace byteback;
 
 TEST(SignatureCoverage, LoadsAtLeastOneHundredFortySignatures) {
-    // 89 embedded/ftyp + 61 resource JSON after the CA-001/CA-002 cleanup:
-    // the old "400+" set was padded with text magics and duplicate anchors
-    // that could never win the same-offset dedup.
+    // Counts the full production catalog: embedded + ftyp brand rows + the two
+    // resource JSONs the shell ships. The resource dir is process-wide state,
+    // so it is restored before the test returns. __FILE__ anchors the repo
+    // root: engine/tests/test_signature_coverage.cpp -> ../../resources.
+    const auto resources = std::filesystem::path(__FILE__).parent_path()
+                               .parent_path().parent_path() / "resources";
+    struct ResourceReset {
+        ~ResourceReset() { CarvingEngine::setResourceSignatureDir(""); }
+    } reset;
+    ASSERT_GT(CarvingEngine::setResourceSignatureDir(resources.u8string()), 0)
+        << "resource signature dir not loadable: " << resources.u8string();
     CarvingEngine carver;
     ASSERT_TRUE(carver.loadSignatures(""));
-    EXPECT_GE(carver.signatureCount(), 228u); // 1A batches: parser-backed catalog
+    EXPECT_GE(carver.signatureCount(), 607u); // embedded+ftyp 343 + 264 resource JSON
 }
 
 TEST(SignatureCoverage, OverlayLoadsFromNonAsciiUtf8Path) {

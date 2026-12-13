@@ -40,6 +40,7 @@ int dispatchValidator(const std::string& ext, const uint8_t* data, size_t size) 
         return carver::validateSqlite(data, size);
     if (ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
         ext == "qt" || ext == "3gp" || ext == "heic" || ext == "heif" ||
+        ext == "f4v" || ext == "3ga" ||
         ext == "avif" || ext == "cr3" || ext == "braw")   return carver::validateMp4(data, size);
     return 55; // no structural validator — header/footer only, not "almost certain"
 }
@@ -52,6 +53,7 @@ bool isZipFamilyExt(const std::string& ext) {
 bool isMp4FamilyExt(const std::string& ext) {
     return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
            ext == "qt" || ext == "3gp" || ext == "heic" || ext == "heif" ||
+           ext == "f4v" || ext == "3ga" ||
            ext == "avif" || ext == "cr3" || ext == "braw";
 // BRAW uses the same ISOBMFF box walk even though it has no ftyp.
 }

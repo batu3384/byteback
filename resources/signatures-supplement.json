@@ -198,5 +198,1629 @@
     "header": "5246363420",
     "footer": "",
     "max_size": 104857600
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso3",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f33",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso4",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f34",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso5",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f35",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso6",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f36",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso7",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f37",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso8",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f38",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 iso9",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747969736f39",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000018667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000020667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000024667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000028667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp21",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000030667474796d703231",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000018667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000020667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000024667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000028667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MP4 mp71",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000030667474796d703731",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AV1-in-MP4 av01",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747961763031",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC-Intra avci",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747961766369",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AVC avcs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747961766373",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001866747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c66747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002066747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002466747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002866747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c66747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfc",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000003066747479636d6663",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001866747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c66747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002066747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002466747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002866747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c66747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "CMAF cmfs",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000003066747479636d6673",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000018667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000020667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000024667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000028667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msdh",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000030667474796d736468",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000018667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000020667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000024667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000028667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SmoothStreaming msix",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000030667474796d736978",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Sony XAVC",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747958415643",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000018667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000020667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000024667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000028667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nikon niko",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "00000030667474796e696b6f",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000186674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000001c6674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000206674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000246674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000286674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "0000002c6674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Panasonic pana",
+    "extension": ".mp4",
+    "category": "Video",
+    "header": "000000306674747970616e61",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000186674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000001c6674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000206674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000246674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000286674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000002c6674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp6",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000306674747933677036",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000186674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000001c6674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000206674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000246674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000286674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000002c6674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp7",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000306674747933677037",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000186674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000001c6674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000206674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000246674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000286674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000002c6674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp8",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000306674747933677038",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000186674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000001c6674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000206674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000246674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000286674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000002c6674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GP 3gp9",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000306674747933677039",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000186674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000001c6674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000206674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000246674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000286674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "0000002c6674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 3g2a",
+    "extension": ".3gp",
+    "category": "Video",
+    "header": "000000306674747933673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000018667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000001c667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000020667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000024667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000028667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000002c667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heim",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000030667474796865696d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000186674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000001c6674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000206674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000246674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000286674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000002c6674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence heis",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000306674747968656973",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000018667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000001c667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000020667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000024667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000028667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000002c667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevm",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "00000030667474796865766d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000186674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000001c6674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000206674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000246674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000286674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "0000002c6674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC sequence hevs",
+    "extension": ".heic",
+    "category": "Image",
+    "header": "000000306674747968657673",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "00000018667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "0000001c667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "00000020667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "00000024667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "00000028667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "0000002c667474796d696632",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF v2 mif2",
+    "extension": ".heif",
+    "category": "Image",
+    "header": "00000030667474796d696632",
+    "footer": "",
+    "max_size": 268435456
   }
 ]
