@@ -10,9 +10,21 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev > /dev/null 2>&1
-          cmake --version | head -1
-          ls -la /usr/lib/x86_64-linux-gnu/libGLX* /usr/lib/x86_64-linux-gnu/libOpenGL* /usr/lib/x86_64-linux-gnu/libGLU* 2>&1 | head -8
-          echo ---findopengl-test---
           mkdir -p /tmp/gltest && cd /tmp/gltest
-          printf 'cmake_minimum_required(VERSION 3.20)\nproject(gltest C CXX)\nfind_package(OpenGL REQUIRED)\nmessage(STATUS "GLX lib: ${OPENGL_glx_LIBRARY}")\nmessage(STATUS "OpenGL lib: ${OPENGL_opengl_LIBRARY}")\nif(TARGET OpenGL::GLX)\n  get_property(loc TARGET OpenGL::GLX PROPERTY IMPORTED_LOCATION_RELEASE)\n  message(STATUS "GLX target loc: ${loc}")\nendif()\n' > CMakeLists.txt
-          cmake -B build 2>&1 | tail -8
+          cat > CMakeLists.txt <<'CMEOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(gltest C CXX)
+          find_package(OpenGL REQUIRED)
+          if(TARGET OpenGL::GLX)
+            get_property(loc TARGET OpenGL::GLX PROPERTY IMPORTED_LOCATION)
+            message(STATUS "GLX plain loc: ${loc}")
+          endif()
+          if(TARGET OpenGL::OpenGL)
+            get_property(loc2 TARGET OpenGL::OpenGL PROPERTY IMPORTED_LOCATION)
+            message(STATUS "OpenGL plain loc: ${loc2}")
+          endif()
+          add_executable(t main.cpp)
+          target_link_libraries(t PRIVATE OpenGL::OpenGL OpenGL::GLX)
+          CMEOF
+          printf 'int main(){return 0;}\n' > main.cpp
+          cmake -B build 2>&1 | grep -iE 'loc|opengl|error' | head -8
