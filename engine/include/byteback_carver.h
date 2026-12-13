@@ -23,6 +23,10 @@ struct FileSignature {
     std::vector<uint8_t> header;
     std::vector<uint8_t> footer;
     uint64_t maxSize;
+    // File offset the header magic sits at (DICOM "DICM" at 128, LHA method
+    // id at 2). 0 = magic at file start. The match position back-translates
+    // by this many bytes to find the real file start.
+    uint32_t headerOffset = 0;
 };
 
 struct ACTrieNode {

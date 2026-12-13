@@ -81,7 +81,8 @@ bool hasStructuralSizeParser(const std::string& ext) {
            ext == "dds" || ext == "hiv" || ext == "regf" || ext == "lz4" ||
            ext == "rf64" || ext == "dsf" || ext == "pf" ||
            ext == "flac" || ext == "caf" || ext == "flp" ||
-           ext == "wv" || ext == "ape" || ext == "mpc";
+           ext == "wv" || ext == "ape" || ext == "mpc" ||
+           ext == "dcm" || ext == "au" || ext == "swf" || ext == "cur";
 }
 
 // Bounded-targeted parse for formats whose size derives from headers beyond
@@ -189,6 +190,10 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "wv") pr = carver::parseWavpack(data, size);
     else if (ext == "ape") pr = carver::parseApe(data, size);
     else if (ext == "mpc") pr = carver::parseMpc(data, size);
+    else if (ext == "dcm") pr = carver::parseDicom(data, size);
+    else if (ext == "au") pr = carver::parseAu(data, size);
+    else if (ext == "swf") pr = carver::parseSwf(data, size);
+    else if (ext == "cur") pr = carver::parseIco(data, size);
     else return;
 
     if (!pr.valid) return;
@@ -348,8 +353,10 @@ bool appendSignaturesFromJson(std::vector<FileSignature>& signatures,
         if (!file.is_open()) return false;
 
         std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        // "offset" is optional and, when present, must follow max_size: the
+        // file offset the header magic sits at (DICOM "DICM" at 128).
         std::regex sigRegex(
-            "\\{\\s*\"format\"\\s*:\\s*\"([^\"]+)\",\\s*\"extension\"\\s*:\\s*\"([^\"]+)\",\\s*\"category\"\\s*:\\s*\"([^\"]+)\",\\s*\"header\"\\s*:\\s*\"([^\"]*)\",\\s*\"footer\"\\s*:\\s*\"([^\"]*)\",\\s*\"max_?[Ss]ize\"\\s*:\\s*(\\d+)\\s*\\}");
+            "\\{\\s*\"format\"\\s*:\\s*\"([^\"]+)\",\\s*\"extension\"\\s*:\\s*\"([^\"]+)\",\\s*\"category\"\\s*:\\s*\"([^\"]+)\",\\s*\"header\"\\s*:\\s*\"([^\"]*)\",\\s*\"footer\"\\s*:\\s*\"([^\"]*)\",\\s*\"max_?[Ss]ize\"\\s*:\\s*(\\d+)(?:\\s*,\\s*\"offset\"\\s*:\\s*(\\d+))?\\s*\\}");
 
         size_t before = signatures.size();
         for (std::sregex_iterator i(content.begin(), content.end(), sigRegex), end; i != end; ++i) {
@@ -361,6 +368,7 @@ bool appendSignaturesFromJson(std::vector<FileSignature>& signatures,
             s.header = hexToBytes(match[4].str());
             s.footer = hexToBytes(match[5].str());
             s.maxSize = std::stoull(match[6].str());
+            if (match[7].matched) s.headerOffset = static_cast<uint32_t>(std::stoul(match[7].str()));
             s.id = static_cast<int>(signatures.size());
             signatures.push_back(s);
         }
@@ -397,6 +405,10 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Canon CR2 RAW", ".cr2", "Image", {0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52}, {}, 50 * 1024 * 1024);
     addSig("TIFF Image (LE)", ".tiff", "Image", {0x49, 0x49, 0x2A, 0x00}, {}, 100 * 1024 * 1024);
     addSig("TIFF Image (BE)", ".tiff", "Image", {0x4D, 0x4D, 0x00, 0x2A}, {}, 100 * 1024 * 1024);
+    // BigTIFF variant magic 0x2B: 64-bit offsets/counts, parsed by the
+    // BigTIFF branch of parseTiff. BigTIFF exists for files past 4 GiB.
+    addSig("BigTIFF Image (LE)", ".tiff", "Image", {0x49, 0x49, 0x2B, 0x00}, {}, 8ULL * 1024 * 1024 * 1024);
+    addSig("BigTIFF Image (BE)", ".tiff", "Image", {0x4D, 0x4D, 0x00, 0x2B}, {}, 8ULL * 1024 * 1024 * 1024);
     // CA-006: single RIFF-container signature. The subtype (WEBP/AVI/WAVE)
     // lives at bytes 8..11 and is resolved by validateRiff at emit time —
     // the old trio of same-magic signatures triple-reported every RIFF file.
@@ -534,6 +546,9 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("AutoCAD DWG", ".dwg", "Document", {0x41, 0x43, 0x31, 0x30}, {}, 500ULL * 1024 * 1024);
     addSig("PostScript/EPS", ".eps", "Document", {0x25, 0x21, 0x50, 0x53, 0x2D, 0x41, 0x64, 0x6F, 0x62, 0x65}, {0x25, 0x25, 0x45, 0x4F, 0x46}, 100 * 1024 * 1024);
     addSig("Windows Icon", ".ico", "Image", {0x00, 0x00, 0x01, 0x00}, {}, 10 * 1024 * 1024);
+    // Same directory layout as ICO with type 2; parseIco accepts both and
+    // retags the extension from the type field.
+    addSig("Windows Cursor", ".cur", "Image", {0x00, 0x00, 0x02, 0x00}, {}, 10 * 1024 * 1024);
     addSig("WebAssembly", ".wasm", "Executable", {0x00, 0x61, 0x73, 0x6D}, {}, 100 * 1024 * 1024);
     addSig("Compiled Help CHM", ".chm", "Document", {0x49, 0x54, 0x53, 0x46}, {}, 200 * 1024 * 1024);
 
@@ -621,6 +636,9 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("SQLite WAL v2", ".wal", "Database", {0x37, 0x7F, 0x06, 0x83}, {}, 10ULL * 1024 * 1024 * 1024);
     addSig("Snoop Capture", ".snoop", "Network", {0x73, 0x6E, 0x6F, 0x6F, 0x70, 0x00}, {}, 1ULL * 1024 * 1024 * 1024);
     addSig("PCap BE", ".pcap", "Network", {0xA1, 0xB2, 0xC3, 0xD4}, {}, 1ULL * 1024 * 1024 * 1024);
+    // Nanosecond-resolution pcap magics (same header layout, ts in ns).
+    addSig("PCap ns LE", ".pcap", "Network", {0x4D, 0x3C, 0xB2, 0xA1}, {}, 1ULL * 1024 * 1024 * 1024);
+    addSig("PCap ns BE", ".pcap", "Network", {0xA1, 0xB2, 0x3C, 0x4D}, {}, 1ULL * 1024 * 1024 * 1024);
 
     // --- Forensic artifacts ---------------------------------------------------------
     addSig("EWF2 Ex01 Image", ".ex01", "DiskImage", {0x4C, 0x56, 0x46, 0x09, 0x0D, 0x0A, 0xFF, 0x00}, {}, 4ULL * 1024 * 1024 * 1024 * 1024);
@@ -778,6 +796,24 @@ bool CarvingEngine::loadSignatures(const std::string& jsonPath) {
     }
 
     for (size_t i = 0; i < signatures.size(); ++i) signatures[i].id = static_cast<int>(i);
+
+    // Format-fixed magic offsets: a few magics are DEFINED at a nonzero file
+    // offset, so the byte pattern means nothing anywhere else — DICOM "DICM"
+    // sits at byte 128 behind the preamble, and the LHA method id "-lhN-" at
+    // byte 2 behind the header-size and checksum bytes. Entries without an
+    // explicit offset inherit the format's fixed one (the shipped resource
+    // JSONs predate the offset field and cannot retroactively carry it).
+    for (auto& sig : signatures) {
+        if (sig.headerOffset != 0) continue;
+        if (sig.header.size() == 4 && std::memcmp(sig.header.data(), "DICM", 4) == 0) {
+            sig.headerOffset = 128;
+        } else if (sig.header.size() == 5 && sig.header[0] == 0x2D && sig.header[1] == 0x6C &&
+                   (sig.header[2] == 'h' || sig.header[2] == 'j') && sig.header[4] == 0x2D &&
+                   ((sig.header[3] >= '0' && sig.header[3] <= '7') || sig.header[3] == 'd')) {
+            // "-lh0-".."-lh7-", "-lhd-", "-ljN-" method ids.
+            sig.headerOffset = 2;
+        }
+    }
 
     buildAhoCorasick();
     return !signatures.empty();
@@ -1105,11 +1141,19 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                         }
                     }
                 }
+                // The magic ends at the cursor; the file starts
+                // headerOffset bytes BEFORE the magic's first byte (DICOM's
+                // "DICM" at file offset 128). A hit too close to byte 0
+                // cannot be a real file start — the magic would straddle
+                // off-disk bytes.
+                const uint64_t backtrack = static_cast<uint64_t>(sig.header.size()) + sig.headerOffset;
+                if (currentAbsoluteOffset + 1 < backtrack) continue;
+
                 // CA-006: signatures that share a magic (leftover collisions)
                 // must not open a SECOND carve at the same bytes — one
                 // candidate per start offset, whatever the family.
                 if (!alreadyActive) {
-                    uint64_t thisStart = currentAbsoluteOffset - sig.header.size() + 1;
+                    uint64_t thisStart = currentAbsoluteOffset + 1 - backtrack;
                     const uint64_t winFrom = thisStart >= 512 ? thisStart - 511 : 0;
                     auto w = activeCarves.lower_bound(winFrom);
                     if (w != activeCarves.end() && w->first <= thisStart) {
@@ -1120,7 +1164,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                 if (!alreadyActive) {
                     ActiveCarve ac;
                     ac.sigId = sigId;
-                    ac.startOffset = currentAbsoluteOffset - sig.header.size() + 1;
+                    ac.startOffset = currentAbsoluteOffset + 1 - backtrack;
                     ac.startSector = ac.startOffset / sectorSize;
                     ac.endOffsetLimit = ac.startOffset + sig.maxSize;
                     ac.filename = "carved_" + std::to_string(foundCount++) + "_" + std::to_string(ac.startSector) + sig.extension;

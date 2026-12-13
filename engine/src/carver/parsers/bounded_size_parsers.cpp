@@ -52,6 +52,95 @@ uint64_t rd64le(const uint8_t* p) {
 
 } // namespace
 
+// BigTIFF (variant magic 0x2B): same IFD walk as classic TIFF but with
+// 8-byte offsets, an 8-byte entry count, 20-byte entries and an 8-byte
+// inline-value threshold. Strip/Tile values may additionally use LONG8 (16).
+namespace {
+
+uint64_t rd64at(const uint8_t* p, bool le) {
+    uint64_t v = 0;
+    if (le) {
+        for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    } else {
+        for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+StructuralParseResult parseBigTiff(const uint8_t* data, size_t size, bool le) {
+    StructuralParseResult r;
+    // bytesize-of-offsets must be 8, the reserved word 0.
+    if (rd16(data + 4, le) != 8 || rd16(data + 6, le) != 0) return r;
+    uint64_t end = 0;
+    uint64_t ifd = rd64at(data + 8, le);
+    int chain = 0;
+    bool sawStrips = false;
+    while (ifd != 0 && ifd + 8 <= size && chain < 8) {
+        const uint64_t count = rd64at(data + ifd, le);
+        if (count == 0 || count > 4096 || ifd + 8 + 20ull * count + 8 > size) return r;
+        end = std::max(end, ifd + 8 + 20ull * count + 8);
+        const uint8_t* ent = data + ifd + 8;
+        for (uint64_t i = 0; i < count; ++i, ent += 20) {
+            const uint16_t tag = rd16(ent, le);
+            const uint16_t type = rd16(ent + 2, le);
+            const uint64_t cnt = rd64at(ent + 4, le);
+            const size_t vsz = (type == 3) ? 2u : (type == 4) ? 4u : (type == 16) ? 8u : 0u;
+            if (vsz == 0) continue; // strips only ever use SHORT/LONG/LONG8
+            if (tag != 273 && tag != 324 && tag != 279 && tag != 325) continue;
+            const uint64_t total = vsz * cnt;
+            if (cnt > 4096 || total > size) return r;
+            const uint8_t* val = (total <= 8) ? ent + 12 : data + rd64at(ent + 12, le);
+            if (val + total > data + size) return r;
+            // Offset tags pair with the matching byte-count tag by index.
+            if (tag == 273 || tag == 324) {
+                // Locate the sibling byte-count entry in this IFD.
+                uint64_t counts[4096];
+                uint64_t ncounts = 0;
+                const uint16_t countTag = (tag == 273) ? 279 : 325;
+                const uint8_t* e2 = data + ifd + 8;
+                for (uint64_t j = 0; j < count; ++j, e2 += 20) {
+                    if (rd16(e2, le) != countTag) continue;
+                    const uint16_t ty2 = rd16(e2 + 2, le);
+                    const size_t vsz2 = (ty2 == 3) ? 2u : (ty2 == 4) ? 4u : (ty2 == 16) ? 8u : 0u;
+                    if (vsz2 == 0) continue;
+                    const uint64_t c2 = rd64at(e2 + 4, le);
+                    if (c2 > 4096) continue;
+                    const uint64_t total2 = vsz2 * c2;
+                    const uint8_t* v2 = (total2 <= 8) ? e2 + 12 : data + rd64at(e2 + 12, le);
+                    if (total2 > size || v2 + total2 > data + size) continue;
+                    for (uint64_t k = 0; k < c2; ++k) {
+                        counts[k] = (vsz2 == 2) ? rd16(v2 + 2 * k, le)
+                                    : (vsz2 == 4) ? rd32(v2 + 4 * k, le)
+                                                  : rd64at(v2 + 8 * k, le);
+                    }
+                    ncounts = c2;
+                    break;
+                }
+                sawStrips = true;
+                for (uint64_t k = 0; k < cnt && k < 4096; ++k) {
+                    const uint64_t off = (vsz == 2) ? rd16(val + 2 * k, le)
+                                         : (vsz == 4) ? rd32(val + 4 * k, le)
+                                                      : rd64at(val + 8 * k, le);
+                    const uint64_t len = k < ncounts ? counts[k] : 0;
+                    if (off > (100ull << 30) || len > (100ull << 30)) return r;
+                    end = std::max(end, off + len);
+                }
+            }
+        }
+        ifd = rd64at(data + ifd + 8 + 20ull * count, le);
+        ++chain;
+    }
+    if (ifd != 0 && chain >= 8) return r;
+    if (!sawStrips) return r;
+    if (end < 16 || end > (100ull << 30)) return r;
+    r.valid = true;
+    r.size = end;
+    r.confidence = 85;
+    return r;
+}
+
+} // namespace
+
 // TIFF: walk the IFD chain; the max StripOffsets[i]+StripByteCounts[i] is the
 // true end for non-fragmented camera files (the dominant recovery case).
 // CA-038: TIFF-variant camera RAWs share the exact IFD layout with a variant
@@ -61,6 +150,13 @@ uint64_t rd64le(const uint8_t* p) {
 StructuralParseResult parseTiff(const uint8_t* data, size_t size) {
     StructuralParseResult r;
     if (!data || size < 8) return r;
+    // BigTIFF: II/MM + 0x2B. The header alone is 16 bytes, so size < 16
+    // cannot hold one.
+    if ((data[0] == 0x49 && data[1] == 0x49 && data[2] == 0x2B && data[3] == 0x00) ||
+        (data[0] == 0x4D && data[1] == 0x4D && data[2] == 0x00 && data[3] == 0x2B)) {
+        if (size < 16) return r;
+        return parseBigTiff(data, size, data[0] == 0x49);
+    }
     const bool le = data[0] == 0x49 && data[1] == 0x49 &&
                     ((data[2] == 0x2A && data[3] == 0x00) ||
                      (data[2] == 0x52 && (data[3] == 0x4F || data[3] == 0x53)) ||
@@ -1126,8 +1222,12 @@ StructuralParseResult parseElf(const uint8_t* data, size_t size) {
 StructuralParseResult parsePcap(const uint8_t* data, size_t size) {
     StructuralParseResult r;
     if (!data || size < 40) return r;
-    const bool le = (data[0] == 0xD4 && data[1] == 0xC3 && data[2] == 0xB2 && data[3] == 0xA1);
-    const bool be = (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0xC3 && data[3] == 0xD4);
+    // Microsecond magics plus the nanosecond variants 0xA1B23C4D (same
+    // header layout; only the timestamp resolution differs).
+    const bool le = (data[0] == 0xD4 && data[1] == 0xC3 && data[2] == 0xB2 && data[3] == 0xA1) ||
+                    (data[0] == 0x4D && data[1] == 0x3C && data[2] == 0xB2 && data[3] == 0xA1);
+    const bool be = (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0xC3 && data[3] == 0xD4) ||
+                    (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0x3C && data[3] == 0x4D);
     if (!le && !be) return r;
     const uint16_t vMaj = rd16(data + 4, le);
     const uint16_t vMin = rd16(data + 6, le);
@@ -1421,7 +1521,10 @@ StructuralParseResult parseMxfBounded(const uint8_t* probe, size_t probeSize,
 StructuralParseResult parseIco(const uint8_t* data, size_t size) {
     StructuralParseResult r;
     if (!data || size < 6) return r;
-    if (data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] != 0) return r;
+    // Type 1 = ICO, type 2 = CUR (cursor). The directory layout is identical;
+    // only the per-entry planes/bitcount pair reinterprets as hotspot x/y.
+    if (data[0] != 0 || data[1] != 0 || (data[2] != 1 && data[2] != 2) || data[3] != 0) return r;
+    const bool isCur = data[2] == 2;
     const uint16_t count = rd16(data + 4, true);
     if (count == 0 || count > 256) return r;
     if (6ull + 16ull * count > size) return r;
@@ -1436,6 +1539,7 @@ StructuralParseResult parseIco(const uint8_t* data, size_t size) {
     }
     r.valid = true;
     r.size = end;
+    r.extension = isCur ? "cur" : "ico";
     r.confidence = 85;
     return r;
 }
@@ -1528,21 +1632,39 @@ StructuralParseResult parseSfnt(const uint8_t* data, size_t size) {
 StructuralParseResult parseLha(const uint8_t* data, size_t size) {
     StructuralParseResult r;
     if (!data || size < 24) return r;
-    const uint8_t hdrLen = data[0];
-    if (data[2] != 0x2D || data[3] != 0x6C || data[6] != 0x2D) return r; // "-lhN-" at bytes 2..6
-    if (data[4] != 'h' || !((data[5] >= '0' && data[5] <= '7') || data[5] == 'd')) return r;
-    if (1ull + hdrLen > size) return r;
-    const uint32_t packed = rd32(data + 7, true);
-    const uint32_t orig = rd32(data + 11, true);
-    if (packed == 0 && orig == 0) return r;
-    if (packed > (512u << 20)) return r;
-    const uint8_t level = data[20];
-    if (level > 2) return r;
-    // header end: level 0/1 lay out name after byte 21; hdrLen counts bytes after byte 1.
-    const uint64_t total = 1ull + hdrLen + packed;
-    if (total > (1ull << 31)) return r;
+    // Members concatenate; a single zero byte terminates the archive. Sizes
+    // are header arithmetic, so a member's packed payload may extend past the
+    // probe — only member HEADERS must lie inside it. When the probe ends
+    // before the terminator, the bound is the end of the last complete
+    // member: a truncated-but-extractable prefix beats a phantom.
+    size_t pos = 0;
+    int members = 0;
+    for (;;) {
+        if (pos + 24 > size) break;
+        if (data[pos] == 0) { // archive terminator
+            if (members > 0) ++pos;
+            break;
+        }
+        const uint8_t hdrLen = data[pos];
+        if (data[pos + 2] != 0x2D || data[pos + 3] != 0x6C || data[pos + 6] != 0x2D) break;
+        if (data[pos + 4] != 'h' || !((data[pos + 5] >= '0' && data[pos + 5] <= '7') || data[pos + 5] == 'd')) break;
+        if (1ull + hdrLen > size - pos) break;
+        const uint32_t packed = rd32(data + pos + 7, true);
+        const uint32_t orig = rd32(data + pos + 11, true);
+        if (packed == 0 && orig == 0) break;
+        if (packed > (512u << 20)) break;
+        const uint8_t level = data[pos + 20];
+        if (level > 2) break;
+        // header end: level 0/1 lay out name after byte 21; hdrLen counts bytes after byte 1.
+        const uint64_t memberEnd = static_cast<uint64_t>(pos) + 1ull + hdrLen + packed;
+        if (memberEnd > (1ull << 31)) break;
+        pos = static_cast<size_t>(memberEnd);
+        ++members;
+        if (members >= 65536) break;
+    }
+    if (members == 0) return r;
     r.valid = true;
-    r.size = total;
+    r.size = pos;
     r.extension = "lha";
     r.confidence = 80;
     return r;
@@ -1587,5 +1709,6 @@ StructuralParseResult parseJxlBounded(const uint8_t* probe, size_t probeSize,
 #include "batch1_parsers.inc"
 #include "batch2_parsers.inc"
 #include "batch3_parsers.inc"
+#include "batch4_parsers.inc"
 } // namespace carver
 } // namespace byteback

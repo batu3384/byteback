@@ -1,4 +1,5 @@
 #include "carver/structural_parsers.h"
+#include "zlib.h"
 #include "byteback_carver.h"
 #include "byteback_io.h"
 #include <gtest/gtest.h>
@@ -930,6 +931,320 @@ TEST(MpcParse, Sv8PacketWalkBoundsEnd) {
     const size_t expect = v.size();
     v.insert(v.end(), 16, 0x5A);
     const auto pr = parseMpc(v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+// ---- Batch 4 parser tests --------------------------------------------------
+
+namespace {
+// Minimal explicit-VR little-endian DICOM: 128-byte preamble, "DICM", then
+// meta elements then dataset elements. If undefPixelData, pixel data uses
+// encapsulated items.
+std::vector<uint8_t> buildMinimalDicom(bool undefPixelData) {
+    std::vector<uint8_t> b(128, 0);
+    b.insert(b.end(), {'D', 'I', 'C', 'M'});
+    auto elem = [&](uint16_t group, uint16_t el, const char* vr, const std::vector<uint8_t>& val) {
+        b.push_back(group & 0xFF); b.push_back((group >> 8) & 0xFF);
+        b.push_back(el & 0xFF); b.push_back((el >> 8) & 0xFF);
+        b.push_back(static_cast<uint8_t>(vr[0])); b.push_back(static_cast<uint8_t>(vr[1]));
+        const bool longVr = std::strcmp(vr, "OB") == 0 || std::strcmp(vr, "OW") == 0 ||
+                            std::strcmp(vr, "OF") == 0 || std::strcmp(vr, "SQ") == 0 ||
+                            std::strcmp(vr, "UT") == 0 || std::strcmp(vr, "UN") == 0;
+        if (longVr) {
+            b.push_back(0); b.push_back(0);
+            appendLe32(b, static_cast<uint32_t>(val.size()));
+        } else {
+            appendLe16(b, static_cast<uint16_t>(val.size()));
+        }
+        b.insert(b.end(), val.begin(), val.end());
+    };
+    elem(0x0002, 0x0000, "UL", {4, 0, 0, 0});
+    elem(0x0002, 0x0010, "UI", {'1', '.', '2', '.', '8', '4', '0', 0});
+    elem(0x0008, 0x0018, "CS", {'C', 'T', ' ', ' '});
+    elem(0x0010, 0x0010, "PN", {'D', 'O', 'E', '^', 'J', 'O', 'H', 'N'});
+    if (!undefPixelData) {
+        elem(0x7FE0, 0x0010, "OW", std::vector<uint8_t>(512, 0xAB));
+    } else {
+        // (7FE0,0010) OB with undefined length: item fragments + delimitation.
+        b.push_back(0xE0); b.push_back(0x7F); b.push_back(0x10); b.push_back(0x00);
+        b.insert(b.end(), {'O', 'B'});
+        b.push_back(0); b.push_back(0);
+        appendLe32(b, 0xFFFFFFFFu);
+        auto item = [&](uint32_t len) {
+            b.insert(b.end(), {0xFE, 0xFF, 0x00, 0xE0});
+            appendLe32(b, len);
+            b.insert(b.end(), len, 0xCC);
+        };
+        item(100);
+        item(200);
+        b.insert(b.end(), {0xFE, 0xFF, 0xDD, 0xE0}); // sequence delimitation
+        appendLe32(b, 0);
+    }
+    return b;
+}
+} // namespace
+
+TEST(DicomParse, ExplicitVrWalkBoundsFile) {
+    auto b = buildMinimalDicom(false);
+    const size_t expect = b.size();
+    b.insert(b.end(), 64, 0x5A); // trailing junk must not count
+    auto pr = parseDicom(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(DicomParse, UndefinedLengthPixelDataWalksItems) {
+    auto b = buildMinimalDicom(true);
+    const size_t expect = b.size();
+    b.insert(b.end(), 32, 0);
+    auto pr = parseDicom(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(DicomParse, RejectsMissingDicmAndNonMetaLead) {
+    auto b = buildMinimalDicom(false);
+    b[128] = 'X';
+    EXPECT_FALSE(parseDicom(b.data(), b.size()).valid);
+    // First element not in the file-meta group: patch group bytes to 0008.
+    auto c = buildMinimalDicom(false);
+    c[132] = 0x08; c[133] = 0x00;
+    EXPECT_FALSE(parseDicom(c.data(), c.size()).valid);
+}
+
+TEST(DicomParse, ImplicitVrDatasetIsUnboundable) {
+    // Meta group present, but the dataset uses implicit VR (no VR letters):
+    // the walk cannot continue and a meta-only bound would be a junk carve.
+    std::vector<uint8_t> b(128, 0);
+    b.insert(b.end(), {'D', 'I', 'C', 'M'});
+    b.insert(b.end(), {0x02, 0x00, 0x00, 0x00});
+    b.insert(b.end(), {'U', 'L'});
+    appendLe16(b, 4);
+    appendLe32(b, 4);
+    // implicit-VR element: group/elem + u32 length, no VR field
+    b.insert(b.end(), {0x08, 0x00, 0x18, 0x00});
+    appendLe32(b, 4);
+    b.insert(b.end(), {'C', 'T', ' ', ' '});
+    b.resize(b.size() + 256, 0xAB);
+    EXPECT_FALSE(parseDicom(b.data(), b.size()).valid);
+}
+
+namespace {
+std::vector<uint8_t> buildAu(uint32_t dataLen, uint32_t encoding) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {0x2E, 's', 'n', 'd'});
+    appendBe32(b, 24);       // data offset
+    appendBe32(b, dataLen);
+    appendBe32(b, encoding); // 3 = 16-bit linear PCM
+    appendBe32(b, 8000);     // rate
+    appendBe32(b, 1);        // channels
+    if (dataLen != 0xFFFFFFFFu) b.insert(b.end(), dataLen, 0x77);
+    return b;
+}
+} // namespace
+
+TEST(AuParse, HeaderFieldsBoundExactSize) {
+    auto b = buildAu(1000, 3);
+    const size_t expect = b.size();
+    b.insert(b.end(), 32, 0);
+    auto pr = parseAu(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+}
+
+TEST(AuParse, RejectsUnknownSizeBadEncodingAndBadMagic) {
+    auto b = buildAu(0xFFFFFFFFu, 3); // streamed/unknown size: unboundable
+    b.resize(1024, 0x77);
+    EXPECT_FALSE(parseAu(b.data(), b.size()).valid);
+    auto c = buildAu(1000, 99); // encoding out of range
+    EXPECT_FALSE(parseAu(c.data(), c.size()).valid);
+    auto d = buildAu(1000, 3);
+    d[0] = 0x21;
+    EXPECT_FALSE(parseAu(d.data(), d.size()).valid);
+}
+
+TEST(SwfParse, FwsLengthFieldBoundsFile) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'F', 'W', 'S', 9});
+    appendLe32(b, 300);
+    b.resize(300, 0x41);
+    // first RECORD: FileAttributes (type 69), short-form length 4
+    const uint16_t tag = static_cast<uint16_t>((69 << 6) | 4);
+    b[8] = tag & 0xFF; b[9] = (tag >> 8) & 0xFF;
+    b.insert(b.end(), 64, 0); // trailing junk
+    auto pr = parseSwf(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 300u);
+}
+
+TEST(SwfParse, FwsRejectsLeadingEndTag) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'F', 'W', 'S', 9});
+    appendLe32(b, 300);
+    b.resize(300, 0); // tag type 0 at offset 8: not a movie
+    auto pr = parseSwf(b.data(), b.size());
+    EXPECT_FALSE(pr.valid);
+}
+
+TEST(SwfParse, CwsInflateEndBoundsFile) {
+    std::vector<uint8_t> payload(1000, 0x55);
+    uLongf compLen = compressBound(static_cast<uLong>(payload.size()));
+    std::vector<uint8_t> comp(compLen);
+    ASSERT_EQ(compress2(comp.data(), &compLen, payload.data(),
+                        static_cast<uLong>(payload.size()), 9), Z_OK);
+    comp.resize(compLen);
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'C', 'W', 'S', 10});
+    appendLe32(b, static_cast<uint32_t>(payload.size() + 8)); // uncompressed incl. header
+    b.insert(b.end(), comp.begin(), comp.end());
+    const size_t expect = b.size();
+    b.insert(b.end(), 128, 0xEE); // trailing junk after the zlib stream end
+    auto pr = parseSwf(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expect);
+    EXPECT_GE(pr.confidence, 90); // stream end AND declared length agree
+}
+
+TEST(SwfParse, RejectsBadVersionAndGarbage) {
+    std::vector<uint8_t> b = {'F', 'W', 'S', 0, 8, 0, 0, 0};
+    b.resize(64, 0);
+    EXPECT_FALSE(parseSwf(b.data(), b.size()).valid);
+    std::vector<uint8_t> c = {'X', 'W', 'S', 9, 8, 0, 0, 0};
+    c.resize(64, 0);
+    EXPECT_FALSE(parseSwf(c.data(), c.size()).valid);
+}
+
+TEST(CurParse, Type2CursorBoundsLikeIco) {
+    std::vector<uint8_t> b = {0, 0, 2, 0, 1, 0}; // type 2 = CUR, one entry
+    b.insert(b.end(), {32, 32, 0, 0, 5, 0, 10, 0}); // w/h/colors + hotspot x/y
+    appendLe32(b, 80);
+    appendLe32(b, 22); // image data right after the 1-entry directory
+    b.resize(102, 0);
+    auto pr = parseIco(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 102u);
+    EXPECT_EQ(pr.extension, "cur");
+}
+
+namespace {
+void putLe64at(std::vector<uint8_t>& b, size_t at, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+void putBe64at(std::vector<uint8_t>& b, size_t at, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * (7 - i)));
+}
+} // namespace
+
+TEST(BigTiffParse, LeStripExtentsBoundFile) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'I', 'I', 0x2B, 0x00});
+    appendLe16(b, 8);  // offset size
+    appendLe16(b, 0);  // reserved
+    appendLe32(b, 16); appendLe32(b, 0); // first IFD at 16 (u64 LE)
+    b.resize(16 + 8 + 40 + 8, 0);
+    putLe64at(b, 16, 2); // two entries
+    // entry 1: StripOffsets 273 type LONG8(16) count 1 value 200 inline
+    b[24] = 273 & 0xFF; b[25] = (273 >> 8) & 0xFF;
+    b[26] = 16; b[27] = 0;
+    putLe64at(b, 28, 1);
+    putLe64at(b, 36, 200);
+    // entry 2: StripByteCounts 279 LONG8 count 1 value 120 inline
+    const size_t e2 = 24 + 20;
+    b[e2] = 279 & 0xFF; b[e2 + 1] = (279 >> 8) & 0xFF;
+    b[e2 + 2] = 16; b[e2 + 3] = 0;
+    putLe64at(b, e2 + 4, 1);
+    putLe64at(b, e2 + 12, 120);
+    b.resize(320, 0xAB);
+    auto pr = parseTiff(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 320u); // 200 + 120
+}
+
+TEST(BigTiffParse, BeStripExtentsBoundFile) {
+    std::vector<uint8_t> b(16 + 8 + 40 + 8, 0);
+    b[0] = 'M'; b[1] = 'M'; b[2] = 0x00; b[3] = 0x2B;
+    b[4] = 0; b[5] = 8; // offset size BE
+    putBe64at(b, 8, 16); // first IFD at 16
+    putBe64at(b, 16, 2);
+    b[24] = (273 >> 8) & 0xFF; b[25] = 273 & 0xFF;
+    b[27] = 16;
+    putBe64at(b, 28, 1);
+    putBe64at(b, 36, 200);
+    const size_t e2 = 24 + 20;
+    b[e2] = (279 >> 8) & 0xFF; b[e2 + 1] = 279 & 0xFF;
+    b[e2 + 3] = 16;
+    putBe64at(b, e2 + 4, 1);
+    putBe64at(b, e2 + 12, 120);
+    b.resize(320, 0xAB);
+    auto pr = parseTiff(b.data(), b.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 320u);
+}
+
+TEST(BigTiffParse, RejectsBadOffsetSize) {
+    std::vector<uint8_t> b(64, 0);
+    b[0] = 'I'; b[1] = 'I'; b[2] = 0x2B; b[3] = 0x00;
+    b[4] = 4; // offset size must be 8
+    EXPECT_FALSE(parseTiff(b.data(), b.size()).valid);
+}
+
+TEST(PcapParse, NanosecondMagicsAccepted) {
+    for (bool be : {false, true}) {
+        std::vector<uint8_t> b;
+        if (be) b.insert(b.end(), {0xA1, 0xB2, 0x3C, 0x4D});
+        else    b.insert(b.end(), {0x4D, 0x3C, 0xB2, 0xA1});
+        auto put16 = [&](uint16_t v) {
+            if (be) { b.push_back((v >> 8) & 0xFF); b.push_back(v & 0xFF); }
+            else appendLe16(b, v);
+        };
+        auto put32 = [&](uint32_t v) {
+            if (be) appendBe32(b, v);
+            else appendLe32(b, v);
+        };
+        put16(2); put16(4);      // version 2.4
+        put32(0); put32(0);      // tz, sigfigs
+        put32(65535);            // snaplen
+        put32(1);                // network
+        // one packet: ts sec, ts frac, incl 20, orig 20
+        put32(1); put32(2); put32(20); put32(20);
+        b.insert(b.end(), 20, 0xAA);
+        const size_t expect = b.size();
+        b.insert(b.end(), 16, 0);
+        auto pr = parsePcap(b.data(), b.size());
+        ASSERT_TRUE(pr.valid) << (be ? "BE" : "LE");
+        EXPECT_EQ(pr.size, expect);
+    }
+}
+
+TEST(LhaParse, MemberChainIncludesTerminator) {
+    // Two concatenated level-0 members + zero terminator byte.
+    auto member = [](const char* name, uint32_t packed, uint32_t orig) {
+        std::vector<uint8_t> m;
+        const uint8_t nameLen = static_cast<uint8_t>(std::strlen(name));
+        const uint8_t hdrLen = 1 + 5 + 4 + 4 + 4 + 1 + 1 + 1 + nameLen + 2;
+        m.push_back(hdrLen);
+        m.push_back(0);
+        m.insert(m.end(), {'-', 'l', 'h', '5', '-'});
+        appendLe32(m, packed);
+        appendLe32(m, orig);
+        appendLe32(m, 0);
+        m.push_back(0x20); m.push_back(0);
+        m.push_back(nameLen);
+        m.insert(m.end(), name, name + nameLen);
+        appendLe16(m, 0);
+        m.resize(1 + hdrLen + packed, 0xAA);
+        return m;
+    };
+    auto m1 = member("a.txt", 300, 600);
+    auto m2 = member("b.txt", 200, 400);
+    std::vector<uint8_t> b;
+    b.insert(b.end(), m1.begin(), m1.end());
+    b.insert(b.end(), m2.begin(), m2.end());
+    const size_t expect = b.size() + 1; // + terminator
+    b.push_back(0);
+    b.insert(b.end(), 32, 0x99); // trailing junk
+    auto pr = parseLha(b.data(), b.size());
     ASSERT_TRUE(pr.valid);
     EXPECT_EQ(pr.size, expect);
 }

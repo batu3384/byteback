@@ -20,7 +20,7 @@ TEST(SignatureCoverage, LoadsAtLeastOneHundredFortySignatures) {
         << "resource signature dir not loadable: " << resources.u8string();
     CarvingEngine carver;
     ASSERT_TRUE(carver.loadSignatures(""));
-    EXPECT_GE(carver.signatureCount(), 607u); // embedded+ftyp 343 + 264 resource JSON
+    EXPECT_GE(carver.signatureCount(), 611u); // embedded+ftyp 348 + 263 resource JSON
 }
 
 TEST(SignatureCoverage, OverlayLoadsFromNonAsciiUtf8Path) {

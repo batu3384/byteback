@@ -194,6 +194,12 @@ StructuralParseResult parseWavpack(const uint8_t* data, size_t size);
 StructuralParseResult parseApe(const uint8_t* data, size_t size);
 StructuralParseResult parseMpc(const uint8_t* data, size_t size);
 
+// DICOM explicit-VR element walk (handles encapsulated pixel data items),
+// AU/Sun audio fixed header, SWF length field / CWS inflate end.
+StructuralParseResult parseDicom(const uint8_t* data, size_t size);
+StructuralParseResult parseAu(const uint8_t* data, size_t size);
+StructuralParseResult parseSwf(const uint8_t* data, size_t size);
+
 } // namespace carver
 } // namespace byteback
 

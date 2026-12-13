@@ -426,3 +426,185 @@ TEST(StructuralParsers, ExactSizeBoundingForRevivedFormats) {
         EXPECT_EQ(res.size, 180u);
     }
 }
+
+// ---- Nonzero-offset magic carving ------------------------------------------
+
+namespace {
+// Explicit-VR LE DICOM: 128-byte preamble + "DICM" + meta + dataset elements.
+std::vector<uint8_t> buildCarveDicom() {
+    std::vector<uint8_t> b(128, 0);
+    b.insert(b.end(), {'D', 'I', 'C', 'M'});
+    auto le16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF);
+    };
+    auto le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF);
+        v.push_back((x >> 16) & 0xFF); v.push_back((x >> 24) & 0xFF);
+    };
+    auto elem = [&](uint16_t group, uint16_t el, const char* vr, const std::vector<uint8_t>& val) {
+        le16(b, group); le16(b, el);
+        b.push_back(static_cast<uint8_t>(vr[0])); b.push_back(static_cast<uint8_t>(vr[1]));
+        if (std::string(vr) == "OW") {
+            b.push_back(0); b.push_back(0);
+            le32(b, static_cast<uint32_t>(val.size()));
+        } else {
+            le16(b, static_cast<uint16_t>(val.size()));
+        }
+        b.insert(b.end(), val.begin(), val.end());
+    };
+    elem(0x0002, 0x0000, "UL", {4, 0, 0, 0});
+    elem(0x0002, 0x0010, "UI", {'1', '.', '2', '.', '8', '4', '0', 0});
+    elem(0x0008, 0x0018, "CS", {'C', 'T', ' ', ' '});
+    elem(0x7FE0, 0x0010, "OW", std::vector<uint8_t>(512, 0xAB));
+    return b;
+}
+
+// Level-0 LHA member + terminator, as parseLha expects it at the file start.
+std::vector<uint8_t> buildCarveLha() {
+    std::vector<uint8_t> m;
+    auto le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF);
+        v.push_back((x >> 16) & 0xFF); v.push_back((x >> 24) & 0xFF);
+    };
+    auto le16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF);
+    };
+    const uint8_t hdrLen = 1 + 5 + 4 + 4 + 4 + 1 + 1 + 1 + 5 + 2;
+    const uint32_t packed = 300;
+    m.push_back(hdrLen);
+    m.push_back(0);
+    m.insert(m.end(), {'-', 'l', 'h', '5', '-'});
+    le32(m, packed);
+    le32(m, 600);
+    le32(m, 0);
+    m.push_back(0x20); m.push_back(0);
+    m.push_back(5);
+    m.insert(m.end(), {'a', '.', 't', 'x', 't'});
+    le16(m, 0);
+    m.resize(1 + hdrLen + packed, 0xAA);
+    m.push_back(0); // archive terminator
+    return m;
+}
+} // namespace
+
+// DICOM's "DICM" sits at file offset 128. The carve must start at the
+// preamble, 128 bytes BEFORE the magic position — byte-exact, mid-sector.
+TEST(SignatureCarve, DicomCarveStartsAtPreambleNotMagic) {
+    const auto dcm = buildCarveDicom();
+    constexpr size_t kOff = 5000; // mid-sector: 5000 % 512 = 392
+    std::vector<uint8_t> disk(128 * 1024, 0);
+    std::memcpy(disk.data() + kOff, dcm.data(), dcm.size());
+
+    // .dcm only lives in the resource JSONs; load them like production does.
+    const auto resources = std::filesystem::path(__FILE__).parent_path()
+                               .parent_path().parent_path() / "resources";
+    struct ResourceReset {
+        ~ResourceReset() { CarvingEngine::setResourceSignatureDir(""); }
+    } reset;
+    ASSERT_GT(CarvingEngine::setResourceSignatureDir(resources.u8string()), 0);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "dcm") hits.push_back(fr);
+    }, &running));
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, kOff / 512u);
+    EXPECT_EQ(hits[0].startByteOffset, kOff % 512u);
+    EXPECT_EQ(hits[0].sizeBytes, dcm.size());
+}
+
+// LHA method ids sit at file offset 2 behind the header-size and checksum
+// bytes. The carve must start at the size byte, not at the "-lh5-" magic.
+TEST(SignatureCarve, LhaCarveStartsAtHeaderSizeByte) {
+    const auto lha = buildCarveLha();
+    constexpr size_t kOff = 3000; // mid-sector: 3000 % 512 = 440
+    std::vector<uint8_t> disk(64 * 1024, 0);
+    std::memcpy(disk.data() + kOff, lha.data(), lha.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "lha") hits.push_back(fr);
+    }, &running));
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, kOff / 512u);
+    EXPECT_EQ(hits[0].startByteOffset, kOff % 512u);
+    EXPECT_EQ(hits[0].sizeBytes, lha.size());
+}
+
+// The JSON schema's optional "offset" field must parse and back-calculate
+// end-to-end: magic at file offset 16, carve starts 16 bytes before it.
+TEST(SignatureCarve, OverlayOffsetFieldBackCalculatesFileStart) {
+    const std::string dir = (std::filesystem::temp_directory_path() / "bb_offset_overlay").string();
+    std::filesystem::create_directories(dir);
+    const std::string file = dir + "/overlay.json";
+    {
+        std::ofstream f(file, std::ios::binary);
+        f << R"([{"format":"Offset Probe","extension":".bboff","category":"Misc","header":"a1b2c3d4","footer":"e5","max_size":4096,"offset":16}])";
+    }
+    struct OverlayReset {
+        ~OverlayReset() { CarvingEngine::setSignatureOverlay(""); }
+    } reset;
+    ASSERT_TRUE(CarvingEngine::setSignatureOverlay(file));
+
+    constexpr size_t kFileStart = 984;
+    std::vector<uint8_t> disk(64 * 1024, 0);
+    disk[kFileStart + 16] = 0xA1;
+    disk[kFileStart + 17] = 0xB2;
+    disk[kFileStart + 18] = 0xC3;
+    disk[kFileStart + 19] = 0xD4;
+    disk[kFileStart + 100] = 0xE5; // footer
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "bboff") hits.push_back(fr);
+    }, &running));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, kFileStart / 512u);
+    EXPECT_EQ(hits[0].startByteOffset, kFileStart % 512u);
+    EXPECT_EQ(hits[0].sizeBytes, 101u); // footer byte ends the file
+}
+
+// A hit too close to byte 0 to fit the fixed offset cannot be a real file —
+// the magic would straddle off-disk bytes — and must not carve. Here "-lh5-"
+// ends at byte 5, but start = end + 1 - (magic 5 + offset 2) would be byte
+// -1: skipped instead of underflowing the unsigned arithmetic.
+TEST(SignatureCarve, OffsetMagicNearDiskStartDoesNotUnderflow) {
+    std::vector<uint8_t> disk(64 * 1024, 0);
+    disk[1] = '-'; disk[2] = 'l'; disk[3] = 'h'; disk[4] = '5'; disk[5] = '-';
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    int hits = 0;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "lha") ++hits;
+    }, &running));
+    EXPECT_EQ(hits, 0);
+}
