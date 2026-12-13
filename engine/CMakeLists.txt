@@ -66,6 +66,9 @@ set(LZOKAY_SOURCES third_party/lzokay/lzokay.cpp)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzokay)
 foreach(zsrc ${ZSTD_SOURCES})
   set_source_files_properties(${zsrc} PROPERTIES LANGUAGE C)
+  # The amd64 asm translation unit is not vendored; without this gcc/clang
+  # auto-enable the asm path and link against a missing symbol.
+  set_source_files_properties(${zsrc} PROPERTIES COMPILE_DEFINITIONS ZSTD_DISABLE_ASM=1)
 endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common)
@@ -198,10 +201,15 @@ set(CORE_SOURCES
 )
 
 if(WIN32)
-  list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp src/smart/smart_monitor.cpp)
+  list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/smart/smart_monitor.cpp)
 else()
   list(APPEND CORE_SOURCES src/io/disk_reader_posix.cpp src/io/volume_mapper_posix.cpp src/smart/smart_monitor_posix.cpp)
 endif()
+# volume_mapper_win.cpp is misnamed: its first half (normalizeDriveLetter,
+# volumeFsKindLabel) is platform-independent and used by cross-platform tests,
+# and the Windows-specific half is already guarded by #ifdef _WIN32 inside —
+# so it compiles on every platform.
+list(APPEND CORE_SOURCES src/io/volume_mapper_win.cpp)
 
 # Include directories
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)

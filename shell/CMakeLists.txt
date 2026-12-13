@@ -192,10 +192,10 @@ target_link_libraries(byteback-shell PRIVATE
   Qt6::Quick
   Qt6::QuickControls2
   Qt6::QuickDialogs2
-  WindowsApp
 )
 if(WIN32)
-  target_link_libraries(byteback-shell PRIVATE dwmapi)
+  # WinRT (Windows.Data.Pdf) only exists on Windows; the POSIX pdf_preview is a stub.
+  target_link_libraries(byteback-shell PRIVATE dwmapi WindowsApp)
 endif()
 
 add_executable(shell-scan-fixture-writer
@@ -230,8 +230,10 @@ target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   Qt6::Core
   Qt6::Qml
   Qt6::Gui
-  WindowsApp
 )
+if(WIN32)
+  target_link_libraries(shell-scan-controller-lifecycle PRIVATE WindowsApp)
+endif()
 
 enable_testing()
 set(shell_smoke_env "QT_QPA_PLATFORM=offscreen")
@@ -387,8 +389,10 @@ target_include_directories(shell-pdf-preview PRIVATE
 target_link_libraries(shell-pdf-preview PRIVATE
   Qt6::Core
   Qt6::Gui
-  WindowsApp
 )
+if(WIN32)
+  target_link_libraries(shell-pdf-preview PRIVATE WindowsApp)
+endif()
 add_test(NAME shell_pdf_preview
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-pdf-preview>
 )
