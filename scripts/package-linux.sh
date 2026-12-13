@@ -66,7 +66,9 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
              libQt6Network libQt6Concurrent libQt6Pdf \
              libQt6Svg libQt6OpenGL libQt6QuickLayouts libQt6QuickTemplates2 \
              libQt6QuickControls2Impl libQt6QuickControls2Basic \
-             libQt6QuickControls2BasicStyleImpl libQt6QuickDialogs2 \
+             libQt6QuickControls2BasicStyleImpl libQt6QuickControls2Fusion \
+             libQt6QuickControls2FusionStyleImpl \
+             libQt6QuickControls2FluentWinUI3StyleImpl libQt6QuickDialogs2 \
              libQt6QuickDialogs2QuickImpl libQt6QuickDialogs2Utils \
              libQt6QuickShapes libQt6QuickEffects \
              libQt6XcbQpa libQt6DBus libQt6Widgets \
