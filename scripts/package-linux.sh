@@ -26,6 +26,12 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE" dist
 
 cp "$EXE" "$STAGE/byteback-shell"
+# Signature database: the shell resolves resources/ next to the binary and
+# refuses to scan without it.
+for cand in "$(dirname "$EXE")/resources" shell/build/resources shell/build/Release/resources; do
+  [[ -d "$cand" ]] && cp -a "$cand" "$STAGE/resources" && break
+done
+[[ -d "$STAGE/resources" ]] || { echo "signature resources not found next to the binary" >&2; exit 1; }
 # Agent ships alongside — the whole point of the LAN feature is running it on
 # the remote PC.
 for cand in shell/build/engine-build/byteback-agent shell/build/byteback-agent engine/build/byteback-agent; do
