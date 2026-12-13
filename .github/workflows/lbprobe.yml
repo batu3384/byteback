@@ -6,14 +6,20 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: debian-installer valid values
+      - uses: actions/checkout@v4
+      - name: Install deps
         run: |
-          set +e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq live-build > /dev/null 2>&1
-          echo "=== valid flavours in lb_binary_debian-installer ==="
-          grep -n -A8 'flavour' /usr/lib/live/build/lb_binary_debian-installer 2>/dev/null | grep -iE 'case|supported|netinst|cdrom|none|true|false|\)' | head -12
-          echo "=== default value in defaults.sh ==="
-          grep -n 'LB_DEBIAN_INSTALLER' /usr/share/live/build/functions/defaults.sh 2>/dev/null | head -4
-          echo "=== config parser range ==="
-          grep -n -B2 -A4 'debian-installer' /usr/lib/live/build/lb_config 2>/dev/null | head -12
+          sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build strace > /dev/null 2>&1
+      - name: Build engine tests
+        run: |
+          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug 2>&1 | tail -2
+          cmake --build engine/build --parallel 4 2>&1 | tail -3
+      - name: strace the hanging test
+        run: |
+          cd engine/build
+          timeout 60 strace -f -tt -o /tmp/trace.txt ./byteback_tests --gtest_filter=RemoteAgent.LoopbackByteExactReads 2>&1 | tail -8
+          echo "=== last syscalls before timeout ==="
+          tail -30 /tmp/trace.txt | cut -c1-150
+          echo "=== syscall histogram by thread ==="
+          awk '{print $1, $3}' /tmp/trace.txt | awk '{print $2}' | sort | uniq -c | sort -rn | head -8
