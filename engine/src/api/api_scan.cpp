@@ -1346,29 +1346,56 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         return nullptr;
     }
     const uint64_t size = members[0]->getDiskSize();
+    bool sameSize = true;
     for (const byteback::DiskReader* m : members) {
-        if (m->getDiskSize() != size) {
-            err = "RAID members differ in size";
-            return nullptr;
-        }
+        if (m->getDiskSize() != size) sameSize = false;
     }
     if (layout.empty()) {
-        if (missingCount > 0) {
-            err = "degraded RAID with missing disks requires a manual RAID layout";
-            return nullptr;
+        bool geometryReady = false;
+        bool parityAmbiguous = false;
+        if (sameSize && missingCount == 0 && byteback::detectRaidGeometry(members, geometry)) {
+            if (geometry.parityStripeCandidates.empty()) {
+                geometryReady = true;
+            } else {
+                parityAmbiguous = true;
+            }
         }
-        if (!byteback::detectRaidGeometry(members, geometry)) {
+        if (!geometryReady) {
+            // Synology SHR stores mdadm metadata inside differently-sized
+            // partitions, so the whole-disk equal-size gate cannot apply here.
+            // This path is authoritative md metadata, not a relaxed RAID guess.
+            if (auto shr = byteback::assembleShrFromOpenDisks(members)) {
+                try {
+                    if (shr->capacity() >= 512 && shr->read(0, 512).size() >= 512) return shr;
+                } catch (...) {
+                    // Fall through to the ordinary error below.
+                }
+            }
+            if (!sameSize) {
+                err = "RAID members differ in size";
+                return nullptr;
+            }
+            if (missingCount > 0) {
+                err = "degraded RAID with missing disks requires a manual RAID layout";
+                return nullptr;
+            }
+            if (parityAmbiguous) {
+                err = "parity cannot verify this geometry; a manual RAID layout is required";
+                return nullptr;
+            }
             err = "no RAID layout reached the confidence floor for these members";
             return nullptr;
         }
-        if (!geometry.parityStripeCandidates.empty()) {
-            err = "parity cannot verify this geometry; a manual RAID layout is required";
+    } else {
+        if (!sameSize) {
+            err = "RAID members differ in size";
             return nullptr;
         }
-    } else if (geometry.dataOffsetSectors * 512 >= size ||
-               size - geometry.dataOffsetSectors * 512 < geometry.blockSize) {
-        err = "manual RAID layout exceeds the member size";
-        return nullptr;
+        if (geometry.dataOffsetSectors * 512 >= size ||
+            size - geometry.dataOffsetSectors * 512 < geometry.blockSize) {
+            err = "manual RAID layout exceeds the member size";
+            return nullptr;
+        }
     }
     // Assembled slot i is input member memberOrder[i]; an empty order is the input order.
     std::vector<std::string> ordered;

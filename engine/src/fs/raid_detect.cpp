@@ -1241,7 +1241,7 @@ std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disk
     return arrays;
 }
 
-std::shared_ptr<DiskReader> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks) {
+std::shared_ptr<VirtualRaid> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks) {
     const auto arrays = assembleShrMdArrays(disks);
     if (arrays.empty()) return nullptr;
 
@@ -1265,16 +1265,13 @@ std::shared_ptr<DiskReader> assembleShrFromOpenDisks(const std::vector<DiskReade
         for (const auto& lv : source.lvs) {
             if (lv.linearSegments.empty()) continue;
             auto volume = assembleLvmLinearLv(pvs, lv);
-            if (!volume) continue;
-            auto out = std::make_shared<DiskReader>();
-            out->setRaidBackend(std::move(volume));
-            return out;
+            if (volume) return volume;
         }
     }
     return nullptr;
 }
 
-std::shared_ptr<DiskReader> assembleShrFromEvidencePaths(const std::vector<std::string>& paths) {
+std::shared_ptr<VirtualRaid> assembleShrFromEvidencePaths(const std::vector<std::string>& paths) {
     if (paths.empty() || paths.size() > 16) return nullptr;
     std::vector<std::shared_ptr<DiskReader>> owned;
     std::vector<DiskReader*> raw;

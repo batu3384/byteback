@@ -99,8 +99,8 @@ std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disk
 
 // Assemble the first data-bearing LVM linear LV found over the partition-md
 // arrays. System/swap md arrays are ignored naturally because they carry no PV.
-std::shared_ptr<DiskReader> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks);
-std::shared_ptr<DiskReader> assembleShrFromEvidencePaths(const std::vector<std::string>& paths);
+std::shared_ptr<VirtualRaid> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks);
+std::shared_ptr<VirtualRaid> assembleShrFromEvidencePaths(const std::vector<std::string>& paths);
 
 // Intel IMSM MPB — mdadm super-intel.c. Anchor at dsize-2*512.
 // Signature "Intel Raid ISM Cfg Sig. "; checksum = sum of le32 words minus field.
