@@ -4,17 +4,12 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build engine tests (Debug)
+      - name: syslinux copy logic
         run: |
-          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
-          cmake --build engine/build --parallel 4 2>&1 | tail -3
-      - name: Repro under lldb
-        run: |
-          cd engine/build
-          for i in 1 2 3; do
-            echo "=== iteration $i ==="
-            lldb -o 'run --gtest_filter=ApiExpert.ImageStopLeavesNoFinalFile' -o 'bt all' -o quit -- ./byteback_tests 2>&1 | grep -vE '^\(lldb\)' | grep -aE 'frame|stop reason|thread #|error' | head -40
-          done
+          set +e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq live-build isolinux > /dev/null 2>&1
+          echo "=== lb_binary_syslinux full copy section ==="
+          sed -n '300,400p' /usr/lib/live/build/lb_binary_syslinux 2>/dev/null | cut -c1-140
