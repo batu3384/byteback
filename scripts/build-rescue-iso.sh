@@ -191,22 +191,24 @@ libxcb-xinerama0
 libxcb-xkb1
 fonts-dejavu-core
 smartmontools
+isolinux
+syslinux
+syslinux-common
 EOF
 
 # --- live-build configuration --------------------------------------------
-# shortcut: ubuntu's live-build 3.0~a57 rejects --bootloaders, so the image
-# boots BIOS-only via the default syslinux (the QEMU gate exercises exactly
-# that path); upgrade to grub-efi when a newer live-build is available.
+# Requires debian's live-build (>= 20230502); ubuntu's 3.0~a57 fork predates
+# bookworm (wrong security suite names, no --bootloaders). BIOS-only syslinux
+# keeps the boot path minimal; the QEMU gate exercises exactly that path.
 lb config \
-  --mode debian \
   --distribution bookworm \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \
-  --debian-installer false \
+  --bootloaders syslinux \
+  --debian-installer none \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
   --keyring-packages "debian-archive-keyring" \
-  --security false \
   --archive-areas "main contrib non-free-firmware" \
   --linux-flavours amd64 \
   --iso-application "Byteback Rescue $VERSION" \

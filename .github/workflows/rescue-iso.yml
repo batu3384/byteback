@@ -26,7 +26,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
-            live-build xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
+            cpio debootstrap curl xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
+          # ubuntu's live-build 3.0~a57 fork predates bookworm; install debian's
+          # modern live-build instead (single noarch deb, deps: cpio debootstrap).
+          DEBURL=$(curl -fsSL "http://deb.debian.org/debian/pool/main/l/live-build/" | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
+          curl -fsSL -o /tmp/lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL"
+          sudo dpkg -i --force-depends /tmp/lb.deb
+          lb --version
 
       - name: Install Qt 6.8.3
         uses: jurplel/install-qt-action@v4
