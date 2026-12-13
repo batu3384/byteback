@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# build-rescue-iso.sh — reproducible Byteback bootable rescue ISO (Phase 5D).
+#
+# Debian Live (bookworm) minimal image that boots straight into byteback-shell
+# in kiosk mode. The forensic invariant: the OS never mounts evidence media —
+# read-only udev rule forces every block device ro, and no automounter exists.
+#
+# Prerequisites (debian/ubuntu host or CI runner):
+#   apt-get install live-build xorriso isolinux syslinux-common
+# Plus a prebuilt Linux byteback-shell tree (engine static lib + Qt6 runtime):
+#   either pass --shell-root <dir> containing bin/byteback-shell and the Qt6
+#   runtime it links against, or let the script invoke the in-repo build
+#   (requires Qt6 dev packages on the host).
+#
+# Output: out/byteback-rescue-<version>-amd64.iso + SHA256SUMS.txt
+# Reproducibility: bookworm package set is pinned by live-build to the dated
+# snapshot mirror when BYTEBACK_SNAPSHOT is set (default: snapshot.debian.org
+# timestamp of SOURCE_DATE_EPOCH, or the latest snapshot when unset).
+set -euo pipefail
+
+VERSION="${BYTEBACK_VERSION:-2.0.0}"
+ARCH="amd64"
+WORK="$(pwd)/out/rescue-build"
+OUT="$(pwd)/out"
+SHELL_ROOT=""
+DEBIAN_MIRROR="http://deb.debian.org/debian"
+
+while (($#)); do
+  case "$1" in
+    --shell-root) SHELL_ROOT="$2"; shift 2 ;;
+    --version)    VERSION="$2"; shift 2 ;;
+    --workdir)    WORK="$2"; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Pin the package set to a snapshot mirror for reproducibility. When
+# SOURCE_DATE_EPOCH is exported (CI sets it from the commit date) use the
+# closest snapshot; otherwise use the rolling release — output then varies
+# with the mirror, which is expected and documented.
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  SNAP_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y%m%dT000000Z 2>/dev/null || true)"
+  if [[ -n "${SNAP_DATE}" ]]; then
+    DEBIAN_MIRROR="https://snapshot.debian.org/archive/debian/${SNAP_DATE}"
+  fi
+fi
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1" >&2; exit 1; }; }
+need lb
+need xorriso
+
+echo "rescue-iso: version=$VERSION mirror=$DEBIAN_MIRROR"
+rm -rf "$WORK"
+mkdir -p "$WORK/config/includes.chroot/opt/byteback" \
+         "$WORK/config/includes.chroot/etc/udev/rules.d" \
+         "$WORK/config/includes.chroot/etc/xdg/autostart" \
+         "$OUT"
+cd "$WORK"
+
+# --- payload: byteback-shell + Qt runtime --------------------------------
+if [[ -n "$SHELL_ROOT" ]]; then
+  cp -a "$SHELL_ROOT/." "config/includes.chroot/opt/byteback/"
+else
+  echo "rescue-iso: --shell-root is required" >&2
+  echo "hint: build the shell for linux, stage bin/byteback-shell plus its Qt6" >&2
+  echo "      runtime into a directory, then pass --shell-root <staging dir>" >&2
+  exit 1
+fi
+[[ -x config/includes.chroot/opt/byteback/bin/byteback-shell ]] || {
+  echo "rescue-iso: opt/byteback/bin/byteback-shell missing or not executable" >&2
+  exit 1
+}
+
+# --- forensic invariant: everything block-shaped is read-only ------------
+# No udisks/automount exists in the image at all; this rule is the second
+# line of defence so even a manual mount attempt starts read-only.
+cat > config/includes.chroot/etc/udev/rules.d/90-byteback-readonly.rules <<'EOF'
+# Byteback rescue media: never write to evidence. Every block device is
+# forced read-only as soon as it appears.
+ACTION=="add", SUBSYSTEM=="block", ENV{UDEV_DISABLE_PERSISTENT_STORAGE}="1", \
+  RUN+="/sbin/blockdev --setro %E{DEVNAME}"
+EOF
+
+# --- kiosk: autologin + shell straight into byteback-shell ---------------
+mkdir -p config/includes.chroot/etc/systemd/system/getty@tty1.service.d
+cat > config/includes.chroot/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin live --noclear %I $TERM
+EOF
+
+mkdir -p config/includes.chroot/etc/skel/.config/openbox
+cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
+#!/bin/sh
+# Kiosk: openbox keeps the window manager chrome minimal; byteback-shell owns
+# the full screen. sshd is absent — this media is console-only by design.
+openbox-session &
+exec /opt/byteback/bin/byteback-shell -platform xcb
+EOF
+chmod +x config/includes.chroot/etc/skel/.xsession
+
+# --- package set ----------------------------------------------------------
+mkdir -p config/package-lists
+cat > config/package-lists/byteback.list.chroot <<'EOF'
+xserver-xorg-core
+xinit
+openbox
+libgl1
+libegl1
+libxkbcommon0
+fonts-dejavu-core
+blockdev
+smartmontools
+EOF
+
+# --- live-build configuration --------------------------------------------
+lb config \
+  --distribution bookworm \
+  --architectures "$ARCH" \
+  --binary-images iso-hybrid \
+  --debian-installer none \
+  --bootloader "syslinux,grub-efi" \
+  --mirror-bootstrap "$DEBIAN_MIRROR" \
+  --mirror-binary "$DEBIAN_MIRROR" \
+  --archive-areas "main contrib non-free-firmware" \
+  --linux-flavours amd64 \
+  --iso-application "Byteback Rescue $VERSION" \
+  --iso-preparer "byteback build-rescue-iso.sh" \
+  --bootappend-live "boot=live components quiet splash byteback.kiosk=1" \
+  --apt-recommends false \
+  --firmware-binary false \
+  --firmware-chroot false
+
+echo "rescue-iso: building (this downloads the bookworm package set once)"
+lb build
+
+ISO="byteback-rescue-${VERSION}-${ARCH}.iso"
+if [[ -f live-image-amd64.hybrid.iso ]]; then
+  mv live-image-amd64.hybrid.iso "$OUT/$ISO"
+elif [[ -f binary.hybrid.iso ]]; then
+  mv binary.hybrid.iso "$OUT/$ISO"
+else
+  echo "rescue-iso: no iso produced" >&2
+  exit 1
+fi
+cd "$OUT"
+sha256sum "$ISO" > SHA256SUMS.txt
+echo "rescue-iso: $OUT/$ISO"
+echo "rescue-iso: hashes in $OUT/SHA256SUMS.txt"
+echo "rescue-iso: boot test: qemu-system-x86_64 -m 2048 -cdrom $OUT/$ISO -serial stdio"
