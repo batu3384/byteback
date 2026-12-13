@@ -131,16 +131,17 @@ cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
 # the full screen. sshd is absent — this media is console-only by design.
 echo BYTEBACK_XSESSION_RAN > /dev/ttyS0 2>/dev/null || true
 echo BYTEBACK_X_STARTED > /dev/ttyS0 2>/dev/null || true
-# Minimal rescue X has no accelerated DRM path; force Mesa swrast so Qt Quick always gets GL.
+# Rescue targets often lack a usable GL driver; use Qt raster and Mesa swrast.
+export QT_QUICK_BACKEND=software
 export LIBGL_ALWAYS_SOFTWARE=1
 openbox-session &
 echo BYTEBACK_OPENBOX_STARTED > /dev/ttyS0 2>/dev/null || true
 /opt/byteback/byteback-shell -platform xcb >/dev/ttyS0 2>&1 &
 SHELL_PID=$!
 echo BYTEBACK_SHELL_STARTED > /dev/ttyS0 2>/dev/null || true
-# Kiosk-alive marker for the QEMU gate: the shell surviving 5s past startup
-# means the bundled Qt runtime resolved and the UI process is alive.
-( sleep 5
+# Kiosk-alive marker for the QEMU gate: the shell surviving 30s past startup
+# means the bundled Qt runtime resolved and cold-start renderer failures had time to surface.
+( sleep 30
   if kill -0 "$SHELL_PID" 2>/dev/null; then
       echo BYTEBACK_KIOSK_OK > /dev/ttyS0 2>/dev/null || true
   fi ) &

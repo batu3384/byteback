@@ -78,6 +78,7 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
     done
   done
   cp -a "$QT_PLUGINS/platforms" "$STAGE/plugins/" 2>/dev/null || true
+  cp -a "$QT_PLUGINS/xcbglintegrations" "$STAGE/plugins/" 2>/dev/null || true
   cp -a "$QT_PLUGINS/imageformats" "$STAGE/plugins/" 2>/dev/null || true
   cp -a "$QT_PLUGINS/iconengines" "$STAGE/plugins/" 2>/dev/null || true
   # QML modules the shell imports.
