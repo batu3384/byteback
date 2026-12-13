@@ -197,6 +197,19 @@ syslinux-common
 EOF
 
 # --- live-build configuration --------------------------------------------
+# live-build's stock isolinux.cfg uses timeout 0: the vesamenu splash waits
+# for a key forever, so non-interactive QEMU never reaches the kernel. Overlay
+# only this file; binary_syslinux copies the stock theme first, then this.
+# serial must be first for the bootloader itself to mirror output to ttyS0.
+mkdir -p config/bootloaders/isolinux
+cat > config/bootloaders/isolinux/isolinux.cfg <<'EOF'
+serial 0 115200
+include menu.cfg
+default vesamenu.c32
+prompt 0
+timeout 50
+EOF
+
 # Requires debian's live-build (>= 20230502); ubuntu's 3.0~a57 fork predates
 # bookworm (wrong security suite names, no --bootloaders). BIOS-only syslinux
 # keeps the boot path minimal; the QEMU gate exercises exactly that path.
