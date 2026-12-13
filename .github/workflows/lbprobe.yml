@@ -6,20 +6,17 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: kernel package resolution
+      - name: security repo behaviour
         run: |
           set +e
           sudo apt-get update -qq
           sudo apt-get install -y -qq live-build > /dev/null 2>&1
-          mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          echo "=== with --mode debian ==="
-          rm -rf config
-          sudo lb config --mode debian --distribution bookworm --binary-images iso-hybrid --linux-flavours amd64 >/dev/null 2>&1
-          grep -rhoE 'linux-image[a-z0-9.-]*|linux-amd64' config/ 2>/dev/null | sort -u | head -5
-          grep -rh 'LB_LINUX_FLAVOURS\|LB_MODE\|LB_LINUX_PACKAGES' config/ 2>/dev/null | sort -u | head -6
-          echo "=== without mode ==="
-          rm -rf config
-          sudo lb config --distribution bookworm --binary-images iso-hybrid --linux-flavours amd64 >/dev/null 2>&1
-          grep -rh 'LB_LINUX_FLAVOURS\|LB_MODE\|LB_LINUX_PACKAGES' config/ 2>/dev/null | sort -u | head -6
-          echo "=== live-build functions: kernel package naming ==="
-          grep -rn 'linux-image\|linux-\${' /usr/share/live/build/functions/*.sh /usr/lib/live/build/*.sh 2>/dev/null | grep -iE 'package|image' | head -5
+          echo "=== how LB_SECURITY=false is consumed ==="
+          grep -rn 'LB_SECURITY' /usr/share/live/build/ /usr/lib/live/ 2>/dev/null | grep -v Binary | head -8
+          echo "=== security suite naming logic ==="
+          grep -rn 'updates\|-security' /usr/share/live/build/functions/defaults.sh 2>/dev/null | head -6
+          grep -rn 'LB_SECURITY\|/updates' /usr/lib/live/build/config /usr/share/live/build/scripts/config* 2>/dev/null | head -6
+          echo "=== find the chroot sources writer ==="
+          grep -rln 'bookworm\|LB_DISTRIBUTION' /usr/share/live/build/scripts/build/lb_chroot_sources 2>/dev/null
+          ls /usr/share/live/build/scripts/build/ 2>/dev/null | head -5
+          ls /usr/lib/live/build/ 2>/dev/null | head -20
