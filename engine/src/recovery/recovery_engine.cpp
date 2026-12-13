@@ -7,6 +7,7 @@
 #include "fs/ntfs_util.h"
 #include "fs/vss_scanner.h"
 #include "fs/virtual_raid.h"
+#include "byteback_fs.h"
 #include "fs/zfs_parser.h"
 #include "scan/discovery_sources.h"
 #include "carver/video_reconstructor.h"
@@ -796,7 +797,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         // blocks, pass uncompressed ones through, then clamp the WRITE to
         // the file's logical size. One blkptr is at most the pool's
         // recordsize (<= 16 MiB), so the single allocation stays bounded.
-        if (run.zfsCodec != 0) {
+        if (run.zfsCodec != 0 || run.btrfsCompression != 0) {
             const uint64_t physBytes = run.sectorCount * static_cast<uint64_t>(sectorSize);
             // compressed blocks decompress BEYOND their on-disk span, so the
             // logical size comes straight from the run, not payloadBytes.
@@ -807,7 +808,12 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
                           phys.data(), sectorSize, result.zeroFilled);
             std::vector<uint8_t> logical;
-            if (run.zfsCodec != zfs::kCompOff && run.zfsCodec != zfs::kCompOn) {
+            if (run.btrfsCompression != 0) {
+                if (!btrfs::btrfsInflateExtent(run.btrfsCompression, phys.data(), phys.size(),
+                                               logical, static_cast<size_t>(logicalSize))) {
+                    logical.assign(static_cast<size_t>(logicalSize), 0);
+                }
+            } else if (run.zfsCodec != zfs::kCompOff && run.zfsCodec != zfs::kCompOn) {
                 if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
                                           static_cast<size_t>(logicalSize))) {
                     // inflation failed: emit zeros for the logical span rather

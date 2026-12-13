@@ -73,3 +73,25 @@ TEST(RunsCodec, NegativeNumbersRejected) {
     EXPECT_TRUE(deserializeRuns("[[1,-3]]").empty());
     EXPECT_TRUE(deserializeRuns("[[-1,-1]]").empty());
 }
+
+TEST(RunsCodec, BtrfsCompressionRoundTrip) {
+    std::vector<FileRecord::DataRun> runs(1);
+    runs[0].startSector = 4096;
+    runs[0].sectorCount = 2;
+    runs[0].byteCount = 6000;
+    runs[0].btrfsCompression = 3; // zstd
+    auto back = deserializeRuns(serializeRuns(runs));
+    ASSERT_EQ(back.size(), 1u);
+    EXPECT_EQ(back[0].startSector, 4096u);
+    EXPECT_EQ(back[0].sectorCount, 2u);
+    EXPECT_EQ(back[0].byteCount, 6000u);
+    EXPECT_EQ(back[0].btrfsCompression, 3u);
+    EXPECT_EQ(back[0].zfsCodec, 0u);
+}
+
+TEST(RunsCodec, LegacyFiveFieldDecodesBtrfsZero) {
+    auto back = deserializeRuns("[[4096,2,6000,0,15]]");
+    ASSERT_EQ(back.size(), 1u);
+    EXPECT_EQ(back[0].zfsCodec, 15u);
+    EXPECT_EQ(back[0].btrfsCompression, 0u);
+}

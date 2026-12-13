@@ -21,6 +21,7 @@
 #include "scan/discovery_sources.h"
 #include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
+#include "byteback_fs.h"
 #include "fs/bitlocker_unlock.h"
 #include "fs/ldm_parser.h"
 #include "fs/lvm_parser.h"
@@ -970,12 +971,14 @@ constexpr const char kLvmPrefix[] = "lvm:";
 constexpr const char kLdmPrefix[] = "ldm:";
 constexpr const char kSsPrefix[] = "ss:";
 constexpr const char kZfsPrefix[] = "zfs:";
+constexpr const char kBtrfsPrefix[] = "btrfs:";
 bool isRaidSourceId(const std::string& sourceId) {
     return startsWithNoCase(sourceId, kRaidPrefix) ||
            startsWithNoCase(sourceId, kLvmPrefix) ||
            startsWithNoCase(sourceId, kLdmPrefix) ||
            startsWithNoCase(sourceId, kSsPrefix) ||
-           startsWithNoCase(sourceId, kZfsPrefix);
+           startsWithNoCase(sourceId, kZfsPrefix) ||
+           startsWithNoCase(sourceId, kBtrfsPrefix);
 }
 
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
@@ -1141,10 +1144,12 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
     const bool isSs = startsWithNoCase(sourceId, kSsPrefix);
     const bool isZfs = startsWithNoCase(sourceId, kZfsPrefix);
-    if (isLvm || isLdm || isSs || isZfs) {
+    const bool isBtrfs = startsWithNoCase(sourceId, kBtrfsPrefix);
+    if (isLvm || isLdm || isSs || isZfs || isBtrfs) {
         const size_t prefixLen = isLvm ? (sizeof(kLvmPrefix) - 1)
                                  : isLdm ? (sizeof(kLdmPrefix) - 1)
                                  : isZfs ? (sizeof(kZfsPrefix) - 1)
+                                 : isBtrfs ? (sizeof(kBtrfsPrefix) - 1)
                                          : (sizeof(kSsPrefix) - 1);
         const std::string memberList = sourceId.substr(prefixLen);
         std::vector<std::string> paths;
@@ -1158,11 +1163,12 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             start = bar + 1;
         }
         const size_t maxMembers = isSs ? 64 : isZfs ? 32 : 16;
-        const size_t minMembers = isZfs ? 2 : 1;
+        const size_t minMembers = (isZfs || isBtrfs) ? 2 : 1;
         if (paths.size() < minMembers || paths.size() > maxMembers) {
             err = isLvm ? "LVM set requires 1 to 16 member images"
                   : isLdm ? "LDM set requires 1 to 16 member images"
                   : isZfs ? "a raidz set requires 2 to 32 member images"
+                  : isBtrfs ? "a btrfs set requires 2 to 16 member images"
                           : "a Storage Spaces set requires 1 to 64 member images";
             return nullptr;
         }
@@ -1184,6 +1190,8 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             vol = byteback::assembleLdmFromEvidencePaths(paths);
         } else if (isZfs) {
             vol = byteback::zfs::assembleZfsRaidzFromEvidencePaths(paths, assembleErr);
+        } else if (isBtrfs) {
+            vol = byteback::btrfs::assembleBtrfsFromEvidencePaths(paths, assembleErr);
         } else {
             vol = byteback::assembleStorageSpacesFromEvidencePaths(paths, assembleErr);
         }
@@ -1191,6 +1199,7 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             err = isLvm ? "could not assemble an LVM2 logical volume from these members"
                   : isLdm ? "could not assemble a Windows LDM volume from these members"
                   : isZfs ? ("could not assemble the raidz pool: " + assembleErr)
+                  : isBtrfs ? ("could not assemble the btrfs volume: " + assembleErr)
                           : ("could not assemble the Storage Spaces pool: " + assembleErr);
             return nullptr;
         }

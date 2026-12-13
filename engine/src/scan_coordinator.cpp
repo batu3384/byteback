@@ -897,7 +897,7 @@ void runQuickScan(DiskReader& reader,
             }
             case VolumeFsKind::Btrfs: {
                 BtrfsParser btrfs;
-                if (btrfs.scanAt(reader, callbackWrapper, isRunning, offsetBytes, partSizeBytes))
+                if (btrfs.scanAuto(reader, callbackWrapper, isRunning, offsetBytes, partSizeBytes))
                     anyFsScanned = true;
                 break;
             }
@@ -1103,7 +1103,7 @@ void runQuickScan(DiskReader& reader,
             }
             case VolumeFsKind::Btrfs: {
                 BtrfsParser btrfs;
-                btrfs.scanAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
+                btrfs.scanAuto(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
                 break;
             }
             case VolumeFsKind::Zfs:

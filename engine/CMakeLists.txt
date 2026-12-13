@@ -35,6 +35,32 @@ endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
 
+# Vendored zstd 1.5.6 decompress-only subset (BSD-2-Clause, license in
+# third_party/zstd/LICENSE) — btrfs zstd extents and ZFS zstd blocks share
+# it. ASM paths disabled: the C fallback keeps the POSIX syntax gate simple.
+set(ZSTD_SOURCES
+  third_party/zstd/lib/common/debug.c
+  third_party/zstd/lib/common/entropy_common.c
+  third_party/zstd/lib/common/error_private.c
+  third_party/zstd/lib/common/fse_decompress.c
+  third_party/zstd/lib/common/xxhash.c
+  third_party/zstd/lib/common/zstd_common.c
+  third_party/zstd/lib/decompress/huf_decompress.c
+  third_party/zstd/lib/decompress/zstd_ddict.c
+  third_party/zstd/lib/decompress/zstd_decompress.c
+  third_party/zstd/lib/decompress/zstd_decompress_block.c
+)
+
+# Vendored lzokay (MIT, license in third_party/lzokay/LICENSE) — LZO1X
+# decompression for btrfs LZO extents. minilzo is GPL and cannot be used.
+set(LZOKAY_SOURCES third_party/lzokay/lzokay.cpp)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzokay)
+foreach(zsrc ${ZSTD_SOURCES})
+  set_source_files_properties(${zsrc} PROPERTIES LANGUAGE C)
+endforeach()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common)
+
 # Source files
 set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
@@ -121,6 +147,8 @@ set(CORE_SOURCES
   src/api/api_layout_pins.cpp
   ${SQLITE_SOURCES}
   ${ZLIB_SOURCES}
+  ${ZSTD_SOURCES}
+  ${LZOKAY_SOURCES}
 )
 
 if(WIN32)

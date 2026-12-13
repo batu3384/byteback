@@ -215,6 +215,16 @@ Item {
                 enabled: !page.tools.raidSearching
                 onClicked: page.volumeMode = 4
             }
+
+            AppButton {
+                tokens: page.tokens
+                variant: page.volumeMode === 5 ? "pill" : "secondary"
+                checked: page.volumeMode === 5
+                iconName: "drive"
+                text: qsTr("Btrfs multi-device")
+                enabled: !page.tools.raidSearching
+                onClicked: page.volumeMode = 5
+            }
         }
     }
 
@@ -308,10 +318,11 @@ Item {
                             text: page.volumeMode === 1 ? qsTr("Scan LVM2 volume")
                                 : page.volumeMode === 3 ? qsTr("Scan Storage Spaces pool")
                                 : page.volumeMode === 4 ? qsTr("Scan raidz pool")
+                                : page.volumeMode === 5 ? qsTr("Scan btrfs volume")
                                 : qsTr("Scan Windows LDM")
-                            enabled: page.members.length >= (page.volumeMode === 4 ? 2 : 1) && page.members.length <= (page.volumeMode === 3 ? 64 : page.volumeMode === 4 ? 32 : 16)
+                            enabled: page.members.length >= ((page.volumeMode === 4 || page.volumeMode === 5) ? 2 : 1) && page.members.length <= (page.volumeMode === 3 ? 64 : page.volumeMode === 4 ? 32 : 16)
                             onClicked: {
-                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : "ldm:"
+                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : page.volumeMode === 5 ? "btrfs:" : "ldm:"
                                 page.scan.startScan(prefix + page.members.join("|"), true)
                                 page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
                             }

@@ -17,12 +17,11 @@
 //  - ZPL attributes through SA (system attributes) bonus buffer layouts
 //
 // RAID-Z1/Z2 stripes are assembled through ZfsRaidzVolume (stripe translation
-// plus P/Q parity rebuild); mirrors serve the first readable copy. gzip/zstd/zle
-// compression, embedded
-// blkptrs, gang blocks, big-endian pools and native-encrypted datasets are
-// reported but not read.
+// plus P/Q parity rebuild); mirrors serve the first readable copy. zstd
+// compression, embedded blkptrs, gang blocks, big-endian pools and
+// native-encrypted datasets are reported but not read.
 //
-// lzjb and lz4 decompression are implemented in-process.
+// lzjb, lz4, gzip and zle decompression are implemented in-process.
 
 #include "byteback_io.h"
 

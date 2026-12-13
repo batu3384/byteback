@@ -55,6 +55,9 @@ struct FileRecord {
         // byteCount then means logical (decompressed) bytes while the on-disk
         // span stays sectorCount*sectorSize.
         uint8_t zfsCodec = 0;
+        // btrfs extent compression id (1=zlib, 2=lzo, 3=zstd per btrfs uapi);
+        // 0 elsewhere. Same byteCount/sectorCount contract as zfsCodec.
+        uint8_t btrfsCompression = 0;
     };
     std::vector<DataRun> runs;
     std::vector<uint8_t> residentData; // NTFS resident $DATA bytes (no runs)
@@ -78,10 +81,13 @@ struct FileRecord {
 inline uint64_t dataRunPayloadBytes(const FileRecord::DataRun& run, uint32_t sectorSize,
                                     uint64_t skipBytes = 0) {
     if (sectorSize == 0) sectorSize = 512;
-    // ZFS compressed blocks (lzjb=3, lz4=15 per zio_compress): byteCount is
-    // the logical inflated size and is deliberately LARGER than the on-disk
-    // span, so the physical clamp below must never apply.
-    if ((run.zfsCodec == 3 || run.zfsCodec == 15) && run.byteCount > 0)
+    // Compressed blocks (zfs lzjb/lz4/gzip/zle, btrfs zlib/lzo/zstd):
+    // byteCount is the logical inflated size and is deliberately LARGER than
+    // the on-disk span, so the physical clamp below must never apply.
+    // zfs codec ids 1=inherit and 2=off are never compressed on disk.
+    const bool compressedCodec = run.btrfsCompression != 0 ||
+        (run.zfsCodec != 0 && run.zfsCodec != 1 && run.zfsCodec != 2);
+    if (compressedCodec && run.byteCount > 0)
         return run.byteCount;
     const uint64_t phys = run.sectorCount * static_cast<uint64_t>(sectorSize);
     if (skipBytes >= phys) return 0;

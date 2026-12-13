@@ -35,6 +35,8 @@ for f in "${FILES[@]}"; do
   g++ -fsyntax-only -std=c++17 \
     -DSQLITE_ENABLE_FTS5 -DSQLITE_THREADSAFE=1 \
     -I include -I third_party -I third_party/zlib \
+    -I third_party/lz4 -I third_party/lzokay \
+    -I third_party/zstd/lib -I third_party/zstd/lib/common \
     "$f"
 done
 

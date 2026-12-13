@@ -1240,6 +1240,10 @@
         <translation>ZFS raidz havuzu</translation>
     </message>
     <message>
+        <source>Btrfs multi-device</source>
+        <translation>Btrfs çoklu disk</translation>
+    </message>
+    <message>
         <location filename="../qml/RaidPage.qml" line="274"/>
         <source>Add missing disk slot</source>
         <translation>Eksik disk yuvası ekle</translation>
@@ -1263,6 +1267,10 @@
         <location filename="../qml/RaidPage.qml" line="310"/>
         <source>Scan raidz pool</source>
         <translation>Raidz havuzunu tara</translation>
+    </message>
+    <message>
+        <source>Scan btrfs volume</source>
+        <translation>Btrfs birimini tara</translation>
     </message>
     <message>
         <location filename="../qml/RaidPage.qml" line="311"/>

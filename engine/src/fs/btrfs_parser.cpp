@@ -21,6 +21,10 @@
 // and yield an honesty record rather than wrong physical addresses.
 
 #include "byteback_fs.h"
+#include "io/volume_mapper_win.h"
+#include "zlib.h"
+#include "zstd.h"
+#include "lzokay.hpp"
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -81,9 +85,25 @@ struct ChunkMap {
         std::sort(entries.begin(), entries.end(),
                   [](const ChunkEntry& a, const ChunkEntry& b) { return a.logical < b.logical; });
     }
-    // Returns physical offset (device-relative) or false when untranslatable.
-    bool translate(uint64_t logical, uint64_t& phys) const {
-        // binary search: last entry with logical <= l
+    // btrfs block-group profile bits (BTRFS_BLOCK_GROUP_* in btrfs_tree.h).
+    static constexpr uint64_t kTypeRaid0 = 1ull << 3;
+    static constexpr uint64_t kTypeRaid1 = 1ull << 4;
+    static constexpr uint64_t kTypeDup = 1ull << 5;
+    static constexpr uint64_t kTypeRaid5 = 1ull << 6;
+    static constexpr uint64_t kTypeRaid6 = 1ull << 7;
+    static constexpr uint64_t kTypeRaid10 = 1ull << 8;
+    static constexpr uint64_t kTypeRaid1C3 = 1ull << 9;
+    static constexpr uint64_t kTypeRaid1C4 = 1ull << 10;
+
+    // Device-aware translation: logical -> (devid, device-relative physical).
+    // Stripe math per kernel btrfs_map_block (fs/btrfs/volumes.c):
+    //   raid0 : stripe_index = stripe_nr % n; stripe_nr /= n
+    //   raid10: stripe_index = (stripe_nr % (n/sub)) * sub (+mirror for copies)
+    //   raid56: data = n - nparity; di = stripe_nr % data; row = stripe_nr / data;
+    //           physical stripe = (row + di) % n   (parity rotation)
+    //   raid1/dup/1c3/1c4: every stripe is a full copy — the first stripe serves.
+    bool translateDevice(uint64_t logical, uint64_t& devid, uint64_t& phys,
+                         uint64_t* bytesLeftInStripe = nullptr) const {
         size_t lo = 0, hi = entries.size();
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
@@ -94,23 +114,79 @@ struct ChunkMap {
         if (logical >= e.logical + e.length) return false;
         const uint64_t within = logical - e.logical;
         if (e.stripes.empty()) return false;
-        // Single-stripe OR mirrored profiles (DUP / RAID1 / RAID1C3 / RAID1C4):
-        // every stripe holds an identical full copy — never RAID0-interleave them.
-        constexpr uint64_t kMirroredMask = (1ull << 4) | (1ull << 5) | (1ull << 9) | (1ull << 10);
-        if (e.stripes.size() == 1 || (e.type & kMirroredMask) != 0) {
+        const size_t n = e.stripes.size();
+
+        if (n == 1 || (e.type & (kTypeRaid1 | kTypeDup | kTypeRaid1C3 | kTypeRaid1C4)) != 0) {
+            devid = e.stripes[0].devid;
             phys = e.stripes[0].offset + within;
+            if (bytesLeftInStripe) *bytesLeftInStripe = e.length - within;
             return true;
         }
-        // Multi-stripe (RAID0/10/5/6): stripeLen interleave. Only translate
-        // when every stripe lives on a single device id we own — multi-device
-        // volumes are out of scope for v1, so refuse honestly.
-        const uint64_t dev = e.stripes[0].devid;
-        for (const auto& s : e.stripes) if (s.devid != dev) return false;
         const uint64_t sl = e.stripeLen ? e.stripeLen : e.length;
-        if (sl == 0 || e.stripes.size() == 0 || sl > (UINT64_MAX / e.stripes.size())) return false;
-        const uint64_t stripeIdx = (within / sl) % e.stripes.size();
-        const uint64_t stripeOff = (within / (sl * e.stripes.size())) * sl + (within % sl);
-        phys = e.stripes[stripeIdx].offset + stripeOff;
+        if (sl == 0 || sl > (UINT64_MAX / n)) return false;
+        uint64_t stripeNr = within / sl;
+        const uint64_t withinStripe = within % sl;
+        size_t stripeIdx = 0;
+        if ((e.type & (kTypeRaid5 | kTypeRaid6)) != 0) {
+            const size_t nparity = (e.type & kTypeRaid6) ? 2 : 1;
+            const size_t data = n - nparity;
+            if (data == 0) return false;
+            const uint64_t di = stripeNr % data;
+            const uint64_t row = stripeNr / data;
+            stripeIdx = static_cast<size_t>((row + di) % n);
+            stripeNr = row;
+        } else if ((e.type & kTypeRaid10) != 0) {
+            const size_t sub = 2; // BTRFS raid10 is fixed 2-way mirror groups
+            const size_t factor = n / sub;
+            if (factor == 0) return false;
+            stripeIdx = static_cast<size_t>(stripeNr % factor) * sub;
+            stripeNr /= factor;
+        } else {
+            // raid0 and the legacy single-device fallback share the interleave
+            stripeIdx = static_cast<size_t>(stripeNr % n);
+            stripeNr /= n;
+        }
+        if (stripeIdx >= n || stripeNr > (UINT64_MAX - withinStripe) / sl) return false;
+        devid = e.stripes[stripeIdx].devid;
+        phys = e.stripes[stripeIdx].offset + stripeNr * sl + withinStripe;
+        if (bytesLeftInStripe) *bytesLeftInStripe = sl - withinStripe;
+        return true;
+    }
+
+    // Mirrored profiles only: physical position of copy mirrorIdx (0-based).
+    // Returns false for non-mirrored chunks or out-of-range indexes.
+    bool translateMirror(uint64_t logical, size_t mirrorIdx, uint64_t& devid, uint64_t& phys) const {
+        size_t lo = 0, hi = entries.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (entries[mid].logical <= logical) lo = mid + 1; else hi = mid;
+        }
+        if (lo == 0) return false;
+        const ChunkEntry& e = entries[lo - 1];
+        if (logical >= e.logical + e.length) return false;
+        if ((e.type & (kTypeRaid1 | kTypeDup | kTypeRaid1C3 | kTypeRaid1C4)) == 0) return false;
+        if (mirrorIdx >= e.stripes.size()) return false;
+        const uint64_t within = logical - e.logical;
+        devid = e.stripes[mirrorIdx].devid;
+        phys = e.stripes[mirrorIdx].offset + within;
+        return true;
+    }
+
+    // Legacy single-device view: physical offset only. Multi-device stripes
+    // are refused honestly — routing them to one reader would silently read
+    // the wrong bytes. The multi-device scan path uses translateDevice.
+    bool translate(uint64_t logical, uint64_t& phys) const {
+        size_t lo = 0, hi = entries.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (entries[mid].logical <= logical) lo = mid + 1; else hi = mid;
+        }
+        if (lo == 0) return false;
+        const ChunkEntry& e = entries[lo - 1];
+        const uint64_t dev = e.stripes.empty() ? 0 : e.stripes[0].devid;
+        for (const auto& s : e.stripes) if (s.devid != dev) return false;
+        uint64_t devid = 0;
+        if (!translateDevice(logical, devid, phys)) return false;
         return true;
     }
 };
@@ -169,9 +245,43 @@ struct WalkCtx {
     uint32_t hops = 0;
     bool unread = false;
     std::atomic<bool>* isRunning;
+    // Multi-device routing: when devices is non-empty, reads resolve through
+    // translateDevice and the matching member reader instead of the legacy
+    // single reader. flatBase[devid] is the flattened-virtual base used for
+    // run emission so recovery can re-route through one synthetic volume.
+    const std::unordered_map<uint64_t, DiskReader*>* devices = nullptr;
+    const std::unordered_map<uint64_t, uint64_t>* devicePartOff = nullptr;
+    const std::unordered_map<uint64_t, uint64_t>* flatBase = nullptr;
 };
 
 bool readLogical(WalkCtx& ctx, uint64_t logical, std::vector<uint8_t>& node) {
+    if (ctx.devices && !ctx.devices->empty()) {
+        // Mirrored chunks keep full copies on every stripe: when the first
+        // copy's device is missing or unreadable, walk the other copies
+        // before declaring the node unread — that is the entire point of
+        // RAID1 metadata.
+        for (size_t mirror = 0; mirror < 4; ++mirror) {
+            uint64_t devid = 0, phys = 0;
+            if (mirror == 0) {
+                if (!ctx.map.translateDevice(logical, devid, phys)) return false;
+            } else {
+                if (!ctx.map.translateMirror(logical, mirror, devid, phys)) break;
+            }
+            auto it = ctx.devices->find(devid);
+            if (it == ctx.devices->end() || !it->second) continue;
+            const uint64_t partOff = ctx.devicePartOff && ctx.devicePartOff->count(devid)
+                                         ? ctx.devicePartOff->at(devid) : 0;
+            node.assign(ctx.nodesize, 0);
+            auto res = it->second->readSectors(partOff + phys, ctx.nodesize, node.data());
+            if (!res.success || res.bytesRead < ctx.nodesize) continue;
+            // a relocated/stale copy is not fatal while other mirrors exist
+            if (le64(node.data() + 0x30) != logical) continue;
+            if (std::memcmp(node.data() + 0x20, ctx.fsid, 16) != 0) continue;
+            return true;
+        }
+        ctx.unread = true;
+        return false;
+    }
     uint64_t phys = 0;
     if (!ctx.map.translate(logical, phys)) return false;
     node.assign(ctx.nodesize, 0);
@@ -307,14 +417,45 @@ void collectFsTree(WalkCtx& ctx, uint64_t fsRoot,
                 break;
             }
             if (diskBytenr > UINT64_MAX - dataOff) break;
-            uint64_t phys = 0;
-            if (!ctx.map.translate(diskBytenr + (compr != 0 ? 0 : dataOff), phys)) break;
             if (compr != 0) a.compressed = true;
-            const uint64_t physLen = (compr != 0 && diskNumBytes > 0) ? diskNumBytes : numBytes;
-            FileRecord::DataRun run;
-            run.startSector = (ctx.partOff + phys) / ctx.sectorSize;
-            run.sectorCount = (physLen + ctx.sectorSize - 1) / ctx.sectorSize;
-            a.runs.push_back({koff, run});
+            // Extents are contiguous in the chunk's LOGICAL space but interleave
+            // across stripes physically — split at stripe boundaries so every
+            // run names one contiguous device span. Compressed extents decode
+            // atomically, so they are only emitted when the compressed span
+            // fits inside a single stripe (compressed output is a fraction of
+            // the 128 KiB compression batch, so real volumes virtually never
+            // cross); a crossing compressed extent is honestly dropped.
+            const uint64_t logicalLen = (compr != 0 && diskNumBytes > 0) ? diskNumBytes : numBytes;
+            const uint64_t logicalStart = diskBytenr + (compr != 0 ? 0 : dataOff);
+            uint64_t cur = logicalStart;
+            uint64_t remaining = logicalLen;
+            bool crossesStripe = false;
+            std::vector<FileRecord::DataRun> pieces;
+            while (remaining > 0) {
+                uint64_t devid = 0, phys = 0, leftInStripe = 0;
+                if (!ctx.map.translateDevice(cur, devid, phys, &leftInStripe)) { pieces.clear(); break; }
+                if (leftInStripe == 0) { pieces.clear(); break; }
+                const uint64_t take = std::min<uint64_t>(remaining, leftInStripe);
+                if (take < remaining && pieces.empty() && compr != 0) crossesStripe = true;
+                uint64_t base = ctx.partOff;
+                if (ctx.flatBase && ctx.flatBase->count(devid)) {
+                    base = ctx.flatBase->at(devid);
+                    if (ctx.devicePartOff && ctx.devicePartOff->count(devid))
+                        base += ctx.devicePartOff->at(devid);
+                }
+                FileRecord::DataRun run;
+                run.startSector = (base + phys) / ctx.sectorSize;
+                run.sectorCount = (take + ctx.sectorSize - 1) / ctx.sectorSize;
+                pieces.push_back(run);
+                cur += take;
+                remaining -= take;
+            }
+            if (pieces.empty() || (compr != 0 && crossesStripe)) break;
+            if (compr >= btrfs::kCompressZlib && compr <= btrfs::kCompressZstd) {
+                pieces[0].btrfsCompression = compr;
+                pieces[0].byteCount = numBytes; // logical bytes; span stays compressed
+            }
+            for (const auto& piece : pieces) a.runs.push_back({koff, piece});
             break;
         }
         default: break;
@@ -345,6 +486,56 @@ std::string inodePath(uint64_t ino, const std::unordered_map<uint64_t, InodeAcc>
 
 } // namespace
 
+namespace btrfs {
+
+bool btrfsInflateExtent(uint8_t codec, const uint8_t* in, size_t inSize,
+                        std::vector<uint8_t>& out, size_t outLogical) {
+    if (!in || inSize == 0 || outLogical == 0) return false;
+    out.assign(outLogical, 0);
+    if (codec == kCompressZlib) {
+        uLongf dstlen = static_cast<uLongf>(outLogical);
+        if (::uncompress(out.data(), &dstlen, in, static_cast<uLong>(inSize)) != Z_OK)
+            return false;
+        out.resize(static_cast<size_t>(dstlen));
+        return dstlen == outLogical;
+    }
+    if (codec == kCompressZstd) {
+        const size_t got = ZSTD_decompress(out.data(), outLogical, in, inSize);
+        if (ZSTD_isError(got)) return false;
+        out.resize(got);
+        return got == outLogical;
+    }
+    if (codec == kCompressLzo) {
+        // u32be total length, then per-page u32be len + LZO1X stream.
+        if (inSize < 4) return false;
+        auto be32 = [](const uint8_t* p) -> uint32_t {
+            return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        };
+        const uint32_t totalLen = be32(in);
+        size_t ip = 4;
+        const size_t payloadEnd = std::min<size_t>(inSize, 4 + static_cast<size_t>(totalLen));
+        size_t op = 0;
+        while (ip + 4 <= payloadEnd && op < outLogical) {
+            const uint32_t pageLen = be32(in + ip);
+            ip += 4;
+            if (pageLen == 0 || ip + pageLen > payloadEnd) return false;
+            const size_t pageOut = std::min<size_t>(4096, outLogical - op);
+            size_t produced = 0;
+            const lzokay::EResult r = lzokay::decompress(in + ip, pageLen, out.data() + op,
+                                                         pageOut, produced);
+            if (r < lzokay::EResult::Success) return false;
+            ip += pageLen;
+            op += produced;
+        }
+        out.resize(op);
+        return op == outLogical;
+    }
+    return false;
+}
+
+} // namespace btrfs
+
 BtrfsParser::BtrfsParser() = default;
 BtrfsParser::~BtrfsParser() = default;
 
@@ -353,9 +544,14 @@ bool BtrfsParser::scan(DiskReader& reader, FileRecordCallback callback,
     return scanAt(reader, std::move(callback), isRunning, 0);
 }
 
-bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
-                         std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
-                         uint64_t partitionSizeBytes) {
+namespace {
+
+bool scanImpl(DiskReader& reader, FileSystemParser::FileRecordCallback& callback,
+              std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
+              uint64_t partitionSizeBytes,
+              const std::unordered_map<uint64_t, DiskReader*>* devices,
+              const std::unordered_map<uint64_t, uint64_t>* devicePartOff,
+              const std::unordered_map<uint64_t, uint64_t>* flatBase) {
     if (!reader.isOpen() && !reader.hasRaidBackend()) return false;
     const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
 
@@ -399,7 +595,7 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
     }
 
     WalkCtx ctx{reader, partitionOffsetBytes, sectorSize, nodesize, map,
-                {}, 0, {}, 0, false, isRunning};
+                {}, 0, {}, 0, false, isRunning, devices, devicePartOff, flatBase};
     std::memcpy(ctx.fsid, fsid, 16);
 
     // --- chunk tree -> complete the map -------------------------------------
@@ -443,8 +639,17 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
 
     // --- root tree -> subvolume fs roots ------------------------------------
     std::vector<std::pair<uint64_t, uint64_t>> fsRoots; // {tree oid, logical bytenr}
+    // child subvolume oid -> mount name, from BTRFS_ROOT_REF_KEY items:
+    // key.offset = child oid; data = dirid u64 + sequence u64 + name_len u16 + name.
+    std::unordered_map<uint64_t, std::string> subvolNames;
     collectTreeItems(ctx, rootTree, [&](uint64_t oid, uint8_t type, uint64_t koff,
                                         const uint8_t* d, uint32_t dsz) {
+        if (type == 156 && dsz >= 18) {
+            const uint16_t nl = le16(d + 16);
+            if (nl > 0 && 18ull + nl <= dsz)
+                subvolNames[koff].assign(reinterpret_cast<const char*>(d + 18), nl);
+            return;
+        }
         if (type != kKeyRootItem || dsz < 239) return;
         // Real struct btrfs_root_item (linux/btrfs_tree.h):
         // inode (160B) + generation (8B) + root_dirid (8B) -> bytenr @ +176, level @ +238.
@@ -474,7 +679,15 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
     std::unordered_set<uint64_t> liveInos;
     for (const auto& ta : liveTrees) {
         std::unordered_map<uint64_t, std::string> memo;
-        const std::string subvolTag = ta.treeOid == kFsTreeObjectId ? "" : "subvol" + std::to_string(ta.treeOid);
+        // Real subvolume/snapshot names come from ROOT_REF; anonymous trees
+        // (no ref — e.g. orphaned or never-mounted) fall back to their oid.
+        std::string subvolTag;
+        if (ta.treeOid != kFsTreeObjectId) {
+            auto nm = subvolNames.find(ta.treeOid);
+            subvolTag = (nm != subvolNames.end() && !nm->second.empty())
+                            ? nm->second
+                            : "subvol" + std::to_string(ta.treeOid);
+        }
         for (const auto& kv : ta.inodes) {
             const InodeAcc& a = kv.second;
             if (!a.hasInode || a.name.empty()) continue;
@@ -581,6 +794,184 @@ bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
     }
     (void)sawStale;
     return true;
+}
+
+} // namespace
+
+bool BtrfsParser::scanAt(DiskReader& reader, FileRecordCallback callback,
+                         std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
+                         uint64_t partitionSizeBytes) {
+    return scanImpl(reader, callback, isRunning, partitionOffsetBytes, partitionSizeBytes,
+                    nullptr, nullptr, nullptr);
+}
+
+namespace btrfs {
+
+std::unordered_map<uint64_t, uint64_t> btrfsComputeFlatBases(
+    const std::vector<std::pair<uint64_t, DiskReader*>>& devices) {
+    std::unordered_map<uint64_t, uint64_t> out;
+    uint64_t base = 0;
+    for (const auto& kv : devices) {
+        out[kv.first] = base;
+        const uint64_t sz = kv.second ? kv.second->getDiskSize() : 0;
+        // keep every member's base sector-aligned so flattened run sectors
+        // stay exact for any power-of-two sector size in use.
+        base += (sz + 511) & ~uint64_t(511);
+    }
+    return out;
+}
+
+} // namespace btrfs
+
+bool BtrfsParser::scanMultiAt(const std::vector<std::pair<uint64_t, DiskReader*>>& devices,
+                              FileRecordCallback callback, std::atomic<bool>* isRunning,
+                              const std::unordered_map<uint64_t, uint64_t>& partOffs) {
+    if (devices.empty() || !devices.front().second) return false;
+    std::unordered_map<uint64_t, DiskReader*> byDev;
+    for (const auto& kv : devices) byDev[kv.first] = kv.second;
+    std::unordered_map<uint64_t, uint64_t> flat = btrfs::btrfsComputeFlatBases(devices);
+    DiskReader* first = devices.front().second;
+    const uint64_t firstOff = partOffs.count(devices.front().first) ? partOffs.at(devices.front().first) : 0;
+    return scanImpl(*first, callback, isRunning, firstOff, 0, &byDev, &partOffs, &flat);
+}
+
+namespace btrfs {
+
+// Flattened multi-device volume for recovery: run sectors emitted by a
+// multi-device scan name bytes in this synthetic space, and reads route to
+// the owning member. Non-owning translation never happens here — the scan
+// already resolved stripes through the chunk map.
+class BtrfsFlatVolume : public VirtualVolume {
+public:
+    BtrfsFlatVolume(std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members,
+                    std::unordered_map<uint64_t, uint64_t> bases,
+                    std::unordered_map<uint64_t, uint64_t> partOffs)
+        : members_(std::move(members)), bases_(std::move(bases)), partOffs_(std::move(partOffs)) {
+        for (const auto& kv : bases_) total_ = (std::max)(total_, kv.second);
+        for (const auto& kv : members_) {
+            const uint64_t sz = kv.second ? kv.second->getDiskSize() : 0;
+            total_ = (std::max)(total_, bases_[kv.first] + ((sz + 511) & ~uint64_t(511)));
+        }
+    }
+
+    std::vector<uint8_t> read(size_t offset, size_t length) const override {
+        std::vector<uint8_t> out(length, 0);
+        size_t done = 0;
+        while (done < length) {
+            const uint64_t pos = static_cast<uint64_t>(offset) + done;
+            // owning member: the greatest base <= pos
+            uint64_t bestDev = 0, bestBase = 0;
+            bool found = false;
+            for (const auto& kv : bases_) {
+                if (kv.second <= pos && (!found || kv.second > bestBase)) {
+                    bestBase = kv.second;
+                    bestDev = kv.first;
+                    found = true;
+                }
+            }
+            if (!found) return out; // before the first member: zeros
+            DiskReader* child = nullptr;
+            for (const auto& m : members_) if (m.first == bestDev) child = m.second.get();
+            if (!child) return out;
+            const uint64_t partOff = partOffs_.count(bestDev) ? partOffs_.at(bestDev) : 0;
+            const uint64_t withinFlat = pos - bestBase;
+            const size_t chunk = static_cast<size_t>(
+                (std::min<uint64_t>)(length - done, child->getDiskSize() - withinFlat));
+            auto res = child->readSectors(partOff + withinFlat, static_cast<uint32_t>(chunk),
+                                          out.data() + done);
+            if (!res.success) return out;
+            done += chunk;
+        }
+        return out;
+    }
+
+    uint64_t capacity() const override { return total_; }
+    std::string resumeKey() const override { return "btrfsmulti"; }
+
+    // Scan-side access: the coordinator downcasts on the resume key and
+    // reuses these members for scanMultiAt so metadata reads route to real
+    // devices instead of the flattened recovery view.
+    const std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>>& members() const {
+        return members_;
+    }
+    const std::unordered_map<uint64_t, uint64_t>& partOffs() const { return partOffs_; }
+
+private:
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members_;
+    std::unordered_map<uint64_t, uint64_t> bases_;
+    std::unordered_map<uint64_t, uint64_t> partOffs_;
+    uint64_t total_ = 0;
+};
+
+std::shared_ptr<VirtualVolume> assembleBtrfsFlatVolume(
+    const std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>>& devices,
+    const std::unordered_map<uint64_t, uint64_t>& partOffs) {
+    std::vector<std::pair<uint64_t, DiskReader*>> raw;
+    for (const auto& kv : devices) raw.push_back({kv.first, kv.second.get()});
+    auto bases = btrfsComputeFlatBases(raw);
+    return std::make_shared<BtrfsFlatVolume>(devices, std::move(bases), partOffs);
+}
+
+// Evidence-path assembly for btrfs:URI scans. Member order in the input
+// list fixes the flattened layout; each member's devid is read from its own
+// superblock copy (btrfs writes dev_item into every member), so users never
+// need to know device ids.
+std::shared_ptr<VirtualVolume> assembleBtrfsFromEvidencePaths(
+    const std::vector<std::string>& paths, std::string& err,
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>>* membersOut) {
+    if (paths.size() < 2 || paths.size() > 16) {
+        err = "a btrfs set needs 2 to 16 member images";
+        return nullptr;
+    }
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members;
+    for (const std::string& path : paths) {
+        if (path.size() > 4096 || !isEvidenceImagePath(path)) {
+            err = "btrfs members must be local image files: " + path;
+            return nullptr;
+        }
+        auto reader = std::make_shared<DiskReader>();
+        std::string openErr;
+        if (!reader->attachEvidenceImage(path, &openErr)) {
+            err = "cannot open btrfs member: " + path;
+            return nullptr;
+        }
+        // devid: superblock @64KiB, dev_item.devid @+0xC9 (packed uapi layout).
+        std::vector<uint8_t> sb(4096);
+        auto res = reader->readSectors(64ull * 1024, 4096, sb.data());
+        if (!res.success || res.bytesRead < 4096 ||
+            le64(sb.data() + 0x40) != kBtrfsMagic) {
+            err = "not a btrfs member image: " + path;
+            return nullptr;
+        }
+        const uint64_t devid = le64(sb.data() + 0xC9);
+        for (const auto& m : members) {
+            if (m.first == devid) {
+                err = "two members report the same btrfs devid — wrong image set";
+                return nullptr;
+            }
+        }
+        members.push_back({devid, std::move(reader)});
+    }
+    std::unordered_map<uint64_t, uint64_t> partOffs; // whole-device images
+    if (membersOut) *membersOut = members;
+    return assembleBtrfsFlatVolume(members, partOffs);
+}
+
+} // namespace btrfs
+
+bool BtrfsParser::scanAuto(DiskReader& reader, FileRecordCallback callback,
+                           std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
+                           uint64_t partitionSizeBytes) {
+    auto backend = reader.raidBackend();
+    if (backend && backend->resumeKey() == "btrfsmulti") {
+        const auto* flat = dynamic_cast<const btrfs::BtrfsFlatVolume*>(backend.get());
+        if (flat) {
+            std::vector<std::pair<uint64_t, DiskReader*>> devs;
+            for (const auto& kv : flat->members()) devs.push_back({kv.first, kv.second.get()});
+            return scanMultiAt(devs, std::move(callback), isRunning, flat->partOffs());
+        }
+    }
+    return scanAt(reader, std::move(callback), isRunning, partitionOffsetBytes, partitionSizeBytes);
 }
 
 } // namespace byteback

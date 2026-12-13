@@ -1,11 +1,17 @@
 // Btrfs parser tests — fixtures encode the REAL on-disk layout from
 // include/uapi/linux/btrfs_tree.h (kernel header), not parser assumptions.
 #include "byteback_fs.h"
+#include "byteback_recovery.h"
+#include "test_temp_path.h"
+#include "zlib.h"
+#include "lzokay.hpp"
 #include "byteback_io.h"
 #include "fixtures/volume_fixtures.h"
 #include <gtest/gtest.h>
 #include <cstring>
 #include <vector>
+#include <fstream>
+#include <filesystem>
 
 using namespace byteback;
 
@@ -82,14 +88,14 @@ std::vector<uint8_t> inodeRef(const std::string& name) {
 }
 
 std::vector<uint8_t> extentData(uint64_t diskBytenr, uint64_t off, uint64_t numBytes,
-                                uint8_t compr = 0) {
+                                uint8_t compr = 0, uint64_t diskNumBytes = 0) {
     std::vector<uint8_t> d(53, 0);
     w64(d, 0, 7);
     w64(d, 8, numBytes);   // ram_bytes
     d[16] = compr;
     d[20] = 1;             // REGULAR
     w64(d, 21, diskBytenr);
-    w64(d, 29, numBytes);  // disk_num_bytes
+    w64(d, 29, diskNumBytes ? diskNumBytes : numBytes);  // disk_num_bytes
     w64(d, 37, off);
     w64(d, 45, numBytes);
     return d;
@@ -111,6 +117,25 @@ std::vector<uint8_t> dirItem(uint64_t childOid, const std::string& name, uint8_t
     w16(d, 27, static_cast<uint16_t>(name.size()));
     d[29] = dtype == 132 ? 2 : 1;        // FT_DIR : FT_REG_FILE — keep simple
     std::memcpy(d.data() + 30, name.data(), name.size());
+    return d;
+}
+
+// Multi-stripe chunk record: type bits per BTRFS_BLOCK_GROUP_*, stripes as
+// (devid, phys offset) pairs.
+std::vector<uint8_t> chunkRecordMulti(uint64_t logical, uint64_t length, uint64_t type,
+                                      uint64_t stripeLen,
+                                      const std::vector<std::pair<uint64_t, uint64_t>>& stripes) {
+    std::vector<uint8_t> d(17 + 48 + stripes.size() * 32, 0);
+    diskKey(d, 0, 256, 228, logical);
+    w64(d, 17 + 0, length);
+    w64(d, 17 + 8, 3);
+    w64(d, 17 + 16, stripeLen);
+    w64(d, 17 + 24, type);
+    w16(d, 17 + 44, static_cast<uint16_t>(stripes.size()));
+    for (size_t i = 0; i < stripes.size(); ++i) {
+        w64(d, 17 + 48 + i * 32, stripes[i].first);   // devid
+        w64(d, 17 + 48 + i * 32 + 8, stripes[i].second); // stripe.offset
+    }
     return d;
 }
 
@@ -139,7 +164,21 @@ struct Vol {
     static constexpr uint64_t kLogBase = 0x100000;
 };
 
-Vol makeVolume() {
+// btrfs_root_ref data: dirid u64 + sequence u64 + name_len u16 + name.
+std::vector<uint8_t> rootRef(const std::string& name) {
+    std::vector<uint8_t> d(18 + name.size(), 0);
+    w64(d, 0, 6);  // dirid
+    w64(d, 8, 1);  // sequence
+    w16(d, 16, static_cast<uint16_t>(name.size()));
+    std::memcpy(d.data() + 18, name.data(), name.size());
+    return d;
+}
+
+// when withCompressed: adds ino 400 "packed.bin" — a 6000-byte zlib-compressed
+// extent at logical 0x380000 (disk_num_bytes = compressed span, num_bytes = 6000).
+// when withSubvol: adds subvolume tree oid 257 named "home" (ROOT_REF) whose
+// fs tree at logical 0x104000 holds ino 500 "user.txt" with inline data.
+Vol makeVolume(bool withCompressed = false, bool withSubvol = false) {
     Vol v;
     v.img.resize(kSb + 4096 + Vol::kPhysBase + Vol::kMapLen, 0);
 
@@ -168,23 +207,63 @@ Vol makeVolume() {
     auto at = [&](uint64_t logical) { return Vol::kPhysBase + (logical - Vol::kLogBase); };
 
     // --- root tree leaf @logical 0x100000: ROOT_ITEM oid 5 -> 0x101000 ---
-    leaf(v.img, at(Vol::kLogBase), Vol::kLogBase, 10, 1,
-         {{5, 132, 0, rootItem(Vol::kLogBase + 0x1000, 0)}}, fsid);
+    std::vector<LeafItem> rootItems = {{5, 132, 0, rootItem(Vol::kLogBase + 0x1000, 0)}};
+    if (withSubvol) {
+        // ROOT_REF: key.oid = parent tree (5), key.offset = child subvol (257)
+        rootItems.push_back({5, 156, 257, rootRef("home")});
+        rootItems.push_back({257, 132, 0, rootItem(Vol::kLogBase + 0x4000, 0)});
+    }
+    leaf(v.img, at(Vol::kLogBase), Vol::kLogBase, 10, 1, rootItems, fsid);
+    if (withSubvol) {
+        // subvolume fs tree: ino 500 "user.txt" under root dir (6), inline data
+        const std::string content = "hello subvolume";
+        std::vector<uint8_t> inl(21 + content.size(), 0);
+        w64(inl, 0, 7);
+        w64(inl, 8, content.size()); // ram_bytes
+        inl[16] = 0;                 // compression none
+        inl[20] = 0;                 // INLINE
+        std::memcpy(inl.data() + 21, content.data(), content.size());
+        leaf(v.img, at(Vol::kLogBase + 0x4000), Vol::kLogBase + 0x4000, 10, 257,
+             {
+                 {500, 1, 0, inodeItem(content.size(), 0x8000 | 0644, 1700000400, 1700000070)},
+                 {500, 12, 6, inodeRef("user.txt")},
+                 {6, 84, 0, dirItem(500, "user.txt")},
+                 {500, 108, 0, inl},
+             }, fsid);
+    }
+
+    // compress the fixture payload up front so the leaf builder can use its size
+    std::vector<uint8_t> plainPayload(6000);
+    for (size_t i = 0; i < plainPayload.size(); ++i)
+        plainPayload[i] = static_cast<uint8_t>((i / 128) * 41 + 9);
+    uLongf pbound = compressBound(static_cast<uLong>(plainPayload.size()));
+    std::vector<uint8_t> zpayload(pbound);
+    uLongf zlen = pbound;
+    compress2(zpayload.data(), &zlen, plainPayload.data(), static_cast<uLong>(plainPayload.size()), 6);
+    zpayload.resize(zlen);
 
     // --- fs tree leaf @0x101000: live files ---
-    leaf(v.img, at(Vol::kLogBase + 0x1000), Vol::kLogBase + 0x1000, 10, 5,
-         {
-             // dir ino 256 "docs" under root (6)
-             {256, 1, 0, inodeItem(0, 0x4000 | 0755, 1700000100, 1700000100)},
-             {256, 12, 6, inodeRef("docs")},
-             {6, 84, 0, dirItem(256, "docs")},
-             // file ino 257 "report.pdf" under docs(256), extent at
-             // logical 0x300000 -> physical via chunk map, 8192 bytes
-             {257, 1, 0, inodeItem(8192, 0x8000 | 0644, 1700000200, 1700000050)},
-             {257, 12, 256, inodeRef("report.pdf")},
-             {256, 84, 0, dirItem(257, "report.pdf")},
-             {257, 108, 0, extentData(Vol::kLogBase + 0x200000, 0, 8192)},
-         }, fsid);
+    std::vector<LeafItem> liveItems = {
+        // dir ino 256 "docs" under root (6)
+        {256, 1, 0, inodeItem(0, 0x4000 | 0755, 1700000100, 1700000100)},
+        {256, 12, 6, inodeRef("docs")},
+        {6, 84, 0, dirItem(256, "docs")},
+        // file ino 257 "report.pdf" under docs(256), extent at
+        // logical 0x300000 -> physical via chunk map, 8192 bytes
+        {257, 1, 0, inodeItem(8192, 0x8000 | 0644, 1700000200, 1700000050)},
+        {257, 12, 256, inodeRef("report.pdf")},
+        {256, 84, 0, dirItem(257, "report.pdf")},
+        {257, 108, 0, extentData(Vol::kLogBase + 0x200000, 0, 8192)},
+    };
+    if (withCompressed) {
+        liveItems.push_back({400, 1, 0, inodeItem(6000, 0x8000 | 0644, 1700000300, 1700000060)});
+        liveItems.push_back({400, 12, 256, inodeRef("packed.bin")});
+        liveItems.push_back({256, 84, 0, dirItem(400, "packed.bin")});
+        liveItems.push_back({400, 108, 0, extentData(Vol::kLogBase + 0x280000, 0, 6000, 1, zpayload.size())});
+    }
+    leaf(v.img, at(Vol::kLogBase + 0x1000), Vol::kLogBase + 0x1000, 10, 5, liveItems, fsid);
+    if (withCompressed)
+        std::memcpy(v.img.data() + at(Vol::kLogBase + 0x280000), zpayload.data(), zpayload.size());
 
     // --- stale fs tree @0x102000 (gen 7): file deleted since then ---
     leaf(v.img, at(Vol::kLogBase + 0x2000), Vol::kLogBase + 0x2000, 7, 5,
@@ -303,4 +382,492 @@ TEST(BtrfsParser, InlineExtentRecoveredIntoResidentData) {
     EXPECT_EQ(f->path, "/docs/tiny.txt");
     EXPECT_EQ(f->sizeBytes, inlineText.size());
     EXPECT_EQ(std::string(f->residentData.begin(), f->residentData.end()), inlineText);
+}
+
+// ---- 4C: compressed extent inflation --------------------------------------
+
+TEST(BtrfsParser, ZlibInflateRoundtrip) {
+    std::vector<uint8_t> src(9000);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i / 200) * 13 + 5);
+    uLongf bound = compressBound(static_cast<uLong>(src.size()));
+    std::vector<uint8_t> packed(bound);
+    uLongf plen = bound;
+    ASSERT_EQ(compress2(packed.data(), &plen, src.data(), static_cast<uLong>(src.size()), 6), Z_OK);
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(btrfs::btrfsInflateExtent(btrfs::kCompressZlib, packed.data(), plen, out, src.size()));
+    ASSERT_EQ(out.size(), src.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), src.begin()));
+}
+
+TEST(BtrfsParser, ZstdInflateRoundtrip) {
+    // hand-built zstd frame with one RAW block, per RFC 8878:
+    //   magic u32le 0xFD2FB528
+    //   frame header descriptor 0x60: fcs flag 1 (2-byte content size) +
+    //     single-segment (no window descriptor)
+    //   content size u16le = size - 256
+    //   block header is a 24-bit little-endian value: lastBlock bit 0,
+    //     block type bits 1-2 (0 = raw), block size bits 3-23
+    std::vector<uint8_t> src(5000);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 7 + 3);
+    std::vector<uint8_t> frame;
+    auto push32 = [&](uint32_t v) {
+        frame.push_back(v & 0xFF); frame.push_back((v >> 8) & 0xFF);
+        frame.push_back((v >> 16) & 0xFF); frame.push_back((v >> 24) & 0xFF);
+    };
+    push32(0xFD2FB528u);
+    frame.push_back(0x60); // FHD: fcsFlag=1, singleSegment=1
+    const uint16_t fcs = static_cast<uint16_t>(src.size() - 256);
+    frame.push_back(fcs & 0xFF);
+    frame.push_back((fcs >> 8) & 0xFF);
+    const uint32_t bh = 1u | (0u << 1) | (static_cast<uint32_t>(src.size()) << 3);
+    frame.push_back(bh & 0xFF);
+    frame.push_back((bh >> 8) & 0xFF);
+    frame.push_back((bh >> 16) & 0xFF);
+    frame.insert(frame.end(), src.begin(), src.end());
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(btrfs::btrfsInflateExtent(btrfs::kCompressZstd, frame.data(), frame.size(), out, src.size()));
+    ASSERT_EQ(out.size(), src.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), src.begin()));
+}
+
+TEST(BtrfsParser, LzoInflateRoundtrip) {
+    std::vector<uint8_t> src(6000);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i / 97) + 11);
+    // compress each 4K page with lzokay, wrap in btrfs framing
+    std::vector<uint8_t> payload;
+    auto putBe32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back((x >> 24) & 0xFF); v.push_back((x >> 16) & 0xFF);
+        v.push_back((x >> 8) & 0xFF); v.push_back(x & 0xFF);
+    };
+    std::vector<std::vector<uint8_t>> pages;
+    for (size_t base = 0; base < src.size(); base += 4096) {
+        const size_t n = std::min<size_t>(4096, src.size() - base);
+        std::vector<uint8_t> packed(lzokay::compress_worst_size(n));
+        size_t packedLen = 0;
+        ASSERT_EQ(lzokay::compress(src.data() + base, n, packed.data(), packed.size(), packedLen),
+                  lzokay::EResult::Success);
+        packed.resize(packedLen);
+        pages.push_back(std::move(packed));
+    }
+    uint32_t totalLen = 0;
+    for (const auto& p : pages) totalLen += static_cast<uint32_t>(4 + p.size());
+    std::vector<uint8_t> stream;
+    putBe32(stream, totalLen);
+    for (const auto& p : pages) {
+        putBe32(stream, static_cast<uint32_t>(p.size()));
+        stream.insert(stream.end(), p.begin(), p.end());
+    }
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(btrfs::btrfsInflateExtent(btrfs::kCompressLzo, stream.data(), stream.size(), out, src.size()));
+    ASSERT_EQ(out.size(), src.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), src.begin()));
+}
+
+TEST(BtrfsParser, LzoRejectsTruncated) {
+    std::vector<uint8_t> junk(20, 0xFF);
+    std::vector<uint8_t> out;
+    EXPECT_FALSE(btrfs::btrfsInflateExtent(btrfs::kCompressLzo, junk.data(), junk.size(), out, 100));
+}
+
+TEST(BtrfsParser, ScanEmitsCompressedRunMetadata) {
+    auto recs = runScan(makeVolume(true).img);
+    const FileRecord* packed = findByName(recs, "packed.bin");
+    ASSERT_NE(packed, nullptr);
+    EXPECT_EQ(packed->sizeBytes, 6000u);
+    ASSERT_FALSE(packed->runs.empty());
+    EXPECT_EQ(packed->runs[0].btrfsCompression, 1u);
+    EXPECT_EQ(packed->runs[0].byteCount, 6000u);
+    EXPECT_GT(packed->runs[0].sectorCount * 512u, 0u);
+}
+
+TEST(BtrfsParser, CompressedExtentRecoveryByteExact) {
+    Vol v = makeVolume(true);
+    DiskReader reader;
+    reader.attachMemoryVolume(v.img);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    ASSERT_TRUE(p.scanAt(reader, [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, 0));
+    const FileRecord* packed = findByName(recs, "packed.bin");
+    ASSERT_NE(packed, nullptr);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_btrfs_zlib");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(reader, *packed, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+
+    std::vector<uint8_t> plain(6000);
+    for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>((i / 128) * 41 + 9);
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), plain.size());
+    EXPECT_TRUE(std::equal(got.begin(), got.end(), reinterpret_cast<const char*>(plain.data()),
+                           [](char a, char b) { return a == b; }));
+}
+
+TEST(BtrfsParser, SubvolumeNamedFromRootRef) {
+    auto recs = runScan(makeVolume(false, true).img);
+    const FileRecord* userFile = nullptr;
+    for (const auto& r : recs)
+        if (r.name.find("user.txt") != std::string::npos) userFile = &r;
+    ASSERT_NE(userFile, nullptr);
+    // real subvolume name from ROOT_REF, not the oid fallback
+    EXPECT_EQ(userFile->path, "/home/user.txt");
+    ASSERT_FALSE(userFile->residentData.empty());
+    const std::string expect = "hello subvolume";
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(userFile->residentData.data()),
+                          userFile->residentData.size()), expect);
+}
+
+// ---- 4C: multi-device volumes ---------------------------------------------
+
+namespace {
+
+constexpr uint64_t kTypeSingle = 1ull;
+constexpr uint64_t kTypeRaid0 = 1ull << 3;
+constexpr uint64_t kTypeRaid1 = 1ull << 4;
+constexpr uint64_t kTypeRaid5 = 1ull << 6;
+
+// Two-disk btrfs: metadata SINGLE on dev1, data RAID0 across both.
+// meta chunk logical [0x100000,+2M) -> dev1 phys 0x200000
+// data chunk logical [0x400000,+256K) raid0 stripeLen 64K:
+//   stripe0 dev1 phys 0x800000, stripe1 dev2 phys 0x400000
+struct MultiVol {
+    std::vector<uint8_t> img1, img2;
+    std::vector<uint8_t> payload; // 128 KiB file content
+};
+
+MultiVol makeRaid0Volume() {
+    MultiVol mv;
+    mv.img1.resize(0x810000, 0); // meta phys .. 0x400000, data stripe0 at 0x800000+64K
+    mv.img2.resize(0x400000 + 0x100000, 0);
+
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xB0 + i);
+
+    auto writeSb = [&](std::vector<uint8_t>& img, uint64_t devid) {
+        size_t s = kSb;
+        std::memcpy(img.data() + s + 0x20, fsid, 16);
+        w64(img, s + 0xC9, devid);  // dev_item.devid — every member carries its own id
+        w64(img, s + 0x30, kSb);
+        w64(img, s + 0x40, 0x4D5F53665248425Full);
+        w64(img, s + 0x48, 10);
+        w64(img, s + 0x50, 0x100000);          // root tree logical
+        w64(img, s + 0x58, 0);                 // chunk_root: sys array suffices
+        w64(img, s + 0x70, 0x600000);          // total_bytes
+        w32(img, s + 0x90, 512);
+        w32(img, s + 0x94, kNode);
+        auto cr1 = chunkRecordMulti(0x100000, 0x200000, kTypeSingle, 65536, {{1, 0x200000}});
+        auto cr2 = chunkRecordMulti(0x400000, 0x40000, kTypeRaid0, 65536,
+                                    {{1, 0x800000}, {2, 0x400000}});
+        const uint32_t total = static_cast<uint32_t>(cr1.size() + cr2.size());
+        w32(img, s + 0xA0, total);
+        std::memcpy(img.data() + s + 0x32B, cr1.data(), cr1.size());
+        std::memcpy(img.data() + s + 0x32B + cr1.size(), cr2.data(), cr2.size());
+    };
+    writeSb(mv.img1, 1);
+    writeSb(mv.img2, 2);
+
+    auto at = [&](uint64_t logical) { return 0x200000 + (logical - 0x100000); };
+
+    leaf(mv.img1, at(0x100000), 0x100000, 10, 1,
+         {{5, 132, 0, rootItem(0x101000, 0)}}, fsid);
+
+    // fs tree: ino 260 "big.bin" — one 128 KiB extent at logical 0x400000
+    leaf(mv.img1, at(0x101000), 0x101000, 10, 5,
+         {
+             {260, 1, 0, inodeItem(131072, 0x8000 | 0644, 1700000500, 1700000080)},
+             {260, 12, 6, inodeRef("big.bin")},
+             {6, 84, 0, dirItem(260, "big.bin")},
+             {260, 108, 0, extentData(0x400000, 0, 131072)},
+         }, fsid);
+
+    // payload: first 64K stripe on dev1@0x800000, second on dev2@0x400000
+    mv.payload.resize(131072);
+    for (size_t i = 0; i < mv.payload.size(); ++i)
+        mv.payload[i] = static_cast<uint8_t>((i / 4096) * 17 + (i % 256));
+    std::memcpy(mv.img1.data() + 0x800000, mv.payload.data(), 65536);
+    std::memcpy(mv.img2.data() + 0x400000, mv.payload.data() + 65536, 65536);
+    return mv;
+}
+
+} // namespace
+
+TEST(BtrfsParser, Raid0TwoDiskScanSplitsStripes) {
+    MultiVol mv = makeRaid0Volume();
+    DiskReader r1, r2;
+    r1.attachMemoryVolume(mv.img1);
+    r2.attachMemoryVolume(mv.img2);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+    const FileRecord* big = findByName(recs, "big.bin");
+    ASSERT_NE(big, nullptr);
+    EXPECT_EQ(big->sizeBytes, 131072u);
+    ASSERT_EQ(big->runs.size(), 2u) << "128K across 64K stripes must split into two runs";
+
+    // flat layout: dev1 base 0, dev2 base = img1 size rounded up
+    const uint64_t dev2Base = (mv.img1.size() + 511) & ~uint64_t(511);
+    EXPECT_EQ(big->runs[0].startSector, (0x800000) / 512u);
+    EXPECT_EQ(big->runs[1].startSector, (dev2Base + 0x400000) / 512u);
+    EXPECT_EQ(big->runs[0].sectorCount, 65536u / 512u);
+    EXPECT_EQ(big->runs[1].sectorCount, 65536u / 512u);
+}
+
+TEST(BtrfsParser, Raid0TwoDiskRecoveryByteExact) {
+    MultiVol mv = makeRaid0Volume();
+    DiskReader r1, r2;
+    r1.attachMemoryVolume(mv.img1);
+    r2.attachMemoryVolume(mv.img2);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+    const FileRecord* big = findByName(recs, "big.bin");
+    ASSERT_NE(big, nullptr);
+
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members;
+    members.emplace_back(1, std::shared_ptr<DiskReader>(&r1, [](DiskReader*) {}));
+    members.emplace_back(2, std::shared_ptr<DiskReader>(&r2, [](DiskReader*) {}));
+    auto vol = btrfs::assembleBtrfsFlatVolume(members, partOffs);
+    DiskReader recReader;
+    recReader.setRaidBackend(vol);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_btrfs_raid0");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(recReader, *big, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), mv.payload.size());
+    EXPECT_TRUE(std::equal(got.begin(), got.end(),
+                           reinterpret_cast<const char*>(mv.payload.data())));
+}
+
+TEST(BtrfsParser, Raid1MetadataReadFromSecondMirror) {
+    // same layout as the single-device volume but chunk is RAID1 across
+    // dev1+dev2; dev1's metadata region is zeroed (failed disk), so every
+    // tree node must come from the second mirror copy on dev2.
+    Vol v = makeVolume();
+    // clone into two device images: dev1 zeroed at meta phys, dev2 intact
+    std::vector<uint8_t> img1 = v.img, img2 = v.img;
+    std::memset(img1.data() + Vol::kPhysBase, 0, 0x8000); // kill tree nodes on dev1
+
+    // rewrite the chunk record in both superblocks: RAID1 two stripes.
+    auto cr = chunkRecordMulti(Vol::kLogBase, Vol::kMapLen, kTypeRaid1, 65536,
+                               {{1, Vol::kPhysBase}, {2, Vol::kPhysBase}});
+    for (auto* img : {&img1, &img2}) {
+        w32(*img, kSb + 0xA0, static_cast<uint32_t>(cr.size()));
+        std::memcpy(img->data() + kSb + 0x32B, cr.data(), cr.size());
+    }
+
+    DiskReader r1, r2;
+    r1.attachMemoryVolume(img1);
+    r2.attachMemoryVolume(img2);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+    const FileRecord* report = findByName(recs, "report.pdf");
+    EXPECT_NE(report, nullptr) << "tree must be readable from the second mirror";
+}
+
+TEST(BtrfsParser, Raid5RotationMapsCorrectDevices) {
+    // 3-disk RAID5, data chunk logical [0x400000,+192K): stripes
+    // dev1@0x400000, dev2@0x400000, dev3@0x400000, stripeLen 64K.
+    // data_stripes = 2. stripe unit u (64K each):
+    //   u0: row0 di0 -> stripe (0+0)%3=0 dev1
+    //   u1: row0 di1 -> stripe (0+1)%3=1 dev2
+    //   u2: row1 di0 -> stripe (1+0)%3=1 dev2 (+64K phys)
+    //   u3: row1 di1 -> stripe (1+1)%3=2 dev3 (+64K phys)
+    std::vector<uint8_t> img1(0x500000, 0), img2(0x500000, 0), img3(0x500000, 0);
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xC0 + i);
+
+    auto writeSb = [&](std::vector<uint8_t>& img) {
+        size_t s = kSb;
+        std::memcpy(img.data() + s + 0x20, fsid, 16);
+        w64(img, s + 0x30, kSb);
+        w64(img, s + 0x40, 0x4D5F53665248425Full);
+        w64(img, s + 0x48, 10);
+        w64(img, s + 0x50, 0x100000);
+        w64(img, s + 0x58, 0);
+        w64(img, s + 0x70, 0x600000);
+        w32(img, s + 0x90, 512);
+        w32(img, s + 0x94, kNode);
+        auto cr1 = chunkRecordMulti(0x100000, 0x200000, kTypeSingle, 65536, {{1, 0x200000}});
+        auto cr2 = chunkRecordMulti(0x400000, 0x30000, kTypeRaid5, 65536,
+                                    {{1, 0x400000}, {2, 0x400000}, {3, 0x400000}});
+        const uint32_t total = static_cast<uint32_t>(cr1.size() + cr2.size());
+        w32(img, s + 0xA0, total);
+        std::memcpy(img.data() + s + 0x32B, cr1.data(), cr1.size());
+        std::memcpy(img.data() + s + 0x32B + cr1.size(), cr2.data(), cr2.size());
+    };
+    writeSb(img1);
+    writeSb(img2);
+    writeSb(img3);
+
+    auto at = [&](uint64_t logical) { return 0x200000 + (logical - 0x100000); };
+    leaf(img1, at(0x100000), 0x100000, 10, 1, {{5, 132, 0, rootItem(0x101000, 0)}}, fsid);
+    leaf(img1, at(0x101000), 0x101000, 10, 5,
+         {
+             // file0: 64K at logical 0x400000 (unit0 -> dev1@0x400000)
+             {270, 1, 0, inodeItem(65536, 0x8000 | 0644, 1700000500, 1700000080)},
+             {270, 12, 6, inodeRef("u0.bin")},
+             {6, 84, 0, dirItem(270, "u0.bin")},
+             {270, 108, 0, extentData(0x400000, 0, 65536)},
+             // file1: 64K at logical 0x400000+128K (unit2 -> dev2@0x410000)
+             {271, 1, 0, inodeItem(65536, 0x8000 | 0644, 1700000500, 1700000080)},
+             {271, 12, 6, inodeRef("u2.bin")},
+             {6, 84, 0, dirItem(271, "u2.bin")},
+             {271, 108, 0, extentData(0x400000 + 131072, 0, 65536)},
+         }, fsid);
+
+    DiskReader r1, r2, r3;
+    r1.attachMemoryVolume(img1);
+    r2.attachMemoryVolume(img2);
+    r3.attachMemoryVolume(img3);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}, {3, &r3}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+
+    const uint64_t dev2Base = (img1.size() + 511) & ~uint64_t(511);
+    const uint64_t dev3Base = dev2Base + ((img2.size() + 511) & ~uint64_t(511));
+
+    const FileRecord* u0 = findByName(recs, "u0.bin");
+    ASSERT_NE(u0, nullptr);
+    ASSERT_FALSE(u0->runs.empty());
+    EXPECT_EQ(u0->runs[0].startSector, 0x400000u / 512u) << "unit0 must land on dev1";
+
+    const FileRecord* u2 = findByName(recs, "u2.bin");
+    ASSERT_NE(u2, nullptr);
+    ASSERT_FALSE(u2->runs.empty());
+    EXPECT_EQ(u2->runs[0].startSector, (dev2Base + 0x400000 + 65536) / 512u)
+        << "unit2 must rotate onto dev2 row1 (+64K)";
+    (void)dev3Base;
+}
+
+// ---- 4C: evidence-path assembly --------------------------------------------
+
+namespace {
+
+struct MemberImageFiles {
+    std::filesystem::path dir;
+    std::vector<std::string> paths;
+    MemberImageFiles(const MultiVol& mv, const std::string& tag) {
+        dir = bytebackTestTemp(tag);
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::vector<uint8_t>* imgs[2] = {&mv.img1, &mv.img2};
+        for (int i = 0; i < 2; ++i) {
+            const auto p = dir / ("member" + std::to_string(i) + ".dd");
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(imgs[i]->data()),
+                      static_cast<std::streamsize>(imgs[i]->size()));
+            out.close();
+            paths.push_back(p.u8string());
+        }
+    }
+    ~MemberImageFiles() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST(BtrfsParser, AssemblyFromEvidencePaths) {
+    MultiVol mv = makeRaid0Volume();
+    MemberImageFiles files(mv, "bb_btrfs_asm");
+
+    std::string err;
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members;
+    auto vol = btrfs::assembleBtrfsFromEvidencePaths(files.paths, err, &members);
+    ASSERT_TRUE(vol != nullptr) << err;
+    ASSERT_EQ(members.size(), 2u);
+    EXPECT_EQ(members[0].first, 1u) << "devid must come from the member superblock";
+    EXPECT_EQ(members[1].first, 2u);
+    EXPECT_GT(vol->capacity(), 0u);
+
+    // scan through the assembled backend must find the raid0 file
+    DiskReader scanReader;
+    scanReader.setRaidBackend(vol);
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    ASSERT_TRUE(p.scanAuto(scanReader, [&](const FileRecord& fr) { recs.push_back(fr); },
+                           nullptr, 0, 0));
+    const FileRecord* big = findByName(recs, "big.bin");
+    ASSERT_NE(big, nullptr) << "scanAuto must route through scanMultiAt";
+    EXPECT_EQ(big->sizeBytes, 131072u);
+
+    // byte-exact recovery end to end
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_btrfs_asm_rec");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(scanReader, *big, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), mv.payload.size());
+    EXPECT_TRUE(std::equal(got.begin(), got.end(),
+                           reinterpret_cast<const char*>(mv.payload.data())));
+}
+
+TEST(BtrfsParser, AssemblyRejectsDuplicateDevid) {
+    MultiVol mv = makeRaid0Volume();
+    MemberImageFiles files(mv, "bb_btrfs_asm_dup");
+
+    std::vector<std::string> dup = {files.paths[0], files.paths[0]};
+    std::string err;
+    auto vol = btrfs::assembleBtrfsFromEvidencePaths(dup, err);
+    EXPECT_TRUE(vol == nullptr);
+    EXPECT_FALSE(err.empty());
+}
+
+TEST(BtrfsParser, AssemblyRejectsNonBtrfsImage) {
+    MultiVol mv = makeRaid0Volume();
+    MemberImageFiles files(mv, "bb_btrfs_asm_junk");
+
+    // overwrite member1 with junk but keep the file
+    {
+        std::ofstream out(files.paths[1], std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> junk(4096, 0xEE);
+        out.write(reinterpret_cast<const char*>(junk.data()), 4096);
+    }
+    std::string err;
+    auto vol = btrfs::assembleBtrfsFromEvidencePaths(files.paths, err);
+    EXPECT_TRUE(vol == nullptr) << "a non-btrfs member must fail the magic check";
+    EXPECT_FALSE(err.empty());
+}
+
+TEST(BtrfsParser, AssemblyRejectsSingleMember) {
+    MultiVol mv = makeRaid0Volume();
+    MemberImageFiles files(mv, "bb_btrfs_asm_one");
+
+    std::vector<std::string> one = {files.paths[0]};
+    std::string err;
+    auto vol = btrfs::assembleBtrfsFromEvidencePaths(one, err);
+    EXPECT_TRUE(vol == nullptr) << "multi-device assembly needs at least two paths";
 }

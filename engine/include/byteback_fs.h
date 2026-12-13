@@ -5,6 +5,9 @@
 #include <functional>
 #include <vector>
 #include <atomic>
+#include <unordered_map>
+#include <utility>
+#include <memory>
 
 namespace byteback {
 
@@ -108,6 +111,47 @@ public:
                 uint64_t partitionOffsetBytes, uint64_t partitionSizeBytes = 0);
 };
 
+namespace btrfs {
+
+// btrfs uapi compression ids (BTRFS_COMPRESS_* in linux/btrfs_tree.h).
+constexpr uint8_t kCompressNone = 0;
+constexpr uint8_t kCompressZlib = 1;
+constexpr uint8_t kCompressLzo = 2;
+constexpr uint8_t kCompressZstd = 3;
+
+// Decompress one compressed extent payload into exactly outLogical bytes.
+// Wire formats (kernel fs/btrfs/{zlib,lzo,zstd}.c):
+//   zlib — one plain zlib stream over the whole extent
+//   lzo  — u32be total payload length, then per 4 KiB uncompressed page:
+//          u32be compressed length + one LZO1X stream
+//   zstd — one raw zstd frame, no extra framing
+bool btrfsInflateExtent(uint8_t codec, const uint8_t* in, size_t inSize,
+                        std::vector<uint8_t>& out, size_t outLogical);
+
+// Flattened virtual-device layout shared by multi-device scan emission and
+// the recovery volume: each member occupies [base, base+size) in input order,
+// so a run sector always names exactly one byte in exactly one image.
+// devices: ordered (devid, reader) pairs — order determines the bases.
+std::unordered_map<uint64_t, uint64_t> btrfsComputeFlatBases(
+    const std::vector<std::pair<uint64_t, DiskReader*>>& devices);
+
+// Recovery-side synthetic volume over the flattened layout. Install it with
+// DiskReader::setRaidBackend so recovery-time reads land in the same byte
+// space the scan emitted. Members stay owned by the caller's shared_ptrs.
+std::shared_ptr<VirtualVolume> assembleBtrfsFlatVolume(
+    const std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>>& devices,
+    const std::unordered_map<uint64_t, uint64_t>& partOffs);
+
+// Assemble a multi-device btrfs volume from ordered evidence image paths.
+// Each member's devid is probed from its own superblock copy. When membersOut
+// is given it receives the (devid, reader) pairs in input order so the scan
+// side can route through scanMultiAt with the same ordering.
+std::shared_ptr<VirtualVolume> assembleBtrfsFromEvidencePaths(
+    const std::vector<std::string>& paths, std::string& err,
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>>* membersOut = nullptr);
+
+} // namespace btrfs
+
 class BtrfsParser : public FileSystemParser {
 public:
     BtrfsParser();
@@ -117,6 +161,21 @@ public:
 
     bool scanAt(DiskReader& reader, FileRecordCallback callback, std::atomic<bool>* isRunning,
                 uint64_t partitionOffsetBytes, uint64_t partitionSizeBytes = 0);
+
+    // Multi-device scan: every chunk stripe resolves through the devid-keyed
+    // member map. Run sectors are emitted in the flattened virtual layout
+    // (btrfsComputeFlatBases), so recovery reads must use the same ordering
+    // through the matching synthetic volume. partOffs may map each devid to
+    // its partition offset inside the image (0 = whole-device btrfs).
+    bool scanMultiAt(const std::vector<std::pair<uint64_t, DiskReader*>>& devices,
+                     FileRecordCallback callback, std::atomic<bool>* isRunning,
+                     const std::unordered_map<uint64_t, uint64_t>& partOffs);
+
+    // Coordinator entry point: when the reader carries an assembled
+    // btrfs-multi raid backend, scans through scanMultiAt with the volume's
+    // own members; otherwise falls back to the single-device scanAt.
+    bool scanAuto(DiskReader& reader, FileRecordCallback callback, std::atomic<bool>* isRunning,
+                  uint64_t partitionOffsetBytes, uint64_t partitionSizeBytes = 0);
 };
 
 } // namespace byteback
