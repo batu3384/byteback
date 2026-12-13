@@ -1594,6 +1594,33 @@ TEST(RaidDetect, AssemblesDegradedPartitionRaid6AndReconstructsMissingMembers) {
     }
 }
 
+TEST(RaidDetect, AssemblesSingleDevicePartitionRaid1) {
+    constexpr uint32_t kPartStart = 2048;
+    constexpr uint32_t kPartSize = 4096;
+    constexpr uint64_t kDataOffset = 16;
+    const uint8_t uuid[16] = {0xD9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    std::vector<uint8_t> img(8192ull * 512ull, 0);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    writeMbrEntry(img.data() + 446, 0xFD, kPartStart, kPartSize);
+    plantMdadm1x(img, static_cast<uint64_t>(kPartStart) * 512 + 4096, 8,
+                 1, 0, 0, 1, kDataOffset, 0, 0, uuid, 1024);
+    std::vector<uint8_t> expected(512);
+    fillPseudo(expected, 0x1D1);
+    const size_t payload = static_cast<size_t>(kPartStart + kDataOffset) * 512;
+    std::memcpy(img.data() + payload, expected.data(), expected.size());
+
+    auto members = openMembers({std::move(img)});
+    const auto arrays = assembleShrMdArrays(raw(members));
+    ASSERT_EQ(arrays.size(), 1u);
+    EXPECT_EQ(arrays[0].geometry.level, RaidLevel::RAID1);
+    ASSERT_EQ(arrays[0].members.size(), 1u);
+    std::vector<uint8_t> got(512);
+    const ReadResult rr = arrays[0].reader->readSectors(0, static_cast<uint32_t>(got.size()), got.data());
+    ASSERT_TRUE(rr.success);
+    EXPECT_EQ(got, expected);
+}
+
 TEST(RaidDetect, DoesNotAssembleIncompleteNonRedundantPartitionArray) {
     const uint8_t dataUuid[16] = {0xD7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     constexpr uint32_t kStripes = 64;

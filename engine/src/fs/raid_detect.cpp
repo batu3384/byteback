@@ -915,7 +915,7 @@ bool parseMdadmSuper1(const uint8_t* buf, size_t n, MdadmSuper1& out) {
 
     const uint32_t raidDisks = readLe32(buf + 92);
     const uint32_t chunkSectors = readLe32(buf + 88);
-    if (raidDisks < 2 || raidDisks > 16) return false;
+    if (raidDisks < 1 || raidDisks > 16) return false;
     const int32_t level = static_cast<int32_t>(readLe32(buf + 72));
     const bool linear = level == -1;
     const bool mirrored = level == 1;
@@ -1092,7 +1092,8 @@ std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disk
         RaidLevel level;
         if (!raidLevelFromMdadm(base.level, level)) continue;
         if ((base.featureMap & 4u) != 0) continue; // reshape in progress: geometry is transitional
-        if (base.raidDisks < 2 || base.raidDisks > 16) continue;
+        if (base.raidDisks < 1 || base.raidDisks > 16) continue;
+        if (level != RaidLevel::RAID1 && level != RaidLevel::JBOD && base.raidDisks < 2) continue;
         if ((level == RaidLevel::RAID5 || level == RaidLevel::RAID6) && base.kernelLayout > 3) continue;
         if (level == RaidLevel::RAID5 && base.raidDisks < 3) continue;
         if (level == RaidLevel::RAID6 && base.raidDisks < 4) continue;
@@ -1214,9 +1215,13 @@ std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disk
 
         const size_t stripe = static_cast<size_t>(base.chunkSectors) * static_cast<size_t>(kSector);
         const size_t blockSize = (level == RaidLevel::RAID1 || level == RaidLevel::JBOD) ? 0 : stripe;
+        // A one-member RAID1 is byte-identical to a one-member concatenation;
+        // VirtualRaid only permits singleton JBOD members.
+        const RaidLevel backendLevel =
+            (level == RaidLevel::RAID1 && base.raidDisks == 1) ? RaidLevel::JBOD : level;
         try {
             auto volume = std::make_shared<VirtualRaid>(
-                level, std::move(readers), blockSize, 0, raid5AlgoFromMdadmLayout(base.kernelLayout),
+                backendLevel, std::move(readers), blockSize, 0, raid5AlgoFromMdadmLayout(base.kernelLayout),
                 std::move(offsets), std::move(lengths));
             for (size_t slot = 0; slot < missing.size(); ++slot) {
                 if (missing[slot]) volume->fail_disk(slot);
