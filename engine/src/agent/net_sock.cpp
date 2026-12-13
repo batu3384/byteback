@@ -252,7 +252,13 @@ int sockSend(SockHandle s, const uint8_t* buf, size_t len) {
 }
 
 void closeSock(SockHandle s) {
-    if (s != kInvalidSock) closeFd(toNative(s));
+    if (s == kInvalidSock) return;
+#ifndef _WIN32
+    // Linux: close() alone does not wake a recv()/accept() blocked in another
+    // thread; shutdown() tears down the connection and forces the wakeup.
+    shutdown(toNative(s), SHUT_RDWR);
+#endif
+    closeFd(toNative(s));
 }
 
 void closeListen(SockHandle s) {
