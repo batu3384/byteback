@@ -13,19 +13,32 @@ jobs:
           arch: linux_gcc_64
       - name: deps
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
-      - name: real-configure
-        id: real
+      - name: arm-A-guionly
+        id: guionly
         continue-on-error: true
         run: |
-          cmake -S shell -B /tmp/shbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" 2>&1 | tail -5
-      - name: diagnose
-        if: always()
+          sed -i 's/COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2/COMPONENTS Gui/' shell/CMakeLists.txt
+          cmake -S shell -B /tmp/ba -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/ba.log 2>&1
+          echo rc=$?
+          grep -c 'IMPORTED_LOCATION not set' /tmp/ba.log || true
+          git checkout shell/CMakeLists.txt
+      - name: arm-B-noengine
+        id: noengine
+        continue-on-error: true
         run: |
-          echo "--- cache opengl vars ---"
-          grep -i opengl /tmp/shbuild/CMakeCache.txt 2>/dev/null | head -12
-          echo "--- where OpenGL::GLX defined ---"
-          grep -rl 'OpenGL::GLX' /tmp/shbuild/CMakeFiles 2>/dev/null | head -2
-          ls /tmp/shbuild 2>/dev/null | head -3
+          sed -i '/add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}\/..\/engine/,+0d' shell/CMakeLists.txt
+          grep -v 'add_subdirectory' shell/CMakeLists.txt > /dev/null
+          cmake -S shell -B /tmp/bb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bb.log 2>&1
+          echo rc=$?
+          grep -c 'IMPORTED_LOCATION not set' /tmp/bb.log || true
+          git checkout shell/CMakeLists.txt
+      - name: arm-C-fullrepro-detail
+        id: full
+        continue-on-error: true
+        run: |
+          cmake -S shell -B /tmp/bc -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bc.log 2>&1
+          echo rc=$?
+          grep -m2 -B1 -A1 'IMPORTED_LOCATION not set' /tmp/bc.log || true
       - name: report
         if: always()
-        run: echo "real=${{ steps.real.outcome }}"
+        run: echo "guionly=${{ steps.guionly.outcome }} noengine=${{ steps.noengine.outcome }} full=${{ steps.full.outcome }}"
