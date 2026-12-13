@@ -106,7 +106,19 @@ mkdir -p config/includes.chroot/etc/systemd/system/getty@tty1.service.d
 cat > config/includes.chroot/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin live --noclear %I $TERM
+# live-boot's default user is `user` — the autologin must match or the kiosk
+# chain silently never starts.
+ExecStart=-/sbin/agetty --autologin user --noclear %I $TERM
+EOF
+
+# Rootless X on a minimal image: the stock wrapper refuses non-root users
+# without an active logind seat, which the live autologin does not always
+# provide early enough. `anybody` is safe here — the image is console-only
+# single-user kiosk media with no remote attack surface.
+mkdir -p config/includes.chroot/etc/X11
+cat > config/includes.chroot/etc/X11/Xwrapper.config <<'EOF'
+allowed_users=anybody
+needs_root_rights=yes
 EOF
 
 mkdir -p config/includes.chroot/etc/skel/.config/openbox
@@ -159,8 +171,10 @@ xserver-xorg-core
 xserver-xorg-video-fbdev
 xserver-xorg-input-libinput
 xinit
+xauth
 openbox
 libgl1
+libgl1-mesa-dri
 libegl1
 libxkbcommon0
 libxkbcommon-x11-0
