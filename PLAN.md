@@ -178,3 +178,21 @@ Bilinen sınırlar (tag anı): macOS arm64-only (Universal2 backlog); VeraCrypt 
 ### Yayın sonrası düzeltmeler (main'de, v2.0.1'e)
 
 - Windows publish race fallback + platforma özgü checksum/SBOM isimleri (`SHA256SUMS-windows.txt` vb.) — v2.0.0 publish'inde `SHA256SUMS.txt` çakışması manuel birleştirmeyle giderildi (`SHA256SUMS-merged.txt`).
+
+---
+
+## Devir Notu (2026-12-13, oturum kapanışı)
+
+**Biten:** v2.0.0 yayında (tag `84b97c3`, 5 artefakt + `SHA256SUMS-merged.txt`); SHR/mdadm auto-assembly + multi-segment LVM main'de.
+
+**Yarım kalan iş — `wip/marathon-incomplete` branch'inde tek toplu commit (`5123c14`):**
+Dört ajan orta-uçuşta donduruldu; derlenmez/kesişen halde, DOĞRULANMADI. Kurtarma önceliği:
+1. **VMFS-5 parser** — `vmfs_parser.cpp/h` + test mevcut; spec `docs/superpowers/specs/vmfs-recovery-spec.md` eksiksiz. En değerli parça.
+2. **SMART tam tablo** — `smart_data.cpp`, verdict mantığı.
+3. **GoPro/DJI video repair** — `video_reconstructor` genişlemesi.
+4. **520/528 sector mutation** — `io/sector_mutation.h` + disk_reader hook'ları.
+Dikkat: `byteback_api.h`, `CMakeLists.txt`, `api_layout_pins.cpp` dört feature'ı karışık içerir — feature bazında ayıklanmalı.
+
+**Hiç başlanmamış backlog:** Recovery Vault, AFF4, Drobo BeyondRAID (GPL lisans sorunu çözülmeden başlama), macOS Universal2, VeraCrypt consumer UI affordance, VMFS-6 diyalekti.
+
+**Devir alan agent için:** main temiz (`b974cc4`). Yeni iş main'den branch'lenmeli; wip branch'i yalnız salvage kaynağı.
