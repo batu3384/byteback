@@ -58,6 +58,11 @@ struct FileRecord {
         // btrfs extent compression id (1=zlib, 2=lzo, 3=zstd per btrfs uapi);
         // 0 elsewhere. Same byteCount/sectorCount contract as zfsCodec.
         uint8_t btrfsCompression = 0;
+        // APFS FileVault2: j_file_extent_val_t.crypto_id — the XTS tweak of
+        // the first 512-byte unit of this extent. 0 = not encrypted / no tweak
+        // (APFS uses CRYPTO_SW_ID=4 as the metadata placeholder, never 0, for
+        // encrypted extents). Decryption key is the reader's installed VEK.
+        uint64_t apfsCryptoId = 0;
     };
     std::vector<DataRun> runs;
     std::vector<uint8_t> residentData; // NTFS resident $DATA bytes (no runs)

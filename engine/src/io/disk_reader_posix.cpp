@@ -266,18 +266,37 @@ size_t DiskReader::xtsFvekBytes() const {
     return xtsKeyLen_;
 }
 
+bool DiskReader::setApfsVek(const uint8_t vek[32]) {
+    if (!vek) return false;
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    std::memcpy(apfsVek_, vek, 32);
+    apfsVekSet_ = true;
+    return true;
+}
+
+void DiskReader::clearApfsVek() {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    volatile uint8_t* p = apfsVek_;
+    for (size_t i = 0; i < sizeof(apfsVek_); ++i) p[i] = 0;
+    apfsVekSet_ = false;
+}
+
 void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     if (this == &src) return; // parity with disk_reader_win.cpp: self-copy would deadlock
     uint8_t key[64]{};
     uint8_t len = 0;
     uint64_t from = 0;
     uint32_t unit = 0;
+    uint8_t vek[32]{};
+    bool vekSet = false;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
         from = src.xtsFromBytes_;
         unit = src.xtsUnitBytes_;
         if (len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
+        vekSet = src.apfsVekSet_;
+        if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
     }
     if (len == 32 || len == 64) {
         setXtsFvek(key, len);
@@ -286,8 +305,13 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     } else {
         clearXtsFvek();
     }
+    // parity with disk_reader_win.cpp: the FileVault2 VEK rides along so
+    // recovery/preview/content-search readers decrypt with the session key.
+    if (vekSet) setApfsVek(vek); else clearApfsVek();
     volatile uint8_t* p = key;
     for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;
+    volatile uint8_t* q = vek;
+    for (size_t i = 0; i < sizeof(vek); ++i) q[i] = 0;
 }
 
 void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {

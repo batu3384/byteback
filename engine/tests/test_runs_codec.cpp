@@ -95,3 +95,25 @@ TEST(RunsCodec, LegacyFiveFieldDecodesBtrfsZero) {
     EXPECT_EQ(back[0].zfsCodec, 15u);
     EXPECT_EQ(back[0].btrfsCompression, 0u);
 }
+
+TEST(RunsCodec, RoundTripApfsCryptoId) {
+    std::vector<FileRecord::DataRun> runs(1);
+    runs[0].startSector = 8192;
+    runs[0].sectorCount = 8;
+    runs[0].byteCount = 4096;
+    runs[0].apfsCryptoId = 0x1122334455ULL;
+    auto back = deserializeRuns(serializeRuns(runs));
+    ASSERT_EQ(back.size(), 1u);
+    EXPECT_EQ(back[0].startSector, 8192u);
+    EXPECT_EQ(back[0].sectorCount, 8u);
+    EXPECT_EQ(back[0].apfsCryptoId, 0x1122334455ULL);
+    EXPECT_EQ(back[0].btrfsCompression, 0u);
+}
+
+TEST(RunsCodec, LegacySixFieldDecodesCryptoIdZero) {
+    auto back = deserializeRuns("[[4096,2,6000,0,15,3]]");
+    ASSERT_EQ(back.size(), 1u);
+    EXPECT_EQ(back[0].zfsCodec, 15u);
+    EXPECT_EQ(back[0].btrfsCompression, 3u);
+    EXPECT_EQ(back[0].apfsCryptoId, 0u);
+}

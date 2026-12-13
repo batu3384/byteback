@@ -357,6 +357,19 @@ public:
     size_t xtsFvekBytes() const;
     void copyXtsFvekFrom(const DiskReader& src);
 
+    // APFS FileVault2 VEK (32-byte AES-XTS-128 key). Unlike the BitLocker
+    // FVEK this is NOT applied transparently on read: APFS encrypts btree
+    // nodes with position tweaks but file extents with crypto_id tweaks, so
+    // the scan walk and the recovery engine decrypt selectively themselves.
+    // shortcut: one VEK per reader — a container with several FileVault2
+    // volumes decrypts only the first unlocked one. Modern macOS containers
+    // encrypt only the Data volume, so upgrade only if multi-volume demand
+    // appears.
+    bool setApfsVek(const uint8_t vek[32]);
+    bool hasApfsVek() const { return apfsVekSet_; }
+    const uint8_t* apfsVek() const { return apfsVekSet_ ? apfsVek_ : nullptr; }
+    void clearApfsVek();
+
 private:
     void noteBadRead(uint64_t startSectorBytes, uint32_t sizeBytes);
     void closeDriveUnlocked();
@@ -384,6 +397,8 @@ private:
     std::unique_ptr<ByteSource> rawBackend_;
     bool rawBackendIsHttp_ = false;
     bool rawBackendIsVhd_ = false;
+    uint8_t apfsVek_[32]{};
+    bool apfsVekSet_ = false;
     uint8_t xtsKey_[64]{};
     uint8_t xtsKeyLen_ = 0; // 0=off, 32=AES-128-XTS, 64=AES-256-XTS
     uint64_t xtsFromBytes_ = 0; // ciphertext starts here (LUKS payload); tweak 0

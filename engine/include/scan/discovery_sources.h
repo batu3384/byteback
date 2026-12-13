@@ -5,10 +5,12 @@
 namespace byteback {
 
 // Single source of truth for discovery-only / non-recoverable sources.
-// Keep src/shared/source-label.ts DISCOVERY_ONLY in sync when editing.
+// Single source of truth for discovery classification; both the SQL list
+// and the C++ predicate below must stay in sync.
 inline bool isDiscoverySourceName(const std::string& source) {
     return source == "apfs_volume" || source == "apfs_container" ||
-           source == "apfs_file" || source == "apfs_omap_deleted" || source == "bitlocker_detect" ||
+           source == "apfs_filevault_locked" || source == "apfs_snapshot_entry" ||
+           source == "apfs_omap_deleted" || source == "bitlocker_detect" ||
            source == "bitlocker_fve" || source == "luks_detect" || source == "spaces_detect" ||
            source == "vss_unbound" ||
            source == "vss_bind" || source == "vss_snapshot" ||
@@ -44,7 +46,7 @@ inline bool isDiscoverySourceName(const std::string& source) {
 // SQL IN (...) fragment for MetadataStore list filters (same set minus carver_duplicate,
 // which is gated by includeDuplicates instead).
 inline const char* discoverySourcesSqlInList() {
-    return "'apfs_container','apfs_volume','apfs_file','apfs_omap_deleted','bitlocker_detect','bitlocker_fve','luks_detect','spaces_detect',"
+    return "'apfs_container','apfs_volume','apfs_filevault_locked','apfs_snapshot_entry','apfs_omap_deleted','bitlocker_detect','bitlocker_fve','luks_detect','spaces_detect',"
            "'vss_unbound','vss_bind','vss_snapshot','hfs_limit','hfs_vh','hfs_vol_name','hfs_catalog_unread',"
            "'hfs_linear_unread','apfs_nxsb_unread','apfs_block_unread','apfs_linear_unread','apfs_catalog_unread',"
            "'usn_journal','usn_unread','ntfs_logfile','ntfs_logfile_restart','ntfs_logfile_unread',"

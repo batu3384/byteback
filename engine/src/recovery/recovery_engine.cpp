@@ -2,6 +2,7 @@
 #include "byteback_memory.h"
 #include "recovery/path_util.h"
 #include "recovery/validation.h"
+#include "crypto/byteback_aes.h"
 #include "crypto/byteback_md5.h"
 #include "crypto/byteback_sha256.h"
 #include "fs/ntfs_util.h"
@@ -787,6 +788,51 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 bytesWritten += n;
                 if (onProgress) onProgress(bytesWritten, totalBytes);
             }
+            continue;
+        }
+
+        // APFS FileVault2 encrypted extent: AES-XTS-128, tweak of the
+        // first 512-byte unit is the record's crypto_id, incremented
+        // per unit. The key is the VEK installed on the reader at unlock;
+        // without it the ciphertext would be garbage, so emit zeros — a
+        // partial file beats a lying one.
+        if (run.apfsCryptoId != 0) {
+            const uint64_t fullSpan = run.sectorCount * static_cast<uint64_t>(sectorSize);
+            const uint64_t physBytes = fullSpan > skip ? fullSpan - skip : 0;
+            const uint64_t logicalCap = std::min<uint64_t>(runSizeBytes, totalBytes - bytesWritten);
+            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX) break;
+            std::vector<uint8_t> phys(static_cast<size_t>(physBytes));
+            resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
+                          phys.data(), sectorSize, result.zeroFilled);
+            const uint8_t* vek = reader.apfsVek();
+            // runOffsetBytes already carries skip, so the first read byte is
+            // (skip) into the extent: the tweak advances by whole 512-units.
+            // APFS runs are always extent-aligned (byteOffset stays 0), so a
+            // non-aligned skip cannot occur here; an aligned one shifts units.
+            const uint64_t unitShift = skip / 512;
+            if (vek && (skip % 512) == 0) {
+                uint64_t uno = run.apfsCryptoId + unitShift;
+                for (size_t k = 0; k + 512 <= phys.size(); k += 512, ++uno) {
+                    uint8_t tweak[16] = {};
+                    for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(uno >> (8 * i));
+                    crypto::xtsAes128Crypt(vek, tweak, phys.data() + k, phys.data() + k, 512, false);
+                }
+            } else {
+                std::fill(phys.begin(), phys.end(), uint8_t{0});
+            }
+            const size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, phys.size()));
+            const uint8_t* emitBase = phys.data();
+            if (result.allZeros &&
+                std::any_of(emitBase, emitBase + emit, [](uint8_t b) { return b != 0; }))
+                result.allZeros = false;
+            outFile.write(reinterpret_cast<const char*>(emitBase),
+                          static_cast<std::streamsize>(emit));
+            if (!outFile.good()) break;
+            md5ctx.update(emitBase, emit);
+            sha256ctx.update(emitBase, emit);
+            bytesWritten += emit;
+            runBytesRead += emit;
+            if (onProgress) onProgress(bytesWritten, totalBytes);
             continue;
         }
 

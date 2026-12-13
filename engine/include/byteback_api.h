@@ -56,7 +56,8 @@ typedef enum {
   BB_UNLOCK_NONE               = 0, // source is not encrypted (or is read as is)
   BB_UNLOCK_BITLOCKER_PASSWORD = 1, // BitLocker user password
   BB_UNLOCK_BITLOCKER_RECOVERY = 2, // BitLocker 48-digit recovery key
-  BB_UNLOCK_LUKS1              = 3  // LUKS1 passphrase, for a container at the start of the source
+  BB_UNLOCK_LUKS1              = 3, // LUKS1 passphrase, for a container at the start of the source
+  BB_UNLOCK_FILEVAULT2_PASSWORD = 4 // FileVault2 user password or personal recovery key
 } bb_unlock_kind;
 
 typedef struct {
@@ -654,7 +655,8 @@ int bb_raid_preview_candidate(const char* const* source_ids, int count,
 typedef enum {
   BB_ENCRYPTION_NONE     = 0, // no BitLocker or LUKS1 container at the start of the source
   BB_ENCRYPTION_BITLOCKER = 1,
-  BB_ENCRYPTION_LUKS1    = 2
+  BB_ENCRYPTION_LUKS1    = 2,
+  BB_ENCRYPTION_FILEVAULT2 = 3 // APFS container whose keybag holds an encrypted volume
 } bb_encryption_kind;
 
 /*

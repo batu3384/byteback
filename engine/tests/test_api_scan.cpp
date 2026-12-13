@@ -4,6 +4,7 @@
 // facade addresses sources by path/id, never by in-memory reader.
 #include "byteback_api.h"
 #include "fixtures/volume_fixtures.h"
+#include "apfs_fv2_fixture.h"
 #include "test_temp_path.h"
 
 // White-box access to the facade's string marshalling: the truncation
@@ -2150,6 +2151,63 @@ TEST(ApiUnlock, LuksContainerScansWithThePassphrase) {
         if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) sawPng = true;
     }
     EXPECT_TRUE(sawPng) << "the decrypted payload was not scanned";
+}
+
+
+TEST(ApiUnlock, FileVault2ContainerScansWithPassword) {
+    apfsfv2::EncContainer c = apfsfv2::buildEncryptedContainer();
+    ApiScanTemp tmp("byteback_api_unlock_fv2");
+    tmp.imagePath = writeImage(c.img, "byteback_api_unlock_fv2");
+    EXPECT_EQ(bb_detect_encryption(tmp.imagePath.c_str()), BB_ENCRYPTION_FILEVAULT2);
+
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_FILEVAULT2_PASSWORD;
+    opts.unlock_secret = c.password.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    bool sawHello = false;
+    for (const auto& row : rows) {
+        if (std::string(row.name) == "hello.txt") sawHello = true;
+    }
+    EXPECT_TRUE(sawHello) << "the decrypted catalog must surface hello.txt";
+}
+
+TEST(ApiUnlock, FileVault2WrongPasswordIsRefusedAtStart) {
+    apfsfv2::EncContainer c = apfsfv2::buildEncryptedContainer();
+    ApiScanTemp tmp("byteback_api_unlock_fv2_wrong");
+    tmp.imagePath = writeImage(c.img, "byteback_api_unlock_fv2_wrong");
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_FILEVAULT2_PASSWORD;
+    opts.unlock_secret = "wrong-password";
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    EXPECT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("could not unlock"), std::string::npos) << bb_last_error();
+    EXPECT_EQ(probe.terminal.load(), 0) << "a refused unlock must not start a scan";
+}
+
+TEST(ApiUnlock, UnencryptedApfsDoesNotDetectFileVault2) {
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    ApiScanTemp tmp("byteback_api_detect_fv2_neg");
+    tmp.imagePath = writeImage(fatVol, "byteback_api_detect_fv2_neg");
+    EXPECT_EQ(bb_detect_encryption(tmp.imagePath.c_str()), BB_ENCRYPTION_NONE);
 }
 
 TEST(ApiUnlock, WrongPassphraseIsRefusedAtStart) {

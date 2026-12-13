@@ -84,6 +84,7 @@ set(CORE_SOURCES
   src/fs/hfs_parser.cpp
   src/fs/apfs_parser.cpp
   src/fs/apfs_container.cpp
+  src/fs/apfs_crypto.cpp
   src/fs/refs_parser.cpp
   src/fs/refs_integrity.cpp
   src/fs/hfs_catalog.cpp
@@ -280,6 +281,7 @@ if(BYTEBACK_BUILD_TESTS)
     src/recovery/process_util.cpp
     tests/test_aes_ccm.cpp
     tests/test_aes_kwp.cpp
+    tests/test_apfs_crypto.cpp
     tests/test_disk_imager.cpp
     tests/test_rescue_mapfile.cpp
     tests/test_disk_imager_multipass.cpp

@@ -1,5 +1,6 @@
 #include "fs/apfs_container.h"
 #include "fs/hfs_catalog.h"
+#include "scan/discovery_sources.h"
 #include "byteback_fs.h"
 #include "byteback_io.h"
 #include <gtest/gtest.h>
@@ -1595,6 +1596,166 @@ TEST(ApfsContainer, CheckpointOmapEmitsDeletedFile) {
     EXPECT_EQ(gone.status, 0);
     EXPECT_GE(gone.confidence, 40);
     EXPECT_LE(gone.confidence, 55);
+}
+
+
+// Snapshot walk: the live volume carries apfs_snap_meta_tree_oid -> tree with
+// one SNAP_METADATA entry naming a snapshotted APSB copy; that copy's root
+// tree is the file system at snapshot time and must emit with snapshot
+// provenance, never as live files.
+TEST(ApfsContainer, SnapshotTreeEmitsSnapshotProvenance) {
+    const uint32_t bs = 4096;
+    const uint64_t blocks = 320;
+    std::vector<uint8_t> img(static_cast<size_t>(blocks * bs), 0);
+    std::memcpy(img.data() + 32, "NXSB", 4);
+    writeLe32(img.data() + 36, bs);
+    writeLe64At(img.data() + 40, blocks);
+
+    // block 1: live APSB — omap @0x80 = 2 (physical), root tree @0x88 = oid 16,
+    // snap meta tree @0x98 = oid 20, volume uuid @240.
+    uint8_t* apsb = img.data() + 1 * bs;
+    std::memcpy(apsb + 32, "APSB", 4);
+    writeLe64At(apsb + 0x80, 2);
+    writeLe64At(apsb + 0x88, 16);
+    writeLe64At(apsb + 0x98, 20);
+    for (int i = 0; i < 16; ++i) apsb[240 + i] = static_cast<uint8_t>(0x50 + i);
+    std::memcpy(apsb + 0x240, "TestVol", 8);
+
+    // block 2: volume omap leaf (fixed-kv). oid 16 -> 4 (live catalog),
+    // oid 20 -> 5 (snap meta tree), oid 30 -> 6 (snapshot catalog).
+    uint8_t* om = img.data() + 2 * bs;
+    ApfsOmapLeaf omapLeaf(om, bs, 3);
+    omapLeaf.add(16, 4);
+    omapLeaf.add(20, 5);
+    omapLeaf.add(30, 300);
+
+    // block 4: live catalog — live.txt only.
+    uint8_t* liveNode = img.data() + 4 * bs;
+    ApfsLeaf liveLeaf(liveNode, bs, 1);
+    uint8_t liveKey[24]{};
+    apfsDirRecKey(liveKey, 2, "live.txt\0", 9);
+    uint8_t liveVal[24]{};
+    writeLe64At(liveVal, 100);
+    liveLeaf.add(liveKey, 21, liveVal, 18);
+
+    // block 5: snapshot metadata tree leaf — one SNAP_METADATA entry.
+    {
+        uint8_t* snNode = img.data() + 5 * bs;
+        ApfsLeaf snLeaf(snNode, bs, 1);
+        uint8_t skey[8]{};
+        writeLe64At(skey, (1ull << 60) | 40ull); // SNAP_METADATA, oid 40
+        uint8_t sval[80]{};
+        writeLe64At(sval + 8, 10);   // snapshotted volume superblock at block 10
+        writeLe64At(sval + 16, 1700000000ull * 1000000000ull); // creation time ns
+        const char* snapName = "snap1";
+        writeLe16At(sval + 48, 6);   // name_len incl. NUL
+        std::memcpy(sval + 50, snapName, 6);
+        snLeaf.add(skey, 8, sval, 56);
+    }
+
+    // block 10: snapshotted APSB copy — same volume uuid, root tree oid 30.
+    uint8_t* snapApsb = img.data() + 10 * bs;
+    std::memcpy(snapApsb + 32, "APSB", 4);
+    writeLe64At(snapApsb + 0x80, 2);
+    writeLe64At(snapApsb + 0x88, 30);
+    writeLe64At(snapApsb + 0x98, 20);
+    for (int i = 0; i < 16; ++i) snapApsb[240 + i] = static_cast<uint8_t>(0x50 + i);
+
+    // block 300: snapshot catalog — deleted.txt with extent at block 301.
+    // (past the 256-block spray, which collects leaves without provenance)
+    uint8_t* snCat = img.data() + 300 * bs;
+    ApfsLeaf snCatLeaf(snCat, bs, 2);
+    uint8_t dkey[24]{};
+    apfsDirRecKey(dkey, 2, "deleted.txt\0", 12);
+    uint8_t dval[24]{};
+    writeLe64At(dval, 101);
+    snCatLeaf.add(dkey, 24, dval, 18);
+    uint8_t ekey[16]{};
+    writeLe64At(ekey, (8ull << 60) | 101ull);
+    writeLe64At(ekey + 8, 0);
+    uint8_t eval[24]{};
+    writeLe64At(eval, 4096);
+    writeLe64At(eval + 8, 301);
+    snCatLeaf.add(ekey, 16, eval, 24);
+
+    // block 301: payload.
+    const char* payload = "snapshot-payload-bytes!";
+    std::memcpy(img.data() + 301 * bs, payload, 24);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    std::vector<FileRecord> recs;
+    std::atomic<bool> running{true};
+    walkApfsContainer(reader, 0, 0, [&](const FileRecord& fr) { recs.push_back(fr); }, &running);
+
+    bool sawSnapEntry = false;
+    bool sawLive = false;
+    FileRecord deleted{};
+    for (const auto& fr : recs) {
+        if (fr.source == "apfs_snapshot_entry" && fr.name.find("snap1") != std::string::npos)
+            sawSnapEntry = true;
+        if (fr.name == "live.txt" && fr.source == "apfs_file") sawLive = true;
+        if (fr.name == "deleted.txt") deleted = fr;
+    }
+    EXPECT_TRUE(sawSnapEntry) << "snapshot enumeration record must emit";
+    EXPECT_TRUE(sawLive);
+    ASSERT_EQ(deleted.name, "deleted.txt") << "snapshot-only file must emit";
+    EXPECT_EQ(deleted.source, "apfs_snapshot");
+    EXPECT_FALSE(byteback::isDiscoverySourceName(deleted.source))
+        << "snapshot files must stay recoverable";
+    ASSERT_FALSE(deleted.runs.empty());
+    EXPECT_EQ(deleted.runs[0].startSector, (301ull * bs) / 512);
+}
+
+TEST(ApfsContainer, SnapshotApsbCopyIsNotALiveVolume) {
+    // Same fixture shape: without uuid dedup the spray would treat the
+    // snapshotted APSB copy as a second live volume and emit deleted.txt
+    // with live provenance.
+    const uint32_t bs = 4096;
+    const uint64_t blocks = 64;
+    std::vector<uint8_t> img(static_cast<size_t>(blocks * bs), 0);
+    std::memcpy(img.data() + 32, "NXSB", 4);
+    writeLe32(img.data() + 36, bs);
+    writeLe64At(img.data() + 40, blocks);
+
+    uint8_t* apsb = img.data() + 1 * bs;
+    std::memcpy(apsb + 32, "APSB", 4);
+    writeLe64At(apsb + 0x80, 2);
+    writeLe64At(apsb + 0x88, 16);
+    for (int i = 0; i < 16; ++i) apsb[240 + i] = static_cast<uint8_t>(0x50 + i);
+    std::memcpy(apsb + 0x240, "TestVol", 8);
+
+    uint8_t* om = img.data() + 2 * bs;
+    ApfsOmapLeaf omapLeaf(om, bs, 1);
+    omapLeaf.add(16, 4);
+
+    uint8_t* liveNode = img.data() + 4 * bs;
+    ApfsLeaf liveLeaf(liveNode, bs, 1);
+    uint8_t liveKey[24]{};
+    apfsDirRecKey(liveKey, 2, "live.txt\0", 9);
+    uint8_t liveVal[24]{};
+    writeLe64At(liveVal, 100);
+    liveLeaf.add(liveKey, 21, liveVal, 18);
+
+    // Snapshot copy of the same volume's superblock at block 10: it must be
+    // deduplicated away even when no snapshot tree references it here.
+    uint8_t* snapApsb = img.data() + 10 * bs;
+    std::memcpy(snapApsb + 32, "APSB", 4);
+    writeLe64At(snapApsb + 0x80, 2);
+    writeLe64At(snapApsb + 0x88, 16);
+    for (int i = 0; i < 16; ++i) snapApsb[240 + i] = static_cast<uint8_t>(0x50 + i);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    int volumeCount = 0;
+    int liveCount = 0;
+    std::atomic<bool> running{true};
+    walkApfsContainer(reader, 0, 0, [&](const FileRecord& fr) {
+        if (fr.source == "apfs_volume") ++volumeCount;
+        if (fr.name == "live.txt") ++liveCount;
+    }, &running);
+    EXPECT_EQ(volumeCount, 1) << "snapshot superblock copy must not surface as a volume";
+    EXPECT_EQ(liveCount, 1) << "the shared catalog must emit exactly once";
 }
 
 // Same filename under two different parents must emit both records with

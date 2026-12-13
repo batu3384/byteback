@@ -15,6 +15,9 @@ int unlockKindFor(int encryption, const QString& secret)
     if (encryption == BB_ENCRYPTION_LUKS1) {
         return BB_UNLOCK_LUKS1;
     }
+    if (encryption == BB_ENCRYPTION_FILEVAULT2) {
+        return BB_UNLOCK_FILEVAULT2_PASSWORD;
+    }
     return looksLikeRecoveryKey(secret.trimmed()) ? BB_UNLOCK_BITLOCKER_RECOVERY
                                                   : BB_UNLOCK_BITLOCKER_PASSWORD;
 }

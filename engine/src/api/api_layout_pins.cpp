@@ -108,9 +108,11 @@ static_assert(BB_PREVIEW_TEXT == 2, "BB_PREVIEW_TEXT value changed");
 static_assert(BB_PREVIEW_OTHER == 3, "BB_PREVIEW_OTHER value changed");
 
 static_assert(BB_UNLOCK_NONE == 0 && BB_UNLOCK_BITLOCKER_PASSWORD == 1 &&
-              BB_UNLOCK_BITLOCKER_RECOVERY == 2 && BB_UNLOCK_LUKS1 == 3,
+              BB_UNLOCK_BITLOCKER_RECOVERY == 2 && BB_UNLOCK_LUKS1 == 3 &&
+              BB_UNLOCK_FILEVAULT2_PASSWORD == 4,
               "bb_unlock_kind values changed");
-static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCRYPTION_LUKS1 == 2,
+static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCRYPTION_LUKS1 == 2 &&
+              BB_ENCRYPTION_FILEVAULT2 == 3,
               "bb_encryption_kind values changed");
 static_assert(offsetof(bb_raid_info, block_bytes) == 16, "bb_raid_info.block_bytes offset changed");
 static_assert(offsetof(bb_raid_info, confidence) == 32, "bb_raid_info.confidence offset changed");

@@ -10,14 +10,16 @@ std::string serializeRuns(const std::vector<FileRecord::DataRun>& runs) {
         if (i) out += ',';
         out += "[" + std::to_string(runs[i].startSector) + "," +
                std::to_string(runs[i].sectorCount);
-        if (runs[i].zfsCodec > 0 || runs[i].btrfsCompression > 0) {
+        if (runs[i].zfsCodec > 0 || runs[i].btrfsCompression > 0 || runs[i].apfsCryptoId > 0) {
             // positional: byteCount/byteOffset must be present for the
             // codec field to land in slot 5; older rows without it decode
             // with zfsCodec=0, which is correct for every non-ZFS source.
             out += "," + std::to_string(runs[i].byteCount) + "," +
                    std::to_string(runs[i].byteOffset) + "," + std::to_string(runs[i].zfsCodec);
-            if (runs[i].btrfsCompression > 0)
+            if (runs[i].btrfsCompression > 0 || runs[i].apfsCryptoId > 0)
                 out += "," + std::to_string(runs[i].btrfsCompression);
+            if (runs[i].apfsCryptoId > 0)
+                out += "," + std::to_string(runs[i].apfsCryptoId);
         } else if (runs[i].byteOffset > 0) {
             out += "," + std::to_string(runs[i].byteCount) + "," + std::to_string(runs[i].byteOffset);
         } else if (runs[i].byteCount > 0) {
@@ -77,9 +79,18 @@ std::vector<FileRecord::DataRun> deserializeRuns(const std::string& json) {
                         uint64_t codec = 0;
                         if (!parseU64(json, c4 + 1, c5 - c4 - 1, codec)) break;
                         run.zfsCodec = static_cast<uint8_t>(codec);
+                        const size_t c6 = json.find(',', c5 + 1);
                         uint64_t bcompr = 0;
-                        if (!parseU64(json, c5 + 1, close - c5 - 1, bcompr)) break;
-                        run.btrfsCompression = static_cast<uint8_t>(bcompr);
+                        if (c6 != std::string::npos && c6 < close) {
+                            if (!parseU64(json, c5 + 1, c6 - c5 - 1, bcompr)) break;
+                            run.btrfsCompression = static_cast<uint8_t>(bcompr);
+                            uint64_t cryptoid = 0;
+                            if (!parseU64(json, c6 + 1, close - c6 - 1, cryptoid)) break;
+                            run.apfsCryptoId = cryptoid;
+                        } else {
+                            if (!parseU64(json, c5 + 1, close - c5 - 1, bcompr)) break;
+                            run.btrfsCompression = static_cast<uint8_t>(bcompr);
+                        }
                     } else {
                         uint64_t codec = 0;
                         if (!parseU64(json, c4 + 1, close - c4 - 1, codec)) break;

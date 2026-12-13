@@ -2,6 +2,7 @@
 #include "byteback_memory.h"
 #include "carver/file_validators.h"
 #include "carver/avc_utils.h"
+#include "crypto/byteback_aes.h"
 #include "zlib.h"
 #include <algorithm>
 #include <cctype>
@@ -457,10 +458,30 @@ bool readRecordPrefix(DiskReader& reader, const FileRecord& record, std::vector<
             firstRun = false;
             uint64_t take = std::min(runBytes, want - filled);
             if (take == 0) continue;
-            std::vector<uint8_t> buf(static_cast<size_t>(take));
+            // FileVault2: the XTS unit is 512 bytes, so the read rounds up to
+            // the unit boundary (still inside the extent — its byte length is
+            // a 512 multiple) before decryption; only `take` bytes surface.
+            uint64_t readLen = take;
+            if (run.apfsCryptoId != 0)
+                readLen = std::min(runBytes, (take + 511) / 512 * 512);
+            std::vector<uint8_t> buf(static_cast<size_t>(readLen));
             // readBytes: byte-exact starts (mid-sector carves) included.
-            auto res = reader.readBytes(runStartBytes, static_cast<uint32_t>(take), buf.data());
+            auto res = reader.readBytes(runStartBytes, static_cast<uint32_t>(readLen), buf.data());
             if (!res.success || res.bytesRead == 0) return false;
+            if (run.apfsCryptoId != 0) {
+                if (const uint8_t* vek = reader.apfsVek()) {
+                    // APFS runs are extent-aligned (byteOffset stays 0), so the
+                    // first read unit's tweak is the extent's crypto_id.
+                    uint64_t uno = run.apfsCryptoId;
+                    const size_t units = static_cast<size_t>(res.bytesRead) / 512;
+                    for (size_t k = 0; k < units; ++k, ++uno) {
+                        uint8_t tweak[16] = {};
+                        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(uno >> (8 * i));
+                        crypto::xtsAes128Crypt(vek, tweak, buf.data() + k * 512,
+                                               buf.data() + k * 512, 512, false);
+                    }
+                }
+            }
             size_t copy = std::min(static_cast<size_t>(take), static_cast<size_t>(res.bytesRead));
             out.insert(out.end(), buf.begin(), buf.begin() + copy);
             filled += copy;

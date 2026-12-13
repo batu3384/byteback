@@ -41,6 +41,10 @@ void kindFollowsContainerAndSecretShape()
                         QStringLiteral("111111-222222-333333-444444-555555-666666-777777-888888")) ==
               BB_UNLOCK_BITLOCKER_RECOVERY,
           "a 48-digit key is a recovery key");
+    check(unlockKindFor(BB_ENCRYPTION_FILEVAULT2, QStringLiteral("user password")) ==
+              BB_UNLOCK_FILEVAULT2_PASSWORD,
+          "FileVault2 takes the user password as-is");
+    check(unlockKindFor(BB_ENCRYPTION_FILEVAULT2, QString()) == -1, "FileVault2 needs a secret");
 }
 
 void recoveryKeyShapeIsStrict()

@@ -438,7 +438,7 @@ TEST_F(RecoveryEngineTest, DiscoveryOnlySourcesRefuse) {
     reader.attachMemoryVolume(std::vector<uint8_t>(512, 0));
     FileRecord rec;
     rec.name = "vol";
-    rec.source = "apfs_file";
+    rec.source = "apfs_volume";
     rec.runs = {{1, 1}};
     RecoveryEngine engine;
     auto result = engine.recoverFile(reader, rec, dest_);

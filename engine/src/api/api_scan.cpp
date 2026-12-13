@@ -22,6 +22,7 @@
 #include "recovery/path_util.h"
 #include "forensic/audit_logger.h"
 #include "byteback_fs.h"
+#include "fs/apfs_container.h"
 #include "fs/bitlocker_unlock.h"
 #include "fs/ldm_parser.h"
 #include "fs/lvm_parser.h"
@@ -866,6 +867,18 @@ bool unlockSession(bb_scan_session* s) {
                 : reader->getDiskSize();
         s->unlockSizeSectors =
             endBytes > unlocked.payloadOffsetBytes ? (endBytes - unlocked.payloadOffsetBytes) / ss : 0;
+    } else if (s->unlockKind == BB_UNLOCK_FILEVAULT2_PASSWORD) {
+        uint8_t vek[32]{};
+        const bool ok = byteback::unlockApfsContainerWithPassword(*reader, volumeOffsetBytes,
+                                                                  s->unlockSecret.c_str(), vek) &&
+                        reader->setApfsVek(vek);
+        volatile uint8_t* vp = vek;
+        for (size_t i = 0; i < sizeof(vek); ++i) vp[i] = 0;
+        if (!ok) {
+            scrubSecret();
+            setError("bb_scan_start: could not unlock the volume: check the password or recovery key");
+            return false;
+        }
     } else {
         const byteback::BitLockerUnlockResult unlocked =
             s->unlockKind == BB_UNLOCK_BITLOCKER_RECOVERY
@@ -1357,7 +1370,7 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_LUKS1) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_FILEVAULT2_PASSWORD) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
@@ -2442,6 +2455,20 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
     if (byteback::looksLikeLuks1(head, sizeof(head))) return BB_ENCRYPTION_LUKS1;
     // BitLocker's volume header carries the OEM id "-FVE-FS-" at offset 3.
     if (std::memcmp(head + 3, "-FVE-FS-", 8) == 0) return BB_ENCRYPTION_BITLOCKER;
+    // FileVault2: an APFS container superblock (NXSB at +32) whose keylocker
+    // prange (nx_keylocker @1296: paddr, block_count @1304) is populated —
+    // the container keybag only exists once a volume is encrypted. The
+    // keylocker lives past the first sector, so a second read is needed.
+    // shortcut: a container whose encryption was later fully removed may
+    // keep the keybag and over-detect; the unlock then fails cleanly.
+    if (std::memcmp(head + 32, "NXSB", 4) == 0) {
+        uint8_t nx[4096] = {};
+        if (reader.readBytes(offset_sectors * 512, sizeof(nx), nx).success) {
+            uint64_t kbBlocks = 0;
+            for (int i = 0; i < 8; ++i) kbBlocks |= static_cast<uint64_t>(nx[1304 + i]) << (8 * i);
+            if (kbBlocks != 0) return BB_ENCRYPTION_FILEVAULT2;
+        }
+    }
     return BB_ENCRYPTION_NONE;
 }
 

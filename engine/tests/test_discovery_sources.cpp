@@ -52,6 +52,13 @@ TEST(DiscoverySources, BlocksKnownDiscoveryAndDuplicate) {
     EXPECT_TRUE(isDiscoverySourceName("refs_supb_unread"));
     EXPECT_TRUE(isDiscoverySourceName("refs_page_unread"));
     EXPECT_FALSE(isDiscoverySourceName("hfs_catalog"));
+    // apfs_file records carry merged extent runs — they are the recoverable
+    // payload of an APFS scan, not discovery noise. The locked-volume and
+    // snapshot-enumeration hints carry no bytes and stay discovery-only.
+    EXPECT_FALSE(isDiscoverySourceName("apfs_file"));
+    EXPECT_FALSE(isDiscoverySourceName("apfs_snapshot"));
+    EXPECT_TRUE(isDiscoverySourceName("apfs_filevault_locked"));
+    EXPECT_TRUE(isDiscoverySourceName("apfs_snapshot_entry"));
     EXPECT_FALSE(isDiscoverySourceName("hfs_catalog_unused"));
     EXPECT_FALSE(isDiscoverySourceName("hfs_journal"));
     EXPECT_FALSE(isDiscoverySourceName("ntfs_mft"));
@@ -104,6 +111,10 @@ TEST(DiscoverySources, SqlListCoversCoreSources) {
     EXPECT_NE(sql.find("spaces_detect"), std::string::npos);
     EXPECT_NE(sql.find("refs_supb_unread"), std::string::npos);
     EXPECT_NE(sql.find("refs_page_unread"), std::string::npos);
+    EXPECT_NE(sql.find("apfs_filevault_locked"), std::string::npos);
+    EXPECT_NE(sql.find("apfs_snapshot_entry"), std::string::npos);
+    EXPECT_EQ(sql.find("'apfs_file'"), std::string::npos);
+    EXPECT_EQ(sql.find("apfs_snapshot'"), std::string::npos);
     EXPECT_EQ(sql.find("'hfs_catalog'"), std::string::npos);
     EXPECT_EQ(sql.find("carver_duplicate"), std::string::npos); // gated separately
 }

@@ -26,4 +26,33 @@ inline constexpr const char* kApfsCatalogUnreadPath = "/apfs-catalog-unread/";
 inline constexpr const char* kApfsCatalogUnreadSource = "apfs_catalog_unread";
 inline constexpr const char* kApfsOmapDeletedSource = "apfs_omap_deleted";
 
+// APFS FileVault2 software-encryption unlock chain. Reads the container
+// keybag (nx_keylocker), locates the volume keybag through the volume's
+// unlock records, then tries every KEK record against the password.
+// On success vekOut carries the 32-byte AES-XTS volume encryption key.
+// volumeUuid selects which APFS volume inside the container; pass the
+// APSB apfs_vol_uuid. Returns false for a wrong password, missing keybag
+// records, or hardware-encrypted (T2/SEP) volumes which cannot unlock
+// off-device.
+bool unlockApfsVolumeWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
+                                  uint32_t blockSize, const uint8_t containerUuid[16],
+                                  const uint8_t volumeUuid[16], const char* password,
+                                  uint8_t vekOut[32]);
+
+// Probe helper for scan/unlock plumbing: true when the APSB at this offset
+// marks the volume software-encrypted (APFS_FS_ONEKEY) and fills the volume
+// uuid for the unlock chain.
+bool probeApfsVolumeEncryption(DiskReader& reader, uint64_t apsbOffsetBytes,
+                               bool& encryptedOut, uint8_t volumeUuidOut[16]);
+
+// Container-level unlock for the scan session: discovers volume superblocks
+// in the container, tries the password against every software-encrypted
+// volume and returns the first VEK that unwraps. vekOut carries the 32-byte
+// AES-XTS key on success. Single-VEK scope: on macOS Catalina+ only the
+// Data volume is FileVault-encrypted in the dominant real-world layout, so
+// one VEK per scan covers it; containers with several encrypted volumes
+// decrypt the first matching volume and degrade the rest to empty catalogs.
+bool unlockApfsContainerWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
+                                     const char* password, uint8_t vekOut[32]);
+
 } // namespace byteback
