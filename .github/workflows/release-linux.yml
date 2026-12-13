@@ -84,7 +84,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          artifacts=$(ls *.AppImage *.deb 2>/dev/null)
+          artifacts=$(ls *.AppImage *.deb 2>/dev/null || true)
           [ -n "$artifacts" ] || { echo "no artifacts produced"; exit 1; }
           sha256sum $artifacts > SHA256SUMS.txt
           cat SHA256SUMS.txt
