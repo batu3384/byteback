@@ -1,29 +1,412 @@
 name: GL probe
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   probe:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: modern live-build syslinux expectations
+      - name: Install probe dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils python3-pexpect squashfs-tools xorriso unzip
+
+      - name: Download round-10 ISO artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cpio debootstrap curl > /dev/null 2>&1
-          cd /tmp
-          DEBURL=$(curl -fsSL "http://deb.debian.org/debian/pool/main/l/live-build/" 2>/dev/null | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
-          curl -fsSL -o lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL"
-          sudo dpkg -i --force-depends lb.deb > /dev/null 2>&1
-          echo "=== version ==="
-          lb --version 2>&1 | head -1
-          echo "=== syslinux source logic ==="
-          grep -nE 'cp |isolinux.bin|vesamenu|chroot/|/usr/lib' /usr/lib/live/build/binary_syslinux 2>/dev/null | head -12
-          ls /usr/lib/live/build/ | grep -i syslinux
-          echo "=== security/option surface ==="
-          lb config --help 2>&1 | grep -oE '\-\-(security|bootloaders|debian-installer|keyring-packages|mode)[ =][^ ]*' | sort -u | head -8
-          echo "=== does config seed syslinux pkgs into chroot? ==="
-          cd /tmp && rm -rf lbtest2 && mkdir lbtest2 && cd lbtest2
-          sudo lb config --distribution bookworm --binary-images iso-hybrid --bootloaders "syslinux,grub-efi" --debian-installer none > /dev/null 2>&1
-          grep -riE 'syslinux|isolinux' config/ 2>/dev/null | head -5
-          echo "rc-done"
+          mkdir -p iso
+          gh run download 49099279105 --repo "$GITHUB_REPOSITORY" --name byteback-rescue-iso --dir iso
+          rc=$?
+          echo "GH_DOWNLOAD_RC=$rc"
+          find iso -maxdepth 3 -type f -printf '%p %s bytes\n' 2>/dev/null | sort
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          ISO=$(find iso -type f -name 'byteback-rescue-*.iso' 2>/dev/null | sort | head -1)
+          if [ -z "$ISO" ]; then
+            ZIP=$(find iso -type f -name '*.zip' 2>/dev/null | sort | head -1)
+            if [ -n "$ZIP" ]; then
+              mkdir -p iso/extracted
+              unzip -o "$ZIP" -d iso/extracted
+              find iso/extracted -maxdepth 2 -type f -printf '%p %s bytes\n' 2>/dev/null | sort
+            fi
+          fi
+          ISO=$(find iso -type f -name 'byteback-rescue-*.iso' 2>/dev/null | sort | head -1)
+          echo "PROBE_ISO=$ISO"
+          [ -n "$ISO" ] || { echo '::error::round-10 ISO artifact missing after download'; exit 1; }
+
+      - name: Static squashfs audit
+        run: |
+          set +e
+          ISO=$(find iso -type f -name 'byteback-rescue-*.iso' 2>/dev/null | sort | head -1)
+          echo "STATIC_AUDIT_ISO=$ISO"
+          rm -rf /tmp/iso-root /tmp/sqfs
+          mkdir -p /tmp/iso-root /tmp/sqfs
+          xorriso -osirrox on -indev "$ISO" -extract / /tmp/iso-root >/tmp/xorriso.log 2>&1
+          echo "XORRISO_RC=$?"
+          tail -20 /tmp/xorriso.log 2>/dev/null
+          echo '=== ISO live files ==='
+          find /tmp/iso-root -maxdepth 3 -printf '%y %p -> %l\n' 2>/dev/null | sort | sed -n '1,160p'
+          SQUASH=$(find /tmp/iso-root -type f -name 'filesystem.squashfs' 2>/dev/null | sort | head -1)
+          echo "SQUASHFS=$SQUASH"
+          unsquashfs -d /tmp/sqfs "$SQUASH" >/tmp/unsquashfs.log 2>&1
+          echo "UNSQUASHFS_RC=$?"
+          tail -20 /tmp/unsquashfs.log 2>/dev/null
+          echo '=== key file presence ==='
+          for f in \
+            /etc/skel/.profile \
+            /etc/skel/.xsession \
+            /etc/systemd/system/getty@tty1.service.d/autologin.conf \
+            /etc/X11/Xwrapper.config \
+            /usr/bin/startx \
+            /usr/bin/xinit \
+            /usr/bin/Xorg \
+            /usr/lib/user-setup/user-setup-apply \
+            /usr/lib/systemd/system-generators/live-config-getty-generator \
+            /opt/byteback/byteback-shell
+          do
+            if [ -e "/tmp/sqfs$f" ]; then
+              echo "BB_FILE_PRESENT $f"
+              ls -l "/tmp/sqfs$f" 2>&1
+            else
+              echo "BB_FILE_MISSING $f"
+            fi
+          done
+          echo '=== dpkg package presence ==='
+          for p in user-setup live-config live-config-systemd xinit xserver-xorg-core passwd adduser sudo openbox dbus-x11; do
+            if grep -q "^Package: $p$" /tmp/sqfs/var/lib/dpkg/status 2>/dev/null; then
+              echo "BB_DPKG_PRESENT $p"
+            else
+              echo "BB_DPKG_MISSING $p"
+            fi
+          done
+          echo '=== passwd/shadow static entries ==='
+          grep -nE '^(root|user):' /tmp/sqfs/etc/passwd /tmp/sqfs/etc/shadow /tmp/sqfs/etc/group 2>&1 | head -80
+          echo '=== baked skel .profile ==='
+          sed -n '1,80p' /tmp/sqfs/etc/skel/.profile 2>&1
+          echo '=== baked skel .xsession ==='
+          sed -n '1,120p' /tmp/sqfs/etc/skel/.xsession 2>&1
+          echo '=== baked tty1 autologin drop-in ==='
+          sed -n '1,80p' /tmp/sqfs/etc/systemd/system/getty@tty1.service.d/autologin.conf 2>&1
+          echo '=== baked Xwrapper.config ==='
+          sed -n '1,80p' /tmp/sqfs/etc/X11/Xwrapper.config 2>&1
+          echo '=== static audit complete ==='
+
+      - name: Interactive serial-console QEMU probe
+        env:
+          PROBE_ISO_GLOB: iso/byteback-rescue-*.iso
+        run: |
+          set +e
+          python3 - <<'PY'
+          import glob
+          import os
+          import re
+          import sys
+          import time
+          import traceback
+
+          import pexpect
+
+          cmdno = 0
+
+          class LiveLog:
+              def __init__(self, path):
+                  self.file = open(path, 'a', encoding='utf-8', errors='replace')
+
+              def write(self, data):
+                  sys.stdout.write(data)
+                  sys.stdout.flush()
+                  self.file.write(data)
+                  self.file.flush()
+
+              def flush(self):
+                  sys.stdout.flush()
+                  self.file.flush()
+
+          def note(message):
+              print(f"\n=== {message} ===", flush=True)
+
+          def spawn_qemu(args):
+              note('SPAWN ' + ' '.join(args))
+              child = pexpect.spawn(args[0], args[1:], encoding='utf-8', codec_errors='replace', timeout=10)
+              child.logfile_read = LiveLog('/tmp/byteback-qemu-transcript.txt')
+              return child
+
+          def stop_qemu(child):
+              if not child:
+                  return
+              try:
+                  if child.isalive():
+                      child.terminate(force=True)
+                      time.sleep(0.5)
+              except Exception as exc:
+                  print(f'QEMU_STOP_ERROR {exc!r}', flush=True)
+
+          def expect_any(child, patterns, timeout):
+              try:
+                  idx = child.expect(patterns, timeout=timeout)
+                  print(f'EXPECT_RC idx={idx} timeout={timeout}', flush=True)
+                  return idx
+              except Exception as exc:
+                  print(f'EXPECT_EXCEPTION {exc!r}', flush=True)
+                  return -1
+
+          def wait_for_login(child, timeout=240):
+              print(f'WAITING_FOR_LOGIN timeout={timeout}', flush=True)
+              idx = expect_any(child, [r'login:', pexpect.TIMEOUT, pexpect.EOF], timeout)
+              return idx == 0
+
+          def try_login(child, username, password):
+              shown_password = password if password else '<empty>'
+              print(f'\n>>> login attempt username={username!r} password={shown_password!r}', flush=True)
+              try:
+                  child.sendline(username)
+              except Exception as exc:
+                  print(f'LOGIN_SEND_USER_ERROR {exc!r}', flush=True)
+                  return False
+              idx = expect_any(child, [r'Password:', r'login:', pexpect.TIMEOUT, pexpect.EOF], 10)
+              if idx != 0:
+                  print('LOGIN_NO_PASSWORD_PROMPT', flush=True)
+                  return False
+              try:
+                  child.sendline(password)
+              except Exception as exc:
+                  print(f'LOGIN_SEND_PASSWORD_ERROR {exc!r}', flush=True)
+                  return False
+              success_pat = r'(?:user|root)@debian:|\r\n\$ |\r\n# '
+              idx = expect_any(child, [success_pat, r'(?i)login incorrect', r'login:', pexpect.TIMEOUT, pexpect.EOF], 14)
+              if idx == 0:
+                  print('LOGIN_SUCCESS', flush=True)
+                  return True
+              print(f'LOGIN_FAILED idx={idx}', flush=True)
+              if idx in (1, 2):
+                  expect_any(child, [r'login:', pexpect.TIMEOUT], 8)
+              return False
+
+          def run_cmd(child, command, timeout=25):
+              global cmdno
+              cmdno += 1
+              marker = f'BB_DONE_{cmdno}'
+              print(f'\n>>> {command}', flush=True)
+              try:
+                  child.sendline(command)
+                  child.sendline(f'echo {marker}:$?')
+                  idx = child.expect([re.escape(marker) + r':([0-9]+)', pexpect.TIMEOUT, pexpect.EOF], timeout=timeout)
+                  if idx == 0:
+                      print(f'<<< {marker}:{child.match.group(1)}', flush=True)
+                      return int(child.match.group(1))
+                  print(f'<<< {marker}:EXPECT_IDX_{idx}', flush=True)
+              except Exception as exc:
+                  print(f'<<< {marker}:EXCEPTION {exc!r}', flush=True)
+              return None
+
+          def runtime_commands(child):
+              commands = [
+                  ('id; ls -la ~/ 2>&1 | head -40', 20),
+                  ('ls -la /etc/skel/ 2>&1 | head -40', 20),
+                  ('getent passwd user 2>&1; getent shadow user 2>&1; ls -ld /home/user 2>&1', 20),
+                  ('SYSTEMD_COLORS=0 systemctl status getty@tty1 --no-pager 2>&1 | sed -n "1,100p"', 25),
+                  ('cat /etc/systemd/system/getty@tty1.service.d/autologin.conf 2>&1', 15),
+                  ('echo BB_GENERATOR_DROPIN; cat /run/systemd/generator/getty@tty1.service.d/live-config_autologin.conf 2>&1', 15),
+                  ('SYSTEMD_COLORS=0 systemctl cat getty@tty1 2>&1 | sed -n "1,180p"', 25),
+                  ('which startx xinit Xorg 2>&1; ls -l /usr/bin/startx /usr/bin/xinit /usr/bin/Xorg 2>&1', 15),
+                  ('ls -l /etc/profile.d/zz-live-config_xinit.sh 2>&1; cat /etc/profile.d/zz-live-config_xinit.sh 2>&1', 15),
+                  ('loginctl --no-pager 2>&1; who 2>&1', 20),
+                  ('ps aux 2>&1 | grep -E "[X]org|[o]penbox|[b]yteback|[s]tartx|[x]init" | head -80', 15),
+                  ('ls -la ~/.xsession-errors /tmp/.X*-lock 2>&1; cat ~/.xsession-errors 2>&1 | tail -100', 15),
+                  ('dpkg-query -W -f="${Package}=${db:Status-Status}\\n" user-setup live-config live-config-systemd xinit xserver-xorg-core passwd adduser 2>&1', 20),
+                  ('SYSTEMD_COLORS=0 journalctl -b --no-pager -u getty@tty1.service -u live-config.service -u serial-getty@ttyS0.service 2>&1 | tail -180', 30),
+                  ('if ps aux | grep -q "[X]org"; then echo BB_SKIP_MANUAL_STARTX_XORG_ALREADY_RUNNING; else timeout 25 startx 2>&1 | sed -n "1,160p"; fi', 40),
+                  ('DISPLAY=:0 XAUTHORITY="$HOME/.Xauthority" timeout 15 /opt/byteback/byteback-shell -platform xcb 2>&1 | sed -n "1,140p"', 25),
+              ]
+              note('RUNTIME EVIDENCE COMMANDS')
+              for command, timeout in commands:
+                  run_cmd(child, command, timeout)
+
+          def normal_boot_probe(iso):
+              note('NORMAL ROUND-10 ISO BOOT — serial login probe')
+              args = [
+                  'qemu-system-x86_64',
+                  '-m', '2048',
+                  '-machine', 'accel=tcg',
+                  '-cpu', 'max',
+                  '-cdrom', iso,
+                  '-boot', 'd',
+                  '-display', 'none',
+                  '-monitor', 'none',
+                  '-serial', 'stdio',
+                  '-no-reboot',
+              ]
+              child = None
+              try:
+                  child = spawn_qemu(args)
+                  if wait_for_login(child, 300):
+                      logged_in = False
+                      for username, password in [
+                          ('user', 'live'),
+                          ('user', ''),
+                          ('user', 'user'),
+                          ('root', ''),
+                          ('root', 'live'),
+                      ]:
+                          if try_login(child, username, password):
+                              logged_in = True
+                              break
+                      if logged_in:
+                          runtime_commands(child)
+                      else:
+                          print('BB_NORMAL_BOOT_NO_LOGIN_VARIANT_SUCCEEDED', flush=True)
+                  else:
+                      print('BB_NORMAL_BOOT_NO_LOGIN_PROMPT', flush=True)
+              finally:
+                  stop_qemu(child)
+
+          def direct_shell_static_commands(child):
+              commands = [
+                  'echo BB_DIRECT_SHELL_ALIVE; id 2>&1; cat /proc/cmdline 2>&1',
+                  'getent passwd user 2>&1 || echo BB_NO_USER_IN_PASSWD; getent shadow user 2>&1 || echo BB_NO_USER_IN_SHADOW',
+                  'ls -ld /home /home/user 2>&1; ls -la /home/user 2>&1 | head -40',
+                  'ls -la /etc/skel 2>&1 | head -40; ls -l /etc/skel/.profile /etc/skel/.xsession 2>&1',
+                  'echo BB_BAKED_PROFILE; cat /etc/skel/.profile 2>&1',
+                  'echo BB_BAKED_XSESSION; cat /etc/skel/.xsession 2>&1',
+                  'echo BB_BAKED_TTY1_DROPIN; cat /etc/systemd/system/getty@tty1.service.d/autologin.conf 2>&1',
+                  'echo BB_BAKED_XWRAPPER; cat /etc/X11/Xwrapper.config 2>&1',
+                  'for p in user-setup live-config live-config-systemd xinit xserver-xorg-core passwd adduser sudo; do if grep -q "^Package: $p$" /var/lib/dpkg/status 2>/dev/null; then echo "BB_DPKG_PRESENT $p"; else echo "BB_DPKG_MISSING $p"; fi; done',
+                  'ls -l /usr/lib/user-setup/user-setup-apply /usr/bin/startx /usr/bin/xinit /usr/bin/Xorg /opt/byteback/byteback-shell 2>&1',
+                  'ls -l /etc/profile.d/zz-live-config_xinit.sh 2>&1 || echo BB_XINIT_PROFILE_ABSENT_BEFORE_LIVE_CONFIG',
+              ]
+              note('DIRECT SHELL STATIC IMAGE EVIDENCE')
+              for command in commands:
+                  run_cmd(child, command, 25)
+
+          def inject_user_and_boot_systemd(child):
+              note('INJECT MISSING USER THEN CONTINUE INTO SYSTEMD')
+              commands = [
+                  'if getent passwd user >/dev/null 2>&1; then echo BB_INJECT_USER_ALREADY_PRESENT; else useradd -m -s /bin/bash user 2>&1; echo BB_USERADD_RC:$?; fi',
+                  'printf "user:live\\n" | chpasswd 2>&1; echo BB_CHPASSWD_RC:$?',
+                  'cp -a /etc/skel/. /home/user/ 2>&1; echo BB_SKEL_COPY_RC:$?; chown -R user:user /home/user 2>&1; echo BB_CHOWN_RC:$?',
+                  'id user 2>&1; ls -la /home/user 2>&1 | head -40',
+              ]
+              for command in commands:
+                  run_cmd(child, command, 25)
+              print('\n>>> exec /sbin/init', flush=True)
+              child.sendline('exec /sbin/init')
+
+          def watch_systemd_boot(child, seconds=180):
+              note('WATCHING INJECTED SYSTEMD BOOT FOR KIOSK MARKERS')
+              patterns = [
+                  r'BYTEBACK_PROFILE_RAN',
+                  r'BYTEBACK_XSESSION_RAN',
+                  r'BYTEBACK_X_STARTED',
+                  r'BYTEBACK_SHELL_STARTED',
+                  r'BYTEBACK_KIOSK_OK',
+                  r'login:',
+                  pexpect.TIMEOUT,
+                  pexpect.EOF,
+              ]
+              names = [
+                  'BYTEBACK_PROFILE_RAN',
+                  'BYTEBACK_XSESSION_RAN',
+                  'BYTEBACK_X_STARTED',
+                  'BYTEBACK_SHELL_STARTED',
+                  'BYTEBACK_KIOSK_OK',
+                  'SERIAL_LOGIN_PROMPT',
+              ]
+              seen = set()
+              login_ready = False
+              deadline = time.time() + seconds
+              last_interesting = time.time()
+              while time.time() < deadline:
+                  remaining = max(1, int(deadline - time.time()))
+                  idx = expect_any(child, patterns, min(20, remaining))
+                  if 0 <= idx < 6:
+                      name = names[idx]
+                      if name not in seen:
+                          print(f'BB_WATCH_EVENT {name}', flush=True)
+                      seen.add(name)
+                      last_interesting = time.time()
+                      if idx == 5:
+                          login_ready = True
+                          if time.time() - last_interesting > 2:
+                              pass
+                      if 'BYTEBACK_KIOSK_OK' in seen and login_ready:
+                          break
+                  elif idx == 6:
+                      if login_ready and time.time() - last_interesting > 35:
+                          print('BB_WATCH_IDLE_AFTER_LOGIN', flush=True)
+                          break
+                  else:
+                      break
+              print('BB_WATCH_SEEN ' + ','.join(sorted(seen)), flush=True)
+              return seen, login_ready
+
+          def direct_shell_probe(iso):
+              note('DIRECT KERNEL BOOT — init shell evidence probe')
+              live_dir = '/tmp/iso-root/live'
+              kernels = sorted(glob.glob(os.path.join(live_dir, 'vmlinuz*')))
+              initrds = sorted(glob.glob(os.path.join(live_dir, 'initrd*')))
+              print(f'DIRECT_KERNEL_CANDIDATES={kernels}', flush=True)
+              print(f'DIRECT_INITRD_CANDIDATES={initrds}', flush=True)
+              if not kernels or not initrds:
+                  print('BB_DIRECT_BOOT_MISSING_KERNEL_OR_INITRD', flush=True)
+                  return
+              args = [
+                  'qemu-system-x86_64',
+                  '-m', '2048',
+                  '-machine', 'accel=tcg',
+                  '-cpu', 'max',
+                  '-kernel', kernels[0],
+                  '-initrd', initrds[0],
+                  '-append', 'boot=live components console=ttyS0 init=/bin/bash',
+                  '-cdrom', iso,
+                  '-boot', 'd',
+                  '-display', 'none',
+                  '-monitor', 'none',
+                  '-serial', 'stdio',
+                  '-no-reboot',
+              ]
+              child = None
+              try:
+                  child = spawn_qemu(args)
+                  idx = expect_any(child, [r'no job control in this shell', r'#[ ]*$', pexpect.TIMEOUT, pexpect.EOF], 240)
+                  if idx not in (0, 1):
+                      print('BB_DIRECT_SHELL_NOT_REACHED', flush=True)
+                      return
+                  direct_shell_static_commands(child)
+                  inject_user_and_boot_systemd(child)
+                  seen, login_ready = watch_systemd_boot(child, 180)
+                  if not login_ready:
+                      login_ready = wait_for_login(child, 45)
+                  if login_ready:
+                      if try_login(child, 'user', 'live'):
+                          runtime_commands(child)
+                      else:
+                          print('BB_INJECTED_BOOT_SERIAL_LOGIN_FAILED', flush=True)
+                  else:
+                      print('BB_INJECTED_BOOT_NO_SERIAL_LOGIN_PROMPT', flush=True)
+              finally:
+                  stop_qemu(child)
+
+          def main():
+              print('BB_INTERACTIVE_PROBE_START', flush=True)
+              iso_candidates = sorted(glob.glob('iso/byteback-rescue-*.iso') + glob.glob('iso/extracted/byteback-rescue-*.iso'))
+              print(f'ISO_CANDIDATES={iso_candidates}', flush=True)
+              if not iso_candidates:
+                  print('BB_PROBE_NO_ISO', flush=True)
+                  return
+              iso = iso_candidates[0]
+              print(f'PROBE_ISO={iso}', flush=True)
+              normal_boot_probe(iso)
+              direct_shell_probe(iso)
+              print('BB_INTERACTIVE_PROBE_DONE', flush=True)
+
+          try:
+              main()
+          except Exception:
+              traceback.print_exc()
+          PY
+          echo "INTERACTIVE_PROBE_STEP_RC=$?"
+          exit 0
