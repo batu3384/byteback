@@ -57,6 +57,16 @@ jobs:
             bash scripts/build-rescue-iso.sh --version "$BYTEBACK_VERSION" \
             --shell-root "dist/byteback-$BYTEBACK_VERSION-linux-amd64"
 
+      - name: Upload ISO
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteback-rescue-iso
+          path: |
+            out/byteback-rescue-*.iso
+            out/SHA256SUMS.txt
+          retention-days: 30
+
       - name: Boot ISO in QEMU and require the serial boot marker
         timeout-minutes: 15
         run: |
@@ -78,12 +88,3 @@ jobs:
             exit 1
           }
           echo "QEMU boot + kiosk gates passed"
-
-      - name: Upload ISO
-        uses: actions/upload-artifact@v4
-        with:
-          name: byteback-rescue-iso
-          path: |
-            out/byteback-rescue-*.iso
-            out/SHA256SUMS.txt
-          retention-days: 30

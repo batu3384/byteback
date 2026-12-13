@@ -106,6 +106,9 @@ mkdir -p config/includes.chroot/etc/systemd/system/getty@tty1.service.d
 cat > config/includes.chroot/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
 [Service]
 ExecStart=
+# tty1 autologin can beat the boot-marker service's chmod; make serial
+# writable before the login shell redirects the X chain there.
+ExecStartPre=-/bin/chmod 666 /dev/ttyS0
 # live-boot's default user is `user` — the autologin must match or the kiosk
 # chain silently never starts.
 ExecStart=-/sbin/agetty --autologin user --noclear %I $TERM
@@ -126,9 +129,13 @@ cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
 #!/bin/sh
 # Kiosk: openbox keeps the window manager chrome minimal; byteback-shell owns
 # the full screen. sshd is absent — this media is console-only by design.
+echo BYTEBACK_XSESSION_RAN > /dev/ttyS0 2>/dev/null || true
+echo BYTEBACK_X_STARTED > /dev/ttyS0 2>/dev/null || true
 openbox-session &
-/opt/byteback/byteback-shell -platform xcb &
+echo BYTEBACK_OPENBOX_STARTED > /dev/ttyS0 2>/dev/null || true
+/opt/byteback/byteback-shell -platform xcb >/dev/ttyS0 2>&1 &
 SHELL_PID=$!
+echo BYTEBACK_SHELL_STARTED > /dev/ttyS0 2>/dev/null || true
 # Kiosk-alive marker for the QEMU gate: the shell surviving 5s past startup
 # means the bundled Qt runtime resolved and the UI process is alive.
 ( sleep 5
@@ -143,6 +150,12 @@ chmod +x config/includes.chroot/etc/skel/.xsession
 # autologin shell. The .xsession above owns the kiosk from there.
 cat > config/includes.chroot/etc/skel/.profile <<'EOF'
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    echo BYTEBACK_PROFILE_RAN > /dev/ttyS0 2>/dev/null || true
+    # Never let a serial permission race kill the kiosk; fall back to an
+    # undiagnosed startx rather than no startx at all.
+    if [ -w /dev/ttyS0 ]; then
+        exec startx >/dev/ttyS0 2>&1
+    fi
     exec startx
 fi
 EOF
@@ -169,10 +182,13 @@ mkdir -p config/package-lists
 cat > config/package-lists/byteback.list.chroot <<'EOF'
 xserver-xorg-core
 xserver-xorg-video-fbdev
+xserver-xorg-video-vesa
 xserver-xorg-input-libinput
 xinit
 xauth
+x11-utils
 openbox
+dbus-x11
 libgl1
 libgl1-mesa-dri
 libegl1
