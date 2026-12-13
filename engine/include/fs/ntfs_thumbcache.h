@@ -70,7 +70,7 @@ inline bool readRecordPrefix(DiskReader& reader, const FileRecord& rec, uint64_t
     out.clear();
     if (maxBytes == 0) return false;
     if (!rec.residentData.empty()) {
-        const size_t take = static_cast<size_t>(std::min(maxBytes, rec.residentData.size()));
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(maxBytes, rec.residentData.size()));
         out.assign(rec.residentData.begin(), rec.residentData.begin() + static_cast<std::ptrdiff_t>(take));
         return !out.empty();
     }

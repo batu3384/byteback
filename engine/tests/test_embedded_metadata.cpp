@@ -42,10 +42,10 @@ std::vector<uint8_t> minimalJpegWithExif(const std::string& dateStr) {
 
 TEST(EmbeddedMetadata, ExtractsJpegExifDateTimeOriginal) {
     const auto jpeg = minimalJpegWithExif("2024:06:15 12:30:45\0");
-    const int64_t unix = extractJpegExifUnix(jpeg.data(), jpeg.size());
-    EXPECT_GT(unix, 0);
+    const int64_t ts = extractJpegExifUnix(jpeg.data(), jpeg.size());
+    EXPECT_GT(ts, 0);
     // 2024-06-15 12:30:45 UTC
-    EXPECT_EQ(unix, 1718454645);
+    EXPECT_EQ(ts, 1718454645);
 }
 
 TEST(EmbeddedMetadata, ReturnsZeroForNonJpeg) {

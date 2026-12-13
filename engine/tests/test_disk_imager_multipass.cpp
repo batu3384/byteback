@@ -251,6 +251,10 @@ TEST(DiskImagerMultipass, SnapshotReportsHeatmap) {
     DiskReader reader;
     reader.attachMemoryVolume(std::vector<uint8_t>(vol));
     reader.setMemoryFaultRange(512, 4);
+    // Small chunks + per-read latency stretch the imaging window far beyond the
+    // poll interval — without this the run finishes before the first snapshot
+    // on fast CI machines and the test flakes.
+    reader.setMemoryReadDelayUs(500);
 
     const std::string dest = bytebackTestTemp("bb_mp_snap", ".raw").string();
     const std::string map = dest + ".map";
@@ -260,6 +264,7 @@ TEST(DiskImagerMultipass, SnapshotReportsHeatmap) {
 
     DiskImager imager;
     imager.setRescueOptions(false, 0, "");
+    imager.setChunkSectorsForTest(8);
     std::atomic<bool> done{false};
     imager.startImagingFromReader(reader, dest, [&](uint64_t cur, uint64_t total) {
         if (cur == total) done = true;

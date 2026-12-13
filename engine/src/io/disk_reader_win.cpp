@@ -5,6 +5,8 @@
 #include "io/byte_source.h"
 #include "io/vhd_source.h"
 #include <cstring>
+#include <thread>
+#include <chrono>
 #include <algorithm>
 
 #ifdef _WIN32
@@ -363,6 +365,12 @@ void DiskReader::setMemoryShortRange(uint64_t startSector, uint64_t sectorCount)
     memoryVolume_->setShortRange(startSector, sectorCount);
 }
 
+void DiskReader::setMemoryReadDelayUs(uint32_t delayUs) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    if (!memoryVolume_) return;
+    memoryVolume_->readDelayUs.store(delayUs, std::memory_order_relaxed);
+}
+
 bool DiskReader::attachEwfImage(const std::string& pathOrUrl, std::string* errOut) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
@@ -630,6 +638,9 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             return result;
         }
         const MemoryVolumeState& mv = *memoryVolume_;
+        if (const uint32_t delayUs = mv.readDelayUs.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
+        }
         if (offsetBytes % sectorSize_ != 0 || sizeBytes % sectorSize_ != 0) {
             result.error = "Read offset and size must be sector-aligned";
             return result;

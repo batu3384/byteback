@@ -8,6 +8,7 @@
 #include <cctype>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -82,6 +83,11 @@ struct MemoryVolumeState {
         shortStartSector = startSector;
         shortSectorCount = sectorCount;
     }
+
+    // Test hook: artificial per-read latency, so imaging tests can observe
+    // mid-run state deterministically (0 = disabled). Atomic: written once
+    // before workers start, read on every read without the fault lock.
+    std::atomic<uint32_t> readDelayUs{0};
 
     // Consistent (start, count) snapshot.
     std::pair<uint64_t, uint64_t> faultRange() const {
@@ -273,6 +279,8 @@ public:
     void setMemoryFaultRange(uint64_t startSector, uint64_t sectorCount);
     // Test hook: overlapping read succeeds with bytesRead=0, no pad (physical short).
     void setMemoryShortRange(uint64_t startSector, uint64_t sectorCount);
+    // Test hook (memory backend only): inject per-read latency in microseconds.
+    void setMemoryReadDelayUs(uint32_t delayUs);
 
     // EWF (.E01) or raw image over http(s) Range (HTTP sibling .E02 via same host).
     bool attachEwfImage(const std::string& pathOrUrl, std::string* errOut = nullptr);

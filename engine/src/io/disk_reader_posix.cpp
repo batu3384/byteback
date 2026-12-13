@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
+#include <thread>
+#include <chrono>
 #include <algorithm>
 #include <exception>
 #include <fstream>
@@ -302,6 +304,12 @@ void DiskReader::setMemoryShortRange(uint64_t startSector, uint64_t sectorCount)
     memoryVolume_->setShortRange(startSector, sectorCount);
 }
 
+void DiskReader::setMemoryReadDelayUs(uint32_t delayUs) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    if (!memoryVolume_) return;
+    memoryVolume_->readDelayUs.store(delayUs, std::memory_order_relaxed);
+}
+
 bool DiskReader::attachEwfImage(const std::string& pathOrUrl, std::string* errOut) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
@@ -523,6 +531,9 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             return result;
         }
         const MemoryVolumeState& mv = *memoryVolume_;
+        if (const uint32_t delayUs = mv.readDelayUs.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
+        }
         // Test hook: a read overlapping the injected fault range fails. The
         // range lives in the shared state (clones included) — snapshot it
         // under its own lock so (start,count) is consistent.

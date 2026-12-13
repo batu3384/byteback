@@ -27,11 +27,23 @@ endif()
 # RelWithDebInfo; Release builds map to the optimized RelWithDebInfo libraries.
 set(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)
 if(UNIX AND NOT APPLE)
-  # Pre-seed the real FindOpenGL targets before Qt6Gui's config runs: the aqt
-  # Qt6 build shadows CMake's module with its own older copy, which leaves
-  # OpenGL::OpenGL/OpenGL::GLX without IMPORTED_LOCATION on ubuntu-26.04.
-  # Targets that already exist are not recreated by Qt's copy.
+  # GLVND workaround: CMAKE_MAP_IMPORTED_CONFIG_RELEASE initialises
+  # MAP_IMPORTED_CONFIG_RELEASE on imported targets AT CREATION. Once that
+  # property exists, CMake's Release location lookup no longer falls back to
+  # the plain IMPORTED_LOCATION — and FindOpenGL only ever sets the plain one.
+  # Qt6::Quick pulls Qt6OpenGL, whose interface references OpenGL::OpenGL and
+  # OpenGL::GLX, so generation fails with "IMPORTED_LOCATION not set ...
+  # configuration Release". Copy the plain location into the mapped config.
+  # (Verified: matrix probe arm1/2/3 in CI run 49077599270.)
   find_package(OpenGL QUIET)
+  foreach(glTarget OpenGL::OpenGL OpenGL::GLX OpenGL::GL OpenGL::EGL)
+    if(TARGET ${glTarget})
+      get_target_property(glLoc ${glTarget} IMPORTED_LOCATION)
+      if(glLoc)
+        set_target_properties(${glTarget} PROPERTIES IMPORTED_LOCATION_RELWITHDEBINFO "${glLoc}")
+      endif()
+    endif()
+  endforeach()
 endif()
 find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2)
 qt_standard_project_setup()
