@@ -202,7 +202,7 @@ lb config \
   --distribution bookworm \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \
-  --debian-installer none \
+  --debian-installer false \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
   --keyring-packages "debian-archive-keyring" \
