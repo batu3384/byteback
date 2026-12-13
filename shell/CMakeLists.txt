@@ -15,6 +15,10 @@ project(byteback_shell VERSION "${BYTEBACK_VERSION}" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Strict ISO mode: matches the posix-syntax gate exactly, so gcc extensions
+# (the predefines `unix`/`linux` macros) cannot compile-pass CI syntax but
+# fail the real build, or vice versa.
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # The pinned Qt 6.8.3 install ships its module imports only as Debug and
 # RelWithDebInfo; Release builds map to the optimized RelWithDebInfo libraries.

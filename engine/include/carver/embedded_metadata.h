@@ -24,8 +24,13 @@ inline uint32_t readLe32(const uint8_t* p) {
 
 inline bool parseExifDateTime(const char* s, size_t n, int64_t& outUnix) {
     if (n < 19) return false;
+    // The EXIF span is raw memory, not a C string — sscanf on it reads past
+    // the end hunting for NUL (ASan container-overflow). Copy the fixed
+    // "YYYY:MM:DD HH:MM:SS" prefix into a bounded NUL-terminated scratch.
+    char buf[20]{};
+    std::memcpy(buf, s, 19);
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    if (std::sscanf(s, "%d:%d:%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return false;
+    if (std::sscanf(buf, "%d:%d:%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return false;
     if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
     std::tm tm{};
     tm.tm_year = y - 1900;
@@ -56,11 +61,11 @@ inline int64_t ifdTagUnix(const uint8_t* tiff, size_t tiffSize, uint32_t ifdOff,
         uint32_t valOff = le ? readLe32(base + pos + 8) : readBe32(base + pos + 8);
         if (cnt > 4) {
             if (valOff + cnt > tiffSize) continue;
-            int64_t unix = 0;
-            if (parseExifDateTime(reinterpret_cast<const char*>(base + valOff), cnt, unix)) return unix;
+            int64_t ts = 0;
+            if (parseExifDateTime(reinterpret_cast<const char*>(base + valOff), cnt, ts)) return ts;
         } else if (pos + 8 + cnt <= tiffSize) {
-            int64_t unix = 0;
-            if (parseExifDateTime(reinterpret_cast<const char*>(base + pos + 8), cnt, unix)) return unix;
+            int64_t ts = 0;
+            if (parseExifDateTime(reinterpret_cast<const char*>(base + pos + 8), cnt, ts)) return ts;
         }
     }
     return 0;

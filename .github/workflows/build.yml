@@ -131,7 +131,6 @@ jobs:
           arch: 'gcc_64'
           aqtversion: '==3.3.0'
           cache: true
-          modules: 'qtquick3d'
 
       - name: Configure Qt shell
         run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release

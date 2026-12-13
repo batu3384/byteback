@@ -141,7 +141,7 @@ PoolBuild buildPool() {
     std::memcpy(zeroBps[0], zeroBp, 128);
     buildDnode(mosArray.data() + 2 * 512, 12, 1, 1, 12, 8, 17, 0, zeroBps, 1, dslDirBonus, 64);
     // obj 3: dsl_dataset — bonus dsl_dataset_phys: ds_bp @120
-    uint8_t dsBonus[264] = {};
+    uint8_t dsBonus[272] = {};
     uint8_t zplbp[128];
     bpOf(zplObjsetPhys, 2048, 2048, 2048, 0, 11 /*OBJSET*/, 0, zplbp);
     std::memcpy(dsBonus + 120, zplbp, 128);

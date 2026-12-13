@@ -22,6 +22,13 @@ jobs:
   package:
     name: Package macOS release
     runs-on: macos-14
+    env:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -77,11 +84,7 @@ jobs:
           done
 
       - name: Sign (when certificates configured)
-        if: ${{ secrets.APPLE_CERTIFICATE != '' }}
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        if: ${{ env.APPLE_CERTIFICATE != '' }}
         run: |
           echo "$APPLE_CERTIFICATE" | base64 --decode > signing.p12
           security create-keychain -p ci ci.keychain
@@ -95,11 +98,7 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" "$APP"
 
       - name: Notarize (when Apple credentials configured)
-        if: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_ID != '' }}
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        if: ${{ env.APPLE_CERTIFICATE != '' && env.APPLE_ID != '' }}
         run: |
           APP=shell/build/byteback-shell.app
           [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app

@@ -81,6 +81,20 @@ ACTION=="add", SUBSYSTEM=="block", ENV{UDEV_DISABLE_PERSISTENT_STORAGE}="1", \
   RUN+="/sbin/blockdev --setro %E{DEVNAME}"
 EOF
 
+# Recovery destination escape hatch: the analyst marks exactly one disk
+# writable, everything else stays read-only.
+mkdir -p config/includes.chroot/usr/local/bin
+cat > config/includes.chroot/usr/local/bin/byteback-allow-destination <<'EOF'
+#!/bin/sh
+# Usage: sudo byteback-allow-destination /dev/sdX
+# Lifts the read-only enforcement from ONE destination disk. Evidence
+# protection is byteback's own guard; this only re-enables writes to the
+# disk the analyst explicitly chose as the recovery target.
+[ -b "$1" ] || { echo "usage: byteback-allow-destination /dev/sdX" >&2; exit 2; }
+exec /sbin/blockdev --setrw "$1"
+EOF
+chmod +x config/includes.chroot/usr/local/bin/byteback-allow-destination
+
 # --- kiosk: autologin + shell straight into byteback-shell ---------------
 mkdir -p config/includes.chroot/etc/systemd/system/getty@tty1.service.d
 cat > config/includes.chroot/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
@@ -99,6 +113,31 @@ exec /opt/byteback/bin/byteback-shell -platform xcb
 EOF
 chmod +x config/includes.chroot/etc/skel/.xsession
 
+# Nothing else starts X in this minimal image — chain startx off the tty1
+# autologin shell. The .xsession above owns the kiosk from there.
+cat > config/includes.chroot/etc/skel/.profile <<'EOF'
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    exec startx
+fi
+EOF
+
+# Serial-console marker for the automated QEMU boot gate: once multi-user is
+# up, announce on ttyS0 so CI can prove the image booted end-to-end.
+mkdir -p config/includes.chroot/etc/systemd/system/multi-user.target.wants
+cat > config/includes.chroot/etc/systemd/system/byteback-boot-marker.service <<'EOF'
+[Unit]
+Description=Byteback boot marker (serial console)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo BYTEBACK_BOOT_OK > /dev/ttyS0'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf ../byteback-boot-marker.service   config/includes.chroot/etc/systemd/system/multi-user.target.wants/byteback-boot-marker.service
+
 # --- package set ----------------------------------------------------------
 mkdir -p config/package-lists
 cat > config/package-lists/byteback.list.chroot <<'EOF'
@@ -109,7 +148,6 @@ libgl1
 libegl1
 libxkbcommon0
 fonts-dejavu-core
-blockdev
 smartmontools
 EOF
 
@@ -119,14 +157,14 @@ lb config \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \
   --debian-installer none \
-  --bootloader "syslinux,grub-efi" \
+  --bootloaders "syslinux,grub-efi" \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
   --archive-areas "main contrib non-free-firmware" \
   --linux-flavours amd64 \
   --iso-application "Byteback Rescue $VERSION" \
   --iso-preparer "byteback build-rescue-iso.sh" \
-  --bootappend-live "boot=live components quiet splash byteback.kiosk=1" \
+  --bootappend-live "boot=live components console=ttyS0 byteback.kiosk=1" \
   --apt-recommends false \
   --firmware-binary false \
   --firmware-chroot false

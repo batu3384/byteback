@@ -1,0 +1,79 @@
+name: Rescue ISO
+
+# Phase 5D gate: build the Linux byteback-shell, bake the rescue ISO with
+# live-build, then boot it in QEMU and require the serial boot marker. Runs
+# on demand and weekly — live-build downloads the full bookworm package set,
+# so per-push would be wasteful.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-boot:
+    name: Build rescue ISO and boot-test in QEMU
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
+            live-build xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'gcc_64'
+          aqtversion: '==3.3.0'
+          cache: true
+
+      - name: Build shell (Release)
+        run: |
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+          cmake --build shell/build --parallel 4
+
+      - name: Stage shell payload
+        run: bash scripts/package-linux.sh --version 2.0.0 --qt-bin "$QT_ROOT_DIR/bin"
+
+      - name: Build rescue ISO
+        run: |
+          # live-build insists on running as root.
+          sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            bash scripts/build-rescue-iso.sh --version 2.0.0 \
+            --shell-root "dist/byteback-2.0.0-linux-amd64"
+        env:
+          BYTEBACK_VERSION: 2.0.0
+
+      - name: Boot ISO in QEMU and require the serial boot marker
+        timeout-minutes: 15
+        run: |
+          ISO=$(ls out/byteback-rescue-*.iso | head -1)
+          echo "booting $ISO"
+          # Serial console is wired by the bootappend console=ttyS0 marker
+          # service; -no-reboot keeps a panic from looping forever.
+          timeout 600 qemu-system-x86_64 \
+            -m 2048 -machine accel=kvm:tcg -cpu max \
+            -cdrom "$ISO" -boot d \
+            -nographic -no-reboot \
+            | tee qemu-boot.log || true
+          grep -q BYTEBACK_BOOT_OK qemu-boot.log || {
+            echo "::error::boot marker missing — ISO did not reach multi-user in 10 minutes"
+            exit 1
+          }
+          echo "QEMU boot gate passed"
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteback-rescue-iso
+          path: |
+            out/byteback-rescue-*.iso
+            out/SHA256SUMS.txt
+          retention-days: 30
