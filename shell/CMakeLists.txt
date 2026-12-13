@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-set(BYTEBACK_VERSION "1.1.0" CACHE STRING "Byteback product version (MAJOR.MINOR.PATCH)")
+set(BYTEBACK_VERSION "2.0.0" CACHE STRING "Byteback product version (MAJOR.MINOR.PATCH)")
 if(NOT BYTEBACK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
   message(FATAL_ERROR "BYTEBACK_VERSION must be MAJOR.MINOR.PATCH")
 endif()

@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
 pre-1.0 during the consumer/Qt transition.
 
-## [2.0.0] - Unreleased
+## [2.0.0] - 2026-12-13
 
 Cross-platform release: native macOS and Linux builds, LAN remote recovery,
 bootable rescue media, ReFS full recovery, APFS FileVault2, and streaming
