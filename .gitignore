@@ -2,6 +2,7 @@
 
 # Build trees
 engine/build/
+engine/build-*/
 engine/build-asan/
 engine/build-fuzz/
 engine/build-standalone-test/
