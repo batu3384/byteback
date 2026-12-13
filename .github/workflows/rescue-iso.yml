@@ -21,10 +21,18 @@ jobs:
     # shortcut: ubuntu-22.04 is deprecated after 2027-04-17, replace it with a bookworm sysroot build before then.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    env:
-      BYTEBACK_VERSION: 2.0.0
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="2.0.0"
+          fi
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad version: $v"; exit 1; }
+          echo "BYTEBACK_VERSION=$v" >> "$GITHUB_ENV"
 
       - name: System dependencies
         run: |
