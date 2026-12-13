@@ -27,6 +27,16 @@ virtual-disk images.
   and recovery, snapshot best-effort omap resolution.
 - **Streaming virtual disks:** VMDK/QCOW2/VDI/DMG stream read (no 64 MiB RAM
   cap), compressed extents (deflate, bzip2/UDBZ), backing-file chains.
+- **LUKS2 unlock:** Argon2i/Argon2id v1.3 (vendored CC0 reference implementation)
+  and PBKDF2-SHA256 keyslots, AES-XTS-plain64 with dm-crypt-compatible 512-byte
+  tweak units for 4096-byte sectors, AFmerge stripes, sha256 checksum/digest
+  validation. Verified against real cryptsetup images, not only self-fixtures.
+- **VeraCrypt unlock:** AES-256-XTS file-hosted normal and hidden volumes,
+  PBKDF2-HMAC-SHA512/SHA256/BLAKE2s derivation. Verified against real VeraCrypt
+  images. Cascade ciphers, keyfiles, PIM and system encryption are out of scope.
+- **Signature catalog expansion:** 600+ file-type signatures including 203 ISOBMFF
+  brand variants, nonzero-offset magic matching (DICOM at 128, LHA at 2), and
+  structural parsers for BigTIFF, multi-member LHA chains, AU, SWF, pcap.
 - **Supply-chain hardening:** CycloneDX SBOM and build-provenance attestation on
   every release artifact; code signing wired for Windows/macOS when certificates
   are configured.
