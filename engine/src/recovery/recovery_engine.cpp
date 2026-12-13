@@ -807,7 +807,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
                           phys.data(), sectorSize, result.zeroFilled);
             std::vector<uint8_t> logical;
-            if (run.zfsCodec == zfs::kCompLzjb || run.zfsCodec == zfs::kCompLz4) {
+            if (run.zfsCodec != zfs::kCompOff && run.zfsCodec != zfs::kCompOn) {
                 if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
                                           static_cast<size_t>(logicalSize))) {
                     // inflation failed: emit zeros for the logical span rather

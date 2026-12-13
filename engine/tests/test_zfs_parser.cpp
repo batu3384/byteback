@@ -8,6 +8,7 @@
 #include "scan_coordinator.h"
 #include "db/runs_codec.h"
 #include "crypto/byteback_sha256.h"
+#include "zlib.h"
 #include "test_temp_path.h"
 #include "test_zfs_fixture.h"
 #include "test_zfs_raidz_fixture.h"
@@ -981,4 +982,37 @@ TEST(ZfsParser, RaidzAssemblyRejectsTooManyMissing) {
     auto vol = zfs::assembleZfsRaidzFromEvidencePaths(broken, err);
     EXPECT_TRUE(vol == nullptr) << "raidz1 cannot survive two gaps";
     EXPECT_FALSE(err.empty());
+}
+
+TEST(ZfsParser, GzipInflateRoundtrip) {
+    // ZFS gzip is the plain zlib stream; produce one with compress2.
+    std::vector<uint8_t> src(3000);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = static_cast<uint8_t>((i / 128) * 31 + 7); // compressible plateaus
+    uLongf bound = compressBound(static_cast<uLong>(src.size()));
+    std::vector<uint8_t> packed(bound);
+    uLongf plen = bound;
+    ASSERT_EQ(compress2(packed.data(), &plen, src.data(), static_cast<uLong>(src.size()), 6), Z_OK);
+    packed.resize(plen);
+
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::zfsInflateBlock(zfs::kCompGzip6, packed.data(), packed.size(), out, src.size()));
+    ASSERT_EQ(out.size(), src.size());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), src.begin()));
+}
+
+TEST(ZfsParser, ZleInflateRoundtrip) {
+    // hand-built zle stream: [len-1=2 -> 3 literals 'ABC'][len-1=64+5 -> 5 zeros][1 literal 'Z']
+    std::vector<uint8_t> packed = {
+        2, 'A', 'B', 'C',          // len = 3 <= 64: 3 literals
+        static_cast<uint8_t>(64 + 5 - 1), // len = 69 > 64: 69 - 64 = 5 zeros
+        0, 'Z'                     // len = 1: one literal
+    };
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::zfsInflateBlock(zfs::kCompZle, packed.data(), packed.size(), out, 9));
+    ASSERT_EQ(out.size(), 9u);
+    EXPECT_EQ(out[0], 'A');
+    EXPECT_EQ(out[2], 'C');
+    for (int i = 3; i < 8; ++i) EXPECT_EQ(out[i], 0) << "zero run at " << i;
+    EXPECT_EQ(out[8], 'Z');
 }

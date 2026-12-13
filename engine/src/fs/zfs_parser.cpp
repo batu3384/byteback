@@ -6,6 +6,7 @@
 #include "byteback_io.h"
 #include "crypto/byteback_sha256.h"
 #include "lz4.h"
+#include "zlib.h"
 
 #include <algorithm>
 #include <cstring>
@@ -146,8 +147,37 @@ public:
                 out.resize(static_cast<size_t>(bp.lsize));
                 if (!lzjbDecompress(raw.data(), raw.size(), out.data(), out.size()))
                     continue;
+            } else if (bp.compress >= kCompGzip1 && bp.compress <= kCompGzip9) {
+                // ZFS gzip is the plain zlib stream (userspace uncompress
+                // semantics), not the RFC1952 file wrapper.
+                out.resize(static_cast<size_t>(bp.lsize));
+                uLongf dstlen = static_cast<uLongf>(out.size());
+                if (::uncompress(out.data(), &dstlen, raw.data(),
+                                 static_cast<uLong>(raw.size())) != Z_OK)
+                    continue;
+                out.resize(static_cast<size_t>(dstlen));
+            } else if (bp.compress == kCompZle) {
+                // zle runs: a control byte len-1; values <= 64 copy that
+                // many literals, larger values emit (len - 64) zeros.
+                out.assign(static_cast<size_t>(bp.lsize), 0);
+                size_t ip = 0, op = 0;
+                bool zleOk = true;
+                while (ip < raw.size() && op < out.size()) {
+                    int len = 1 + raw[ip++];
+                    if (len <= 64) {
+                        if (ip + len > raw.size() || op + len > out.size()) { zleOk = false; break; }
+                        std::memcpy(out.data() + op, raw.data() + ip, static_cast<size_t>(len));
+                        ip += static_cast<size_t>(len);
+                        op += static_cast<size_t>(len);
+                    } else {
+                        len -= 64;
+                        if (op + len > out.size()) { zleOk = false; break; }
+                        op += static_cast<size_t>(len); // zeros pre-filled
+                    }
+                }
+                if (!zleOk) continue;
             } else {
-                return false; // gzip/zstd/zle — unsupported scope
+                return false; // zstd — unsupported scope
             }
             if (checksumOk) *checksumOk = sumOk;
             return true;
@@ -611,8 +641,12 @@ ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSiz
                     Blkptr leaf;
                     if (!osr.resolveBlockPtr(child, b, indblksize, bpsPerInd, leaf, nullptr)) break;
                     if (leaf.dvaAsize[0] == 0 && leaf.dvaAsize[1] == 0 && leaf.dvaAsize[2] == 0) continue; // hole
-                    if (leaf.compress != 0 && leaf.compress != kCompOff &&
-                        leaf.compress != kCompLz4 && leaf.compress != kCompLzjb) {
+                    const bool codecKnown =
+                        leaf.compress == 0 || leaf.compress == kCompOff ||
+                        leaf.compress == kCompLz4 || leaf.compress == kCompLzjb ||
+                        leaf.compress == kCompZle ||
+                        (leaf.compress >= kCompGzip1 && leaf.compress <= kCompGzip9);
+                    if (!codecKnown) {
                         node.unsupportedCodec = true;
                         continue;
                     }
@@ -720,6 +754,30 @@ bool zfsInflateBlock(uint8_t codec, const uint8_t* in, size_t inSize,
     }
     if (codec == kCompLzjb)
         return lzjbDecompress(in, inSize, out.data(), outLogical);
+    if (codec >= kCompGzip1 && codec <= kCompGzip9) {
+        uLongf dstlen = static_cast<uLongf>(outLogical);
+        if (::uncompress(out.data(), &dstlen, in, static_cast<uLong>(inSize)) != Z_OK)
+            return false;
+        out.resize(static_cast<size_t>(dstlen));
+        return true;
+    }
+    if (codec == kCompZle) {
+        size_t ip = 0, op = 0;
+        while (ip < inSize && op < outLogical) {
+            int len = 1 + in[ip++];
+            if (len <= 64) {
+                if (ip + len > inSize || op + len > outLogical) return false;
+                std::memcpy(out.data() + op, in + ip, static_cast<size_t>(len));
+                ip += static_cast<size_t>(len);
+                op += static_cast<size_t>(len);
+            } else {
+                len -= 64;
+                if (op + len > outLogical) return false;
+                op += static_cast<size_t>(len); // zeros: resize pre-fills
+            }
+        }
+        return true;
+    }
     return false;
 }
 
