@@ -116,6 +116,156 @@ uint64_t readLe64(const uint8_t* p) {
 constexpr uint32_t kMdadmMagic = 0xA92B4EFCu;
 constexpr size_t kSb1Size = 256;
 
+struct RaidPartitionExtent {
+    uint64_t startSector = 0;
+    uint64_t sizeSectors = 0;
+    uint32_t partitionIndex = 0;
+};
+
+bool readDeviceSector(DiskReader& reader, uint64_t sector, uint32_t sectorSize, std::vector<uint8_t>& out) {
+    out.assign(sectorSize, 0);
+    if (sectorSize == 0 || sector > UINT64_MAX / sectorSize) return false;
+    const uint64_t off = sector * sectorSize;
+    if (off >= reader.getDiskSize() || sectorSize > reader.getDiskSize() - off) return false;
+    const ReadResult res = reader.readSectors(off, sectorSize, out.data());
+    return res.success && !res.paddedZeros && res.bytesRead >= sectorSize;
+}
+
+bool validPartitionExtent(uint64_t start, uint64_t size, uint64_t diskSectors) {
+    return size != 0 && start < diskSectors && size <= diskSectors - start;
+}
+
+void addMbrPartitionIfRaid(const uint8_t* entry, uint64_t baseSector, uint32_t partitionIndex,
+                           uint64_t diskSectors, std::vector<RaidPartitionExtent>& out) {
+    if (entry[4] != 0xFD) return;
+    const uint64_t rel = readLe32(entry + 8);
+    const uint64_t size = readLe32(entry + 12);
+    if (rel > UINT64_MAX - baseSector) return;
+    const uint64_t start = baseSector + rel;
+    if (!validPartitionExtent(start, size, diskSectors)) return;
+    out.push_back({start, size, partitionIndex});
+}
+
+bool isExtendedMbrType(uint8_t type) {
+    return type == 0x05 || type == 0x0F || type == 0x85;
+}
+
+std::vector<RaidPartitionExtent> collectMbrRaidPartitions(DiskReader& reader, uint32_t sectorSize) {
+    std::vector<RaidPartitionExtent> out;
+    std::vector<uint8_t> sec;
+    if (!readDeviceSector(reader, 0, sectorSize, sec)) return out;
+    if (sec[510] != 0x55 || sec[511] != 0xAA) return out;
+    const uint64_t diskSectors = reader.getDiskSize() / sectorSize;
+
+    uint64_t extendedBase = 0;
+    uint64_t extendedSize = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint8_t* entry = sec.data() + 446 + i * 16;
+        addMbrPartitionIfRaid(entry, 0, i + 1, diskSectors, out);
+        if (extendedBase == 0 && isExtendedMbrType(entry[4])) {
+            extendedBase = readLe32(entry + 8);
+            extendedSize = readLe32(entry + 12);
+        }
+    }
+    if (!validPartitionExtent(extendedBase, extendedSize, diskSectors)) return out;
+
+    uint64_t ebr = extendedBase;
+    for (uint32_t depth = 0; depth < 128; ++depth) {
+        if (!readDeviceSector(reader, ebr, sectorSize, sec) ||
+            sec[510] != 0x55 || sec[511] != 0xAA)
+            break;
+        addMbrPartitionIfRaid(sec.data() + 446, ebr, 5 + depth, diskSectors, out);
+
+        uint64_t next = 0;
+        for (uint32_t i = 1; i < 4; ++i) {
+            const uint8_t* entry = sec.data() + 446 + i * 16;
+            if (!isExtendedMbrType(entry[4])) continue;
+            const uint64_t rel = readLe32(entry + 8);
+            const uint64_t size = readLe32(entry + 12);
+            if (rel == 0 || rel >= extendedSize || size == 0) continue;
+            if (rel <= UINT64_MAX - extendedBase) next = extendedBase + rel;
+            break;
+        }
+        if (next <= ebr || next >= extendedBase + extendedSize) break;
+        ebr = next;
+    }
+    return out;
+}
+
+bool collectGptRaidPartitions(DiskReader& reader, uint32_t sectorSize,
+                              std::vector<RaidPartitionExtent>& out) {
+    out.clear();
+    std::vector<uint8_t> hdr;
+    if (!readDeviceSector(reader, 1, sectorSize, hdr)) return false;
+    if (std::memcmp(hdr.data(), "EFI PART", 8) != 0) return false;
+
+    const uint64_t entryLba = readLe64(hdr.data() + 72);
+    uint32_t count = readLe32(hdr.data() + 80);
+    const uint32_t entrySize = readLe32(hdr.data() + 84);
+    if (entrySize < 128 || entrySize > 4096) return true;
+    if (count > 4096) count = 4096;
+    if (count == 0) return true;
+    if (count > (16u * 1024u * 1024u) / entrySize) return true;
+    const uint64_t tableBytes = static_cast<uint64_t>(count) * entrySize;
+    if (entryLba > UINT64_MAX / sectorSize) return true;
+    const uint64_t tableOff = entryLba * sectorSize;
+    if (tableOff >= reader.getDiskSize() || tableBytes > reader.getDiskSize() - tableOff ||
+        tableBytes > UINT32_MAX)
+        return true;
+
+    std::vector<uint8_t> table(static_cast<size_t>(tableBytes), 0);
+    const ReadResult res = reader.readBytes(tableOff, static_cast<uint32_t>(tableBytes), table.data());
+    if (!res.success || res.bytesRead < tableBytes) return true;
+
+    // A19D880F-05FC-4D3B-A006-743F0F84911E (Linux RAID), stored in GPT's
+    // mixed-endian wire form.
+    static const uint8_t kLinuxRaidGuid[16] = {
+        0x0F, 0x88, 0x9D, 0xA1, 0xFC, 0x05, 0x3B, 0x4D,
+        0xA0, 0x06, 0x74, 0x3F, 0x0F, 0x84, 0x91, 0x1E,
+    };
+    const uint64_t diskSectors = reader.getDiskSize() / sectorSize;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* entry = table.data() + static_cast<size_t>(i) * entrySize;
+        if (std::memcmp(entry, kLinuxRaidGuid, 16) != 0) continue;
+        const uint64_t first = readLe64(entry + 32);
+        const uint64_t last = readLe64(entry + 40);
+        if (last < first) continue;
+        const uint64_t size = last - first + 1;
+        if (!validPartitionExtent(first, size, diskSectors)) continue;
+        out.push_back({first, size, i + 1});
+    }
+    return true;
+}
+
+std::vector<RaidPartitionExtent> collectRaidPartitionExtents(DiskReader& reader, uint32_t sectorSize) {
+    std::vector<RaidPartitionExtent> gpt;
+    if (collectGptRaidPartitions(reader, sectorSize, gpt)) return gpt;
+    return collectMbrRaidPartitions(reader, sectorSize);
+}
+
+// A partition is just a bounded linear extent. Reusing the one-member JBOD
+// backend keeps the ownership and alignment rules identical to every other
+// assembled volume instead of adding a second extent-reader implementation.
+std::shared_ptr<DiskReader> makeExtentReader(std::shared_ptr<DiskReader> parent,
+                                             uint64_t offsetBytes, uint64_t lengthBytes) {
+    if (!parent || !parent->isOpen() || lengthBytes == 0 || offsetBytes >= parent->getDiskSize() ||
+        lengthBytes > parent->getDiskSize() - offsetBytes)
+        return nullptr;
+    try {
+        std::vector<std::shared_ptr<DiskReader>> members{parent};
+        std::vector<uint64_t> offsets{offsetBytes};
+        std::vector<uint64_t> lengths{lengthBytes};
+        auto extent = std::make_shared<VirtualRaid>(RaidLevel::JBOD, std::move(members), 0, 0,
+                                                    raid_layout::Raid5Algorithm::LeftAsymmetric,
+                                                    std::move(offsets), std::move(lengths));
+        auto out = std::make_shared<DiskReader>();
+        out->setRaidBackend(std::move(extent));
+        return out;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 uint32_t mdadmSb1Csum(const uint8_t* sb, size_t n, uint32_t maxDev) {
     const size_t bytes = kSb1Size + static_cast<size_t>(maxDev) * 2;
     if (n < bytes) return 0;
@@ -767,7 +917,8 @@ bool parseMdadmSuper1(const uint8_t* buf, size_t n, MdadmSuper1& out) {
     if (raidDisks < 2 || raidDisks > 16) return false;
     const int32_t level = static_cast<int32_t>(readLe32(buf + 72));
     const bool linear = level == -1;
-    if (linear) {
+    const bool mirrored = level == 1;
+    if (linear || mirrored) {
         if (chunkSectors != 0 &&
             (chunkSectors > 2048 || (chunkSectors & (chunkSectors - 1)) != 0))
             return false;
@@ -780,7 +931,12 @@ bool parseMdadmSuper1(const uint8_t* buf, size_t n, MdadmSuper1& out) {
     out.kernelLayout = readLe32(buf + 76);
     out.chunkSectors = chunkSectors;
     out.raidDisks = raidDisks;
+    out.sizeSectors = readLe64(buf + 80);
     out.dataOffsetSectors = readLe64(buf + 128);
+    out.dataSizeSectors = readLe64(buf + 136);
+    out.superOffsetSectors = readLe64(buf + 144);
+    out.events = readLe64(buf + 200);
+    out.featureMap = readLe32(buf + 8);
     out.devNumber = readLe32(buf + 160);
     std::memcpy(out.setUuid, buf + 16, 16);
     if (out.devNumber < maxDev) out.role = readLe16(buf + kSb1Size + out.devNumber * 2);
@@ -808,6 +964,27 @@ bool readMdadmSuper1(DiskReader& reader, MdadmSuper1& out) {
         if (tryAt(offSec * 512)) return true;
     }
     return false;
+}
+
+std::vector<MdadmPartitionMember> detectMdArraysFromPartitions(DiskReader& reader) {
+    std::vector<MdadmPartitionMember> out;
+    if (!reader.isOpen()) return out;
+    uint32_t ss = reader.getSectorSize();
+    if (ss == 0) ss = 512;
+    if (ss < 512) return out;
+    const auto parts = collectRaidPartitionExtents(reader, ss);
+    std::shared_ptr<DiskReader> parent(&reader, [](DiskReader*) {});
+    for (const auto& part : parts) {
+        if (part.startSector > UINT64_MAX / ss || part.sizeSectors > UINT64_MAX / ss) continue;
+        const uint64_t off = part.startSector * ss;
+        const uint64_t len = part.sizeSectors * ss;
+        auto view = makeExtentReader(parent, off, len);
+        if (!view) continue;
+        MdadmSuper1 sb;
+        if (!readMdadmSuper1(*view, sb)) continue;
+        out.push_back({off, len, part.partitionIndex, sb});
+    }
+    return out;
 }
 
 raid_layout::Raid5Algorithm raid5AlgoFromMdadmLayout(uint32_t kernelLayout) {

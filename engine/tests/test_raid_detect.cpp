@@ -701,7 +701,7 @@ uint32_t mdadmSb1Csum(uint8_t* sb, uint32_t maxDev) {
 void plantMdadm1x(std::vector<uint8_t>& img, uint64_t sbByteOff, uint64_t superOffsetSectors,
                   uint32_t level, uint32_t kernelLayout, uint32_t chunkSectors,
                   uint32_t raidDisks, uint64_t dataOff, uint32_t devNumber, uint16_t role,
-                  const uint8_t uuid[16]) {
+                  const uint8_t uuid[16], uint64_t dataSize = 0) {
     ASSERT_GE(img.size(), sbByteOff + kSb1Size + raidDisks * 2);
     uint8_t* sb = img.data() + sbByteOff;
     std::memset(sb, 0, kSb1Size + raidDisks * 2);
@@ -710,9 +710,11 @@ void plantMdadm1x(std::vector<uint8_t>& img, uint64_t sbByteOff, uint64_t superO
     std::memcpy(sb + 16, uuid, 16);
     wr32(sb + 72, level);
     wr32(sb + 76, kernelLayout);
+    wr64(sb + 80, dataSize);
     wr32(sb + 88, chunkSectors);
     wr32(sb + 92, raidDisks);
     wr64(sb + 128, dataOff);
+    wr64(sb + 136, dataSize);
     wr64(sb + 144, superOffsetSectors);
     wr32(sb + 160, devNumber);
     wr32(sb + 220, raidDisks);
@@ -842,6 +844,77 @@ void plantDdf(std::vector<uint8_t>& img, uint16_t nmem, uint8_t prl, uint8_t rlq
     fillDdfHeader(img.data() + primary * 512, primary, 1, 1, 1);
     fillDdfVd(img.data() + (primary + 1) * 512, nmem, prl, rlq, chunkShift);
     fillDdfHeader(img.data() + (secs - 1) * 512, primary, 1, 1, 0);
+}
+
+void writeMbrEntry(uint8_t* entry, uint8_t type, uint32_t start, uint32_t size) {
+    std::memset(entry, 0, 16);
+    entry[4] = type;
+    wr32(entry + 8, start);
+    wr32(entry + 12, size);
+}
+
+std::vector<uint8_t> buildMbrWithLogicalMdadmPartitions() {
+    constexpr uint32_t kDiskSectors = 32768;
+    constexpr uint32_t kSystemStart = 2048;
+    constexpr uint32_t kSystemSize = 2048;
+    constexpr uint32_t kExtendedStart = 6144;
+    constexpr uint32_t kExtendedSize = 20480;
+    constexpr uint32_t kLogical0Start = 8192;
+    constexpr uint32_t kLogical1Start = 16384;
+    constexpr uint32_t kMdPartSize = 4096;
+    std::vector<uint8_t> img(static_cast<size_t>(kDiskSectors) * 512, 0);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    writeMbrEntry(img.data() + 446, 0xFD, kSystemStart, kSystemSize);
+    writeMbrEntry(img.data() + 446 + 16, 0x05, kExtendedStart, kExtendedSize);
+    writeMbrEntry(img.data() + 446 + 32, 0x83, 30000, 1000); // non-RAID: ignored
+
+    uint8_t* ebr0 = img.data() + static_cast<size_t>(kExtendedStart) * 512;
+    ebr0[510] = 0x55;
+    ebr0[511] = 0xAA;
+    writeMbrEntry(ebr0 + 446, 0xFD, kLogical0Start - kExtendedStart, kMdPartSize);
+    writeMbrEntry(ebr0 + 446 + 16, 0x05, 8192, 8192);
+
+    constexpr uint32_t kEbr1 = kExtendedStart + 8192;
+    uint8_t* ebr1 = img.data() + static_cast<size_t>(kEbr1) * 512;
+    ebr1[510] = 0x55;
+    ebr1[511] = 0xAA;
+    writeMbrEntry(ebr1 + 446, 0xFD, kLogical1Start - kEbr1, kMdPartSize);
+
+    const uint8_t systemUuid[16] = {0xA0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t dataUuid0[16] = {0xB0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t dataUuid1[16] = {0xC0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    plantMdadm1x(img, static_cast<uint64_t>(kSystemStart) * 512 + 4096, 8,
+                 1, 0, 0, 2, 16, 0, 0, systemUuid, 1024);
+    plantMdadm1x(img, static_cast<uint64_t>(kLogical0Start) * 512 + 4096, 8,
+                 5, 2, 128, 3, 16, 0, 0, dataUuid0, 2048);
+    plantMdadm1x(img, static_cast<uint64_t>(kLogical1Start) * 512 + 4096, 8,
+                 5, 2, 128, 3, 16, 1, 1, dataUuid1, 2048);
+    return img;
+}
+
+std::vector<uint8_t> buildGptWithMdadmPartition() {
+    constexpr uint32_t kDiskSectors = 8192;
+    constexpr uint32_t kPartStart = 2048;
+    constexpr uint32_t kPartSize = 4096;
+    std::vector<uint8_t> img(static_cast<size_t>(kDiskSectors) * 512, 0);
+    uint8_t* hdr = img.data() + 512;
+    std::memcpy(hdr, "EFI PART", 8);
+    wr64(hdr + 72, 2);
+    wr32(hdr + 80, 128);
+    wr32(hdr + 84, 128);
+    static const uint8_t kLinuxRaidGuid[16] = {
+        0x0F, 0x88, 0x9D, 0xA1, 0xFC, 0x05, 0x3B, 0x4D,
+        0xA0, 0x06, 0x74, 0x3F, 0x0F, 0x84, 0x91, 0x1E,
+    };
+    uint8_t* entry = img.data() + 2 * 512;
+    std::memcpy(entry, kLinuxRaidGuid, 16);
+    wr64(entry + 32, kPartStart);
+    wr64(entry + 40, kPartStart + kPartSize - 1);
+    const uint8_t uuid[16] = {0xD0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    plantMdadm1x(img, static_cast<uint64_t>(kPartStart) * 512 + 4096, 8,
+                 5, 2, 128, 3, 16, 2, 2, uuid, 2048);
+    return img;
 }
 
 } // namespace
@@ -1129,4 +1202,47 @@ TEST(RaidDetect, DetectsLinearFromMdadm) {
     EXPECT_EQ(g.blockSize, 0u);
     EXPECT_EQ(g.dataOffsetSectors, 16u);
     EXPECT_GE(g.confidence, 0.99);
+}
+
+TEST(RaidDetect, DetectsMdadmSuperblocksInsideMbrLogicalPartitions) {
+    auto img = buildMbrWithLogicalMdadmPartitions();
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    const auto parts = detectMdArraysFromPartitions(reader);
+    ASSERT_EQ(parts.size(), 3u);
+    EXPECT_EQ(parts[0].partitionOffsetBytes, 2048ull * 512ull);
+    EXPECT_EQ(parts[0].partitionIndex, 1u);
+    EXPECT_EQ(parts[0].super.level, 1);
+    EXPECT_EQ(parts[0].super.chunkSectors, 0u); // RAID1 carries no meaningful chunk size
+    EXPECT_EQ(parts[0].super.sizeSectors, 1024u);
+    EXPECT_EQ(parts[0].super.dataSizeSectors, 1024u);
+    EXPECT_EQ(parts[1].partitionOffsetBytes, 8192ull * 512ull);
+    EXPECT_EQ(parts[1].partitionIndex, 5u);
+    EXPECT_EQ(parts[1].super.level, 5);
+    EXPECT_EQ(parts[1].super.role, 0u);
+    EXPECT_EQ(parts[2].partitionOffsetBytes, 16384ull * 512ull);
+    EXPECT_EQ(parts[2].partitionIndex, 6u);
+    EXPECT_EQ(parts[2].super.role, 1u);
+    EXPECT_EQ(parts[2].super.superOffsetSectors, 8u);
+}
+
+TEST(RaidDetect, DetectsMdadmSuperblockInsideGptLinuxRaidPartition) {
+    auto img = buildGptWithMdadmPartition();
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    const auto parts = detectMdArraysFromPartitions(reader);
+    ASSERT_EQ(parts.size(), 1u);
+    EXPECT_EQ(parts[0].partitionOffsetBytes, 2048ull * 512ull);
+    EXPECT_EQ(parts[0].partitionSizeBytes, 4096ull * 512ull);
+    EXPECT_EQ(parts[0].partitionIndex, 1u);
+    EXPECT_EQ(parts[0].super.level, 5);
+    EXPECT_EQ(parts[0].super.role, 2u);
+    EXPECT_EQ(parts[0].super.dataSizeSectors, 2048u);
+}
+
+TEST(RaidDetect, PlainMbrWithoutRaidPartitionsFindsNoMdArrays) {
+    auto img = testfix::buildMbrDiskWithFatPartition(testfix::buildFat16Volume(), 2048);
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    EXPECT_TRUE(detectMdArraysFromPartitions(reader).empty());
 }

@@ -51,7 +51,12 @@ struct MdadmSuper1 {
     uint32_t kernelLayout = 0;
     uint32_t chunkSectors = 0;
     uint32_t raidDisks = 0;
+    uint64_t sizeSectors = 0;       // component sectors used by the array
     uint64_t dataOffsetSectors = 0;
+    uint64_t dataSizeSectors = 0;
+    uint64_t superOffsetSectors = 0;
+    uint64_t events = 0;
+    uint32_t featureMap = 0;
     uint32_t devNumber = 0;
     uint16_t role = 0xffff;
     uint8_t setUuid[16]{};
@@ -60,6 +65,19 @@ struct MdadmSuper1 {
 bool parseMdadmSuper1(const uint8_t* buf, size_t n, MdadmSuper1& out);
 bool readMdadmSuper1(DiskReader& reader, MdadmSuper1& out);
 raid_layout::Raid5Algorithm raid5AlgoFromMdadmLayout(uint32_t kernelLayout);
+
+// mdadm superblock found inside a partition. Offsets are relative to the
+// whole disk; the superblock itself is read through a partition-bounded view.
+struct MdadmPartitionMember {
+    uint64_t partitionOffsetBytes = 0;
+    uint64_t partitionSizeBytes = 0;
+    uint32_t partitionIndex = 0;
+    MdadmSuper1 super;
+};
+
+// Probe Linux-RAID partitions (MBR type 0xFD, including logical partitions,
+// or the Linux RAID GPT type) on one disk for mdadm v1 superblocks.
+std::vector<MdadmPartitionMember> detectMdArraysFromPartitions(DiskReader& reader);
 
 // Intel IMSM MPB — mdadm super-intel.c. Anchor at dsize-2*512.
 // Signature "Intel Raid ISM Cfg Sig. "; checksum = sum of le32 words minus field.
