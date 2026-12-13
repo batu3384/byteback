@@ -6,6 +6,8 @@
 #include "recovery/validation.h"
 #include <gtest/gtest.h>
 #include <cstring>
+#include <algorithm>
+#include <fstream>
 #include <filesystem>
 #include <vector>
 
@@ -381,4 +383,208 @@ TEST(RefsParser, UnreadProbeDataClusterIsNotSentinelWhenPageParsed) {
     }, &running));
     EXPECT_TRUE(sawFile);
     EXPECT_FALSE(sawUnread) << "unread non-metadata cluster after a parsed page is not an empty listing";
+}
+
+// ---------------------------------------------------------------------------
+// Checkpointed ministore walk (synthetic v3.4 image)
+// ---------------------------------------------------------------------------
+
+#include "refs_v3_fixture.h"
+
+namespace {
+
+struct RefsV3ScanResult {
+    std::vector<FileRecord> files;
+    std::string volPath;
+};
+
+RefsV3ScanResult scanV3Image(std::vector<uint8_t> img, DiskReader& out) {
+    out.attachMemoryVolume(std::move(img));
+    RefsV3ScanResult res;
+    std::atomic<bool> running{true};
+    RefsParser refs;
+    refs.scan(out, [&](const FileRecord& fr) {
+        if (fr.source == "refs_volume") {
+            res.volPath = fr.path;
+        } else if (fr.id >= 0 && !fr.name.empty()) {
+            res.files.push_back(fr);
+        }
+    }, &running);
+    return res;
+}
+
+const FileRecord* findFile(const RefsV3ScanResult& res, const std::string& path) {
+    for (const auto& f : res.files) {
+        if (f.path == path) return &f;
+    }
+    return nullptr;
+}
+
+std::vector<uint8_t> makePattern(size_t n, uint8_t seed) {
+    std::vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(seed + i * 7);
+    return out;
+}
+
+} // namespace
+
+TEST(RefsV3Tree, WalksCheckpointTreeAndListsFiles) {
+    const char hello[] = "Hello, ReFS!";
+    std::vector<uint8_t> helloPayload(hello, hello + sizeof(hello) - 1);
+    std::vector<uint8_t> ext1 = makePattern(8192, 3);
+    std::vector<uint8_t> ext2 = makePattern(4096, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 9000);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+
+    EXPECT_EQ(res.volPath, "/refs-tree/");
+
+    const FileRecord* hello_rec = findFile(res, "/hello.txt");
+    ASSERT_NE(hello_rec, nullptr) << "resident file missing from tree walk";
+    EXPECT_EQ(hello_rec->source, "refs_file");
+    EXPECT_EQ(hello_rec->sizeBytes, sizeof(hello) - 1);
+    ASSERT_EQ(hello_rec->residentData.size(), sizeof(hello) - 1);
+    EXPECT_TRUE(std::equal(hello_rec->residentData.begin(), hello_rec->residentData.end(), hello));
+
+    const FileRecord* nested = findFile(res, "/subdir/nested.bin");
+    ASSERT_NE(nested, nullptr) << "nested non-resident file missing";
+    EXPECT_EQ(nested->sizeBytes, 9000u);
+    ASSERT_EQ(nested->runs.size(), 2u);
+}
+
+TEST(RefsV3Tree, ContainerTranslationResolvesDataRuns) {
+    const char hello[] = "x";
+    std::vector<uint8_t> helloPayload(hello, hello + 1);
+    std::vector<uint8_t> ext1 = makePattern(8192, 3);
+    std::vector<uint8_t> ext2 = makePattern(4096, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 9000);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+    const FileRecord* nested = findFile(res, "/subdir/nested.bin");
+    ASSERT_NE(nested, nullptr);
+    ASSERT_EQ(nested->runs.size(), 2u);
+
+    // Virtual band 1 block 0 -> physical cluster 100; block 3 -> cluster 103.
+    using L = refsfixture::V3Layout;
+    EXPECT_EQ(nested->runs[0].startSector, L::kDataPhysBase * refsfixture::kCluster / 512);
+    EXPECT_EQ(nested->runs[0].sectorCount, 2u * refsfixture::kCluster / 512);
+    EXPECT_EQ(nested->runs[1].startSector, (L::kDataPhysBase + 3) * refsfixture::kCluster / 512);
+}
+
+TEST(RefsV3Tree, RootDirNodeSpansMultipleFragments) {
+    // 3900-byte resident payload pushes the root directory node body past the
+    // first 4 KiB fragment — the parser must assemble fragments 50+51.
+    std::vector<uint8_t> helloPayload = makePattern(3900, 11);
+    std::vector<uint8_t> ext1 = makePattern(64, 3);
+    std::vector<uint8_t> ext2 = makePattern(64, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 64);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+    const FileRecord* hello_rec = findFile(res, "/hello.txt");
+    ASSERT_NE(hello_rec, nullptr) << "multi-fragment directory node not assembled";
+    EXPECT_EQ(hello_rec->residentData.size(), 3900u);
+    EXPECT_TRUE(std::equal(hello_rec->residentData.begin(), hello_rec->residentData.end(),
+                           helloPayload.begin()));
+
+    // The second directory entry lives past the fragment boundary.
+    const FileRecord* nested = findFile(res, "/subdir/nested.bin");
+    EXPECT_NE(nested, nullptr);
+}
+
+TEST(RefsV3Tree, OlderCheckpointYieldsDeletedFilesAtLowerConfidence) {
+    const char hello[] = "y";
+    std::vector<uint8_t> helloPayload(hello, hello + 1);
+    std::vector<uint8_t> ext1 = makePattern(64, 3);
+    std::vector<uint8_t> ext2 = makePattern(64, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 64);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+
+    const FileRecord* del = findFile(res, "/deleted.txt");
+    ASSERT_NE(del, nullptr) << "deleted file from older checkpoint missing";
+    EXPECT_EQ(del->source, "refs_file_stale");
+    EXPECT_LE(del->confidence, 48);
+    const char want[] = "I was deleted";
+    ASSERT_EQ(del->residentData.size(), sizeof(want) - 1);
+    EXPECT_TRUE(std::equal(del->residentData.begin(), del->residentData.end(), want));
+
+    // Files present in both checkpoints must appear once, at primary confidence.
+    int helloCount = 0;
+    for (const auto& f : res.files) {
+        if (f.path == "/hello.txt") {
+            ++helloCount;
+            EXPECT_EQ(f.confidence, 85);
+        }
+    }
+    EXPECT_EQ(helloCount, 1);
+}
+
+TEST(RefsV3Tree, RecoversNestedFileByteExactAcrossContainers) {
+    const char hello[] = "z";
+    std::vector<uint8_t> helloPayload(hello, hello + 1);
+    std::vector<uint8_t> ext1 = makePattern(8192, 3);
+    std::vector<uint8_t> ext2 = makePattern(4096, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 9000);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+    const FileRecord* nested = findFile(res, "/subdir/nested.bin");
+    ASSERT_NE(nested, nullptr);
+
+    const auto dest = (std::filesystem::temp_directory_path() / "byteback_refs_v3_out").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dest, ec);
+    std::filesystem::create_directories(dest);
+    RecoveryEngine engine;
+    auto rec = engine.recoverFile(reader, *nested, dest);
+    ASSERT_TRUE(rec.success) << rec.error;
+
+    const std::string outPath = dest + "/nested.bin";
+    std::ifstream in(outPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_EQ(got.size(), 9000u);
+    // First 8192 bytes from extent 1, bytes 8192..9000 from extent 2.
+    EXPECT_TRUE(std::equal(got.begin(), got.begin() + 8192, ext1.begin()));
+    EXPECT_TRUE(std::equal(got.begin() + 8192, got.end(), ext2.begin()));
+    in.close();
+    std::filesystem::remove_all(dest, ec);
+}
+
+TEST(RefsV3Tree, BranchNodesRecurseToLeaves) {
+    // Rebuild the objects tree as a two-level tree: root (level 1) with one
+    // branch record pointing at the leaf. Everything else unchanged.
+    const char hello[] = "q";
+    std::vector<uint8_t> helloPayload(hello, hello + 1);
+    std::vector<uint8_t> ext1 = makePattern(64, 3);
+    std::vector<uint8_t> ext2 = makePattern(64, 91);
+    std::vector<uint8_t> img = refsfixture::buildImage(helloPayload, ext1, ext2, 64);
+
+    using namespace refsfixture;
+    using L = V3Layout;
+
+    // Leaf at cluster 45 holding both object records; branch root at 40.
+    Rec objRoot;
+    objRoot.key = objectKey(L::kObjRoot);
+    objRoot.val = objectValue(L::kRootDirA, L::kRootDirB);
+    Rec objSubdir;
+    objSubdir.key = objectKey(L::kObjSubdir);
+    objSubdir.val = objectValue(L::kSubDir);
+    std::vector<uint8_t> leafBody = buildNodeBody(0, 0x02, {}, {objRoot, objSubdir});
+    writeMetaBlock(img, 45, "MSB+", 45, leafBody);
+
+    Rec branch;
+    branch.key = objectKey(0); // branch keys are separators; content irrelevant
+    branch.val = blockRef(45); // branch value = block reference at +0
+    std::vector<uint8_t> branchBody = buildNodeBody(1, 0x03, {}, {branch});
+    writeMetaBlock(img, L::kObjectsRoot, "MSB+", L::kObjectsRoot, branchBody);
+
+    DiskReader reader;
+    RefsV3ScanResult res = scanV3Image(std::move(img), reader);
+    EXPECT_NE(findFile(res, "/hello.txt"), nullptr) << "branch recursion failed";
+    EXPECT_NE(findFile(res, "/subdir/nested.bin"), nullptr);
 }
