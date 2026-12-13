@@ -29,10 +29,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
             cpio debootstrap debian-archive-keyring curl xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
+          # ubuntu-22.04's debian keyring predates the current bookworm signing key.
+          KEYRINGURL=$(curl -fsSL "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/" | grep -oE 'debian-archive-keyring_[^"]+deb12[^"]*_all\.deb' | sort -V | tail -1)
+          curl -fsSL -o /tmp/keyring.deb "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRINGURL"
+          sudo dpkg -i /tmp/keyring.deb
           # ubuntu's live-build 3.0~a57 fork predates bookworm; install debian's
           # modern live-build instead (single noarch deb, deps: cpio debootstrap).
-          DEBURL=$(curl -fsSL "http://deb.debian.org/debian/pool/main/l/live-build/" | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
-          curl -fsSL -o /tmp/lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL"
+          DEBURL=$(curl -fsSL "https://deb.debian.org/debian/pool/main/l/live-build/" | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
+          curl -fsSL -o /tmp/lb.deb "https://deb.debian.org/debian/pool/main/l/live-build/$DEBURL"
           sudo dpkg -i --force-depends /tmp/lb.deb
           lb --version
 

@@ -131,6 +131,8 @@ cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
 # the full screen. sshd is absent — this media is console-only by design.
 echo BYTEBACK_XSESSION_RAN > /dev/ttyS0 2>/dev/null || true
 echo BYTEBACK_X_STARTED > /dev/ttyS0 2>/dev/null || true
+# Minimal rescue X has no accelerated DRM path; force Mesa swrast so Qt Quick always gets GL.
+export LIBGL_ALWAYS_SOFTWARE=1
 openbox-session &
 echo BYTEBACK_OPENBOX_STARTED > /dev/ttyS0 2>/dev/null || true
 /opt/byteback/byteback-shell -platform xcb >/dev/ttyS0 2>&1 &
