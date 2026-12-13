@@ -6,10 +6,10 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: syslinux copy logic
+      - name: syslinux copy source logic
         run: |
           set +e
           sudo apt-get update -qq
           sudo apt-get install -y -qq live-build isolinux > /dev/null 2>&1
-          echo "=== lb_binary_syslinux full copy section ==="
-          sed -n '300,400p' /usr/lib/live/build/lb_binary_syslinux 2>/dev/null | cut -c1-140
+          echo "=== lb_binary_syslinux lines 1-160 ==="
+          sed -n '1,160p' /usr/lib/live/build/lb_binary_syslinux 2>/dev/null | grep -nE 'cp|_TARGET|syslinux|/usr|chroot|LH_|LB_' | cut -c1-140
