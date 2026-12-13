@@ -1009,6 +1009,16 @@ std::string shrExpansionVgText() {
         "pv1 { id = \"BBBBBB-BBBB-BBBB-BBBB-BBBB-BBBB-BBBBBB\" pe_start = 2048 }\n"
         "}\n"
         "logical_volumes {\n"
+        "syno_vg_reserved_area {\n"
+        "segment_count = 1\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 1\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 0 ]\n"
+        "}\n"
+        "}\n"
         "data {\n"
         "segment_count = 2\n"
         "segment1 {\n"
@@ -1016,7 +1026,7 @@ std::string shrExpansionVgText() {
         "extent_count = 8\n"
         "type = \"striped\"\n"
         "stripe_count = 1\n"
-        "stripes = [ \"pv0\", 0 ]\n"
+        "stripes = [ \"pv0\", 1 ]\n"
         "}\n"
         "segment2 {\n"
         "start_extent = 8\n"
@@ -1088,7 +1098,7 @@ std::vector<std::vector<uint8_t>> buildShrRaid1ExpansionImages() {
     const size_t half = ext4.size() / 2;
     const std::vector<uint8_t> first(ext4.begin(), ext4.begin() + static_cast<std::ptrdiff_t>(half));
     const std::vector<uint8_t> second(ext4.begin() + static_cast<std::ptrdiff_t>(half), ext4.end());
-    const auto pv0 = buildShrPvImage('A', first, 0);
+    const auto pv0 = buildShrPvImage('A', first, 1);
     const auto pv1 = buildShrPvImage('B', second, 0);
     const size_t payloadOff = static_cast<size_t>(kShrDataPartStart + kShrDataOffsetSectors) * 512;
     std::memcpy(images[0].data() + payloadOff, pv0.data(), pv0.size());
@@ -1449,6 +1459,37 @@ TEST(RaidDetect, DetectsMdadmSuperblockInsideGptLinuxRaidPartition) {
     EXPECT_EQ(parts[0].super.level, 5);
     EXPECT_EQ(parts[0].super.role, 2u);
     EXPECT_EQ(parts[0].super.dataSizeSectors, 2048u);
+}
+
+TEST(RaidDetect, DetectsMdadm11And10InsidePartitions) {
+    constexpr uint32_t kPart11Start = 2048;
+    constexpr uint32_t kPart10Start = 8192;
+    constexpr uint32_t kPartSize = 4096;
+    std::vector<uint8_t> img(16384ull * 512ull, 0);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    writeMbrEntry(img.data() + 446, 0xFD, kPart11Start, kPartSize);
+    writeMbrEntry(img.data() + 446 + 16, 0xFD, kPart10Start, kPartSize);
+
+    const uint8_t uuid11[16] = {0x11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t uuid10[16] = {0x10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    plantMdadm1x(img, static_cast<uint64_t>(kPart11Start) * 512, 0,
+                 1, 0, 0, 2, 16, 0, 0, uuid11, 1024);
+    constexpr uint64_t partBytes = static_cast<uint64_t>(kPartSize) * 512;
+    const uint64_t sb10PartitionOff = (partBytes - 8192) & ~uint64_t(4095);
+    plantMdadm1x(img, static_cast<uint64_t>(kPart10Start) * 512 + sb10PartitionOff,
+                 sb10PartitionOff / 512, 5, 2, 128, 3, 16, 1, 1, uuid10, 2048);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    const auto parts = detectMdArraysFromPartitions(reader);
+    ASSERT_EQ(parts.size(), 2u);
+    EXPECT_EQ(parts[0].partitionIndex, 1u);
+    EXPECT_EQ(parts[0].super.superOffsetSectors, 0u);
+    EXPECT_EQ(parts[0].super.level, 1);
+    EXPECT_EQ(parts[1].partitionIndex, 2u);
+    EXPECT_EQ(parts[1].super.superOffsetSectors, sb10PartitionOff / 512);
+    EXPECT_EQ(parts[1].super.level, 5);
 }
 
 TEST(RaidDetect, PlainMbrWithoutRaidPartitionsFindsNoMdArrays) {

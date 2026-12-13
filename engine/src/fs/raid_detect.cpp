@@ -1263,6 +1263,7 @@ std::shared_ptr<VirtualRaid> assembleShrFromOpenDisks(const std::vector<DiskRead
 
     for (const auto& source : metadata) {
         for (const auto& lv : source.lvs) {
+            if (lv.name == "syno_vg_reserved_area") continue; // DSM pool metadata, not a user volume
             if (lv.linearSegments.empty()) continue;
             auto volume = assembleLvmLinearLv(pvs, lv);
             if (volume) return volume;
