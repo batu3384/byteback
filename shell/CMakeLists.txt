@@ -26,6 +26,13 @@ endif()
 # The pinned Qt 6.8.3 install ships its module imports only as Debug and
 # RelWithDebInfo; Release builds map to the optimized RelWithDebInfo libraries.
 set(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)
+if(UNIX AND NOT APPLE)
+  # Pre-seed the real FindOpenGL targets before Qt6Gui's config runs: the aqt
+  # Qt6 build shadows CMake's module with its own older copy, which leaves
+  # OpenGL::OpenGL/OpenGL::GLX without IMPORTED_LOCATION on ubuntu-26.04.
+  # Targets that already exist are not recreated by Qt's copy.
+  find_package(OpenGL QUIET)
+endif()
 find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2)
 qt_standard_project_setup()
 qt_policy(SET QTP0001 NEW)
