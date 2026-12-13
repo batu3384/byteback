@@ -8,12 +8,16 @@ jobs:
     steps:
       - name: lb-probe
         run: |
+          set +e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq live-build xorriso isolinux syslinux-common > /dev/null 2>&1
-          lb --version 2>&1 | head -2
-          dpkg -l live-build 2>/dev/null | tail -1
+          sudo apt-get install -y -qq live-build > /dev/null 2>&1
           mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          sudo lb config --distribution bookworm --architectures amd64 --binary-images iso-hybrid --debian-installer none --bootloaders "syslinux,grub-efi" --archive-areas "main contrib non-free-firmware" --linux-flavours amd64 --apt-recommends false --firmware-binary false --firmware-chroot false > /tmp/lb.log 2>&1
-          echo "full-line rc=$?"
-          cat /tmp/lb.log | head -4
-          sudo lb config --help 2>&1 | grep -oE '[-][-][a-z][a-z-]+' | sort -u | tr '\n' ' ' | head -c 1200
+          echo "--- option list ---"
+          zcat /usr/share/man/man1/lb_config.1.gz 2>/dev/null | grep -oE 'fB\--[a-z][a-z-]+' | sed 's/fB\//' | sort -u | tr '\n' ' ' | head -c 2500
+          echo
+          echo "--- firmware/bootloader/linux-flavours validity ---"
+          for opt in bootloaders firmware-binary firmware-chroot linux-flavours debian-installer bootappend-live archive-areas mirror-bootstrap apt-recommends iso-application; do
+            sudo lb config --$opt x >/dev/null 2>&1
+            echo "$opt rc=$?"
+            rm -rf config
+          done
