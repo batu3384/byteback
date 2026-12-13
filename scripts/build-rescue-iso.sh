@@ -203,6 +203,7 @@ EOF
 # boots BIOS-only via the default syslinux (the QEMU gate exercises exactly
 # that path); upgrade to grub-efi when a newer live-build is available.
 lb config \
+  --mode debian \
   --distribution bookworm \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \

@@ -6,14 +6,20 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: mirror option validity
+      - name: kernel package resolution
         run: |
           set +e
           sudo apt-get update -qq
           sudo apt-get install -y -qq live-build > /dev/null 2>&1
           mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          for opt in keyring-packages bootstrap-flavour mode; do
-            rm -rf config
-            sudo lb config --$opt x >/dev/null 2>&1
-            echo "$opt rc=$?"
-          done
+          echo "=== with --mode debian ==="
+          rm -rf config
+          sudo lb config --mode debian --distribution bookworm --binary-images iso-hybrid --linux-flavours amd64 >/dev/null 2>&1
+          grep -rhoE 'linux-image[a-z0-9.-]*|linux-amd64' config/ 2>/dev/null | sort -u | head -5
+          grep -rh 'LB_LINUX_FLAVOURS\|LB_MODE\|LB_LINUX_PACKAGES' config/ 2>/dev/null | sort -u | head -6
+          echo "=== without mode ==="
+          rm -rf config
+          sudo lb config --distribution bookworm --binary-images iso-hybrid --linux-flavours amd64 >/dev/null 2>&1
+          grep -rh 'LB_LINUX_FLAVOURS\|LB_MODE\|LB_LINUX_PACKAGES' config/ 2>/dev/null | sort -u | head -6
+          echo "=== live-build functions: kernel package naming ==="
+          grep -rn 'linux-image\|linux-\${' /usr/share/live/build/functions/*.sh /usr/lib/live/build/*.sh 2>/dev/null | grep -iE 'package|image' | head -5
