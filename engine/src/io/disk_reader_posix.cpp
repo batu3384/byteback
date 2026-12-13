@@ -236,6 +236,7 @@ void DiskReader::closeDriveUnlocked() {
     for (size_t i = 0; i < sizeof(xtsKey_); ++i) p[i] = 0;
     xtsFromBytes_ = 0;
     xtsUnitBytes_ = 0;
+    xtsTweakUnitBytes_ = 0;
 }
 
 void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
@@ -422,6 +423,11 @@ void DiskReader::setXtsUnitBytes(uint32_t unitBytes) {
     xtsUnitBytes_ = unitBytes;
 }
 
+void DiskReader::setXtsTweakUnitBytes(uint32_t unitBytes) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    xtsTweakUnitBytes_ = unitBytes;
+}
+
 uint64_t DiskReader::xtsDecryptFromBytes() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
     return xtsFromBytes_;
@@ -434,6 +440,7 @@ void DiskReader::clearXtsFvek() {
     for (size_t i = 0; i < sizeof(xtsKey_); ++i) p[i] = 0;
     xtsFromBytes_ = 0;
     xtsUnitBytes_ = 0;
+    xtsTweakUnitBytes_ = 0;
 }
 
 bool DiskReader::hasXtsFvek() const {
@@ -467,6 +474,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     uint8_t len = 0;
     uint64_t from = 0;
     uint32_t unit = 0;
+    uint32_t tweakUnit = 0;
     uint8_t vek[32]{};
     bool vekSet = false;
     {
@@ -474,6 +482,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
         len = src.xtsKeyLen_;
         from = src.xtsFromBytes_;
         unit = src.xtsUnitBytes_;
+        tweakUnit = src.xtsTweakUnitBytes_;
         if (len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
         vekSet = src.apfsVekSet_;
         if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
@@ -482,6 +491,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
         setXtsFvek(key, len);
         setXtsDecryptFrom(from);
         setXtsUnitBytes(unit);
+        setXtsTweakUnitBytes(tweakUnit);
     } else {
         clearXtsFvek();
     }
@@ -492,25 +502,6 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;
     volatile uint8_t* q = vek;
     for (size_t i = 0; i < sizeof(vek); ++i) q[i] = 0;
-}
-
-void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {
-    if (xtsKeyLen_ != 32 && xtsKeyLen_ != 64) return;
-    if (!buffer || sizeBytes == 0) return;
-    uint32_t ss = xtsUnitBytes_ ? xtsUnitBytes_ : (sectorSize_ ? sectorSize_ : 512);
-    if (ss == 0 || ss % 16 != 0) return;
-    for (uint32_t o = 0; o + ss <= sizeBytes; o += ss) {
-        const uint64_t abs = offsetBytes + o;
-        if (abs < xtsFromBytes_) continue;
-        uint64_t sec = (abs - xtsFromBytes_) / ss;
-        uint8_t tweak[16] = {};
-        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(sec >> (8 * i));
-        if (xtsKeyLen_ == 32) {
-            crypto::xtsAes128Crypt(xtsKey_, tweak, buffer + o, buffer + o, ss, false);
-        } else {
-            crypto::xtsAes256Crypt(xtsKey_, tweak, buffer + o, buffer + o, ss, false);
-        }
-    }
 }
 
 ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {

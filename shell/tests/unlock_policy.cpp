@@ -34,7 +34,9 @@ void encryptedSourceNeedsASecret()
 void kindFollowsContainerAndSecretShape()
 {
     check(unlockKindFor(BB_ENCRYPTION_LUKS1, QStringLiteral("passphrase")) == BB_UNLOCK_LUKS1,
-          "LUKS takes a passphrase");
+          "LUKS1 takes a passphrase");
+    check(unlockKindFor(BB_ENCRYPTION_LUKS2, QStringLiteral("passphrase")) == BB_UNLOCK_LUKS2,
+          "LUKS2 takes a passphrase");
     check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("correct horse")) == BB_UNLOCK_BITLOCKER_PASSWORD,
           "BitLocker takes a password");
     check(unlockKindFor(BB_ENCRYPTION_BITLOCKER,
@@ -44,6 +46,8 @@ void kindFollowsContainerAndSecretShape()
     check(unlockKindFor(BB_ENCRYPTION_FILEVAULT2, QStringLiteral("user password")) ==
               BB_UNLOCK_FILEVAULT2_PASSWORD,
           "FileVault2 takes the user password as-is");
+    check(unlockKindFor(BB_ENCRYPTION_VERACRYPT, QStringLiteral("password")) == BB_UNLOCK_VERACRYPT,
+          "explicit VeraCrypt sources take a password");
     check(unlockKindFor(BB_ENCRYPTION_FILEVAULT2, QString()) == -1, "FileVault2 needs a secret");
 }
 

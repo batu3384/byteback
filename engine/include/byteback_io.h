@@ -364,6 +364,7 @@ public:
     bool setXtsFvek128(const uint8_t* key32, size_t n);
     void setXtsDecryptFrom(uint64_t byteOffset);
     void setXtsUnitBytes(uint32_t unitBytes);
+    void setXtsTweakUnitBytes(uint32_t unitBytes);
     uint64_t xtsDecryptFromBytes() const;
     void clearXtsFvek();
     bool hasXtsFvek() const;
@@ -416,6 +417,7 @@ private:
     uint8_t xtsKeyLen_ = 0; // 0=off, 32=AES-128-XTS, 64=AES-256-XTS
     uint64_t xtsFromBytes_ = 0; // ciphertext starts here (LUKS payload); tweak 0
     uint32_t xtsUnitBytes_ = 0; // 0 = use sectorSize_; LUKS1 sets 512 for 4Kn drives
+    uint32_t xtsTweakUnitBytes_ = 0; // 0 = same as data unit; LUKS2 plain64 uses 512
 
     void maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer);
 };

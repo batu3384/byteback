@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace byteback {
-namespace {
+namespace luksdetail {
 
 constexpr char kMagic[6] = {'L', 'U', 'K', 'S', '\xba', '\xbe'};
 constexpr uint32_t kKeyEnabled = 0x00AC71F3;
@@ -100,6 +100,12 @@ void xtsSector(const uint8_t* key, size_t keyBytes, uint64_t sector, uint8_t* se
     else xts128Sector(key, sector, sec, enc);
 }
 
+} // namespace luksdetail
+
+using namespace luksdetail;
+
+namespace {
+
 bool cstrField(const uint8_t* p, size_t n, const char* want) {
     const size_t w = std::strlen(want);
     if (w >= n) return false;
@@ -115,7 +121,8 @@ bool looksLikeLuks1(const uint8_t* p, size_t n) {
 bool applyLuksMasterKey(DiskReader& reader, const LuksUnlockResult& unlocked) {
     if (!unlocked.success || unlocked.masterKey.empty()) return false;
     if (!reader.setXtsFvek(unlocked.masterKey.data(), unlocked.masterKey.size())) return false;
-    reader.setXtsUnitBytes(512);
+    reader.setXtsUnitBytes(unlocked.sectorSize ? unlocked.sectorSize : 512);
+    reader.setXtsTweakUnitBytes(512); // dm-crypt plain64 counts 512-byte sectors unless iv_large_sectors
     reader.setXtsDecryptFrom(unlocked.payloadOffsetBytes);
     return true;
 }

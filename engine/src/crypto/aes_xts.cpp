@@ -249,7 +249,7 @@ void buildAesNiSchedule(const uint8_t* rkBytes, int rounds, __m128i* encRk, __m1
 // AES-NI when the CPU supports it.
 bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int rounds,
                           const uint8_t tweak[16], const uint8_t* in, uint8_t* out,
-                          size_t len, bool encrypt) {
+                          size_t len, bool encrypt, uint32_t startCipherBlock) {
     if (!dataKey || !tweakKey || !tweak || !in || !out) return false;
     if (len == 0) return true;
     if (len % 16 != 0) return false;
@@ -276,6 +276,7 @@ bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int r
                                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweak)));
         uint8_t t[16];
         _mm_storeu_si128(reinterpret_cast<__m128i*>(t), tv);
+        for (uint32_t i = 0; i < startCipherBlock; ++i) xtsGfMul(t);
 
         for (size_t off = 0; off < len; off += 16) {
             const __m128i curT = _mm_loadu_si128(reinterpret_cast<const __m128i*>(t));
@@ -298,6 +299,7 @@ bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int r
 
     uint8_t t[16];
     aesBlockCrypt(tweakRk, rounds, tweak, t, false);
+    for (uint32_t i = 0; i < startCipherBlock; ++i) xtsGfMul(t);
     for (size_t off = 0; off < len; off += 16) {
         uint8_t block[16];
         for (int i = 0; i < 16; ++i) block[i] = static_cast<uint8_t>(in[off + i] ^ t[i]);
@@ -347,13 +349,25 @@ void aes256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out
 bool xtsAes128Crypt(const uint8_t key32[32], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
     if (!key32) return false;
-    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt);
+    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt, 0);
 }
 
 bool xtsAes256Crypt(const uint8_t key64[64], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
     if (!key64) return false;
-    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt);
+    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt, 0);
+}
+
+bool xtsAes128CryptAtBlock(const uint8_t key32[32], const uint8_t tweak[16], uint32_t startCipherBlock,
+                           const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
+    if (!key32) return false;
+    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt, startCipherBlock);
+}
+
+bool xtsAes256CryptAtBlock(const uint8_t key64[64], const uint8_t tweak[16], uint32_t startCipherBlock,
+                           const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
+    if (!key64) return false;
+    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt, startCipherBlock);
 }
 
 } // namespace crypto

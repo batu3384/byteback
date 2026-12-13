@@ -70,7 +70,9 @@ typedef enum {
   BB_UNLOCK_BITLOCKER_PASSWORD = 1, // BitLocker user password
   BB_UNLOCK_BITLOCKER_RECOVERY = 2, // BitLocker 48-digit recovery key
   BB_UNLOCK_LUKS1              = 3, // LUKS1 passphrase, for a container at the start of the source
-  BB_UNLOCK_FILEVAULT2_PASSWORD = 4 // FileVault2 user password or personal recovery key
+  BB_UNLOCK_FILEVAULT2_PASSWORD = 4, // FileVault2 user password or personal recovery key
+  BB_UNLOCK_LUKS2              = 5, // LUKS2 passphrase, for a container at the start of the source
+  BB_UNLOCK_VERACRYPT          = 6  // VeraCrypt password (explicit kind; no reliable magic exists)
 } bb_unlock_kind;
 
 typedef struct {
@@ -666,14 +668,16 @@ int bb_raid_preview_candidate(const char* const* source_ids, int count,
 
 // encryption detection
 typedef enum {
-  BB_ENCRYPTION_NONE     = 0, // no BitLocker or LUKS1 container at the start of the source
+  BB_ENCRYPTION_NONE     = 0, // no encrypted container with a reliable signature at the start of the source
   BB_ENCRYPTION_BITLOCKER = 1,
   BB_ENCRYPTION_LUKS1    = 2,
-  BB_ENCRYPTION_FILEVAULT2 = 3 // APFS container whose keybag holds an encrypted volume
+  BB_ENCRYPTION_FILEVAULT2 = 3, // APFS container whose keybag holds an encrypted volume
+  BB_ENCRYPTION_LUKS2    = 4,
+  BB_ENCRYPTION_VERACRYPT = 5 // reserved for explicitly identified VeraCrypt sources; no reliable magic exists
 } bb_encryption_kind;
 
 /*
- * Detect a BitLocker or LUKS1 container at the start of a source (drive id or
+ * Detect a BitLocker, LUKS1/LUKS2, or FileVault2 container at the start of a source (drive id or
  * image path). Encrypted partitions behind a partition table are not detected
  * here. Returns a bb_encryption_kind or a negative error.
  */

@@ -18,6 +18,7 @@
 // chain, which is only machine-checkable through VerifyAuditChainFile.
 #include "forensic/audit_logger.h"
 #include "fs/luks.h"
+#include "fs/veracrypt.h"
 
 #include <algorithm>
 #include <chrono>
@@ -2151,6 +2152,75 @@ TEST(ApiUnlock, LuksContainerScansWithThePassphrase) {
         if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) sawPng = true;
     }
     EXPECT_TRUE(sawPng) << "the decrypted payload was not scanned";
+}
+
+TEST(ApiUnlock, Luks2ContainerScansWithThePassphrase) {
+    ApiScanTemp tmp("byteback_api_unlock_luks2");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    for (const size_t sector : {size_t{3000}, size_t{3500}})
+        std::memcpy(fatVol.data() + sector * size_t{512}, png.data(), png.size());
+    tmp.imagePath = writeImage(byteback::wrapLuks2(fatVol, "correct horse"), "byteback_api_unlock_luks2");
+    EXPECT_EQ(bb_detect_encryption(tmp.imagePath.c_str()), BB_ENCRYPTION_LUKS2);
+
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_LUKS2;
+    opts.unlock_secret = "correct horse";
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    bool sawPng = false;
+    for (const auto& row : rows) {
+        const std::string name(row.name);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) sawPng = true;
+    }
+    EXPECT_TRUE(sawPng) << "the decrypted LUKS2 payload was not scanned";
+}
+
+TEST(ApiUnlock, VeraCryptContainerScansWithThePassword) {
+    ApiScanTemp tmp("byteback_api_unlock_veracrypt");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    for (const size_t sector : {size_t{3000}, size_t{3500}})
+        std::memcpy(fatVol.data() + sector * size_t{512}, png.data(), png.size());
+    tmp.imagePath = writeImage(byteback::wrapVeraCrypt(fatVol, "correct horse"), "byteback_api_unlock_veracrypt");
+    EXPECT_EQ(bb_detect_encryption(tmp.imagePath.c_str()), BB_ENCRYPTION_NONE)
+        << "VeraCrypt has no reliable plaintext signature";
+
+    QueryProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = tmp.imagePath.c_str();
+    opts.deep = 1;
+    opts.db_path = tmp.dbPath.c_str();
+    opts.unlock_kind = BB_UNLOCK_VERACRYPT;
+    opts.unlock_secret = "correct horse";
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ParkedScanGuard guard{probe, session};
+    ASSERT_EQ(bb_scan_start(session, noopProgress, queryResults, queryEvents, &probe), 0)
+        << bb_last_error();
+    ASSERT_TRUE(waitForCounterAtLeast(probe.terminal, 1, 30000)) << "scan never finished";
+
+    std::vector<bb_file_entry> rows;
+    uint32_t generation = 0;
+    walkPages(session, 64, rows, generation);
+    bool sawPng = false;
+    for (const auto& row : rows) {
+        const std::string name(row.name);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0) sawPng = true;
+    }
+    EXPECT_TRUE(sawPng) << "the decrypted VeraCrypt payload was not scanned";
 }
 
 

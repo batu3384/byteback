@@ -26,7 +26,8 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
         return VolumeFsKind::Unread;
     }
 
-    if (looksLikeLuks1(boot.data(), boot.size())) return VolumeFsKind::Luks;
+    if (looksLikeLuks1(boot.data(), boot.size()) || looksLikeLuks2(boot.data(), boot.size()))
+        return VolumeFsKind::Luks;
     if (looksLikeSpacedb(boot.data(), boot.size())) return VolumeFsKind::Spaces;
 
     if (boot.size() >= 40 && std::memcmp(boot.data() + 3, "ReFS\x00\x00\x00\x00", 8) == 0 &&

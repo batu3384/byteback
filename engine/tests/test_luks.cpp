@@ -1,4 +1,5 @@
 #include "crypto/byteback_sha256.h"
+#include "crypto/byteback_argon2.h"
 #include "fs/luks.h"
 #include "fs/partition_scanner.h"
 #include "io/volume_mapper_win.h"
@@ -211,4 +212,132 @@ TEST(Luks, UnlockPasswordAes256XtsListsFat16TestTxt) {
         if (fr.name.find("TEST") != std::string::npos) found = true;
     }, &running, unlocked.payloadOffsetBytes));
     EXPECT_TRUE(found) << "LUKS AES-256-XTS payload must expose FAT16 TEST.TXT";
+}
+
+TEST(Argon2, Rfc9106Vectors) {
+    uint8_t password[32], salt[16], secret[8], ad[12];
+    std::memset(password, 0x01, sizeof(password));
+    std::memset(salt, 0x02, sizeof(salt));
+    std::memset(secret, 0x03, sizeof(secret));
+    std::memset(ad, 0x04, sizeof(ad));
+    struct Vector {
+        bool id;
+        const char* hex;
+    };
+    const Vector vectors[] = {
+        {false, "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"},
+        {true,  "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"},
+    };
+    for (const auto& v : vectors) {
+        uint8_t out[32];
+        ASSERT_TRUE(crypto::argon2KdfEx(password, sizeof(password), salt, sizeof(salt),
+                                        secret, sizeof(secret), ad, sizeof(ad),
+                                        3, 32, 4, out, sizeof(out), v.id));
+        EXPECT_EQ(toHex(out, sizeof(out)), v.hex) << (v.id ? "argon2id" : "argon2i");
+    }
+}
+
+TEST(Luks2, ProbeFindsVersionTwoMagic) {
+    auto img = wrapLuks2(testfix::buildFat16Volume(), "secret");
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(img);
+    EXPECT_TRUE(looksLikeLuks2(img.data(), img.size()));
+    EXPECT_FALSE(looksLikeLuks1(img.data(), img.size()));
+    EXPECT_EQ(probeVolumeAt(reader, 0, 512), VolumeFsKind::Luks);
+}
+
+TEST(Luks2, WrongPasswordDoesNotUnlock) {
+    auto img = wrapLuks2(testfix::buildFat16Volume(), "secret");
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    auto unlocked = unlockLuks2WithPassword(reader, "wrong");
+    EXPECT_FALSE(unlocked.success);
+    EXPECT_FALSE(unlocked.error.empty());
+}
+
+TEST(Luks2, CorruptHeaderChecksumIsRejected) {
+    auto img = wrapLuks2(testfix::buildFat16Volume(), "secret");
+    ASSERT_FALSE(img.empty());
+    img[4200] ^= 1; // inside the checksummed JSON area
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    auto unlocked = unlockLuks2WithPassword(reader, "secret");
+    EXPECT_FALSE(unlocked.success);
+    EXPECT_NE(unlocked.error.find("checksum"), std::string::npos);
+}
+
+TEST(Luks2, UnlockArgon2idPasswordListsFat16TestTxt) {
+    auto img = wrapLuks2(testfix::buildFat16Volume(), "secret", true);
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    auto unlocked = unlockLuks2WithPassword(reader, "secret");
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_EQ(unlocked.masterKey.size(), 64u);
+    EXPECT_EQ(unlocked.sectorSize, 512u);
+    ASSERT_TRUE(applyLuksMasterKey(reader, unlocked));
+
+    bool found = false;
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name.find("TEST") != std::string::npos) found = true;
+    }, &running, unlocked.payloadOffsetBytes));
+    EXPECT_TRUE(found) << "LUKS2 payload must expose FAT16 TEST.TXT";
+}
+
+TEST(Luks2, UnlockArgon2iPassword) {
+    auto img = wrapLuks2(testfix::buildFat16Volume(), "secret", false);
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    auto unlocked = unlockLuks2WithPassword(reader, "secret");
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_EQ(unlocked.masterKey.size(), 64u);
+}
+
+TEST(Luks2, UnlockPasswordOnMbrPartition) {
+    auto luks = wrapLuks2(testfix::buildFat16Volume(), "secret");
+    ASSERT_FALSE(luks.empty());
+    auto disk = testfix::buildMbrDiskWithFatPartition(luks, 2048);
+    disk[450] = 0x83;
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    auto unlocked = unlockLuks2WithPassword(reader, "secret");
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    ASSERT_TRUE(applyLuksMasterKey(reader, unlocked));
+    bool found = false;
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name.find("TEST") != std::string::npos) found = true;
+    }, &running, unlocked.payloadOffsetBytes));
+    EXPECT_TRUE(found) << "LUKS2 in MBR partition must expose FAT16 TEST.TXT";
+}
+
+TEST(Luks2, Unlock4096ByteSectorsWithPlain64Tweaks) {
+    const auto plain = testfix::buildFat16Volume();
+    auto img = wrapLuks2(plain, "secret", true, 4096);
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    auto unlocked = unlockLuks2WithPassword(reader, "secret");
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_EQ(unlocked.sectorSize, 4096u);
+    ASSERT_TRUE(applyLuksMasterKey(reader, unlocked));
+
+    uint8_t first[512] = {};
+    ASSERT_TRUE(readComplete(reader.readBytes(unlocked.payloadOffsetBytes, sizeof(first), first), sizeof(first)));
+    EXPECT_EQ(std::memcmp(first, plain.data(), sizeof(first)), 0)
+        << "a 512-byte read inside a 4096-byte XTS unit must decrypt at the correct block offset";
+
+    bool found = false;
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name.find("TEST") != std::string::npos) found = true;
+    }, &running, unlocked.payloadOffsetBytes));
+    EXPECT_TRUE(found) << "4096-byte-sector LUKS2 payload must expose FAT16 TEST.TXT";
 }

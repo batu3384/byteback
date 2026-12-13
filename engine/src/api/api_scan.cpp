@@ -32,6 +32,7 @@
 #include "agent/remote_protocol.h"
 #include "search/content_search.h"
 #include "fs/luks.h"
+#include "fs/veracrypt.h"
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
@@ -854,6 +855,19 @@ bool unlockSession(bb_scan_session* s) {
             s->unlockSecret.clear();
         }
     };
+    auto configurePayloadScan = [&](uint64_t payloadOffsetBytes, uint64_t payloadSizeBytes) {
+        s->unlockPayloadSector = static_cast<int64_t>(payloadOffsetBytes / ss);
+        uint64_t endBytes =
+            (s->partitionStartSector >= 0 && s->partitionSizeSectors > 0)
+                ? std::min<uint64_t>(reader->getDiskSize(),
+                                     volumeOffsetBytes + s->partitionSizeSectors * ss)
+                : reader->getDiskSize();
+        if (payloadSizeBytes != 0 && payloadOffsetBytes <= UINT64_MAX - payloadSizeBytes) {
+            endBytes = std::min<uint64_t>(endBytes, payloadOffsetBytes + payloadSizeBytes);
+        }
+        s->unlockSizeSectors =
+            endBytes > payloadOffsetBytes ? (endBytes - payloadOffsetBytes) / ss : 0;
+    };
     if (s->unlockKind == BB_UNLOCK_LUKS1) {
         const byteback::LuksUnlockResult unlocked =
             byteback::unlockLuks1WithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
@@ -862,14 +876,25 @@ bool unlockSession(bb_scan_session* s) {
             setError("bb_scan_start: could not unlock the volume: check the passphrase");
             return false;
         }
-        s->unlockPayloadSector = static_cast<int64_t>(unlocked.payloadOffsetBytes / ss);
-        const uint64_t endBytes =
-            (s->partitionStartSector >= 0 && s->partitionSizeSectors > 0)
-                ? std::min<uint64_t>(reader->getDiskSize(),
-                                     volumeOffsetBytes + s->partitionSizeSectors * ss)
-                : reader->getDiskSize();
-        s->unlockSizeSectors =
-            endBytes > unlocked.payloadOffsetBytes ? (endBytes - unlocked.payloadOffsetBytes) / ss : 0;
+        configurePayloadScan(unlocked.payloadOffsetBytes, 0);
+    } else if (s->unlockKind == BB_UNLOCK_LUKS2) {
+        const byteback::LuksUnlockResult unlocked =
+            byteback::unlockLuks2WithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
+        if (!unlocked.success || !byteback::applyLuksMasterKey(*reader, unlocked)) {
+            scrubSecret();
+            setError("bb_scan_start: could not unlock the volume: check the passphrase");
+            return false;
+        }
+        configurePayloadScan(unlocked.payloadOffsetBytes, 0);
+    } else if (s->unlockKind == BB_UNLOCK_VERACRYPT) {
+        const byteback::VeraCryptUnlockResult unlocked =
+            byteback::unlockVeraCryptWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
+        if (!unlocked.success || !byteback::applyVeraCryptMasterKey(*reader, unlocked)) {
+            scrubSecret();
+            setError("bb_scan_start: could not unlock the volume: check the password");
+            return false;
+        }
+        configurePayloadScan(unlocked.payloadOffsetBytes, unlocked.payloadSizeBytes);
     } else if (s->unlockKind == BB_UNLOCK_FILEVAULT2_PASSWORD) {
         uint8_t vek[32]{};
         const bool ok = byteback::unlockApfsContainerWithPassword(*reader, volumeOffsetBytes,
@@ -1413,7 +1438,7 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_FILEVAULT2_PASSWORD) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_VERACRYPT) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
@@ -1489,7 +1514,9 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
     if (unlock_kind != BB_UNLOCK_NONE) {
         if (unlock_kind != BB_UNLOCK_BITLOCKER_PASSWORD &&
             unlock_kind != BB_UNLOCK_BITLOCKER_RECOVERY &&
-            unlock_kind != BB_UNLOCK_LUKS1) {
+            unlock_kind != BB_UNLOCK_LUKS1 &&
+            unlock_kind != BB_UNLOCK_LUKS2 &&
+            unlock_kind != BB_UNLOCK_VERACRYPT) {
             setError("bb_scan_open: unsupported unlock kind");
             return nullptr;
         }
@@ -2496,6 +2523,7 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
         return -1;
     }
     if (byteback::looksLikeLuks1(head, sizeof(head))) return BB_ENCRYPTION_LUKS1;
+    if (byteback::looksLikeLuks2(head, sizeof(head))) return BB_ENCRYPTION_LUKS2;
     // BitLocker's volume header carries the OEM id "-FVE-FS-" at offset 3.
     if (std::memcmp(head + 3, "-FVE-FS-", 8) == 0) return BB_ENCRYPTION_BITLOCKER;
     // FileVault2: an APFS container superblock (NXSB at +32) whose keylocker

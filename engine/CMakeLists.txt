@@ -103,12 +103,30 @@ endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library)
 
+# Vendored Argon2 reference implementation, tag 20190702 (CC0-1.0 OR Apache-2.0,
+# license in third_party/argon2/LICENSE). The portable ref.c path is used; opt.c
+# is deliberately not vendored so the POSIX and MSVC builds share one implementation.
+set(ARGON2_SOURCES
+  third_party/argon2/src/argon2.c
+  third_party/argon2/src/core.c
+  third_party/argon2/src/encoding.c
+  third_party/argon2/src/ref.c
+  third_party/argon2/src/thread.c
+  third_party/argon2/src/blake2/blake2b.c
+)
+foreach(asrc ${ARGON2_SOURCES})
+  set_source_files_properties(${asrc} PROPERTIES LANGUAGE C)
+endforeach()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/argon2/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/argon2/src)
+
 set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
 
 set(CORE_SOURCES
   src/io/byte_source.cpp
+  src/io/disk_reader_xts.cpp
   src/io/vhd_source.cpp
   src/io/vhdx_source.cpp
   src/agent/net_sock.cpp
@@ -140,6 +158,8 @@ set(CORE_SOURCES
   src/fs/bitlocker_fve.cpp
   src/fs/bitlocker_unlock.cpp
   src/fs/luks.cpp
+  src/fs/luks2.cpp
+  src/fs/veracrypt.cpp
   src/search/content_search.cpp
   src/search/hex_search.cpp
   src/fs/partition_scanner.cpp
@@ -168,6 +188,8 @@ set(CORE_SOURCES
   src/crypto/aes_kwp.cpp
   src/crypto/aes_ccm.cpp
   src/crypto/sha256.cpp
+  src/crypto/argon2.cpp
+  src/crypto/blake2s.cpp
   src/carver/signature_engine.cpp
   src/carver/bgc.cpp
   src/carver/parsers/zip_family.cpp
@@ -198,6 +220,7 @@ set(CORE_SOURCES
   ${LZOKAY_SOURCES}
   ${BZIP2_SOURCES}
   ${MBEDTLS_SOURCES}
+  ${ARGON2_SOURCES}
 )
 
 if(WIN32)
@@ -373,6 +396,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_ata_health.cpp
     tests/test_crypto_fve.cpp
     tests/test_luks.cpp
+    tests/test_veracrypt.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE
