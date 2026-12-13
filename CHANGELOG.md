@@ -3,6 +3,44 @@
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
 pre-1.0 during the consumer/Qt transition.
 
+## [2.0.0] - Unreleased
+
+Cross-platform release: native macOS and Linux builds, LAN remote recovery,
+bootable rescue media, ReFS full recovery, APFS FileVault2, and streaming
+virtual-disk images.
+
+### Added
+
+- **macOS & Linux native applications:** POSIX disk enumeration, evidence-disk
+  protection (`volume_mapper_posix`), ATA/NVMe SMART via `SG_IO`/`NVME_IOCTL`
+  (Linux) and IOKit (macOS), physical-drive imaging, full engine + shell CI on
+  ubuntu and macOS, and release packaging (`.deb` + portable tree, `.app`/`dmg`).
+- **LAN remote recovery (read-only):** `byteback-agent` serves a PC's drives
+  over TLS 1.3 PSK with a one-time pairing token; the shell connects through the
+  Remote dialog and scans the remote drive like a local image. Read-only by
+  protocol — no write opcode exists.
+- **Bootable rescue ISO:** Debian bookworm live image with the shell in an
+  autologin kiosk, CI-validated by booting in QEMU and requiring serial markers.
+- **ReFS full B+tree recovery:** container-translation, metadata-block walk,
+  directory/file records and data runs — replaces the heuristic probe.
+- **APFS FileVault2 + snapshots:** keybag unwrap, XTS volume decryption in scan
+  and recovery, snapshot best-effort omap resolution.
+- **Streaming virtual disks:** VMDK/QCOW2/VDI/DMG stream read (no 64 MiB RAM
+  cap), compressed extents (deflate, bzip2/UDBZ), backing-file chains.
+- **Supply-chain hardening:** CycloneDX SBOM and build-provenance attestation on
+  every release artifact; code signing wired for Windows/macOS when certificates
+  are configured.
+
+### Fixed
+
+- POSIX semantic parity: memory-image overrun reads zero-fill like Windows,
+  backslash path-shape validation is host-independent, traversal normalization
+  covers `\` on POSIX.
+- macOS imaging crash: libc++ `unique_ptr` null-before-delete race in the
+  completion callback (latent on all platforms, exposed on ARM64).
+- Linux remote-agent hang: `close()` does not wake a blocking `recv()`/`accept()`
+  in another thread on Linux — sockets are now `shutdown()` first.
+
 ## [1.1.0] - 2026-12-12
 
 Major consumer UI redesign, engine performance optimization, and full expert/forensic suite release for Windows.
