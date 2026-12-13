@@ -180,12 +180,14 @@ smartmontools
 EOF
 
 # --- live-build configuration --------------------------------------------
+# shortcut: ubuntu's live-build 3.0~a57 rejects --bootloaders, so the image
+# boots BIOS-only via the default syslinux (the QEMU gate exercises exactly
+# that path); upgrade to grub-efi when a newer live-build is available.
 lb config \
   --distribution bookworm \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \
   --debian-installer none \
-  --bootloaders "syslinux,grub-efi" \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
   --archive-areas "main contrib non-free-firmware" \
