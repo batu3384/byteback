@@ -81,6 +81,16 @@ std::string parseIdentBefore(const std::string& s, size_t brace) {
     return s.substr(i, e - i);
 }
 
+bool parseLvmUuid(const std::string& s, size_t begin, size_t end, uint8_t out[32]) {
+    size_t used = 0;
+    for (size_t i = begin; i < end; ++i) {
+        if (s[i] == '-') continue; // metadata prints the 32 label bytes in dashed groups
+        if (used >= 32) return false;
+        out[used++] = static_cast<uint8_t>(s[i]);
+    }
+    return used == 32;
+}
+
 bool parsePvIds(const std::string& s, std::vector<Lvm2StripeCol>& pvs) {
     pvs.clear();
     const size_t phys = s.find("physical_volumes");
@@ -91,24 +101,22 @@ bool parsePvIds(const std::string& s, std::vector<Lvm2StripeCol>& pvs) {
     while (p < end) {
         const size_t idp = s.find("id = \"", p);
         if (idp == std::string::npos || idp >= end) break;
-        if (idp + 6 + 32 > s.size() || s[idp + 6 + 32] != '"') {
-            p = idp + 6;
-            continue;
-        }
+        const size_t value = idp + 6;
+        const size_t quote = s.find('"', value);
+        if (quote == std::string::npos || quote >= end) break;
         size_t brace = s.rfind('{', idp);
         if (brace == std::string::npos || brace < phys) {
-            p = idp + 6;
+            p = quote + 1;
             continue;
         }
         Lvm2StripeCol col;
         col.pvName = parseIdentBefore(s, brace);
-        if (col.pvName.empty()) {
-            p = idp + 6;
+        if (col.pvName.empty() || !parseLvmUuid(s, value, quote, col.pvUuid)) {
+            p = quote + 1;
             continue;
         }
-        std::memcpy(col.pvUuid, s.data() + idp + 6, 32);
         pvs.push_back(std::move(col));
-        p = idp + 38;
+        p = quote + 1;
     }
     return !pvs.empty();
 }

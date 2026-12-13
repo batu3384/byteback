@@ -650,8 +650,8 @@ std::string vgTextTwoSegmentLinear() {
         "vg0 {\n"
         "extent_size = 8\n"
         "physical_volumes {\n"
-        "pv0 { id = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" pe_start = 2048 }\n"
-        "pv1 { id = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\" pe_start = 2048 }\n"
+        "pv0 { id = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\" pe_start = 2048 }\n"
+        "pv1 { id = \"BBBBBB-BBBB-BBBB-BBBB-BBBB-BBBB-BBBBBB\" pe_start = 2048 }\n"
         "}\n"
         "logical_volumes {\n"
         "data {\n"
@@ -1296,11 +1296,13 @@ TEST(LvmParser, ParseLvm2TextOrdersMultiSegmentLinearMap) {
     EXPECT_EQ(lvs[0].linearSegments[0].stripe.pvName, "pv0");
     EXPECT_EQ(lvs[0].linearSegments[0].stripe.startPe, 1u);
     EXPECT_EQ(lvs[0].linearSegments[0].stripe.pvUuid[0], static_cast<uint8_t>('A'));
+    EXPECT_EQ(lvs[0].linearSegments[0].stripe.pvUuid[6], static_cast<uint8_t>('A'));
     EXPECT_EQ(lvs[0].linearSegments[1].startExtent, 2u);
     EXPECT_EQ(lvs[0].linearSegments[1].extentCount, 3u);
     EXPECT_EQ(lvs[0].linearSegments[1].stripe.pvName, "pv1");
     EXPECT_EQ(lvs[0].linearSegments[1].stripe.startPe, 2u);
     EXPECT_EQ(lvs[0].linearSegments[1].stripe.pvUuid[0], static_cast<uint8_t>('B'));
+    EXPECT_EQ(lvs[0].linearSegments[1].stripe.pvUuid[6], static_cast<uint8_t>('B'));
 }
 
 TEST(LvmParser, AssemblesMultiSegmentLinearLvAcrossSharedPvReaders) {
