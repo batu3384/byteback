@@ -6,29 +6,28 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           arch: linux_gcc_64
       - name: deps
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev ninja-build > /dev/null 2>&1
-      - name: repro-baseline
-        run: |
-          mkdir -p /tmp/qt1 && cd /tmp/qt1
-          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qt1 CXX)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
-          printf 'int main(){return 0;}\n' > main.cpp
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -4
+      - name: variant-mapvar
+        id: mapvar
         continue-on-error: true
-        id: baseline
-      - name: repro-preseed
         run: |
-          mkdir -p /tmp/qt2 && cd /tmp/qt2
-          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qt2 CXX)\nfind_package(OpenGL QUIET)\nmessage(STATUS "preseed OpenGL_FOUND=${OpenGL_FOUND} glx=${OPENGL_glx_LIBRARY}")\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
+          mkdir -p /tmp/qm && cd /tmp/qm
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qm CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
           printf 'int main(){return 0;}\n' > main.cpp
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -6
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
+      - name: variant-cure
+        id: cure
         continue-on-error: true
-        id: preseed
+        run: |
+          mkdir -p /tmp/qc && cd /tmp/qc
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qc CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nif(UNIX AND NOT APPLE)\n  find_package(OpenGL QUIET)\n  foreach(glTarget OpenGL::OpenGL OpenGL::GLX OpenGL::GL)\n    if(TARGET ${glTarget})\n      get_target_property(glLoc ${glTarget} IMPORTED_LOCATION)\n      if(glLoc)\n        set_target_properties(${glTarget} PROPERTIES IMPORTED_LOCATION_RELWITHDEBINFO "${glLoc}")\n      endif()\n    endif()\n  endforeach()\nendif()\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
+          printf 'int main(){return 0;}\n' > main.cpp
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
       - name: report
         if: always()
-        run: echo "baseline=${{ steps.baseline.outcome }} preseed=${{ steps.preseed.outcome }}"
+        run: echo "mapvar=${{ steps.mapvar.outcome }} cure=${{ steps.cure.outcome }}"
