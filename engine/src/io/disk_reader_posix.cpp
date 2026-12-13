@@ -9,9 +9,24 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <cerrno>
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <fstream>
+#include <sstream>
+
+#ifdef __linux__
+#include <dirent.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <linux/fs.h> // BLKGETSIZE64, BLKSSZGET
+#elif defined(__APPLE__)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/disk.h> // DKIOCGETBLOCKCOUNT/DKIOCGETBLOCKSIZE
+#endif
 
 namespace byteback {
 
@@ -25,13 +40,170 @@ DiskReader::DiskReader()
 
 DiskReader::~DiskReader() { closeDrive(); }
 
-std::vector<DriveInfo> DiskReader::enumerateDrives() { return {}; }
+namespace {
+
+// Whole-disk block devices, sorted so the index mapping is stable within a
+// boot. Linux: /sys/block minus virtual devices. macOS: /dev/diskN.
+std::vector<std::string> listBlockDeviceNames() {
+    std::vector<std::string> out;
+#ifdef __linux__
+    DIR* d = opendir("/sys/block");
+    if (!d) return out;
+    while (dirent* ent = readdir(d)) {
+        const std::string name = ent->d_name;
+        if (name.empty() || name[0] == '.') continue;
+        // Virtual devices are never evidence: ramdisks, zram, loop and
+        // device-mapper virtual nodes (physical dm members still appear
+        // as their own sd/nvme entries).
+        if (name.compare(0, 4, "loop") == 0 || name.compare(0, 3, "ram") == 0 ||
+            name.compare(0, 4, "zram") == 0 || name.compare(0, 3, "dm-") == 0)
+            continue;
+        out.push_back(name);
+    }
+    closedir(d);
+#elif defined(__APPLE__)
+    DIR* d = opendir("/dev");
+    if (!d) return out;
+    while (dirent* ent = readdir(d)) {
+        const std::string name = ent->d_name;
+        // Whole disks are /dev/diskN exactly — diskNsM are partitions.
+        if (name.compare(0, 4, "disk") != 0) continue;
+        const char* tail = name.c_str() + 4;
+        if (*tail == '\0') continue;
+        bool digitsOnly = true;
+        for (const char* c = tail; *c; ++c) {
+            if (*c < '0' || *c > '9') { digitsOnly = false; break; }
+        }
+        if (digitsOnly) out.push_back(name);
+    }
+    closedir(d);
+#endif
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+#ifdef __linux__
+std::string sysfsRead(const std::string& path) {
+    std::ifstream in(path);
+    std::string val;
+    std::getline(in, val);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\n')) val.pop_back();
+    return val;
+}
+#endif
+
+bool queryBlockGeometry(int fd, uint64_t& sizeBytes, uint32_t& sectorSize) {
+#ifdef __linux__
+    unsigned long long bytes = 0;
+    int ss = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0) return false;
+    if (ioctl(fd, BLKSSZGET, &ss) != 0 || ss <= 0) ss = 512;
+    sizeBytes = static_cast<uint64_t>(bytes);
+    sectorSize = static_cast<uint32_t>(ss);
+    return sizeBytes > 0;
+#elif defined(__APPLE__)
+    uint64_t blocks = 0;
+    uint32_t blockSize = 0;
+    if (ioctl(fd, DKIOCGETBLOCKCOUNT, &blocks) != 0) return false;
+    if (ioctl(fd, DKIOCGETBLOCKSIZE, &blockSize) != 0 || blockSize == 0) blockSize = 512;
+    sizeBytes = blocks * static_cast<uint64_t>(blockSize);
+    sectorSize = blockSize;
+    return sizeBytes > 0;
+#else
+    (void)fd; (void)sizeBytes; (void)sectorSize;
+    return false;
+#endif
+}
+
+} // namespace
+
+std::vector<DriveInfo> DiskReader::enumerateDrives() {
+    std::vector<DriveInfo> out;
+    const auto names = listBlockDeviceNames();
+    int index = 0;
+    for (const std::string& name : names) {
+        DriveInfo info{};
+        info.index = index++;
+        info.sectorSize = 512;
+        info.type = "Unknown";
+#ifdef __linux__
+        const std::string base = "/sys/block/" + name + "/";
+        info.model = sysfsRead(base + "device/model");
+        if (info.model.empty()) info.model = sysfsRead(base + "device/name");
+        info.serial = sysfsRead(base + "device/serial");
+        const std::string sizeStr = sysfsRead(base + "size"); // in 512-byte units
+        try {
+            info.sizeBytes = static_cast<uint64_t>(std::stoull(sizeStr)) * 512ull;
+        } catch (...) { info.sizeBytes = 0; }
+        const bool rotational = sysfsRead(base + "queue/rotational") == "1";
+        const bool removable = sysfsRead(base + "removable") == "1";
+        info.type = removable ? "USB" : (rotational ? "HDD" : "SSD");
+#elif defined(__APPLE__)
+        // IOKit would give exact model/SSD data; the /dev scan is the portable
+        // floor — size is fixed up by a probe open below when readable.
+        info.model = name;
+#endif
+        if (info.sizeBytes == 0) {
+            const std::string dev = "/dev/" + name;
+            const int fd = open(dev.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                uint64_t sz = 0;
+                uint32_t ss = 512;
+                if (queryBlockGeometry(fd, sz, ss)) {
+                    info.sizeBytes = sz;
+                    info.sectorSize = ss;
+                }
+                close(fd);
+            }
+        }
+        out.push_back(info);
+    }
+    return out;
+}
 
 bool DiskReader::openedWithWriteShare() const { return false; }
 
-bool DiskReader::openDrive(int) { return false; }
+bool DiskReader::openDrive(int index) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    closeDriveUnlocked();
+    const auto names = listBlockDeviceNames();
+    if (index < 0 || static_cast<size_t>(index) >= names.size()) return false;
+    const std::string dev = "/dev/" + names[static_cast<size_t>(index)];
+    const int fd = open(dev.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    uint64_t sz = 0;
+    uint32_t ss = 512;
+    if (!queryBlockGeometry(fd, sz, ss)) {
+        close(fd);
+        return false;
+    }
+    handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
+    diskSize_ = sz;
+    sectorSize_ = ss;
+    currentDriveIndex_ = index;
+    return true;
+}
 
-bool DiskReader::openVolumePath(const std::string&) { return false; }
+bool DiskReader::openVolumePath(const std::string& path) {
+    // POSIX spelling of a volume device: /dev/sdXN, /dev/nvme0n1pM, /dev/diskNsM.
+    if (path.compare(0, 5, "/dev/") != 0) return false;
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    closeDriveUnlocked();
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    uint64_t sz = 0;
+    uint32_t ss = 512;
+    if (!queryBlockGeometry(fd, sz, ss)) {
+        close(fd);
+        return false;
+    }
+    handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
+    diskSize_ = sz;
+    sectorSize_ = ss;
+    currentDriveIndex_ = -1;
+    volumePath_ = path;
+    return true;
+}
 
 void DiskReader::closeDrive() {
     std::lock_guard<std::mutex> lock(ioMutex_);
@@ -445,6 +617,35 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             return result;
         }
     }
+    if (handle_ != reinterpret_cast<void*>(-1)) {
+        if (offsetBytes > diskSize_ || sizeBytes > diskSize_ - offsetBytes) {
+            result.error = "read past end of drive";
+            noteBadRead(offsetBytes, sizeBytes);
+            return result;
+        }
+        const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle_));
+        size_t done = 0;
+        while (done < sizeBytes) {
+            const ssize_t n = pread(fd, buffer + done, sizeBytes - done,
+                                    static_cast<off_t>(offsetBytes + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                result.error = std::string("drive read failed: ") + std::strerror(errno);
+                noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
+                return result;
+            }
+            if (n == 0) {
+                result.error = "drive read returned eof early";
+                noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
+                return result;
+            }
+            done += static_cast<size_t>(n);
+        }
+        result.success = true;
+        result.bytesRead = sizeBytes;
+        maybeDecryptXts(offsetBytes, sizeBytes, buffer);
+        return result;
+    }
     result.error = "No drive opened";
     return result;
 }
@@ -489,7 +690,7 @@ void DiskReader::mergeBadSectorTelemetryFrom(const DiskReader& src) {
 bool DiskReader::isOpen() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
     return memoryMode_ || static_cast<bool>(raidBackend_) || static_cast<bool>(ewfBackend_) ||
-           static_cast<bool>(rawBackend_);
+           static_cast<bool>(rawBackend_) || handle_ != reinterpret_cast<void*>(-1);
 }
 
 void DiskReader::noteBadRead(uint64_t offsetBytes, uint32_t sizeBytes) {

@@ -31,7 +31,7 @@ jobs:
         shell: pwsh
 
       - name: Build engine tests
-        run: cmake --build engine/build --config Release --target byteback_tests --parallel
+        run: cmake --build engine/build --config Release --parallel
         shell: pwsh
 
       - name: Engine unit tests
@@ -95,3 +95,86 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           BYTEBACK_SMOKE_REQUIRE_DRIVES: '1'
+
+  build-engine-linux:
+    name: Build and test (engine, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure engine with tests
+        run: cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build engine (tests + agent)
+        run: cmake --build engine/build --parallel 4
+
+      - name: Engine unit tests
+        run: ctest --test-dir engine/build --output-on-failure --no-tests=error
+
+  build-shell-linux:
+    name: Build and test (Qt shell, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'gcc_64'
+          aqtversion: '==3.3.0'
+          cache: true
+          modules: 'qtquick3d'
+
+      - name: Configure Qt shell
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Qt shell
+        run: cmake --build shell/build --parallel 4
+
+      - name: Qt shell tests
+        run: ctest --test-dir shell/build --output-on-failure --no-tests=error
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+  build-shell-macos:
+    name: Build and test (engine + Qt shell, macOS)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure engine with tests
+        run: cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build engine (tests + agent)
+        run: cmake --build engine/build --parallel 4
+
+      - name: Engine unit tests
+        run: ctest --test-dir engine/build --output-on-failure --no-tests=error
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'clang_64'
+          aqtversion: '==3.3.0'
+          cache: true
+
+      - name: Configure Qt shell
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Qt shell
+        run: cmake --build shell/build --parallel 4
+
+      - name: Qt shell tests
+        run: ctest --test-dir shell/build --output-on-failure --no-tests=error
+        env:
+          QT_QPA_PLATFORM: offscreen

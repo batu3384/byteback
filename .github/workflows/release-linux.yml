@@ -1,0 +1,123 @@
+name: Release (Linux)
+
+# Phase 5A/5B: a pushed version tag builds, tests, packages (.AppImage +
+# .deb), generates a CycloneDX SBOM, attests build provenance and publishes.
+# A manual run builds the same artifacts without publishing.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package, without the leading v'
+        required: true
+        default: '2.0.0'
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+jobs:
+  package:
+    name: Package Linux release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="${{ inputs.version }}"
+          fi
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad version: $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev \
+            ninja-build fuse libfuse2 desktop-file-utils binutils
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'gcc_64'
+          aqtversion: '==3.3.0'
+          cache: true
+
+      - name: Configure and build shell (Release)
+        env:
+          BYTEBACK_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
+            -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_BUILD_TESTS=ON
+          cmake --build shell/build --parallel 4
+
+      - name: Engine tests
+        run: ctest --test-dir shell/build/engine-build --output-on-failure --no-tests=error || \
+             ctest --test-dir engine/build --output-on-failure --no-tests=error
+
+      - name: Shell tests
+        run: ctest --test-dir shell/build --output-on-failure
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+      - name: Stage AppDir
+        run: bash scripts/package-linux.sh --version "${{ steps.version.outputs.version }}" --qt-bin "$QT_ROOT_DIR/bin"
+
+      - name: Smoke-test the staged application
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          out="$(dist/byteback-${{ steps.version.outputs.version }}-linux-amd64/byteback-shell --smoke 2>&1)" || true
+          echo "$out"
+          echo "$out" | grep -q '^SMOKE_OK' || { echo "staged application failed its smoke test"; exit 1; }
+
+      - name: Checksums
+        run: |
+          cd dist
+          artifacts=$(ls *.AppImage *.deb 2>/dev/null)
+          [ -n "$artifacts" ] || { echo "no artifacts produced"; exit 1; }
+          sha256sum $artifacts > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0.17.2
+        with:
+          path: dist/
+          format: cyclonedx-json
+          output-file: dist/SBOM.cyclonedx.json
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: dist/*.AppImage
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteback-${{ steps.version.outputs.version }}-linux
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/SHA256SUMS.txt
+            dist/SBOM.cyclonedx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$GITHUB_REF_NAME" *.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json \
+            --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" *.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json --clobber

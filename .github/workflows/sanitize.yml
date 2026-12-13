@@ -37,7 +37,7 @@ jobs:
           CXX: clang++
         run: |
           cmake -S engine -B engine/build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBYTEBACK_BUILD_TESTS=ON -DBYTEBACK_SANITIZERS=ON
-          cmake --build engine/build-asan --target byteback_tests --parallel 4
+          cmake --build engine/build-asan --parallel 4
       - name: Test under ASan and UBSan
         run: |
           ctest --test-dir engine/build-asan --output-on-failure --no-tests=error \

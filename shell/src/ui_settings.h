@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QObject>
+#include <QProcess>
 #include <QSettings>
 #include <QString>
 #include <QUrl>
@@ -103,6 +104,19 @@ public:
         const std::wstring exeW = exe.toStdWString();
         HINSTANCE h = ShellExecuteW(nullptr, L"runas", exeW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<intptr_t>(h) > 32) {
+            QCoreApplication::quit();
+            return true;
+        }
+        return false;
+#elif defined(Q_OS_LINUX)
+        // pkexec is the polkit privilege-elevation path present on every
+        // mainstream Linux desktop; macOS deliberately has no equivalent —
+        // scanning physical disks there means granting the terminal Full
+        // Disk Access, which cannot be self-elevated by design.
+        const QString exe = QCoreApplication::applicationFilePath();
+        const bool started = QProcess::startDetached(QStringLiteral("pkexec"),
+                                                     {exe});
+        if (started) {
             QCoreApplication::quit();
             return true;
         }

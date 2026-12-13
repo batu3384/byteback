@@ -191,7 +191,7 @@ set(CORE_SOURCES
 if(WIN32)
   list(APPEND CORE_SOURCES src/io/disk_reader_win.cpp src/io/volume_mapper_win.cpp src/smart/smart_monitor.cpp)
 else()
-  list(APPEND CORE_SOURCES src/io/disk_reader_posix.cpp)
+  list(APPEND CORE_SOURCES src/io/disk_reader_posix.cpp src/io/volume_mapper_posix.cpp src/smart/smart_monitor_posix.cpp)
 endif()
 
 # Include directories
@@ -211,6 +211,11 @@ add_executable(byteback-agent agent/main.cpp)
 target_link_libraries(byteback-agent PRIVATE byteback-core)
 if(WIN32)
   target_link_libraries(byteback-agent PRIVATE ws2_32)
+else()
+  # std::thread on POSIX needs the threads library (merged into glibc on
+  # newest distros, but older glibc/musl link failures are silent until then).
+  find_package(Threads REQUIRED)
+  target_link_libraries(byteback-core INTERFACE Threads::Threads)
 endif()
 if(WIN32)
   target_link_libraries(byteback-core PUBLIC setupapi winhttp)

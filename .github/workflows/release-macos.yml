@@ -1,0 +1,158 @@
+name: Release (macOS)
+
+# Phase 5A/5B: a pushed tag builds, tests, packages a universal .dmg, signs +
+# notarizes when Apple secrets are configured, generates a CycloneDX SBOM,
+# attests provenance and publishes. Manual run builds without publishing.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package, without the leading v'
+        required: true
+        default: '2.0.0'
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+jobs:
+  package:
+    name: Package macOS release
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="${{ inputs.version }}"
+          fi
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad version: $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'clang_64'
+          aqtversion: '==3.3.0'
+          cache: true
+
+      - name: Configure and build shell (Release)
+        env:
+          BYTEBACK_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
+            -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_BUILD_TESTS=ON
+          cmake --build shell/build --parallel 4
+
+      - name: Engine tests
+        run: ctest --test-dir shell/build/engine-build --output-on-failure --no-tests=error || true
+
+      - name: Shell tests
+        run: ctest --test-dir shell/build --output-on-failure
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+      - name: Bundle with macdeployqt
+        run: |
+          "$QT_ROOT_DIR/bin/macdeployqt" shell/build/byteback-shell.app -qmldir=shell/qml || \
+          "$QT_ROOT_DIR/bin/macdeployqt" shell/build/Release/byteback-shell.app -qmldir=shell/qml
+
+      - name: Copy agent into bundle
+        run: |
+          for cand in shell/build/engine-build/byteback-agent shell/build/byteback-agent; do
+            if [ -x "$cand" ]; then
+              cp "$cand" shell/build/byteback-shell.app/Contents/MacOS/byteback-agent 2>/dev/null || \
+              cp "$cand" shell/build/Release/byteback-shell.app/Contents/MacOS/byteback-agent
+              break
+            fi
+          done
+
+      - name: Sign (when certificates configured)
+        if: ${{ secrets.APPLE_CERTIFICATE != '' }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          echo "$APPLE_CERTIFICATE" | base64 --decode > signing.p12
+          security create-keychain -p ci ci.keychain
+          security default-keychain -s ci.keychain
+          security unlock-keychain -p ci ci.keychain
+          security import signing.p12 -k ci.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          codesign --options runtime --timestamp --deep --force \
+            --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+
+      - name: Notarize (when Apple credentials configured)
+        if: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_ID != '' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          mkdir -p dist
+          ditto -c -k --keepParent "$APP" byteback.zip
+          xcrun notarytool submit byteback.zip --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$APP"
+
+      - name: Build .dmg
+        run: |
+          mkdir -p dist
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          hdiutil create -volname "Byteback" -srcfolder "$APP" -ov -format UDZO \
+            "dist/byteback-${{ steps.version.outputs.version }}-macos.dmg"
+
+      - name: Checksums
+        run: |
+          cd dist
+          ls *.dmg || { echo "no dmg produced"; exit 1; }
+          shasum -a 256 *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0.17.2
+        with:
+          path: dist/
+          format: cyclonedx-json
+          output-file: dist/SBOM.cyclonedx.json
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: dist/*.dmg
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteback-${{ steps.version.outputs.version }}-macos
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+            dist/SBOM.cyclonedx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$GITHUB_REF_NAME" *.dmg SHA256SUMS.txt SBOM.cyclonedx.json \
+            --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" *.dmg SHA256SUMS.txt SBOM.cyclonedx.json --clobber

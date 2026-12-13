@@ -64,6 +64,25 @@ if(WIN32)
   endif()
 endif()
 
+# Phase 5A platform packaging: .app bundle metadata on macOS, RPATH-relative
+# Qt lookup on Linux (the portable folder ships lib/ next to bin/).
+if(APPLE)
+  set_target_properties(byteback-shell PROPERTIES
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_BUNDLE_NAME "Byteback"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "app.byteback"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${BYTEBACK_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${BYTEBACK_VERSION}"
+    MACOSX_BUNDLE_COPYRIGHT "Byteback — read-only forensic recovery"
+  )
+endif()
+if(UNIX AND NOT APPLE)
+  set_target_properties(byteback-shell PROPERTIES
+    INSTALL_RPATH "$ORIGIN/lib"
+    BUILD_WITH_INSTALL_RPATH TRUE
+  )
+endif()
+
 qt_add_resources(byteback-shell "brand"
   PREFIX "/byteback"
   BASE "${CMAKE_CURRENT_SOURCE_DIR}/../resources"

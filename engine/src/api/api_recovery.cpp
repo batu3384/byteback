@@ -86,6 +86,7 @@
 #include <winioctl.h>
 #else
 #include <sys/statvfs.h>
+#include "io/volume_mapper_posix.h"
 #endif
 
 namespace byteback::api {
@@ -253,8 +254,8 @@ const char* destPolicyViolation(const std::string& canonicalDest) {
     }
     return nullptr;
 #else
-    // POSIX has neither the Windows persistence locations nor the UNC/device
-    // path forms; the evidence guard still applies there unchanged.
+    // POSIX: no autorun-persistence locations equivalent to the Windows
+    // startup folders — evidence-overlap protection is destDiskNumbers' job.
     (void)canonicalDest;
     return nullptr;
 #endif
@@ -326,8 +327,10 @@ std::optional<std::vector<int>> destDiskNumbers(const std::string& canonicalDest
     // POSIX has no physical-drive scans in this engine generation and no
     // disk-extents machinery — always unclassifiable, so any future
     // physical-drive scan fails closed rather than unguarded.
-    (void)canonicalDest;
-    return std::nullopt;
+    // POSIX: the mount table maps the destination directory to its backing
+    // block device; nullopt means "not a physical disk" (tmpfs/network), and
+    // the overlap check treats unknown as unclassifiable exactly like Windows.
+    return byteback::posixmap::diskNumbersForDir(canonicalDest);
 #endif
 }
 

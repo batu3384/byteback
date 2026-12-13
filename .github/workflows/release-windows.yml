@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  attestations: write
+  id-token: write
 
 jobs:
   sanitizers:
@@ -119,6 +121,55 @@ jobs:
         timeout-minutes: 5
         run: pwsh -File scripts/test-installer-windows.ps1 -Setup "dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe"
 
+      - name: Authenticode sign (when signing secrets configured)
+        if: ${{ secrets.AZURE_CLIENT_ID != '' }}
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          AZURE_CERTIFICATE_PROFILE: ${{ secrets.AZURE_CERTIFICATE_PROFILE }}
+        run: |
+          # Azure Trusted Signing via signtool's Dlib plugin. Signs both the
+          # installer and the staged shell exe, RFC 3161 timestamped.
+          $pkg = 'https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/1.0.60'
+          Invoke-WebRequest -Uri $pkg -OutFile "$env:RUNNER_TEMP/tsign.zip"
+          Expand-Archive "$env:RUNNER_TEMP/tsign.zip" -DestinationPath "$env:RUNNER_TEMP/tsign" -Force
+          $dlib = Get-ChildItem "$env:RUNNER_TEMP/tsign" -Recurse -Filter 'Azure.CodeSigning.Dlib.dll' |
+            Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          $meta = Join-Path $env:RUNNER_TEMP 'tsign.json'
+          @{
+            Endpoint = $env:AZURE_CODE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_CODE_SIGNING_ACCOUNT
+            CertificateProfileName = $env:AZURE_CERTIFICATE_PROFILE
+          } | ConvertTo-Json -Depth 4 | Set-Content $meta
+          az login --service-principal -u $env:AZURE_CLIENT_ID -p $env:AZURE_CLIENT_SECRET --tenant $env:AZURE_TENANT_ID | Out-Null
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
+            Select-Object -Last 1
+          $targets = @("dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe",
+                       "dist/byteback-${{ steps.version.outputs.version }}-win64/byteback-shell.exe")
+          foreach ($t in $targets) {
+            if (Test-Path $t) {
+              & $signtool.FullName sign /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
+                /dlib $dlib.FullName /dmdf $meta $t
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $t" }
+            }
+          }
+
+      - name: SBOM + provenance attestation
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: dist/*.exe
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0.17.2
+        with:
+          path: dist/
+          format: cyclonedx-json
+          output-file: dist/SBOM.cyclonedx.json
+
       - name: Checksums
         shell: pwsh
         run: |
@@ -137,6 +188,7 @@ jobs:
             dist/*.exe
             dist/*.zip
             dist/SHA256SUMS.txt
+            dist/SBOM.cyclonedx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -146,5 +198,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS.txt `
+          gh release create $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS.txt dist/SBOM.cyclonedx.json `
             --title "Byteback $env:GITHUB_REF_NAME" --generate-notes

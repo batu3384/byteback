@@ -6,7 +6,11 @@
 #include "byteback_api.h"
 #include "api_common.h"
 #include "byteback_io.h"
+#ifndef _WIN32
+#include "io/volume_mapper_posix.h"
+#endif
 
+#include <fstream>
 #include <string>
 #include <thread>
 
@@ -44,7 +48,13 @@ int systemDiskIndex() {
     CloseHandle(h);
     return index;
 #else
-    return -1;
+    // Linux: the block device backing "/" resolves through sysfs; macOS: the
+    // root device is /dev/diskNsM. Both map through the facade's sorted
+    // index space, so a miss is -1 exactly like the Windows path.
+    const std::string source = byteback::posixmap::backingDeviceForPath("/");
+    if (source.compare(0, 5, "/dev/") != 0) return -1;
+    return byteback::posixmap::indexForDeviceName(
+        byteback::posixmap::wholeDiskName(source.substr(5)));
 #endif
 }
 
@@ -68,8 +78,16 @@ int queryIsSsd(int driveIndex, bool removable) {
     const bool wellFormed = ok && bytesReturned >= sizeof(penalty) && penalty.Version >= sizeof(penalty);
     return byteback::api::seekPenaltyToIsSsd(wellFormed, penalty.IncursSeekPenalty, removable);
 #else
-    (void)driveIndex;
-    (void)removable;
+    // Linux: /sys/block/<name>/queue/rotational — 0 means SSD. The index is
+    // the facade's sorted /sys/block position (same space as enumeration).
+    const auto names = byteback::posixmap::blockDeviceNames();
+    if (driveIndex < 0 || static_cast<size_t>(driveIndex) >= names.size()) return -1;
+    const std::string path = "/sys/block/" + names[static_cast<size_t>(driveIndex)] + "/queue/rotational";
+    std::ifstream in(path);
+    std::string val;
+    std::getline(in, val);
+    if (val == "0") return 1;
+    if (val == "1") return removable ? -1 : 0;
     return -1;
 #endif
 }
