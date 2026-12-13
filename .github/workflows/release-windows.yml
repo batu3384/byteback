@@ -168,7 +168,7 @@ jobs:
         with:
           path: dist/
           format: cyclonedx-json
-          output-file: dist/SBOM.cyclonedx.json
+          output-file: dist/SBOM-windows.cyclonedx.json
 
       - name: Checksums
         shell: pwsh
@@ -177,8 +177,8 @@ jobs:
           if ($artifacts.Count -eq 0) { throw 'no installer or zip found in dist/' }
           $artifacts | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
-          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Get-Content dist/SHA256SUMS.txt
+          } | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt
+          Get-Content dist/SHA256SUMS-windows.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -187,8 +187,8 @@ jobs:
           path: |
             dist/*.exe
             dist/*.zip
-            dist/SHA256SUMS.txt
-            dist/SBOM.cyclonedx.json
+            dist/SHA256SUMS-windows.txt
+            dist/SBOM-windows.cyclonedx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -198,5 +198,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS.txt dist/SBOM.cyclonedx.json `
+          gh release create $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS-windows.txt dist/SBOM-windows.cyclonedx.json `
             --title "Byteback $env:GITHUB_REF_NAME" --generate-notes
+          # The four publish workflows race to create the release; the losers
+          # must still upload their own assets.
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $env:GITHUB_REF_NAME dist/*.exe dist/*.zip dist/SHA256SUMS-windows.txt dist/SBOM-windows.cyclonedx.json --clobber
+          }

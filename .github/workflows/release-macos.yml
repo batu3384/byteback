@@ -136,15 +136,15 @@ jobs:
         run: |
           cd dist
           ls *.dmg || { echo "no dmg produced"; exit 1; }
-          shasum -a 256 *.dmg > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          shasum -a 256 *.dmg > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0.17.2
         with:
           path: dist/
           format: cyclonedx-json
-          output-file: dist/SBOM.cyclonedx.json
+          output-file: dist/SBOM-macos.cyclonedx.json
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v1
@@ -157,8 +157,8 @@ jobs:
           name: byteback-${{ steps.version.outputs.version }}-macos
           path: |
             dist/*.dmg
-            dist/SHA256SUMS.txt
-            dist/SBOM.cyclonedx.json
+            dist/SHA256SUMS-macos.txt
+            dist/SBOM-macos.cyclonedx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -168,6 +168,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          gh release create "$GITHUB_REF_NAME" *.dmg SHA256SUMS.txt SBOM.cyclonedx.json \
+          gh release create "$GITHUB_REF_NAME" *.dmg SHA256SUMS-macos.txt SBOM-macos.cyclonedx.json \
             --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
-          gh release upload "$GITHUB_REF_NAME" *.dmg SHA256SUMS.txt SBOM.cyclonedx.json --clobber
+          gh release upload "$GITHUB_REF_NAME" *.dmg SHA256SUMS-macos.txt SBOM-macos.cyclonedx.json --clobber

@@ -114,7 +114,9 @@ jobs:
         run: |
           cd out
           shopt -s nullglob
-          files=(byteback-rescue-*.iso SHA256SUMS.txt)
+          # Distinct checksum name — the platform workflows upload their own.
+          cp SHA256SUMS.txt SHA256SUMS-rescue-iso.txt
+          files=(byteback-rescue-*.iso SHA256SUMS-rescue-iso.txt)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber

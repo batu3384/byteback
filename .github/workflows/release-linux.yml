@@ -89,15 +89,15 @@ jobs:
           cd dist
           artifacts=$(ls *.AppImage *.deb 2>/dev/null || true)
           [ -n "$artifacts" ] || { echo "no artifacts produced"; exit 1; }
-          sha256sum $artifacts > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum $artifacts > SHA256SUMS-linux.txt
+          cat SHA256SUMS-linux.txt
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0.17.2
         with:
           path: dist/
           format: cyclonedx-json
-          output-file: dist/SBOM.cyclonedx.json
+          output-file: dist/SBOM-linux.cyclonedx.json
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v1
@@ -111,8 +111,8 @@ jobs:
           path: |
             dist/*.AppImage
             dist/*.deb
-            dist/SHA256SUMS.txt
-            dist/SBOM.cyclonedx.json
+            dist/SHA256SUMS-linux.txt
+            dist/SBOM-linux.cyclonedx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -124,7 +124,7 @@ jobs:
           cd dist
           # nullglob: the AppImage is best-effort and expands away when absent.
           shopt -s nullglob
-          files=(*.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json)
+          files=(*.AppImage *.deb SHA256SUMS-linux.txt SBOM-linux.cyclonedx.json)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
