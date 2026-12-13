@@ -6,10 +6,26 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: syslinux copy source logic
+      - name: debian live-build viability
         run: |
           set +e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq live-build isolinux > /dev/null 2>&1
-          echo "=== lb_binary_syslinux lines 1-160 ==="
-          sed -n '1,160p' /usr/lib/live/build/lb_binary_syslinux 2>/dev/null | grep -nE 'cp|_TARGET|syslinux|/usr|chroot|LH_|LB_' | cut -c1-140
+          echo "=== download bookworm live-build ==="
+          cd /tmp
+          apt-get download live-build 2>/dev/null || echo "no ubuntu pkg download"
+          DEBURL=$(curl -fsSL "http://deb.debian.org/debian/pool/main/l/live-build/" 2>/dev/null | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
+          echo "pool file: $DEBURL"
+          curl -fsSL -o lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL" 2>&1 | head -2
+          ls -la lb.deb 2>/dev/null | head -1
+          echo "=== deps check ==="
+          dpkg-deb -I lb.deb 2>/dev/null | grep -iE 'depends' | head -3
+          echo "=== install attempt ==="
+          sudo apt-get install -y -qq debootstrap cpio rsync syslinux-common isolinux xorriso squashfs-tools wget curl live-boot > /dev/null 2>&1
+          sudo dpkg -i --force-depends lb.deb 2>&1 | tail -2
+          which lb && lb --version 2>&1 | head -2
+          echo "=== smoke: config for bookworm ==="
+          mkdir -p /tmp/lbtest && cd /tmp/lbtest
+          rm -rf config
+          sudo lb config --distribution bookworm --binary-images iso-hybrid --bootloaders "syslinux,grub-efi" --debian-installer none > /tmp/cfgout.txt 2>&1
+          echo "config rc=$?"
+          tail -2 /tmp/cfgout.txt
