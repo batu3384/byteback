@@ -6,29 +6,34 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           arch: linux_gcc_64
       - name: deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
-      - name: arms
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev ninja-build > /dev/null 2>&1
+      - name: matrix
         run: |
           set +e
-          # A: gui-only components
-          sed -i 's/COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2/COMPONENTS Gui/' shell/CMakeLists.txt
-          cmake -S shell -B /tmp/ba -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/ba.log 2>&1
-          echo "A-guionly rc=$? importedloc-errors=$(grep -c 'IMPORTED_LOCATION not set' /tmp/ba.log)"
-          git checkout shell/CMakeLists.txt 2>/dev/null
-          # B: no engine subdirectory
-          sed -i '/add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}\/..\/engine/d' shell/CMakeLists.txt
-          cmake -S shell -B /tmp/bb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bb.log 2>&1
-          echo "B-noengine rc=$? importedloc-errors=$(grep -c 'IMPORTED_LOCATION not set' /tmp/bb.log)"
-          git checkout shell/CMakeLists.txt 2>/dev/null
-          # C: full repro detail
-          cmake -S shell -B /tmp/bc -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bc.log 2>&1
-          echo "C-full rc=$?"
-          grep -m4 -B3 'IMPORTED_LOCATION not set' /tmp/bc.log
-          echo "---first-error-line-numbers---"
-          grep -n 'CMake Error' /tmp/bc.log | head -4
+          mk() {
+            d=$1; shift
+            mkdir -p $d && cd $d
+            printf 'int main(){return 0;}\n' > main.cpp
+          }
+          # arm1: Quick, no map var
+          mk /tmp/q1
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(q1 CXX)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Quick)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Quick)\n' > CMakeLists.txt
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release > out.log 2>&1
+          echo "arm1-quick-nomap rc=$?"
+          cd /
+          # arm2: Quick, map var
+          mk /tmp/q2
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(q2 CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Quick)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Quick)\n' > CMakeLists.txt
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release > out.log 2>&1
+          echo "arm2-quick-map rc=$? glerrors=$(grep -c 'IMPORTED_LOCATION not set' out.log)"
+          cd /
+          # arm3: map var + cure
+          mk /tmp/q3
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(q3 CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nif(UNIX AND NOT APPLE)\n  find_package(OpenGL QUIET)\n  foreach(glT OpenGL::OpenGL OpenGL::GLX OpenGL::GL OpenGL::EGL)\n    if(TARGET ${glT})\n      get_target_property(glLoc ${glT} IMPORTED_LOCATION)\n      if(glLoc)\n        set_target_properties(${glT} PROPERTIES IMPORTED_LOCATION_RELWITHDEBINFO "${glLoc}")\n      endif()\n    endif()\n  endforeach()\nendif()\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Quick)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Quick)\n' > CMakeLists.txt
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release > out.log 2>&1
+          echo "arm3-quick-map-cure rc=$? glerrors=$(grep -c 'IMPORTED_LOCATION not set' out.log)"
