@@ -133,7 +133,7 @@ jobs:
           cache: true
 
       - name: Configure Qt shell
-        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Qt shell
         run: cmake --build shell/build --parallel 4
@@ -168,7 +168,7 @@ jobs:
           cache: true
 
       - name: Configure Qt shell
-        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Qt shell
         run: cmake --build shell/build --parallel 4
