@@ -305,6 +305,11 @@ public:
         diskSize_ = sizeBytes;
     }
     bool attachVhdMemory(std::vector<uint8_t> image, std::string* errOut = nullptr);
+    // LAN remote recovery: attach disk `diskIndex` served by a byteback-agent
+    // at host:port, authenticated with the pairing token the agent printed.
+    // Read-only by protocol design — no write opcodes exist.
+    bool attachRemote(const std::string& host, uint16_t port, uint32_t diskIndex,
+                      const std::string& token, std::string* errOut = nullptr);
     bool attachVhdFile(const std::string& path, std::string* errOut = nullptr);
     // Local evidence file: RAW/dd/img, E01, VHD/VHDX/VMDK/VDI/QCOW2/DMG (64 MiB expand cap).
     // Rejects http(s), \\.\ devices, and POSIX /dev/.

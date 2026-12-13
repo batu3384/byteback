@@ -28,6 +28,8 @@
 #include "fs/lvm_parser.h"
 #include "fs/storage_spaces.h"
 #include "fs/zfs_parser.h"
+#include "io/remote_source.h"
+#include "agent/remote_protocol.h"
 #include "search/content_search.h"
 #include "fs/luks.h"
 #include "../../third_party/sqlite3.h"
@@ -43,6 +45,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <new>
 #include <string>
@@ -982,11 +985,35 @@ bool startsWithNoCase(const std::string& s, const char* prefix) {
 constexpr const char kRaidPrefix[] = "raid:";
 constexpr const char kLvmPrefix[] = "lvm:";
 constexpr const char kLdmPrefix[] = "ldm:";
+constexpr const char kRemotePrefix[] = "remote://";
 constexpr const char kSsPrefix[] = "ss:";
 constexpr const char kZfsPrefix[] = "zfs:";
 constexpr const char kBtrfsPrefix[] = "btrfs:";
+// Paired remote agents: host:port -> pairing token, process memory only.
+// Registered by bb_remote_probe on a successful handshake; never persisted.
+std::mutex g_remotePairMu;
+std::map<std::string, std::string> g_remotePairs;
+
+void registerRemotePair(const std::string& host, uint16_t port, const std::string& token) {
+    std::lock_guard<std::mutex> lk(g_remotePairMu);
+    g_remotePairs[host + ":" + std::to_string(port)] = token;
+}
+
+bool lookupRemotePair(const std::string& host, uint16_t port, std::string& tokenOut) {
+    std::lock_guard<std::mutex> lk(g_remotePairMu);
+    const auto it = g_remotePairs.find(host + ":" + std::to_string(port));
+    if (it == g_remotePairs.end()) return false;
+    tokenOut = it->second;
+    return true;
+}
+
+bool isRemoteSourceId(const std::string& sourceId) {
+    return startsWithNoCase(sourceId, kRemotePrefix);
+}
+
 bool isRaidSourceId(const std::string& sourceId) {
-    return startsWithNoCase(sourceId, kRaidPrefix) ||
+    return isRemoteSourceId(sourceId) ||
+           startsWithNoCase(sourceId, kRaidPrefix) ||
            startsWithNoCase(sourceId, kLvmPrefix) ||
            startsWithNoCase(sourceId, kLdmPrefix) ||
            startsWithNoCase(sourceId, kSsPrefix) ||
@@ -1152,6 +1179,22 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     if (!isRaidSourceId(sourceId)) {
         err = "not a RAID/LVM/LDM set: " + sourceId;
         return nullptr;
+    }
+    if (isRemoteSourceId(sourceId)) {
+        byteback::remote::RemoteUri uri;
+        if (!byteback::remote::parseRemoteUri(sourceId, uri)) {
+            err = "malformed remote source id (want remote://host:port/diskN): " + sourceId;
+            return nullptr;
+        }
+        std::string token;
+        if (!lookupRemotePair(uri.host, uri.port, token)) {
+            err = "remote agent not paired: connect with the pairing token first";
+            return nullptr;
+        }
+        std::string openErr;
+        auto vol = byteback::openRemoteVolume(uri.host, uri.port, uri.diskIndex, token, openErr);
+        if (!vol) err = "remote open failed: " + openErr;
+        return vol;
     }
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
@@ -2602,4 +2645,60 @@ int bb_case_info_set(bb_scan_session* s, const bb_case_info* info) {
         return -1;
     }
     return 0;
+}
+
+int bb_remote_probe(const char* host, int port, const char* pairing_token,
+                    bb_drive_cb cb, void* user) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535) {
+        byteback::api::setError("bb_remote_probe: host and port are required");
+        return -1;
+    }
+    if (!pairing_token || pairing_token[0] == '\0') {
+        byteback::api::setError("bb_remote_probe: pairing token is required");
+        return -1;
+    }
+    if (!cb) {
+        byteback::api::setError("bb_remote_probe: callback is null");
+        return -1;
+    }
+    // Same threading contract as bb_list_drives: cb fires on a worker thread
+    // that is joined before return.
+    int count = 0;
+    std::string error;
+    try {
+        std::thread worker([&] {
+            std::vector<byteback::remote::DriveEntry> drives;
+            std::string err;
+            if (!byteback::remote::remoteListDrives(host, static_cast<uint16_t>(port),
+                                                    pairing_token, drives, err)) {
+                error = "bb_remote_probe: " + err;
+                count = -1;
+                return;
+            }
+            byteback::api::registerRemotePair(host, static_cast<uint16_t>(port), pairing_token);
+            for (const auto& d : drives) {
+                bb_drive_info info{};
+                const std::string id = "remote://" + std::string(host) + ":" +
+                                       std::to_string(port) + "/disk" + std::to_string(d.index);
+                byteback::api::copyTruncated(info.id, sizeof(info.id), id);
+                byteback::api::copyTruncated(info.label, sizeof(info.label),
+                                             d.model.empty() ? id : d.model);
+                info.size_bytes = d.sizeBytes;
+                info.is_removable = 0;
+                info.is_system = 0;
+                info.is_ssd = d.ssd ? 1 : -1;
+                cb(&info, user);
+                ++count;
+            }
+        });
+        worker.join();
+    } catch (...) {
+        byteback::api::setError("bb_remote_probe: probe failed");
+        return -1;
+    }
+    if (count < 0) {
+        byteback::api::setError(error.empty() ? "bb_remote_probe: probe failed" : error);
+        return -1;
+    }
+    return count;
 }

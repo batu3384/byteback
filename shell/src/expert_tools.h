@@ -34,6 +34,11 @@ struct EwfVerifyOutcome {
     QString message;
 };
 
+struct RemoteProbeOutcome {
+    QVariantList drives;
+    QString error;
+};
+
 // Expert tools that work on a source by id, without a scan session: a
 // signature search for lost partitions, disk imaging, and RAID layout checks.
 // All run off the GUI thread and report through properties.
@@ -66,6 +71,9 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString raidPreviewText READ raidPreviewText NOTIFY raidPreviewChanged)
     Q_PROPERTY(bool raidPreviewFsConfirmed READ raidPreviewFsConfirmed NOTIFY raidPreviewChanged)
     Q_PROPERTY(QString raidPreviewError READ raidPreviewError NOTIFY raidPreviewChanged)
+    Q_PROPERTY(QVariantList remoteDrives READ remoteDrives NOTIFY remoteProbeChanged)
+    Q_PROPERTY(bool remoteProbing READ remoteProbing NOTIFY remoteProbeChanged)
+    Q_PROPERTY(QString remoteError READ remoteError NOTIFY remoteProbeChanged)
     Q_PROPERTY(bool ewfVerifying READ ewfVerifying NOTIFY ewfVerifyChanged)
     Q_PROPERTY(bool ewfVerifyOk READ ewfVerifyOk NOTIFY ewfVerifyChanged)
     Q_PROPERTY(QString ewfVerifyMessage READ ewfVerifyMessage NOTIFY ewfVerifyChanged)
@@ -97,6 +105,9 @@ public:
     QString raidPreviewText() const;
     bool raidPreviewFsConfirmed() const;
     QString raidPreviewError() const;
+    QVariantList remoteDrives() const;
+    bool remoteProbing() const;
+    QString remoteError() const;
     bool ewfVerifying() const;
     bool ewfVerifyOk() const;
     QString ewfVerifyMessage() const;
@@ -125,6 +136,11 @@ public:
     Q_INVOKABLE void resetImageState();
 
     // Verifies an Expert Witness (.E01) image file's MD5 digest off the GUI thread.
+    // Probe a byteback-agent on the LAN: verifies the pairing token and lists
+    // the agent's drives. On success the facade remembers the token in process
+    // memory, so a scan can then start on "remote://host:port/diskN" ids.
+    Q_INVOKABLE void probeRemoteAgent(const QString& host, int port, const QString& token);
+    Q_INVOKABLE void resetRemoteProbe();
     Q_INVOKABLE void verifyEwfImage(const QString& path);
     Q_INVOKABLE void resetEwfVerify();
 
@@ -133,6 +149,7 @@ signals:
     void imageChanged();
     void raidChanged();
     void raidPreviewChanged();
+    void remoteProbeChanged();
     void ewfVerifyChanged();
 
 private:
@@ -182,6 +199,11 @@ private:
     bool ewfVerifyOk_ = false;
     QString ewfVerifyMessage_;
     int ewfVerifyGeneration_ = 0;
+    QVariantList remoteDrives_;
+    bool remoteProbing_ = false;
+    QString remoteError_;
+    int remoteGeneration_ = 0;
+    QFuture<RemoteProbeOutcome> remoteFuture_;
     QFuture<EwfVerifyOutcome> ewfVerifyFuture_;
 };
 

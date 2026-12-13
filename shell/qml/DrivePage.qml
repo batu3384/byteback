@@ -131,6 +131,15 @@ Item {
 
                     AppButton {
                         tokens: page.tokens
+                        variant: "secondary"
+                        iconName: "globe"
+                        visible: page.isExpertMode
+                        text: qsTr("Connect to remote PC")
+                        onClicked: remoteConnectDialog.open()
+                    }
+
+                    AppButton {
+                        tokens: page.tokens
                         variant: "ghost"
                         iconName: "refresh"
                         text: qsTr("Refresh")
@@ -954,6 +963,12 @@ Item {
                 }
             }
         }
+    }
+
+    RemoteConnectDialog {
+        id: remoteConnectDialog
+        scan: page.scan
+        tokens: page.tokens
     }
 
     Popup {

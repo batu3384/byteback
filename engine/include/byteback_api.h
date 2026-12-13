@@ -50,6 +50,19 @@ typedef void (*bb_drive_cb)(const bb_drive_info* drive, void* user);
  */
 int bb_list_drives(bb_drive_cb cb, void* user); // returns count or negative error
 
+/*
+ * Probe a byteback-agent on the LAN: verifies the pairing token against the
+ * agent's TLS-PSK handshake and lists its drives through cb (same callback
+ * shape as bb_list_drives; is_removable/is_system are 0, is_ssd comes from
+ * the agent). On success the token is also registered in process memory so a
+ * scan whose source_id is "remote://host:port/diskN" can authenticate. The
+ * token is NEVER persisted — resuming a remote scan after an application
+ * restart requires probing again with the agent's current token.
+ * Returns the drive count, 0 when the agent has none, or a negative error.
+ */
+int bb_remote_probe(const char* host, int port, const char* pairing_token,
+                    bb_drive_cb cb, void* user);
+
 // scan lifecycle
 /* Unlock kinds for bb_scan_options.unlock_kind. */
 typedef enum {

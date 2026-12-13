@@ -213,6 +213,69 @@ void ExpertTools::verifyEwfImage(const QString& path)
     watcher->setFuture(ewfVerifyFuture_);
 }
 
+QVariantList ExpertTools::remoteDrives() const { return remoteDrives_; }
+bool ExpertTools::remoteProbing() const { return remoteProbing_; }
+QString ExpertTools::remoteError() const { return remoteError_; }
+
+void ExpertTools::probeRemoteAgent(const QString& host, int port, const QString& token)
+{
+    if (remoteProbing_) {
+        return;
+    }
+    const int generation = ++remoteGeneration_;
+    remoteProbing_ = true;
+    remoteError_.clear();
+    remoteDrives_.clear();
+    emit remoteProbeChanged();
+
+    const QByteArray hostUtf8 = host.toUtf8();
+    const QByteArray tokenUtf8 = token.toUtf8();
+    auto* watcher = new QFutureWatcher<RemoteProbeOutcome>(this);
+    connect(watcher, &QFutureWatcher<RemoteProbeOutcome>::finished, this, [this, watcher, generation] {
+        const RemoteProbeOutcome outcome = watcher->result();
+        watcher->deleteLater();
+        if (generation != remoteGeneration_) {
+            return;
+        }
+        remoteProbing_ = false;
+        remoteDrives_ = outcome.drives;
+        remoteError_ = outcome.error;
+        emit remoteProbeChanged();
+    });
+    remoteFuture_ = QtConcurrent::run([hostUtf8, tokenUtf8, port] {
+        RemoteProbeOutcome outcome;
+        struct Ctx {
+            QVariantList drives;
+        } ctx;
+        const int n = bb_remote_probe(hostUtf8.constData(), port, tokenUtf8.constData(),
+            [](const bb_drive_info* d, void* user) {
+                auto* c = static_cast<Ctx*>(user);
+                QVariantMap row;
+                row.insert(QStringLiteral("id"), QString::fromUtf8(d->id));
+                row.insert(QStringLiteral("label"), QString::fromUtf8(d->label));
+                row.insert(QStringLiteral("sizeBytes"), QVariant::fromValue<qulonglong>(d->size_bytes));
+                row.insert(QStringLiteral("isSsd"), d->is_ssd);
+                c->drives.append(row);
+            }, &ctx);
+        if (n < 0) {
+            outcome.error = QString::fromUtf8(bb_last_error());
+            return outcome;
+        }
+        outcome.drives = ctx.drives;
+        return outcome;
+    });
+    watcher->setFuture(remoteFuture_);
+}
+
+void ExpertTools::resetRemoteProbe()
+{
+    ++remoteGeneration_;
+    remoteProbing_ = false;
+    remoteDrives_.clear();
+    remoteError_.clear();
+    emit remoteProbeChanged();
+}
+
 void ExpertTools::detectRaid(const QStringList& sources)
 {
     if (raidSearching_) {

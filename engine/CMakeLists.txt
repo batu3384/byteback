@@ -80,6 +80,17 @@ foreach(bsrc ${BZIP2_SOURCES})
 endforeach()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2)
 
+# Vendored mbedTLS 3.6.2 LTS (Apache-2.0, license in third_party/mbedtls/LICENSE)
+# — TLS 1.3 PSK transport for the read-only remote recovery agent. Full
+# library because the TLS/crypto internals cross-reference; the runtime
+# config restricts the agent protocol to TLS 1.3 PSK only.
+file(GLOB MBEDTLS_SOURCES CONFIGURE_DEPENDS third_party/mbedtls/library/*.c)
+foreach(msrc ${MBEDTLS_SOURCES})
+  set_source_files_properties(${msrc} PROPERTIES LANGUAGE C)
+endforeach()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library)
+
 set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
@@ -88,6 +99,11 @@ set(CORE_SOURCES
   src/io/byte_source.cpp
   src/io/vhd_source.cpp
   src/io/vhdx_source.cpp
+  src/agent/net_sock.cpp
+  src/agent/tls_channel.cpp
+  src/agent/remote_protocol.cpp
+  src/agent/agent_server.cpp
+  src/io/remote_source.cpp
   src/imager/ewf_writer.cpp
   src/imager/ewf_reader.cpp
   src/carver/content_classifier.cpp
@@ -169,6 +185,7 @@ set(CORE_SOURCES
   ${ZSTD_SOURCES}
   ${LZOKAY_SOURCES}
   ${BZIP2_SOURCES}
+  ${MBEDTLS_SOURCES}
 )
 
 if(WIN32)
@@ -183,6 +200,18 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 # The engine core: a static library consumed by the Qt shell and the tests.
 add_library(byteback-core STATIC ${CORE_SOURCES})
+if(WIN32)
+  # mbedTLS entropy uses BCryptGenRandom; propagate to every consumer.
+  target_link_libraries(byteback-core INTERFACE bcrypt)
+endif()
+
+# Read-only remote recovery agent CLI (phase 5C). Links the same core; the
+# wire protocol exposes no write opcodes by design.
+add_executable(byteback-agent agent/main.cpp)
+target_link_libraries(byteback-agent PRIVATE byteback-core)
+if(WIN32)
+  target_link_libraries(byteback-agent PRIVATE ws2_32)
+endif()
 if(WIN32)
   target_link_libraries(byteback-core PUBLIC setupapi winhttp)
 endif()
@@ -276,6 +305,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_content_search.cpp
     tests/test_hex_search.cpp
     tests/test_vhd_source.cpp
+    tests/test_remote_agent.cpp
     tests/test_apple_fs.cpp
     tests/test_refs_parser.cpp
     tests/test_refs_integrity.cpp

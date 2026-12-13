@@ -106,6 +106,7 @@ qt_add_qml_module(byteback-shell
     qml/ExpertResultsPage.qml
     qml/ExpertImagePage.qml
     qml/RaidPage.qml
+    qml/RemoteConnectDialog.qml
     qml/Format.js
     qml/Theme.js
   SOURCES

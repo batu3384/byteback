@@ -209,6 +209,10 @@
         <source>Dismiss</source>
         <translation>Kapat</translation>
     </message>
+    <message>
+        <source>Connect to remote PC</source>
+        <translation>Uzak bilgisayara bağlan</translation>
+    </message>
 </context>
 <context>
     <name>ExpertDrivePage</name>
@@ -2489,6 +2493,45 @@
         <location filename="../qml/StepBar.qml" line="14"/>
         <source>Recover</source>
         <translation>Kurtarma</translation>
+    </message>
+</context>
+<context>
+    <name>RemoteConnectDialog</name>
+    <message>
+        <source>Connect to remote PC</source>
+        <translation>Uzak bilgisayara bağlan</translation>
+    </message>
+    <message>
+        <source>Scan a drive on another computer running byteback-agent. Type the pairing token shown on that PC — it never leaves this dialog except as the encryption key for the connection.</source>
+        <translation>byteback-agent çalışan başka bir bilgisayardaki sürücüyü tarayın. O bilgisayarda gösterilen eşleştirme kodunu yazın — kod bu pencereden yalnızca bağlantının şifreleme anahtarı olarak çıkar.</translation>
+    </message>
+    <message>
+        <source>Host or IP address</source>
+        <translation>Makine adı veya IP adresi</translation>
+    </message>
+    <message>
+        <source>Port</source>
+        <translation>Bağlantı noktası</translation>
+    </message>
+    <message>
+        <source>Pairing token</source>
+        <translation>Eşleştirme kodu</translation>
+    </message>
+    <message>
+        <source>Connecting…</source>
+        <translation>Bağlanıyor…</translation>
+    </message>
+    <message>
+        <source>Connect</source>
+        <translation>Bağlan</translation>
+    </message>
+    <message>
+        <source>Drives on remote PC</source>
+        <translation>Uzak bilgisayardaki sürücüler</translation>
+    </message>
+    <message>
+        <source>Scan</source>
+        <translation>Tara</translation>
     </message>
 </context>
 </TS>
