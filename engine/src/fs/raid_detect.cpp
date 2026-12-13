@@ -987,6 +987,259 @@ std::vector<MdadmPartitionMember> detectMdArraysFromPartitions(DiskReader& reade
     return out;
 }
 
+namespace {
+
+bool raidLevelFromMdadm(int32_t mdLevel, RaidLevel& out) {
+    switch (mdLevel) {
+    case -1: out = RaidLevel::JBOD; return true;
+    case 0: out = RaidLevel::RAID0; return true;
+    case 1: out = RaidLevel::RAID1; return true;
+    case 5: out = RaidLevel::RAID5; return true;
+    case 6: out = RaidLevel::RAID6; return true;
+    case 10: out = RaidLevel::RAID10; return true;
+    default: return false;
+    }
+}
+
+struct ShrCandidate {
+    size_t diskIndex = 0;
+    MdadmPartitionMember part;
+    std::shared_ptr<DiskReader> reader;
+};
+
+bool mdMemberDataLength(const MdadmPartitionMember& part, uint64_t& out) {
+    out = 0;
+    const MdadmSuper1& sb = part.super;
+    if (sb.sizeSectors == 0 || sb.sizeSectors > UINT64_MAX / kSector ||
+        sb.dataOffsetSectors > UINT64_MAX / kSector)
+        return false;
+    const uint64_t partitionSectors = part.partitionSizeBytes / kSector;
+    if (sb.dataOffsetSectors >= partitionSectors) return false;
+    if (sb.dataSizeSectors != 0 && sb.sizeSectors > sb.dataSizeSectors) return false;
+    if (sb.sizeSectors > partitionSectors - sb.dataOffsetSectors) return false;
+    out = sb.sizeSectors * kSector;
+    return out != 0;
+}
+
+bool degradedSlotsTolerated(RaidLevel level, const std::vector<bool>& missing) {
+    size_t missingCount = 0;
+    for (bool m : missing) {
+        if (m) ++missingCount;
+    }
+    switch (level) {
+    case RaidLevel::RAID1:
+        return missingCount < missing.size();
+    case RaidLevel::RAID5:
+        return missingCount <= 1;
+    case RaidLevel::RAID6:
+        return missingCount <= 2;
+    case RaidLevel::RAID10:
+        if ((missing.size() % 2) != 0) return false;
+        for (size_t i = 0; i + 1 < missing.size(); i += 2) {
+            if (missing[i] && missing[i + 1]) return false;
+        }
+        return true;
+    case RaidLevel::RAID0:
+    case RaidLevel::JBOD:
+    case RaidLevel::RAID1E:
+        return missingCount == 0;
+    }
+    return false;
+}
+
+} // namespace
+
+std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disks) {
+    std::vector<ShrMdArray> arrays;
+    if (disks.empty() || disks.size() > 16) return arrays;
+
+    std::vector<std::shared_ptr<DiskReader>> clones(disks.size());
+    std::vector<ShrCandidate> candidates;
+    for (size_t diskIndex = 0; diskIndex < disks.size(); ++diskIndex) {
+        DiskReader* disk = disks[diskIndex];
+        if (!disk || !disk->isOpen()) continue;
+        const auto parts = detectMdArraysFromPartitions(*disk);
+        if (parts.empty()) continue;
+        auto clone = disk->clone();
+        if (!clone) continue;
+        clones[diskIndex] = std::shared_ptr<DiskReader>(std::move(clone));
+        for (const auto& part : parts) {
+            auto view = makeExtentReader(clones[diskIndex], part.partitionOffsetBytes,
+                                         part.partitionSizeBytes);
+            if (!view) continue;
+            candidates.push_back({diskIndex, part, std::move(view)});
+        }
+    }
+    if (candidates.empty()) return arrays;
+
+    std::vector<std::vector<size_t>> groups;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        size_t group = groups.size();
+        for (size_t g = 0; g < groups.size(); ++g) {
+            const ShrCandidate& first = candidates[groups[g].front()];
+            if (std::memcmp(first.part.super.setUuid, candidates[i].part.super.setUuid, 16) == 0) {
+                group = g;
+                break;
+            }
+        }
+        if (group == groups.size()) groups.emplace_back();
+        groups[group].push_back(i);
+    }
+
+    for (const auto& group : groups) {
+        const MdadmSuper1& base = candidates[group.front()].part.super;
+        RaidLevel level;
+        if (!raidLevelFromMdadm(base.level, level)) continue;
+        if ((base.featureMap & 4u) != 0) continue; // reshape in progress: geometry is transitional
+        if (base.raidDisks < 2 || base.raidDisks > 16) continue;
+        if ((level == RaidLevel::RAID5 || level == RaidLevel::RAID6) && base.kernelLayout > 3) continue;
+        if (level == RaidLevel::RAID5 && base.raidDisks < 3) continue;
+        if (level == RaidLevel::RAID6 && base.raidDisks < 4) continue;
+        if (level == RaidLevel::RAID10 && (base.raidDisks < 4 || (base.raidDisks % 2) != 0)) continue;
+        if (level == RaidLevel::RAID10 && base.kernelLayout != 0) {
+            const uint32_t nearCopies = base.kernelLayout & 0xFFu;
+            const uint32_t farCopies = (base.kernelLayout >> 8) & 0xFFu;
+            if (nearCopies != 2 || farCopies > 1) continue;
+        }
+
+        bool consistent = true;
+        for (size_t index : group) {
+            const MdadmSuper1& sb = candidates[index].part.super;
+            if (sb.level != base.level || sb.kernelLayout != base.kernelLayout ||
+                sb.chunkSectors != base.chunkSectors || sb.raidDisks != base.raidDisks ||
+                sb.sizeSectors != base.sizeSectors) {
+                consistent = false;
+                break;
+            }
+        }
+        if (!consistent) continue;
+
+        std::vector<std::vector<size_t>> slotCandidates(base.raidDisks);
+        bool badRole = false;
+        for (size_t index : group) {
+            const uint16_t role = candidates[index].part.super.role;
+            if (role == 0xffffu || role == 0xfffeu) continue; // spare/faulty slots carry no data role
+            if (role >= base.raidDisks) {
+                badRole = true;
+                break;
+            }
+            slotCandidates[role].push_back(index);
+        }
+        if (badRole) continue;
+
+        std::vector<int> slots(base.raidDisks, -1);
+        bool ambiguous = false;
+        for (size_t slot = 0; slot < slotCandidates.size(); ++slot) {
+            const auto& choices = slotCandidates[slot];
+            if (choices.empty()) continue;
+            size_t best = choices.front();
+            bool tied = false;
+            for (size_t index : choices) {
+                const uint64_t events = candidates[index].part.super.events;
+                const uint64_t bestEvents = candidates[best].part.super.events;
+                if (events > bestEvents) {
+                    best = index;
+                    tied = false;
+                } else if (events == bestEvents && index != best) {
+                    tied = true;
+                }
+            }
+            if (tied) {
+                ambiguous = true;
+                break;
+            }
+            slots[slot] = static_cast<int>(best);
+        }
+        if (ambiguous) continue;
+
+        std::vector<bool> missing(base.raidDisks, false);
+        std::vector<uint64_t> offsets(base.raidDisks, 0);
+        std::vector<uint64_t> lengths(base.raidDisks, 0);
+        bool offsetsDiffer = false;
+        bool haveOffset = false;
+        uint64_t firstOffset = 0;
+        bool badExtent = false;
+        for (size_t slot = 0; slot < slots.size(); ++slot) {
+            missing[slot] = slots[slot] < 0;
+            if (missing[slot]) continue;
+            const ShrCandidate& candidate = candidates[static_cast<size_t>(slots[slot])];
+            uint64_t length = 0;
+            if (!mdMemberDataLength(candidate.part, length)) {
+                badExtent = true;
+                break;
+            }
+            const uint64_t offset = candidate.part.super.dataOffsetSectors * kSector;
+            offsets[slot] = offset;
+            lengths[slot] = length;
+            if (!haveOffset) {
+                firstOffset = offset;
+                haveOffset = true;
+            } else if (offset != firstOffset) {
+                offsetsDiffer = true;
+            }
+        }
+        if (badExtent) continue;
+        const size_t missingCount = static_cast<size_t>(
+            std::count(missing.begin(), missing.end(), true));
+        if (missingCount == base.raidDisks || !degradedSlotsTolerated(level, missing)) continue;
+        if (missingCount != 0 && offsetsDiffer) continue;
+
+        if (missingCount != 0) {
+            const uint64_t length = base.sizeSectors * kSector;
+            if (firstOffset > UINT64_MAX - length) continue;
+            for (size_t slot = 0; slot < slots.size(); ++slot) {
+                if (!missing[slot]) continue;
+                offsets[slot] = firstOffset;
+                lengths[slot] = length;
+            }
+        }
+
+        std::vector<std::shared_ptr<DiskReader>> readers(base.raidDisks);
+        std::vector<ShrMdMember> outMembers(base.raidDisks);
+        for (size_t slot = 0; slot < slots.size(); ++slot) {
+            if (slots[slot] >= 0) {
+                const ShrCandidate& candidate = candidates[static_cast<size_t>(slots[slot])];
+                readers[slot] = candidate.reader;
+                outMembers[slot].diskIndex = candidate.diskIndex;
+                outMembers[slot].partition = candidate.part;
+            } else {
+                auto zero = std::make_shared<DiskReader>();
+                zero->attachZeroVolume(offsets[slot] + lengths[slot], 512);
+                readers[slot] = std::move(zero);
+                outMembers[slot].diskIndex = static_cast<size_t>(-1);
+                outMembers[slot].missing = true;
+            }
+        }
+
+        const size_t stripe = static_cast<size_t>(base.chunkSectors) * static_cast<size_t>(kSector);
+        const size_t blockSize = (level == RaidLevel::RAID1 || level == RaidLevel::JBOD) ? 0 : stripe;
+        try {
+            auto volume = std::make_shared<VirtualRaid>(
+                level, std::move(readers), blockSize, 0, raid5AlgoFromMdadmLayout(base.kernelLayout),
+                std::move(offsets), std::move(lengths));
+            for (size_t slot = 0; slot < missing.size(); ++slot) {
+                if (missing[slot]) volume->fail_disk(slot);
+            }
+            auto assembled = std::make_shared<DiskReader>();
+            assembled->setRaidBackend(std::move(volume));
+
+            ShrMdArray array;
+            array.geometry.level = level;
+            array.geometry.blockSize = blockSize;
+            array.geometry.dataOffsetSectors = base.dataOffsetSectors;
+            array.geometry.confidence = 1.0;
+            if (level == RaidLevel::RAID5 || level == RaidLevel::RAID6)
+                array.geometry.raid5Algorithm = raid5AlgoFromMdadmLayout(base.kernelLayout);
+            array.members = std::move(outMembers);
+            array.reader = std::move(assembled);
+            arrays.push_back(std::move(array));
+        } catch (...) {
+            continue;
+        }
+    }
+    return arrays;
+}
+
 raid_layout::Raid5Algorithm raid5AlgoFromMdadmLayout(uint32_t kernelLayout) {
     // drivers/md/raid5.c ALGORITHM_* — not our Raid5Algorithm numbering.
     switch (kernelLayout) {
@@ -1019,15 +1272,7 @@ bool tryMdadmGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out
             return false;
     }
     RaidLevel level;
-    switch (a.level) {
-    case -1: level = RaidLevel::JBOD; break;
-    case 0: level = RaidLevel::RAID0; break;
-    case 1: level = RaidLevel::RAID1; break;
-    case 5: level = RaidLevel::RAID5; break;
-    case 6: level = RaidLevel::RAID6; break;
-    case 10: level = RaidLevel::RAID10; break;
-    default: return false;
-    }
+    if (!raidLevelFromMdadm(a.level, level)) return false;
     if ((level == RaidLevel::RAID5 || level == RaidLevel::RAID6) && a.kernelLayout > 3) return false;
     if (level == RaidLevel::RAID5 && members.size() < 3) return false;
     if (level == RaidLevel::RAID6 && members.size() < 4) return false;

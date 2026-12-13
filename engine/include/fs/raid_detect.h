@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 #include "fs/virtual_raid.h" // RaidLevel
@@ -78,6 +79,23 @@ struct MdadmPartitionMember {
 // Probe Linux-RAID partitions (MBR type 0xFD, including logical partitions,
 // or the Linux RAID GPT type) on one disk for mdadm v1 superblocks.
 std::vector<MdadmPartitionMember> detectMdArraysFromPartitions(DiskReader& reader);
+
+struct ShrMdMember {
+    size_t diskIndex = 0;
+    bool missing = false;
+    MdadmPartitionMember partition;
+};
+
+struct ShrMdArray {
+    RaidGeometry geometry;
+    std::vector<ShrMdMember> members; // RAID slot order; missing slots are marked
+    std::shared_ptr<DiskReader> reader;
+};
+
+// Group partition-scoped md members across whole disks by set_uuid, order them
+// by md role, and assemble every complete or redundantly-degraded array. The
+// returned readers own cloned backing chains, independent of the input readers.
+std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disks);
 
 // Intel IMSM MPB — mdadm super-intel.c. Anchor at dsize-2*512.
 // Signature "Intel Raid ISM Cfg Sig. "; checksum = sum of le32 words minus field.

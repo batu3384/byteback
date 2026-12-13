@@ -917,6 +917,49 @@ std::vector<uint8_t> buildGptWithMdadmPartition() {
     return img;
 }
 
+constexpr uint32_t kShrDataPartStart = 8192;
+constexpr uint64_t kShrDataOffsetSectors = 16;
+
+std::vector<std::vector<uint8_t>> buildShrRaid5Images(const uint8_t dataUuid[16],
+                                                      uint32_t seed, uint32_t stripes) {
+    constexpr uint32_t kDiskSectors = 16384;
+    constexpr uint32_t kSystemStart = 2048;
+    constexpr uint32_t kSystemSize = 2048;
+    constexpr uint32_t kExtendedStart = 6144;
+    constexpr uint32_t kExtendedSize = 8192;
+    constexpr uint32_t kDataPartSize = 4096;
+    constexpr uint32_t kRaidDisks = 3;
+    const uint8_t systemUuid[16] = {0x51, 0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    std::vector<std::vector<uint8_t>> images(
+        kRaidDisks, std::vector<uint8_t>(static_cast<size_t>(kDiskSectors) * 512, 0));
+    for (uint32_t role = 0; role < kRaidDisks; ++role) {
+        auto& img = images[role];
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        writeMbrEntry(img.data() + 446, 0xFD, kSystemStart, kSystemSize);
+        writeMbrEntry(img.data() + 446 + 16, 0x05, kExtendedStart, kExtendedSize);
+        uint8_t* ebr = img.data() + static_cast<size_t>(kExtendedStart) * 512;
+        ebr[510] = 0x55;
+        ebr[511] = 0xAA;
+        writeMbrEntry(ebr + 446, 0xFD, kShrDataPartStart - kExtendedStart, kDataPartSize);
+        plantMdadm1x(img, static_cast<uint64_t>(kSystemStart) * 512 + 4096, 8,
+                     1, 0, 0, kRaidDisks, 16, role, static_cast<uint16_t>(role),
+                     systemUuid, 1024);
+        plantMdadm1x(img, static_cast<uint64_t>(kShrDataPartStart) * 512 + 4096, 8,
+                     5, 2, 1, kRaidDisks, kShrDataOffsetSectors, role,
+                     static_cast<uint16_t>(role), dataUuid, stripes);
+    }
+
+    const auto payload = buildRaid5(kRaidDisks, stripes, 512, 0, seed, 0,
+                                    raid_layout::Raid5Algorithm::LeftSymmetric);
+    const size_t payloadOff = static_cast<size_t>(kShrDataPartStart + kShrDataOffsetSectors) * 512;
+    for (size_t i = 0; i < images.size(); ++i) {
+        std::memcpy(images[i].data() + payloadOff, payload[i].data(), payload[i].size());
+    }
+    return images;
+}
+
 } // namespace
 
 TEST(RaidDetect, ParseMdadm12ReadsLeftSymmetricLayout) {
@@ -1245,4 +1288,84 @@ TEST(RaidDetect, PlainMbrWithoutRaidPartitionsFindsNoMdArrays) {
     DiskReader reader;
     reader.attachMemoryVolume(std::move(img), 512);
     EXPECT_TRUE(detectMdArraysFromPartitions(reader).empty());
+}
+
+TEST(RaidDetect, AssemblesPartitionMdArrayInRoleOrder) {
+    const uint8_t dataUuid[16] = {0xD5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    constexpr uint32_t kSeed = 0x5A11;
+    constexpr uint32_t kStripes = 64;
+    auto images = buildShrRaid5Images(dataUuid, kSeed, kStripes);
+    std::vector<std::vector<uint8_t>> shuffled;
+    shuffled.push_back(std::move(images[1]));
+    shuffled.push_back(std::move(images[2]));
+    shuffled.push_back(std::move(images[0]));
+    auto members = openMembers(std::move(shuffled));
+
+    const auto arrays = assembleShrMdArrays(raw(members));
+    const ShrMdArray* data = nullptr;
+    for (const auto& array : arrays) {
+        if (array.geometry.level == RaidLevel::RAID5) data = &array;
+    }
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->members.size(), 3u);
+    EXPECT_EQ(data->geometry.blockSize, 512u);
+    EXPECT_EQ(data->geometry.raid5Algorithm, raid_layout::Raid5Algorithm::LeftSymmetric);
+    EXPECT_EQ(data->members[0].diskIndex, 2u);
+    EXPECT_EQ(data->members[1].diskIndex, 0u);
+    EXPECT_EQ(data->members[2].diskIndex, 1u);
+    for (const auto& member : data->members) EXPECT_FALSE(member.missing);
+
+    // stripe 0, data block 1 is the second logical 512-byte block.
+    std::vector<uint8_t> expected(512);
+    fillPseudo(expected, kSeed + 17u);
+    std::vector<uint8_t> got(512);
+    const ReadResult rr = data->reader->readSectors(512, static_cast<uint32_t>(got.size()), got.data());
+    ASSERT_TRUE(rr.success);
+    EXPECT_EQ(got, expected);
+}
+
+TEST(RaidDetect, AssemblesDegradedPartitionRaid5AndReconstructsMissingMember) {
+    const uint8_t dataUuid[16] = {0xD6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    constexpr uint32_t kSeed = 0x5A22;
+    constexpr uint32_t kStripes = 64;
+    auto images = buildShrRaid5Images(dataUuid, kSeed, kStripes);
+    images.resize(2); // role 2 is absent
+    auto members = openMembers(std::move(images));
+
+    const auto arrays = assembleShrMdArrays(raw(members));
+    const ShrMdArray* data = nullptr;
+    for (const auto& array : arrays) {
+        if (array.geometry.level == RaidLevel::RAID5) data = &array;
+    }
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->members.size(), 3u);
+    EXPECT_FALSE(data->members[0].missing);
+    EXPECT_FALSE(data->members[1].missing);
+    EXPECT_TRUE(data->members[2].missing);
+
+    // Left-symmetric stripe 1 places data block 0 on missing role 2.
+    std::vector<uint8_t> expected(512);
+    fillPseudo(expected, kSeed + 131u);
+    std::vector<uint8_t> got(512);
+    const ReadResult rr = data->reader->readSectors(2 * 512, static_cast<uint32_t>(got.size()), got.data());
+    ASSERT_TRUE(rr.success);
+    EXPECT_EQ(got, expected);
+}
+
+TEST(RaidDetect, DoesNotAssembleIncompleteNonRedundantPartitionArray) {
+    const uint8_t dataUuid[16] = {0xD7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    constexpr uint32_t kStripes = 64;
+    auto images = buildShrRaid5Images(dataUuid, 0x5A33, kStripes);
+    images.resize(2);
+    for (uint32_t role = 0; role < images.size(); ++role) {
+        plantMdadm1x(images[role], static_cast<uint64_t>(kShrDataPartStart) * 512 + 4096, 8,
+                     0, 0, 1, 3, kShrDataOffsetSectors, role,
+                     static_cast<uint16_t>(role), dataUuid, kStripes);
+    }
+    auto members = openMembers(std::move(images));
+
+    const auto arrays = assembleShrMdArrays(raw(members));
+    for (const auto& array : arrays) {
+        EXPECT_NE(array.geometry.level, RaidLevel::RAID0);
+    }
 }
