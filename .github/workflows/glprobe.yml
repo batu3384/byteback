@@ -12,12 +12,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq live-build > /dev/null 2>&1
           mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          echo "--- option list ---"
-          zcat /usr/share/man/man1/lb_config.1.gz 2>/dev/null | grep -oE 'fB\--[a-z][a-z-]+' | sed 's/fB\//' | sort -u | tr '\n' ' ' | head -c 2500
+          echo "--- valid options from man page ---"
+          zcat /usr/share/man/man1/lb_config.1.gz 2>/dev/null | grep -oE -- '--[a-z][a-z0-9-]+' | sort -u | tr '
+' ' ' | head -c 3000
           echo
-          echo "--- firmware/bootloader/linux-flavours validity ---"
-          for opt in bootloaders firmware-binary firmware-chroot linux-flavours debian-installer bootappend-live archive-areas mirror-bootstrap apt-recommends iso-application; do
+          echo "--- exact full config test (no bootloaders) ---"
+          sudo lb config --distribution bookworm --architectures amd64 --binary-images iso-hybrid --debian-installer none --mirror-bootstrap http://deb.debian.org/debian --mirror-binary http://deb.debian.org/debian --archive-areas "main contrib non-free-firmware" --linux-flavours amd64 --iso-application "Byteback" --iso-preparer "test" --bootappend-live "boot=live components console=ttyS0" --apt-recommends false --firmware-binary false --firmware-chroot false 2>&1 | tail -5
+          echo "fullconfig rc=$?"
+          echo "--- bootloader variants ---"
+          for opt in bootloader binary-images; do
+            rm -rf config
             sudo lb config --$opt x >/dev/null 2>&1
             echo "$opt rc=$?"
-            rm -rf config
           done
+          rm -rf config
+          echo "--- bookworm distribution support ---"
+          ls /usr/share/live/build/data/distributions/ 2>/dev/null | tr '
+' ' '
+          echo
+          ls /usr/share/live-boot* 2>/dev/null | head -3
