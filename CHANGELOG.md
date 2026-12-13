@@ -40,6 +40,10 @@ virtual-disk images.
 - **Supply-chain hardening:** CycloneDX SBOM and build-provenance attestation on
   every release artifact; code signing wired for Windows/macOS when certificates
   are configured.
+- **mdadm RAID auto-assembly:** partition-scoped mdadm superblock probing with
+  automatic assembly of matching RAID sets (Synology SHR-style partitioned
+  member layout) — multi-disk arrays are detected without manual RAID
+  reconstruction.
 
 ### Fixed
 
