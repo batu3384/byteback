@@ -6,44 +6,15 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install deps
+      - name: syslinux paths
         run: |
+          set +e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
-      - name: Instrument wire codec
-        run: |
-          python3 - <<'EOF'
-          import re
-          # server: count loop iterations + log opcodes
-          p = 'engine/src/agent/agent_server.cpp'
-          s = open(p).read()
-          s = s.replace('while (!stopRequested_.load()) {\n        uint8_t opcode = 0;',
-                        'int dbgIter = 0;\n    while (!stopRequested_.load()) {\n        uint8_t opcode = 0;\n        if (++dbgIter % 20 == 0) fprintf(stderr, "[srv] iter=%d\\n", dbgIter);', 1)
-          s = s.replace('Cursor cur{payload.data(), payload.size(), 0};',
-                        'fprintf(stderr, "[srv] opcode=%u len=%zu\\n", opcode, payload.size());\n        Cursor cur{payload.data(), payload.size(), 0};', 1)
-          open(p, 'w').write(s)
-          # client rpc: log entry/exit
-          p = 'engine/src/io/remote_source.cpp'
-          s = open(p).read()
-          s = s.replace('bool rpcWithReconnect(uint8_t opcode, const std::vector<uint8_t>& req,\n                          std::vector<uint8_t>& resp) {',
-                        'bool rpcWithReconnect(uint8_t opcode, const std::vector<uint8_t>& req,\n                          std::vector<uint8_t>& resp) {\n        fprintf(stderr, "[cli] rpc op=%u\\n", opcode);', 1)
-          open(p, 'w').write(s)
-          print('instrumented')
-          EOF
-      - name: Build engine tests
-        run: |
-          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug 2>&1 | tail -2
-          cmake --build engine/build --parallel 4 2>&1 | tail -3
-      - name: Run instrumented test
-        run: |
-          cd engine/build
-          timeout 45 ./byteback_tests --gtest_filter=RemoteAgent.LoopbackByteExactReads > /tmp/out.txt 2>&1
-          echo "rc=$?"
-          echo "=== stderr head ==="
-          head -30 /tmp/out.txt | cut -c1-140
-          echo "=== stderr tail ==="
-          tail -20 /tmp/out.txt | cut -c1-140
-          echo "=== opcode histogram ==="
-          grep -oE '\[srv\] opcode=[0-9]+' /tmp/out.txt | sort | uniq -c | head -6
-          grep -c '\[cli\] rpc' /tmp/out.txt
+          sudo apt-get install -y -qq live-build isolinux syslinux-common syslinux-utils > /dev/null 2>&1
+          echo "=== where isolinux.bin actually lives ==="
+          dpkg -L isolinux | grep -E 'isolinux.bin|vesamenu' | head -4
+          dpkg -L syslinux-common | grep -E 'vesamenu|isolinux' | head -4
+          echo "=== what lb_binary_syslinux expects ==="
+          grep -n -B2 -A6 'isolinux.bin' /usr/lib/live/build/lb_binary_syslinux 2>/dev/null | head -20
+          echo "=== LH_SYSLINUX or template vars ==="
+          grep -rn 'isolinux' /usr/share/live/build/functions/defaults.sh 2>/dev/null | head -4
