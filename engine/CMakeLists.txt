@@ -32,6 +32,15 @@ set(ZLIB_SOURCES
 foreach(zsrc ${ZLIB_SOURCES})
   set_source_files_properties(${zsrc} PROPERTIES LANGUAGE C)
 endforeach()
+if(UNIX)
+  # zconf.h only includes <unistd.h> when HAVE_UNISTD_H or _LARGEFILE64_SOURCE
+  # is defined — without one, gzlib.c's lseek is implicit on Linux. zlib's
+  # autotools build used to set these; the CMake build must do it itself.
+  # _LARGEFILE64_SOURCE additionally selects lseek64/off64_t, correct for
+  # multi-GB disk images.
+  set_source_files_properties(${ZLIB_SOURCES} PROPERTIES
+    COMPILE_DEFINITIONS "_LARGEFILE64_SOURCE=1")
+endif()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4)
 

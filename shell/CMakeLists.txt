@@ -16,6 +16,13 @@ project(byteback_shell VERSION "${BYTEBACK_VERSION}" LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(MSVC)
+  # cppwinrt (Windows SDK) still includes <experimental/coroutine>; MSVC 14.52+
+  # hard-errors on it. The runtime behavior is unchanged — silence the
+  # deprecation assertion until the SDK migrates to C++20 coroutines.
+  add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+endif()
+
 # The pinned Qt 6.8.3 install ships its module imports only as Debug and
 # RelWithDebInfo; Release builds map to the optimized RelWithDebInfo libraries.
 set(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)

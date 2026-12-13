@@ -23,7 +23,7 @@ jobs:
       - name: System dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
+          sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
             live-build xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
 
       - name: Install Qt 6.8.3

@@ -122,7 +122,7 @@ jobs:
       - name: System dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build
+          sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build
 
       - name: Install Qt 6.8.3
         uses: jurplel/install-qt-action@v4
@@ -145,7 +145,7 @@ jobs:
 
   build-shell-macos:
     name: Build and test (engine + Qt shell, macOS)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

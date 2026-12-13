@@ -40,7 +40,7 @@ jobs:
       - name: System dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libvulkan-dev \
+          sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev \
             ninja-build fuse libfuse2 desktop-file-utils binutils
 
       - name: Install Qt 6.8.3
