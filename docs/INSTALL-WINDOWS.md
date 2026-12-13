@@ -26,14 +26,14 @@ of this project.
 
 ## Check the download
 
-Each release lists SHA-256 checksums in `SHA256SUMS.txt`. Compare them before
+Each release lists SHA-256 checksums in `SHA256SUMS-merged.txt`. Compare them before
 you run anything:
 
 ```powershell
-Get-FileHash .\byteback-1.1.0-win64-setup.exe -Algorithm SHA256
+Get-FileHash .\byteback-2.0.0-win64-setup.exe -Algorithm SHA256
 ```
 
-The hash printed must match the line for that file in `SHA256SUMS.txt`.
+The hash printed must match the line for that file in `SHA256SUMS-merged.txt`.
 
 ## Uninstall
 

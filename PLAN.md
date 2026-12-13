@@ -158,3 +158,23 @@ Ticari liderlerle (Disk Drill, R-Studio, UFS Explorer, DMDE, PhotoRec, ddrescue)
 - **Harici araç gerektiren testler:** `Ewf.OptionalEwfinfoCrossCheck` (`BYTEBACK_EWFINFO` harici `ewfinfo` ikilisi), Linux `g++ -fsyntax-only` ve libFuzzer (yerel makinede `g++`/`clang++` yok; 50 değiştirilen dosyada statik POSIX denetimi yapıldı ve temiz).
 - **Qt WebP/TIFF eklentileri:** Yerel Qt 6.8.3 kurulumu (`C:/Qt/6.8.3/msvc2022_64/plugins/imageformats/`) yalnız `qgif/qico/qjpeg/qsvg` içerir; RAW/TIFF dosyaları motorun gömülü JPEG küçük resim çıkarıcısıyla (`image/jpeg`) önizlenir.
 - **Fiziksel USB saha testi ve git commit/push:** Kullanıcı onayı ve gerçek donanımla yapılır.
+
+---
+
+## v2.0.0 Teslim Kaydı (2026-12-13)
+
+v1.1 sonrası tüm iş `docs/COMPETITOR_PARITY_ROADMAP.md` Faz 1–5 kapsamında yürütüldü; ayrıntı `CHANGELOG.md` [2.0.0] bölümünde. Kanıt zinciri:
+
+| Kapı | Kanıt |
+|---|---|
+| Windows+macOS+Linux CI yeşil | tag adayı `84b97c3` — 8/8 check success (matrix 6/6 + POSIX syntax proof + sanitizers) |
+| Release paketleme (3 platform) | dry-run validasyonları yeşil; yayınlanan asset'ler: `byteback-2.0.0-win64-setup.exe`, `-win64-portable.zip`, `-macos.dmg`, `-linux-amd64.deb` |
+| Rescue ISO QEMU | run `49110770623` — BOOT_OK→KIOSK_OK zinciri, 8 dk crash-loop'suz kiosk; publish yalnız boot-gate sonrası |
+| Remote agent LAN scan E2E | TLS 1.3 PSK loopback E2E 13/13 (`RemoteAgent.*`); spec satırı 321 PSK'ya açıkça izin verir |
+| İmza/sertifika | sertifika yapılandırılmadığı için gate vacuous; SBOM + attestation tüm artefaktlarda |
+
+Bilinen sınırlar (tag anı): macOS arm64-only (Universal2 backlog); VeraCrypt consumer UI affordance yok (engine açıyor); Linux/macOS imzasız.
+
+### Yayın sonrası düzeltmeler (main'de, v2.0.1'e)
+
+- Windows publish race fallback + platforma özgü checksum/SBOM isimleri (`SHA256SUMS-windows.txt` vb.) — v2.0.0 publish'inde `SHA256SUMS.txt` çakışması manuel birleştirmeyle giderildi (`SHA256SUMS-merged.txt`).

@@ -37,8 +37,10 @@ devices open successfully.
 
 ## Check the download
 
-Each release lists SHA-256 checksums in `SHA256SUMS.txt`:
+Each release lists SHA-256 checksums for every platform in `SHA256SUMS-merged.txt`.
+Compare the line for the `.dmg` you downloaded:
 
 ```
-shasum -a 256 -c SHA256SUMS.txt
+shasum -a 256 byteback-2.0.0-macos.dmg
+grep dmg SHA256SUMS-merged.txt
 ```

@@ -23,10 +23,11 @@ whenever you work with images — that is the safer habit.
 
 ## Check the download
 
-Each release lists SHA-256 checksums in `SHA256SUMS.txt`:
+Each release lists SHA-256 checksums for every platform in `SHA256SUMS-merged.txt`
+(the file covers all assets; `--ignore-missing` skips the ones you did not download):
 
 ```
-sha256sum -c SHA256SUMS.txt
+sha256sum -c SHA256SUMS-merged.txt --ignore-missing
 ```
 
 ## Smartcard of dependencies
