@@ -1,6 +1,6 @@
 # Byteback
 
-Free, open-source, read-only data recovery for Windows. Pick a physical drive or disk image, run a quick or deep search, preview recovered candidates, and restore files safely to a separate destination.
+Free, open-source, read-only data recovery for Windows, macOS, and Linux. Pick a physical drive or disk image, run a quick or deep search, preview recovered candidates, and restore files safely to a separate destination — or recover a PC over the LAN with the read-only `byteback-agent`, or boot the machine from the Byteback rescue media.
 
 ## Key Capabilities
 
@@ -19,25 +19,28 @@ Free, open-source, read-only data recovery for Windows. Pick a physical drive or
 | Layer | Supported |
 |---|---|
 | **Sources & Virtual Disks** | Physical drives, `.img`, `.dd`, `.raw`, `.e01`, `.vhd`, `.vhdx` (streaming >64 MiB), `.vmdk`, `.vdi`, `.qcow2`, `.dmg`, whole-drive or per-partition scans |
-| **Filesystems** | NTFS (MFT, `$ATTRIBUTE_LIST`, LZNT1 compression, ADS, USN v2/v3, VSS), FAT12/16/32, exFAT (`NoFatChain`, Allocation Bitmap), ext2/3/4 (64-bit GDT, inline data, jbd2 journal), XFS (v4/v5, unlinked AGI), Btrfs (chunks, subvolumes, inline extents, stale roots), APFS (container/volume OMAP, catalog B-tree, checkpoints), HFS+/HFSX, ISO 9660, UDF, ReFS discovery |
-| **Carving** | 200+ built-in and curated JSON signatures (`resources/signatures-extended.json`, `signatures-supplement.json`) with structural size parsers and Bifragment Gap Carving (BGC) |
-| **Encryption** | BitLocker (password `0x2000`, 48-digit recovery key `0x0800`, FVEK hex) and LUKS1/2 passphrases with runtime x86-64 AES-NI acceleration |
-| **Multi-Disk** | RAID 0/1/1E/5/6/10/JBOD, mdadm, Intel IMSM, SNIA DDF, LVM2, Windows LDM |
+| **Filesystems** | NTFS (MFT, `$ATTRIBUTE_LIST`, LZNT1 compression, ADS, USN v2/v3, VSS), FAT12/16/32, exFAT (`NoFatChain`, Allocation Bitmap), ext2/3/4 (64-bit GDT, inline data, jbd2 journal), XFS (v4/v5, unlinked AGI), Btrfs (chunks, subvolumes, inline extents, stale roots), APFS (container/volume OMAP, catalog B-tree, checkpoints), HFS+/HFSX, ISO 9660, UDF, ReFS (container translation, metadata B+tree walk), ZFS (+RAID-Z) |
+| **Carving** | 600+ built-in and curated JSON signatures (`resources/signatures-extended.json`, `signatures-supplement.json`) with structural size parsers, nonzero-offset magic matching (DICOM, LHA), and Bifragment Gap Carving (BGC) |
+| **Encryption** | BitLocker (password `0x2000`, 48-digit recovery key `0x0800`, FVEK hex), LUKS1/LUKS2 passphrases, and APFS FileVault2 with runtime x86-64 AES-NI acceleration |
+| **Multi-Disk** | RAID 0/1/1E/5/6/10/JBOD, mdadm, Intel IMSM, SNIA DDF, LVM2, Windows LDM, Storage Spaces, ZFS RAID-Z |
+| **Remote & Media** | `byteback-agent` read-only LAN scanning over TLS 1.3 (one-time pairing token), bootable Debian rescue ISO with kiosk autostart |
 
 ### Known Limitations
 
 - Metadata-free RAID 5/6 parity guesses require explicit layout verification and live preview before scanning or imaging.
 - BitLocker TPM-only protectors without a user password, recovery key, or FVEK are not bypassed.
-- Native macOS and Linux desktop packages are planned; see [docs/COMPETITOR_PARITY_ROADMAP.md](docs/COMPETITOR_PARITY_ROADMAP.md).
+- VeraCrypt support is partial (standard volumes, SHA-256/SHA-512/BLAKE2s derivation paths).
 
 ## Download
 
-Windows 10 and 11 (64-bit) releases are published on the GitHub Releases page with `SHA256SUMS.txt`:
+Releases are published on the GitHub Releases page with `SHA256SUMS.txt` and build-provenance attestations:
 
-- `byteback-<version>-win64-setup.exe` — machine-wide NSIS installer (`%ProgramFiles%\Byteback` with protected ACLs).
-- `byteback-<version>-win64-portable.zip` — self-contained portable archive (no installer required).
+- Windows 10/11 (64-bit): `byteback-<version>-win64-setup.exe` installer or `byteback-<version>-win64-portable.zip` — [install notes](docs/INSTALL-WINDOWS.md)
+- Linux (amd64): `byteback-<version>-linux-amd64.deb` or portable tree — [install notes](docs/INSTALL-LINUX.md)
+- macOS 13+ (Apple silicon): `byteback-<version>-macos.dmg` — [install notes](docs/INSTALL-MACOS.md)
+- Rescue media: `byteback-rescue-<version>-amd64.iso` — bootable USB image for offline recovery
 
-Releases are currently unsigned, so Windows SmartScreen may warn on first run. See [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md) for checksum verification and install notes.
+Releases are currently unsigned, so Windows SmartScreen and macOS Gatekeeper may warn on first run.
 
 ## Build from Source
 
