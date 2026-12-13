@@ -13,32 +13,22 @@ jobs:
           arch: linux_gcc_64
       - name: deps
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
-      - name: arm-A-guionly
-        id: guionly
-        continue-on-error: true
+      - name: arms
         run: |
+          set +e
+          # A: gui-only components
           sed -i 's/COMPONENTS Concurrent Quick QuickControls2 QuickDialogs2/COMPONENTS Gui/' shell/CMakeLists.txt
           cmake -S shell -B /tmp/ba -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/ba.log 2>&1
-          echo rc=$?
-          grep -c 'IMPORTED_LOCATION not set' /tmp/ba.log || true
-          git checkout shell/CMakeLists.txt
-      - name: arm-B-noengine
-        id: noengine
-        continue-on-error: true
-        run: |
-          sed -i '/add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}\/..\/engine/,+0d' shell/CMakeLists.txt
-          grep -v 'add_subdirectory' shell/CMakeLists.txt > /dev/null
+          echo "A-guionly rc=$? importedloc-errors=$(grep -c 'IMPORTED_LOCATION not set' /tmp/ba.log)"
+          git checkout shell/CMakeLists.txt 2>/dev/null
+          # B: no engine subdirectory
+          sed -i '/add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}\/..\/engine/d' shell/CMakeLists.txt
           cmake -S shell -B /tmp/bb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bb.log 2>&1
-          echo rc=$?
-          grep -c 'IMPORTED_LOCATION not set' /tmp/bb.log || true
-          git checkout shell/CMakeLists.txt
-      - name: arm-C-fullrepro-detail
-        id: full
-        continue-on-error: true
-        run: |
+          echo "B-noengine rc=$? importedloc-errors=$(grep -c 'IMPORTED_LOCATION not set' /tmp/bb.log)"
+          git checkout shell/CMakeLists.txt 2>/dev/null
+          # C: full repro detail
           cmake -S shell -B /tmp/bc -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" > /tmp/bc.log 2>&1
-          echo rc=$?
-          grep -m2 -B1 -A1 'IMPORTED_LOCATION not set' /tmp/bc.log || true
-      - name: report
-        if: always()
-        run: echo "guionly=${{ steps.guionly.outcome }} noengine=${{ steps.noengine.outcome }} full=${{ steps.full.outcome }}"
+          echo "C-full rc=$?"
+          grep -m4 -B3 'IMPORTED_LOCATION not set' /tmp/bc.log
+          echo "---first-error-line-numbers---"
+          grep -n 'CMake Error' /tmp/bc.log | head -4
