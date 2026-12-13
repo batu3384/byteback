@@ -1,0 +1,19 @@
+name: lb probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mirror option validity
+        run: |
+          set +e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq live-build > /dev/null 2>&1
+          mkdir -p /tmp/lbtest && cd /tmp/lbtest
+          for opt in mirror-chroot-security mirror-binary-security mirror-chroot mirror-binary mirror-bootstrap security; do
+            rm -rf config
+            sudo lb config --$opt x >/dev/null 2>&1
+            echo "$opt rc=$?"
+          done

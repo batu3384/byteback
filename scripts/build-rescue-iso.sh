@@ -24,6 +24,10 @@ WORK="$(pwd)/out/rescue-build"
 OUT="$(pwd)/out"
 SHELL_ROOT=""
 DEBIAN_MIRROR="http://deb.debian.org/debian"
+# ubuntu's live-build hardcodes security.ubuntu.com as the security mirror,
+# which has no bookworm-security suite — both security mirrors must be
+# pinned explicitly or the chroot apt update fails deep into the build.
+SECURITY_MIRROR="http://deb.debian.org/debian-security"
 
 while (($#)); do
   case "$1" in
@@ -42,6 +46,7 @@ if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
   SNAP_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y%m%dT000000Z 2>/dev/null || true)"
   if [[ -n "${SNAP_DATE}" ]]; then
     DEBIAN_MIRROR="https://snapshot.debian.org/archive/debian/${SNAP_DATE}"
+    SECURITY_MIRROR="https://snapshot.debian.org/archive/debian-security/${SNAP_DATE}"
   fi
 fi
 
