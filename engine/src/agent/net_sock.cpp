@@ -75,6 +75,17 @@ std::string addrToString(const sockaddr_storage& ss) {
     return {};
 }
 
+// macOS lacks MSG_NOSIGNAL; the socket option is the only SIGPIPE suppression
+// there. Harmless elsewhere — Linux uses the send() flag.
+inline void applyNoSigpipe(SOCKET s) {
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)s;
+#endif
+}
+
 } // namespace
 
 bool sockInit() {
@@ -133,6 +144,7 @@ SockHandle tcpAccept(SockHandle listener, std::string& peerOut) {
     SockLen slen = static_cast<SockLen>(sizeof(ss));
     SOCKET c = accept(toNative(listener), reinterpret_cast<sockaddr*>(&ss), &slen);
     if (c == INVALID_SOCK) return kInvalidSock;
+    applyNoSigpipe(c);
     peerOut = addrToString(ss);
     return fromNative(c);
 }
@@ -150,6 +162,7 @@ SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, 
         err = "socket() failed";
         return kInvalidSock;
     }
+    applyNoSigpipe(s);
     // Non-blocking connect + poll: scan creation happens on the shell's UI
     // thread, so a dead host must fail inside seconds, not the OS retransmit
     // budget. The socket is put back to blocking mode for the TLS session.
@@ -224,11 +237,20 @@ bool readExact(SockHandle s, uint8_t* buf, size_t len) {
     return true;
 }
 
+// POSIX kills the process with SIGPIPE when a send hits a peer-closed socket —
+// the remote agent must survive clients vanishing mid-transfer. Linux takes
+// MSG_NOSIGNAL per call; macOS is covered by SO_NOSIGPIPE at creation.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 bool writeExact(SockHandle s, const uint8_t* buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         const int rc = send(toNative(s), reinterpret_cast<const char*>(buf + sent),
-                            static_cast<int>(len - sent), 0);
+                            static_cast<int>(len - sent), kSendFlags);
         if (rc <= 0) return false;
         sent += static_cast<size_t>(rc);
     }
@@ -247,7 +269,7 @@ int sockSend(SockHandle s, const uint8_t* buf, size_t len) {
 #ifdef _WIN32
     return send(static_cast<SOCKET>(s), reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
 #else
-    return static_cast<int>(send(static_cast<int>(s), buf, len, 0));
+    return static_cast<int>(send(static_cast<int>(s), buf, len, kSendFlags));
 #endif
 }
 
