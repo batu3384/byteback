@@ -21,7 +21,10 @@ permissions:
 jobs:
   package:
     name: Package Linux release
-    runs-on: ubuntu-latest
+    # ubuntu-latest (24.04, glibc 2.39) produces binaries that fail on bookworm
+    # and 22.04-era systems; build on the oldest available glibc instead.
+    # shortcut: ubuntu-22.04 retires 2027-04 — move to a bookworm sysroot build by then.
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
