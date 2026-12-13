@@ -7,12 +7,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build engine tests
+      - name: Build engine tests (Debug)
         run: |
-          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
           cmake --build engine/build --parallel 4 2>&1 | tail -3
       - name: Repro under lldb
         run: |
           cd engine/build
-          ulimit -c 0
-          lldb -o 'run --gtest_filter=ApiExpert.ImageStopLeavesNoFinalFile' -o bt -o quit -- ./byteback_tests 2>&1 | grep -vE '^\(lldb\)' | tail -45
+          for i in 1 2 3; do
+            echo "=== iteration $i ==="
+            lldb -o 'run --gtest_filter=ApiExpert.ImageStopLeavesNoFinalFile' -o 'bt all' -o quit -- ./byteback_tests 2>&1 | grep -vE '^\(lldb\)' | grep -aE 'frame|stop reason|thread #|error' | head -40
+          done
