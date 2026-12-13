@@ -78,7 +78,7 @@ StructuralParseResult parseBigTiff(const uint8_t* data, size_t size, bool le) {
     while (ifd != 0 && ifd + 8 <= size && chain < 8) {
         const uint64_t count = rd64at(data + ifd, le);
         if (count == 0 || count > 4096 || ifd + 8 + 20ull * count + 8 > size) return r;
-        end = std::max(end, ifd + 8 + 20ull * count + 8);
+        end = std::max<uint64_t>(end, ifd + 8 + 20ull * count + 8);
         const uint8_t* ent = data + ifd + 8;
         for (uint64_t i = 0; i < count; ++i, ent += 20) {
             const uint16_t tag = rd16(ent, le);
