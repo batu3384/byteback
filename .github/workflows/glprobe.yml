@@ -6,26 +6,24 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: debian live-build viability
+      - name: modern live-build syslinux expectations
         run: |
           set +e
           sudo apt-get update -qq
-          echo "=== download bookworm live-build ==="
+          sudo apt-get install -y -qq cpio debootstrap curl > /dev/null 2>&1
           cd /tmp
-          apt-get download live-build 2>/dev/null || echo "no ubuntu pkg download"
           DEBURL=$(curl -fsSL "http://deb.debian.org/debian/pool/main/l/live-build/" 2>/dev/null | grep -oE 'live-build_[^"]+_all\.deb' | sort -u | tail -1)
-          echo "pool file: $DEBURL"
-          curl -fsSL -o lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL" 2>&1 | head -2
-          ls -la lb.deb 2>/dev/null | head -1
-          echo "=== deps check ==="
-          dpkg-deb -I lb.deb 2>/dev/null | grep -iE 'depends' | head -3
-          echo "=== install attempt ==="
-          sudo apt-get install -y -qq debootstrap cpio rsync syslinux-common isolinux xorriso squashfs-tools wget curl live-boot > /dev/null 2>&1
-          sudo dpkg -i --force-depends lb.deb 2>&1 | tail -2
-          which lb && lb --version 2>&1 | head -2
-          echo "=== smoke: config for bookworm ==="
-          mkdir -p /tmp/lbtest && cd /tmp/lbtest
-          rm -rf config
-          sudo lb config --distribution bookworm --binary-images iso-hybrid --bootloaders "syslinux,grub-efi" --debian-installer none > /tmp/cfgout.txt 2>&1
-          echo "config rc=$?"
-          tail -2 /tmp/cfgout.txt
+          curl -fsSL -o lb.deb "http://deb.debian.org/debian/pool/main/l/live-build/$DEBURL"
+          sudo dpkg -i --force-depends lb.deb > /dev/null 2>&1
+          echo "=== version ==="
+          lb --version 2>&1 | head -1
+          echo "=== syslinux source logic ==="
+          grep -nE 'cp |isolinux.bin|vesamenu|chroot/|/usr/lib' /usr/lib/live/build/binary_syslinux 2>/dev/null | head -12
+          ls /usr/lib/live/build/ | grep -i syslinux
+          echo "=== security/option surface ==="
+          lb config --help 2>&1 | grep -oE '\-\-(security|bootloaders|debian-installer|keyring-packages|mode)[ =][^ ]*' | sort -u | head -8
+          echo "=== does config seed syslinux pkgs into chroot? ==="
+          cd /tmp && rm -rf lbtest2 && mkdir lbtest2 && cd lbtest2
+          sudo lb config --distribution bookworm --binary-images iso-hybrid --bootloaders "syslinux,grub-efi" --debian-installer none > /dev/null 2>&1
+          grep -riE 'syslinux|isolinux' config/ 2>/dev/null | head -5
+          echo "rc-done"
