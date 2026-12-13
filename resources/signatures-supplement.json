@@ -184,14 +184,6 @@
     "max_size": 104857600
   },
   {
-    "format": "CAF audio",
-    "extension": ".caf",
-    "category": "Audio",
-    "header": "63616666",
-    "footer": "",
-    "max_size": 104857600
-  },
-  {
     "format": "RF64 WAV",
     "extension": ".wav",
     "category": "Audio",
