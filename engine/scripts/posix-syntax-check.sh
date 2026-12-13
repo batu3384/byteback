@@ -37,6 +37,7 @@ for f in "${FILES[@]}"; do
     -I include -I third_party -I third_party/zlib \
     -I third_party/lz4 -I third_party/lzokay \
     -I third_party/zstd/lib -I third_party/zstd/lib/common \
+    -I third_party/bzip2 \
     "$f"
 done
 

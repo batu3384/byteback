@@ -4,13 +4,17 @@
 #include "io/byte_source.h"
 #include "recovery/path_util.h"
 #include "zlib.h"
+#define NOMINMAX
+#include "bzlib.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace byteback {
@@ -973,6 +977,7 @@ constexpr uint32_t kDmgRaw = 1;
 constexpr uint32_t kDmgZero = 2;
 constexpr uint32_t kDmgAdc = 0x80000004u;
 constexpr uint32_t kDmgZlib = 0x80000005u;
+constexpr uint32_t kDmgBzip2 = 0x80000006u;
 constexpr uint32_t kDmgTerm = 0xFFFFFFFFu;
 
 std::string dmgB64Enc(const uint8_t* p, size_t n) {
@@ -1045,6 +1050,21 @@ bool dmgZlibDeflate(const uint8_t* in, size_t inLen, std::vector<uint8_t>& out) 
     if (rc != Z_STREAM_END) return false;
     out.resize(n);
     return true;
+}
+
+bool dmgBzip2Decompress(const uint8_t* in, size_t inLen, uint8_t* out, size_t outCap,
+                        size_t* produced) {
+    bz_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    if (BZ2_bzDecompressInit(&zs, 0, 0) != BZ_OK) return false;
+    zs.next_in = const_cast<char*>(reinterpret_cast<const char*>(in));
+    zs.avail_in = static_cast<unsigned int>(inLen);
+    zs.next_out = reinterpret_cast<char*>(out);
+    zs.avail_out = static_cast<unsigned int>(outCap);
+    const int rc = BZ2_bzDecompress(&zs);
+    if (produced) *produced = static_cast<size_t>(zs.total_out_lo32);
+    BZ2_bzDecompressEnd(&zs);
+    return rc == BZ_STREAM_END;
 }
 
 bool dmgZlibInflate(const uint8_t* in, size_t inLen, uint8_t* out, size_t outCap, size_t* produced) {
@@ -1229,7 +1249,7 @@ bool extractDmgPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
             }
             // Standard UDIF zero-fill (0x00000000), sparse-zero (kDmgZero=2), and comment (0x7FFFFFFE).
             if (type == 0u || type == kDmgZero || type == 0x7FFFFFFEu) continue;
-            if (type != kDmgRaw && type != kDmgZlib && type != kDmgAdc) {
+            if (type != kDmgRaw && type != kDmgZlib && type != kDmgAdc && type != kDmgBzip2) {
                 err = "UDIF compression not supported";
                 payload.clear();
                 return false;
@@ -1250,6 +1270,15 @@ bool extractDmgPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& pay
                                    static_cast<size_t>(destLen), &produced) ||
                     produced == 0) {
                     err = "UDIF ADC decompress failed";
+                    payload.clear();
+                    return false;
+                }
+            } else if (type == kDmgBzip2) {
+                size_t produced = 0;
+                if (!dmgBzip2Decompress(src, static_cast<size_t>(cLen), payload.data() + static_cast<size_t>(destOff),
+                                        static_cast<size_t>(destLen), &produced) ||
+                    produced == 0) {
+                    err = "UDIF bzip2 decompress failed";
                     payload.clear();
                     return false;
                 }
@@ -1543,6 +1572,8 @@ bool extractVhdFile(const std::string& path, std::vector<uint8_t>& payload, std:
     return extractVhdFileDepth(path, payload, err, visited);
 }
 
+#include "vdisk_streaming.inc"
+
 namespace {
 
 class FixedVhdByteSource final : public ByteSource {
@@ -1623,9 +1654,10 @@ private:
     std::string lastErr_;
 };
 
-} // namespace
+#include "vdisk_open.inc"
 
-std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err) {
+std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& path, std::string& err,
+                                                           int depth) {
     err.clear();
     std::string ioErr;
     auto backing = openFileByteSource(path, ioErr);
@@ -1633,10 +1665,26 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, s
     const uint64_t fileSize = backing->size();
     if (fileSize < kVhdFooter) return nullptr;
 
-    uint8_t magic[8]{};
+    uint8_t magic[80]{};
     if (!backing->read(0, magic, sizeof(magic))) return nullptr;
     if (std::memcmp(magic, "vhdxfile", 8) == 0) {
         return openVhdxByteSource(path, err);
+    }
+    if (std::memcmp(magic, "KDMV", 4) == 0) {
+        return openVmdkStreaming(std::move(backing), path, err, depth);
+    }
+    if (std::memcmp(magic, "QFI\xfb", 4) == 0) {
+        return openQcow2Streaming(std::move(backing), path, err, depth);
+    }
+    if (fileSize >= 68 && readLe32(magic + 64) == 0xBEDA107Fu) {
+        return openVdiStreaming(std::move(backing), path, err);
+    }
+    {
+        uint8_t kolyProbe[4]{};
+        if (backing->read(fileSize - kDmgKoly, kolyProbe, sizeof(kolyProbe)) &&
+            std::memcmp(kolyProbe, "koly", 4) == 0) {
+            return openDmgStreaming(std::move(backing), err);
+        }
     }
 
     // Check Connectix VHD footer at EOF.
@@ -1692,6 +1740,12 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, s
     }
     return std::make_unique<DynamicVhdByteSource>(std::move(backing), virtualSize, blockSize,
                                                   bitmapBytes, std::move(bat));
+}
+
+} // namespace
+
+std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err) {
+    return openVirtualDiskByteSourceDepth(path, err, 0);
 }
 
 } // namespace byteback

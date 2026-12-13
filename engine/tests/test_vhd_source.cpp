@@ -6,6 +6,9 @@
 #include "fs/refs_integrity.h"
 #include "recovery/path_util.h"
 #include "test_temp_path.h"
+#include "zlib.h"
+#define NOMINMAX
+#include "bzlib.h"
 #include <gtest/gtest.h>
 #include <atomic>
 #include <cstring>
@@ -18,6 +21,10 @@ using namespace byteback;
 
 namespace {
 
+void wrLe16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
 void wrLe32(uint8_t* p, uint32_t v) {
     p[0] = static_cast<uint8_t>(v);
     p[1] = static_cast<uint8_t>(v >> 8);
@@ -429,16 +436,18 @@ TEST(VmdkSource, DifferencingChildReadsParentFat16) {
         ASSERT_TRUE(out.write(reinterpret_cast<const char*>(child.data()),
                               static_cast<std::streamsize>(child.size())));
     }
-    DiskReader reader;
-    std::string err;
-    ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
-    EXPECT_EQ(reader.getDiskSize(), fat.size());
     bool found = false;
-    std::atomic<bool> running{true};
-    FATParser parser;
-    ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
-        if (fr.name.find("TEST") != std::string::npos) found = true;
-    }, &running));
+    {
+        DiskReader reader;
+        std::string err;
+        ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
+        EXPECT_EQ(reader.getDiskSize(), fat.size());
+        std::atomic<bool> running{true};
+        FATParser parser;
+        ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
+            if (fr.name.find("TEST") != std::string::npos) found = true;
+        }, &running));
+    }
     EXPECT_TRUE(found) << "differencing VMDK must read FAT16 TEST.TXT from parent";
     std::filesystem::remove(childPath);
     std::filesystem::remove(parentPath);
@@ -512,16 +521,18 @@ TEST(VdiSource, DifferencingChildReadsParentFat16) {
         ASSERT_TRUE(out.write(reinterpret_cast<const char*>(child.data()),
                               static_cast<std::streamsize>(child.size())));
     }
-    DiskReader reader;
-    std::string err;
-    ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
-    EXPECT_EQ(reader.getDiskSize(), fat.size());
     bool found = false;
-    std::atomic<bool> running{true};
-    FATParser parser;
-    ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
-        if (fr.name.find("TEST") != std::string::npos) found = true;
-    }, &running));
+    {
+        DiskReader reader;
+        std::string err;
+        ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
+        EXPECT_EQ(reader.getDiskSize(), fat.size());
+        std::atomic<bool> running{true};
+        FATParser parser;
+        ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
+            if (fr.name.find("TEST") != std::string::npos) found = true;
+        }, &running));
+    }
     EXPECT_TRUE(found) << "differencing VDI must read FAT16 TEST.TXT from parent";
     std::filesystem::remove(childPath);
     std::filesystem::remove(parentPath);
@@ -636,16 +647,18 @@ TEST(Qcow2Source, BackingChildReadsParentFat16) {
         ASSERT_TRUE(out.write(reinterpret_cast<const char*>(child.data()),
                               static_cast<std::streamsize>(child.size())));
     }
-    DiskReader reader;
-    std::string err;
-    ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
-    EXPECT_EQ(reader.getDiskSize(), fat.size());
     bool found = false;
-    std::atomic<bool> running{true};
-    FATParser parser;
-    ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
-        if (fr.name.find("TEST") != std::string::npos) found = true;
-    }, &running));
+    {
+        DiskReader reader;
+        std::string err;
+        ASSERT_TRUE(reader.attachVhdFile(childPath, &err)) << err;
+        EXPECT_EQ(reader.getDiskSize(), fat.size());
+        std::atomic<bool> running{true};
+        FATParser parser;
+        ASSERT_TRUE(parser.scan(reader, [&](const FileRecord& fr) {
+            if (fr.name.find("TEST") != std::string::npos) found = true;
+        }, &running));
+    }
     EXPECT_TRUE(found) << "QCOW2 backing must read FAT16 TEST.TXT from parent";
     std::filesystem::remove(childPath);
     std::filesystem::remove(parentPath);
@@ -901,4 +914,498 @@ TEST(VhdSecurityAndStreaming, RejectsTruncatedDynamicVhdAndCycleAndStreamsOver64
         EXPECT_EQ(tail[0], 0u);
     }
     std::filesystem::remove(bigPath);
+}
+
+// --- Phase 4F: streaming sparse readers over the 64 MiB extract cap ---------
+// A successful attach of a >64 MiB virtual image proves the streaming path:
+// the in-memory fallback refuses expansion past kVhdFamilyMaxExpandBytes.
+// RAM stays O(1) because the fixture file itself is a few hundred KiB while
+// the virtual disk is 128 MiB.
+
+namespace {
+
+void wrBe32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v >> 24);
+    p[1] = static_cast<uint8_t>(v >> 16);
+    p[2] = static_cast<uint8_t>(v >> 8);
+    p[3] = static_cast<uint8_t>(v);
+}
+void wrBe64(uint8_t* p, uint64_t v) {
+    wrBe32(p, static_cast<uint32_t>(v >> 32));
+    wrBe32(p + 4, static_cast<uint32_t>(v));
+}
+
+std::string b64Encode(const uint8_t* p, size_t n) {
+    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < n; i += 3) {
+        const uint32_t v = (static_cast<uint32_t>(p[i]) << 16) |
+                           (i + 1 < n ? static_cast<uint32_t>(p[i + 1]) << 8 : 0u) |
+                           (i + 2 < n ? static_cast<uint32_t>(p[i + 2]) : 0u);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(i + 1 < n ? tbl[(v >> 6) & 63] : '=');
+        out.push_back(i + 2 < n ? tbl[v & 63] : '=');
+    }
+    return out;
+}
+
+void writeFileBytes(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+constexpr uint64_t kStreamVirt = 128ull << 20; // 128 MiB — double the extract cap
+
+void expectMarker(DiskReader& r, uint64_t off, const char* marker, size_t len) {
+    std::vector<uint8_t> buf(len, 0);
+    auto rr = r.readBytes(off, static_cast<uint32_t>(len), buf.data());
+    ASSERT_TRUE(rr.success) << rr.error;
+    EXPECT_EQ(0, std::memcmp(buf.data(), marker, len)) << "marker mismatch at " << off;
+}
+
+void expectZeroRange(DiskReader& r, uint64_t off, uint32_t len) {
+    std::vector<uint8_t> buf(len, 0xAB);
+    auto rr = r.readBytes(off, len, buf.data());
+    ASSERT_TRUE(rr.success) << rr.error;
+    for (uint32_t i = 0; i < len; ++i) EXPECT_EQ(buf[i], 0u) << "nonzero at " << off + i;
+}
+
+// 128 MiB sparse VMDK: 64 KiB grains, data only in first and last grain.
+std::vector<uint8_t> buildSparseVmdk() {
+    constexpr uint64_t grainSecs = 128; // 64 KiB grains
+    constexpr uint32_t gtesPerGt = 512;
+    constexpr uint64_t grains = (kStreamVirt / 512) / grainSecs; // 2048
+    constexpr uint64_t gts = grains / gtesPerGt; // 4 tables, 4 sectors each
+    // layout: header@0, GT0..GT3 @ sectors 2,6,10,14; GD @ 18;
+    // grain0 data @ sector 32, last-grain data @ sector 160.
+    std::vector<uint8_t> img(288 * 512, 0);
+    std::memcpy(img.data(), "KDMV", 4);
+    wrLe32(img.data() + 4, 1);
+    wrLe32(img.data() + 8, 0);
+    wrLe64(img.data() + 12, kStreamVirt / 512);
+    wrLe64(img.data() + 20, grainSecs);
+    wrLe32(img.data() + 44, gtesPerGt);
+    wrLe64(img.data() + 56, 18);
+    for (uint64_t t = 0; t < gts; ++t) {
+        wrLe32(img.data() + 18 * 512 + t * 4, static_cast<uint32_t>(2 + t * 4));
+    }
+    wrLe32(img.data() + 2 * 512, 32); // GT0[0] -> first grain data
+    wrLe32(img.data() + 14 * 512 + 511 * 4, 160); // GT3[511] -> last grain data
+    std::memcpy(img.data() + 32 * 512, "VMDKSTREAM0", 11);
+    std::memcpy(img.data() + 160 * 512, "VMDKSTREAMEND", 13);
+    return img;
+}
+
+// 128 MiB sparse QCOW2: 64 KiB clusters, one L2 table, data in clusters
+// for virtual cluster 0 and virtual cluster 2047 only.
+std::vector<uint8_t> buildSparseQcow2() {
+    constexpr uint32_t clusterBits = 16;
+    constexpr uint64_t cluster = 1ull << clusterBits;
+    std::vector<uint8_t> img(static_cast<size_t>(5 * cluster), 0);
+    std::memcpy(img.data(), "QFI\xFB", 4);
+    wrBe32(img.data() + 4, 2);
+    wrBe32(img.data() + 20, clusterBits);
+    wrBe64(img.data() + 24, kStreamVirt);
+    wrBe32(img.data() + 36, 1);
+    wrBe64(img.data() + 40, cluster); // L1 at cluster 1
+    wrBe64(img.data() + cluster, 2 * cluster); // L1[0] -> L2 at cluster 2
+    wrBe64(img.data() + 2 * cluster, 3 * cluster); // L2[0] -> data cluster 3
+    wrBe64(img.data() + 2 * cluster + 2047 * 8, 4 * cluster); // L2[2047] -> cluster 4
+    std::memcpy(img.data() + 3 * cluster, "QCOW2STREAM0", 12);
+    std::memcpy(img.data() + 4 * cluster, "QCOW2STREAMEND", 14);
+    return img;
+}
+
+// 128 MiB sparse VDI: 1 MiB blocks, data only in block 0 and block 127.
+std::vector<uint8_t> buildSparseVdi() {
+    constexpr uint32_t blockSize = 1u << 20;
+    constexpr uint32_t blocks = 128;
+    constexpr uint32_t offData = 4096;
+    std::vector<uint8_t> img(offData + 2 * blockSize, 0);
+    wrLe32(img.data() + 64, 0xBEDA107Fu);
+    wrLe32(img.data() + 76, 2); // dynamic
+    wrLe32(img.data() + 340, 512); // offBmap
+    wrLe32(img.data() + 344, offData);
+    wrLe32(img.data() + 360, 512);
+    wrLe64(img.data() + 368, kStreamVirt);
+    wrLe32(img.data() + 376, blockSize);
+    wrLe32(img.data() + 384, blocks);
+    for (uint32_t i = 0; i < blocks; ++i) wrLe32(img.data() + 512 + i * 4, 0xFFFFFFFFu);
+    wrLe32(img.data() + 512, 0); // virtual block 0 -> physical 0
+    wrLe32(img.data() + 512 + 127 * 4, 1); // virtual block 127 -> physical 1
+    std::memcpy(img.data() + offData, "VDISTREAM0", 10);
+    std::memcpy(img.data() + offData + blockSize, "VDISTREAMEND", 12);
+    return img;
+}
+
+// 128 MiB sparse DMG: two UDRW raw runs covering the first and final
+// 1024 bytes of the volume.
+std::vector<uint8_t> buildSparseDmg() {
+    constexpr uint64_t sectors = kStreamVirt / 512;
+    constexpr uint32_t koly = 512;
+    constexpr uint32_t mishHdr = 204;
+    constexpr uint32_t runSz = 40;
+    std::vector<uint8_t> data(2048, 0);
+    std::memcpy(data.data(), "DMGSTREAM0", 10);
+    std::memcpy(data.data() + 1024, "DMGSTREAMEND", 12);
+    std::vector<uint8_t> mish(mishHdr + 3 * runSz, 0);
+    std::memcpy(mish.data(), "mish", 4);
+    wrBe32(mish.data() + 4, 1);
+    wrBe64(mish.data() + 16, sectors);
+    wrBe32(mish.data() + 200, 3);
+    uint8_t* r0 = mish.data() + mishHdr;
+    wrBe32(r0, 1); // UDRW raw
+    wrBe64(r0 + 8, 0);
+    wrBe64(r0 + 16, 2);
+    wrBe64(r0 + 24, 0);
+    wrBe64(r0 + 32, 1024);
+    uint8_t* r1 = r0 + runSz;
+    wrBe32(r1, 1);
+    wrBe64(r1 + 8, sectors - 2);
+    wrBe64(r1 + 16, 2);
+    wrBe64(r1 + 24, 1024);
+    wrBe64(r1 + 32, 1024);
+    wrBe32(r1 + runSz, 0xFFFFFFFFu); // terminator
+    const std::string b64 = b64Encode(mish.data(), mish.size());
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict><key>resource-fork</key><dict>"
+        "<key>blkx</key><array><dict><key>Data</key><data>";
+    xml += b64;
+    xml += "</data></dict></array></dict></dict></plist>\n";
+    std::vector<uint8_t> out(data.size() + xml.size() + koly, 0);
+    std::memcpy(out.data(), data.data(), data.size());
+    std::memcpy(out.data() + data.size(), xml.data(), xml.size());
+    uint8_t* k = out.data() + data.size() + xml.size();
+    std::memcpy(k, "koly", 4);
+    wrBe32(k + 4, 4);
+    wrBe32(k + 8, koly);
+    wrBe64(k + 32, data.size());
+    wrBe64(k + 216, data.size());
+    wrBe64(k + 224, xml.size());
+    wrBe64(k + 492, sectors);
+    return out;
+}
+
+} // namespace
+
+TEST(VmdkStreaming, SparseOver64MiBByteExact) {
+    const auto img = buildSparseVmdk();
+    ASSERT_LT(img.size(), kStreamVirt / 16) << "fixture must stay sparse on disk";
+    const auto path = bytebackTestTemp("byteback_vmdk_stream", ".vmdk");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "VMDKSTREAM0", 11);
+        expectMarker(r, 2047ull * 65536, "VMDKSTREAMEND", 13);
+        expectZeroRange(r, 1024ull * 65536, 512); // unallocated middle grain
+        expectZeroRange(r, 65536 - 32, 64); // straddles grain0/grain1 boundary
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(Qcow2Streaming, SparseOver64MiBByteExact) {
+    const auto img = buildSparseQcow2();
+    ASSERT_LT(img.size(), kStreamVirt / 16) << "fixture must stay sparse on disk";
+    const auto path = bytebackTestTemp("byteback_qcow2_stream", ".qcow2");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "QCOW2STREAM0", 12);
+        expectMarker(r, 2047ull * 65536, "QCOW2STREAMEND", 14);
+        expectZeroRange(r, 500ull * 65536, 512); // unallocated middle cluster
+        expectZeroRange(r, 65536 - 32, 64); // straddles cluster boundary
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(VdiStreaming, SparseOver64MiBByteExact) {
+    const auto img = buildSparseVdi();
+    ASSERT_LT(img.size(), kStreamVirt / 16) << "fixture must stay sparse on disk";
+    const auto path = bytebackTestTemp("byteback_vdi_stream", ".vdi");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "VDISTREAM0", 10);
+        expectMarker(r, 127ull << 20, "VDISTREAMEND", 12);
+        expectZeroRange(r, 64ull << 20, 512); // unallocated middle block
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(DmgStreaming, SparseOver64MiBByteExact) {
+    const auto img = buildSparseDmg();
+    ASSERT_LT(img.size(), kStreamVirt / 16) << "fixture must stay sparse on disk";
+    const auto path = bytebackTestTemp("byteback_dmg_stream", ".dmg");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "DMGSTREAM0", 10);
+        expectMarker(r, kStreamVirt - 1024, "DMGSTREAMEND", 12);
+        expectZeroRange(r, 64ull << 20, 512); // gap between runs reads zero
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// Compressed-unit streaming coverage: same 128 MiB sparse layout as the raw
+// variants, but every allocated unit is deflate-compressed. Proves both the
+// streaming path (over the 64 MiB extract cap) and the decompressor wiring.
+
+namespace {
+
+bool deflateRawChunks(const uint8_t* in, size_t inLen, std::vector<uint8_t>& out, bool rawDeflate) {
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, rawDeflate ? -15 : 15, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+        return false;
+    }
+    out.resize(compressBound(static_cast<uLong>(inLen)));
+    zs.next_in = const_cast<Bytef*>(in);
+    zs.avail_in = static_cast<uInt>(inLen);
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    const int rc = deflate(&zs, Z_FINISH);
+    const size_t produced = zs.total_out;
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) return false;
+    out.resize(produced);
+    return true;
+}
+
+// streamOptimized VMDK: both allocated grains stored as compressed blobs.
+std::vector<uint8_t> buildSparseVmdkCompressed() {
+    constexpr uint64_t grainSecs = 128;
+    constexpr uint64_t grainBytes = grainSecs * 512;
+    std::vector<uint8_t> g0(grainBytes, 0), g1(grainBytes, 0);
+    std::memcpy(g0.data(), "VMDKSTREAM0", 11);
+    std::memcpy(g1.data(), "VMDKSTREAMEND", 13);
+    std::vector<uint8_t> z0, z1;
+    if (!deflateRawChunks(g0.data(), g0.size(), z0, false)) return {};
+    if (!deflateRawChunks(g1.data(), g1.size(), z1, false)) return {};
+    // compressed blob: LE64 virtual grain sector @0, zlen @8, payload @12,
+    // padded to whole sectors.
+    auto blobSecs = [](size_t zlen) { return (12 + zlen + 511) / 512; };
+    const uint64_t sec0 = 32;
+    const uint64_t sec1 = sec0 + blobSecs(z0.size());
+    // streamOptimized layout: header gdOff is GD_AT_END; the footer copy in
+    // the last sector carries the real grain directory offset.
+    const uint64_t totalSecs = sec1 + blobSecs(z1.size()) + 1;
+    std::vector<uint8_t> img(static_cast<size_t>(totalSecs) * 512, 0);
+    std::memcpy(img.data(), "KDMV", 4);
+    wrLe32(img.data() + 4, 1);
+    wrLe32(img.data() + 8, 1u << 16); // compressed flag
+    wrLe64(img.data() + 12, kStreamVirt / 512);
+    wrLe64(img.data() + 20, grainSecs);
+    wrLe32(img.data() + 44, 512);
+    wrLe64(img.data() + 56, 0xFFFFFFFFFFFFFFFFull); // GD_AT_END
+    wrLe16(img.data() + 77, 1); // deflate compression algorithm
+    // footer copy of the header with the real GD offset
+    uint8_t* ftr = img.data() + (totalSecs - 1) * 512;
+    std::memcpy(ftr, img.data(), 512);
+    wrLe64(ftr + 56, 18);
+    for (uint64_t t = 0; t < 4; ++t) {
+        wrLe32(img.data() + 18 * 512 + t * 4, static_cast<uint32_t>(2 + t * 4));
+    }
+    wrLe32(img.data() + 2 * 512, static_cast<uint32_t>(sec0));
+    wrLe32(img.data() + 14 * 512 + 511 * 4, static_cast<uint32_t>(sec1));
+    wrLe64(img.data() + sec0 * 512, 0);
+    wrLe32(img.data() + sec0 * 512 + 8, static_cast<uint32_t>(z0.size()));
+    std::memcpy(img.data() + sec0 * 512 + 12, z0.data(), z0.size());
+    wrLe64(img.data() + sec1 * 512, 2047 * grainSecs);
+    wrLe32(img.data() + sec1 * 512 + 8, static_cast<uint32_t>(z1.size()));
+    std::memcpy(img.data() + sec1 * 512 + 12, z1.data(), z1.size());
+    return img;
+}
+
+// QCOW2 with raw-deflate compressed data clusters.
+std::vector<uint8_t> buildSparseQcow2Compressed() {
+    constexpr uint32_t clusterBits = 16;
+    constexpr uint64_t cluster = 1ull << clusterBits;
+    constexpr uint32_t cshift = 62u - (clusterBits - 8u);
+    std::vector<uint8_t> c0(cluster, 0), c1(cluster, 0);
+    std::memcpy(c0.data(), "QCOW2STREAM0", 12);
+    std::memcpy(c1.data(), "QCOW2STREAMEND", 14);
+    std::vector<uint8_t> z0, z1;
+    if (!deflateRawChunks(c0.data(), c0.size(), z0, true)) return {};
+    if (!deflateRawChunks(c1.data(), c1.size(), z1, true)) return {};
+    std::vector<uint8_t> img(static_cast<size_t>(5 * cluster), 0);
+    std::memcpy(img.data(), "QFI\xFB", 4);
+    wrBe32(img.data() + 4, 2);
+    wrBe32(img.data() + 20, clusterBits);
+    wrBe64(img.data() + 24, kStreamVirt);
+    wrBe32(img.data() + 36, 1);
+    wrBe64(img.data() + 40, cluster);
+    wrBe64(img.data() + cluster, 2 * cluster);
+    // compressed L2 entries: bit62 | ((sectors-1) << cshift) | host offset.
+    const uint64_t host0 = 3 * cluster;
+    const uint64_t host1 = 4 * cluster;
+    const uint64_t nb0 = (z0.size() + 511) / 512;
+    const uint64_t nb1 = (z1.size() + 511) / 512;
+    wrBe64(img.data() + 2 * cluster, (1ull << 62) | ((nb0 - 1) << cshift) | host0);
+    wrBe64(img.data() + 2 * cluster + 2047 * 8, (1ull << 62) | ((nb1 - 1) << cshift) | host1);
+    std::memcpy(img.data() + host0, z0.data(), z0.size());
+    std::memcpy(img.data() + host1, z1.data(), z1.size());
+    return img;
+}
+
+bool bz2CompressBlock(const uint8_t* in, size_t inLen, std::vector<uint8_t>& out) {
+    unsigned int destLen = static_cast<unsigned int>(inLen + inLen / 100 + 601);
+    out.resize(destLen);
+    const int rc = BZ2_bzBuffToBuffCompress(reinterpret_cast<char*>(out.data()), &destLen,
+                                            const_cast<char*>(reinterpret_cast<const char*>(in)),
+                                            static_cast<unsigned int>(inLen), 1, 0, 0);
+    if (rc != BZ_OK) return false;
+    out.resize(destLen);
+    return true;
+}
+
+// DMG with compressed runs — UDZO zlib or UDBZ bzip2 by run type.
+std::vector<uint8_t> buildSparseDmgCompressed(uint32_t runType) {
+    constexpr uint64_t sectors = kStreamVirt / 512;
+    constexpr uint32_t koly = 512;
+    constexpr uint32_t mishHdr = 204;
+    constexpr uint32_t runSz = 40;
+    std::vector<uint8_t> r0raw(1024, 0), r1raw(1024, 0);
+    std::memcpy(r0raw.data(), "DMGSTREAM0", 10);
+    std::memcpy(r1raw.data(), "DMGSTREAMEND", 12);
+    std::vector<uint8_t> z0, z1;
+    if (runType == 0x80000006u) {
+        if (!bz2CompressBlock(r0raw.data(), r0raw.size(), z0)) return {};
+        if (!bz2CompressBlock(r1raw.data(), r1raw.size(), z1)) return {};
+    } else {
+        if (!deflateRawChunks(r0raw.data(), r0raw.size(), z0, false)) return {};
+        if (!deflateRawChunks(r1raw.data(), r1raw.size(), z1, false)) return {};
+    }
+    std::vector<uint8_t> data(z0.size() + z1.size());
+    std::memcpy(data.data(), z0.data(), z0.size());
+    std::memcpy(data.data() + z0.size(), z1.data(), z1.size());
+    std::vector<uint8_t> mish(mishHdr + 3 * runSz, 0);
+    std::memcpy(mish.data(), "mish", 4);
+    wrBe32(mish.data() + 4, 1);
+    wrBe64(mish.data() + 16, sectors);
+    wrBe32(mish.data() + 200, 3);
+    uint8_t* r0 = mish.data() + mishHdr;
+    wrBe32(r0, runType);
+    wrBe64(r0 + 8, 0);
+    wrBe64(r0 + 16, 2);
+    wrBe64(r0 + 24, 0);
+    wrBe64(r0 + 32, z0.size());
+    uint8_t* r1 = r0 + runSz;
+    wrBe32(r1, runType);
+    wrBe64(r1 + 8, sectors - 2);
+    wrBe64(r1 + 16, 2);
+    wrBe64(r1 + 24, z0.size());
+    wrBe64(r1 + 32, z1.size());
+    wrBe32(r1 + runSz, 0xFFFFFFFFu);
+    const std::string b64 = b64Encode(mish.data(), mish.size());
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict><key>resource-fork</key><dict>"
+        "<key>blkx</key><array><dict><key>Data</key><data>";
+    xml += b64;
+    xml += "</data></dict></array></dict></dict></plist>\n";
+    std::vector<uint8_t> out(data.size() + xml.size() + koly, 0);
+    std::memcpy(out.data(), data.data(), data.size());
+    std::memcpy(out.data() + data.size(), xml.data(), xml.size());
+    uint8_t* k = out.data() + data.size() + xml.size();
+    std::memcpy(k, "koly", 4);
+    wrBe32(k + 4, 4);
+    wrBe32(k + 8, koly);
+    wrBe64(k + 32, data.size());
+    wrBe64(k + 216, data.size());
+    wrBe64(k + 224, xml.size());
+    wrBe64(k + 492, sectors);
+    return out;
+}
+
+} // namespace
+
+TEST(VmdkStreaming, CompressedGrainByteExact) {
+    const auto img = buildSparseVmdkCompressed();
+    ASSERT_FALSE(img.empty());
+    const auto path = bytebackTestTemp("byteback_vmdk_zstream", ".vmdk");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "VMDKSTREAM0", 11);
+        expectMarker(r, 2047ull * 65536, "VMDKSTREAMEND", 13);
+        expectZeroRange(r, 1024ull * 65536, 512);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(Qcow2Streaming, CompressedClusterByteExact) {
+    const auto img = buildSparseQcow2Compressed();
+    ASSERT_FALSE(img.empty());
+    const auto path = bytebackTestTemp("byteback_qcow2_zstream", ".qcow2");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "QCOW2STREAM0", 12);
+        expectMarker(r, 2047ull * 65536, "QCOW2STREAMEND", 14);
+        expectZeroRange(r, 500ull * 65536, 512);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(DmgStreaming, UdzoOver64MiBByteExact) {
+    const auto img = buildSparseDmgCompressed(0x80000005u);
+    ASSERT_FALSE(img.empty());
+    const auto path = bytebackTestTemp("byteback_dmg_zstream", ".dmg");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "DMGSTREAM0", 10);
+        expectMarker(r, kStreamVirt - 1024, "DMGSTREAMEND", 12);
+        expectZeroRange(r, 64ull << 20, 512);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(DmgStreaming, UdbzOver64MiBByteExact) {
+    const auto img = buildSparseDmgCompressed(0x80000006u);
+    ASSERT_FALSE(img.empty());
+    const auto path = bytebackTestTemp("byteback_dmg_bzstream", ".dmg");
+    writeFileBytes(pathToUtf8(path), img);
+    {
+        DiskReader r;
+        std::string err;
+        ASSERT_TRUE(r.attachVhdFile(pathToUtf8(path), &err)) << err;
+        ASSERT_EQ(r.getDiskSize(), kStreamVirt);
+        expectMarker(r, 0, "DMGSTREAM0", 10);
+        expectMarker(r, kStreamVirt - 1024, "DMGSTREAMEND", 12);
+        expectZeroRange(r, 64ull << 20, 512);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }

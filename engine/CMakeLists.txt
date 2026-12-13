@@ -62,6 +62,24 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common)
 
 # Source files
+# Vendored bzip2 1.0.8 (BSD-style license in third_party/bzip2/LICENSE) —
+# UDBZ (bzip2) chunks in UDIF DMG images. Decompression uses only the
+# low-level API; the full library is vendored because bzlib.c cross-references
+# the compress side.
+set(BZIP2_SOURCES
+  third_party/bzip2/blocksort.c
+  third_party/bzip2/bzlib.c
+  third_party/bzip2/compress.c
+  third_party/bzip2/crctable.c
+  third_party/bzip2/decompress.c
+  third_party/bzip2/huffman.c
+  third_party/bzip2/randtable.c
+)
+foreach(bsrc ${BZIP2_SOURCES})
+  set_source_files_properties(${bsrc} PROPERTIES LANGUAGE C)
+endforeach()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2)
+
 set(SQLITE_SOURCES third_party/sqlite3.c)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES LANGUAGE C)
 set_source_files_properties(${SQLITE_SOURCES} PROPERTIES COMPILE_DEFINITIONS "SQLITE_ENABLE_FTS5;SQLITE_THREADSAFE=1")
@@ -150,6 +168,7 @@ set(CORE_SOURCES
   ${ZLIB_SOURCES}
   ${ZSTD_SOURCES}
   ${LZOKAY_SOURCES}
+  ${BZIP2_SOURCES}
 )
 
 if(WIN32)
