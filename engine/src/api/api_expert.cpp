@@ -374,13 +374,19 @@ static bb_image_job* imageStartImpl(const char* source_id, const char* dest_path
         job->imager->setRescueOptions(v2->reverse_pass != 0, v2->max_retries,
                                       v2->mapfile_path[0] != '\0' ? v2->mapfile_path : "");
     }
-    const auto onProgress = [raw, cb, user](uint64_t current, uint64_t total) {
+    // The completion tick can fire while bb_image_destroy is already inside
+    // ~DiskImager's join. libc++ unique_ptr destruction nulls its pointer
+    // BEFORE the deleter runs, so reading job->imager there races null — the
+    // object itself stays fully alive until the destructor body (and thus
+    // the join) returns, so capture it directly instead.
+    byteback::DiskImager* const imagerRaw = job->imager.get();
+    const auto onProgress = [raw, imagerRaw, cb, user](uint64_t current, uint64_t total) {
             if (total == 0) {
                 raw->state.store(BB_IMAGE_FAILED, std::memory_order_release);
             } else if (current == total) {
-                raw->md5 = raw->imager->lastImageMd5();
-                raw->sha256 = raw->imager->lastImageSha256();
-                raw->state.store(raw->imager->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE,
+                raw->md5 = imagerRaw->lastImageMd5();
+                raw->sha256 = imagerRaw->lastImageSha256();
+                raw->state.store(imagerRaw->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE,
                                  std::memory_order_release);
             }
             if (cb) cb(current, total, user);

@@ -209,6 +209,8 @@ lb config \
   --debian-installer none \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
+  --mirror-chroot-security "$SECURITY_MIRROR" \
+  --mirror-binary-security "$SECURITY_MIRROR" \
   --archive-areas "main contrib non-free-firmware" \
   --linux-flavours amd64 \
   --iso-application "Byteback Rescue $VERSION" \
