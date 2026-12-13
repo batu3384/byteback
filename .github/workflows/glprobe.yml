@@ -6,28 +6,26 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           arch: linux_gcc_64
       - name: deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev ninja-build > /dev/null 2>&1
-      - name: variant-mapvar
-        id: mapvar
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
+      - name: real-configure
+        id: real
         continue-on-error: true
         run: |
-          mkdir -p /tmp/qm && cd /tmp/qm
-          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qm CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
-          printf 'int main(){return 0;}\n' > main.cpp
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
-      - name: variant-cure
-        id: cure
-        continue-on-error: true
+          cmake -S shell -B /tmp/shbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$Qt6_DIR" 2>&1 | tail -5
+      - name: diagnose
+        if: always()
         run: |
-          mkdir -p /tmp/qc && cd /tmp/qc
-          printf 'cmake_minimum_required(VERSION 3.20)\nproject(qc CXX)\nset(CMAKE_MAP_IMPORTED_CONFIG_RELEASE RelWithDebInfo)\nif(UNIX AND NOT APPLE)\n  find_package(OpenGL QUIET)\n  foreach(glTarget OpenGL::OpenGL OpenGL::GLX OpenGL::GL)\n    if(TARGET ${glTarget})\n      get_target_property(glLoc ${glTarget} IMPORTED_LOCATION)\n      if(glLoc)\n        set_target_properties(${glTarget} PROPERTIES IMPORTED_LOCATION_RELWITHDEBINFO "${glLoc}")\n      endif()\n    endif()\n  endforeach()\nendif()\nfind_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Gui)\nadd_executable(t main.cpp)\ntarget_link_libraries(t PRIVATE Qt6::Gui)\n' > CMakeLists.txt
-          printf 'int main(){return 0;}\n' > main.cpp
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
+          echo "--- cache opengl vars ---"
+          grep -i opengl /tmp/shbuild/CMakeCache.txt 2>/dev/null | head -12
+          echo "--- where OpenGL::GLX defined ---"
+          grep -rl 'OpenGL::GLX' /tmp/shbuild/CMakeFiles 2>/dev/null | head -2
+          ls /tmp/shbuild 2>/dev/null | head -3
       - name: report
         if: always()
-        run: echo "mapvar=${{ steps.mapvar.outcome }} cure=${{ steps.cure.outcome }}"
+        run: echo "real=${{ steps.real.outcome }}"
