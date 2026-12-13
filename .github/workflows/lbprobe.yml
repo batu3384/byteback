@@ -6,17 +6,16 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: security repo behaviour
+      - uses: actions/checkout@v4
+      - name: Install deps
         run: |
-          set +e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq live-build > /dev/null 2>&1
-          echo "=== how LB_SECURITY=false is consumed ==="
-          grep -rn 'LB_SECURITY' /usr/share/live/build/ /usr/lib/live/ 2>/dev/null | grep -v Binary | head -8
-          echo "=== security suite naming logic ==="
-          grep -rn 'updates\|-security' /usr/share/live/build/functions/defaults.sh 2>/dev/null | head -6
-          grep -rn 'LB_SECURITY\|/updates' /usr/lib/live/build/config /usr/share/live/build/scripts/config* 2>/dev/null | head -6
-          echo "=== find the chroot sources writer ==="
-          grep -rln 'bookworm\|LB_DISTRIBUTION' /usr/share/live/build/scripts/build/lb_chroot_sources 2>/dev/null
-          ls /usr/share/live/build/scripts/build/ 2>/dev/null | head -5
-          ls /usr/lib/live/build/ 2>/dev/null | head -20
+          sudo apt-get install -y -qq libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build > /dev/null 2>&1
+      - name: Build engine tests
+        run: |
+          cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -2
+          cmake --build engine/build --parallel 4 2>&1 | tail -3
+      - name: Bounded full run — find the hanging test
+        run: |
+          cd engine/build
+          timeout 900 ctest --timeout 45 --output-on-failure 2>&1 | tail -40
