@@ -205,22 +205,26 @@ jobs:
 
           def runtime_commands(child):
               commands = [
-                  ('id; ls -la ~/ 2>&1 | head -40', 20),
+                  ('id; ls -la /home/user 2>&1 | head -60', 20),
                   ('ls -la /etc/skel/ 2>&1 | head -40', 20),
                   ('getent passwd user 2>&1; getent shadow user 2>&1; ls -ld /home/user 2>&1', 20),
                   ('SYSTEMD_COLORS=0 systemctl status getty@tty1 --no-pager 2>&1 | sed -n "1,100p"', 25),
                   ('cat /etc/systemd/system/getty@tty1.service.d/autologin.conf 2>&1', 15),
                   ('echo BB_GENERATOR_DROPIN; cat /run/systemd/generator/getty@tty1.service.d/live-config_autologin.conf 2>&1', 15),
                   ('SYSTEMD_COLORS=0 systemctl cat getty@tty1 2>&1 | sed -n "1,180p"', 25),
-                  ('which startx xinit Xorg 2>&1; ls -l /usr/bin/startx /usr/bin/xinit /usr/bin/Xorg 2>&1', 15),
+                  ('which startx xinit Xorg 2>&1; ls -l /usr/bin/startx /usr/bin/xinit /usr/bin/Xorg /usr/lib/xorg/Xorg /usr/lib/xorg/Xorg.wrap 2>&1; cat /etc/X11/Xwrapper.config 2>&1', 15),
                   ('ls -l /etc/profile.d/zz-live-config_xinit.sh 2>&1; cat /etc/profile.d/zz-live-config_xinit.sh 2>&1', 15),
                   ('loginctl --no-pager 2>&1; who 2>&1', 20),
-                  ('ps aux 2>&1 | grep -E "[X]org|[o]penbox|[b]yteback|[s]tartx|[x]init" | head -80', 15),
-                  ('ls -la ~/.xsession-errors /tmp/.X*-lock 2>&1; cat ~/.xsession-errors 2>&1 | tail -100', 15),
-                  ('dpkg-query -W -f="${Package}=${db:Status-Status}\\n" user-setup live-config live-config-systemd xinit xserver-xorg-core passwd adduser 2>&1', 20),
+                  ('ps auxwww 2>&1 | grep -E "[X]org|[o]penbox|[b]yteback|[s]tartx|[x]init" | head -100', 15),
+                  ('ls -la /home/user/.xsession-errors /tmp/.X*-lock 2>&1; cat /home/user/.xsession-errors 2>&1 | tail -100', 15),
+                  ('echo BB_XORG_LOG_PATHS; ls -la /home/user/.local/share/xorg /var/log/Xorg* 2>&1; for f in /home/user/.local/share/xorg/Xorg.0.log /var/log/Xorg.0.log; do echo "BB_XORG_LOG $f"; cat "$f" 2>&1 | tail -180; done', 20),
+                  ('dpkg-query -W -f="${Package} ${Status}\\n" user-setup live-config live-config-systemd xinit xserver-xorg-core xserver-xorg-legacy passwd adduser libopengl0 libgl1 libegl1 libglx0 2>&1', 20),
+                  ('echo BB_LDD_SHELL; LD_LIBRARY_PATH=/opt/byteback/lib ldd /opt/byteback/byteback-shell.bin 2>&1 | tee /tmp/bb-shell.ldd | grep "not found"; echo BB_LDD_NOT_FOUND_COUNT:$(grep -c "not found" /tmp/bb-shell.ldd 2>/dev/null); sed -n "1,120p" /tmp/bb-shell.ldd 2>&1', 20),
+                  ('echo BB_LDD_QXCB; LD_LIBRARY_PATH=/opt/byteback/lib ldd /opt/byteback/plugins/platforms/libqxcb.so 2>&1 | tee /tmp/bb-qxcb.ldd | grep "not found"; echo BB_QXCB_NOT_FOUND_COUNT:$(grep -c "not found" /tmp/bb-qxcb.ldd 2>/dev/null)', 20),
+                  ('echo BB_PAYLOAD_TREE; find /opt/byteback -maxdepth 2 -type f -printf "%p %s bytes\\n" 2>&1 | sort | head -120', 15),
                   ('SYSTEMD_COLORS=0 journalctl -b --no-pager -u getty@tty1.service -u live-config.service -u serial-getty@ttyS0.service 2>&1 | tail -180', 30),
-                  ('if ps aux | grep -q "[X]org"; then echo BB_SKIP_MANUAL_STARTX_XORG_ALREADY_RUNNING; else timeout 25 startx 2>&1 | sed -n "1,160p"; fi', 40),
-                  ('DISPLAY=:0 XAUTHORITY="$HOME/.Xauthority" timeout 15 /opt/byteback/byteback-shell -platform xcb 2>&1 | sed -n "1,140p"', 25),
+                  ('timeout 25 startx 2>&1 | sed -n "1,180p"', 40),
+                  ('DISPLAY=:0 XAUTHORITY="/home/user/.Xauthority" timeout 15 /opt/byteback/byteback-shell -platform xcb 2>&1 | sed -n "1,140p"', 25),
               ]
               note('RUNTIME EVIDENCE COMMANDS')
               for command, timeout in commands:
@@ -286,7 +290,7 @@ jobs:
               note('INJECT MISSING USER THEN CONTINUE INTO SYSTEMD')
               commands = [
                   'if getent passwd user >/dev/null 2>&1; then echo BB_INJECT_USER_ALREADY_PRESENT; else useradd -m -s /bin/bash user 2>&1; echo BB_USERADD_RC:$?; fi',
-                  'printf "user:live\\n" | chpasswd 2>&1; echo BB_CHPASSWD_RC:$?',
+                  'printf "user:live\\nroot:live\\n" | chpasswd 2>&1; echo BB_CHPASSWD_RC:$?',
                   'cp -a /etc/skel/. /home/user/ 2>&1; echo BB_SKEL_COPY_RC:$?; chown -R user:user /home/user 2>&1; echo BB_CHOWN_RC:$?',
                   'id user 2>&1; ls -la /home/user 2>&1 | head -40',
               ]
@@ -381,7 +385,12 @@ jobs:
                   if not login_ready:
                       login_ready = wait_for_login(child, 45)
                   if login_ready:
-                      if try_login(child, 'user', 'live'):
+                      logged_in = False
+                      for username in ('root', 'user'):
+                          if try_login(child, username, 'live'):
+                              logged_in = True
+                              break
+                      if logged_in:
                           runtime_commands(child)
                       else:
                           print('BB_INJECTED_BOOT_SERIAL_LOGIN_FAILED', flush=True)
