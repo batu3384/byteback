@@ -17,6 +17,8 @@ jobs:
     name: Build rescue ISO and boot-test in QEMU
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      BYTEBACK_VERSION: 2.0.0
     steps:
       - uses: actions/checkout@v4
 
@@ -36,20 +38,18 @@ jobs:
 
       - name: Build shell (Release)
         run: |
-          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release
+          cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_VERSION="$BYTEBACK_VERSION"
           cmake --build shell/build --parallel 4
 
       - name: Stage shell payload
-        run: bash scripts/package-linux.sh --version 2.0.0 --qt-bin "$QT_ROOT_DIR/bin"
+        run: bash scripts/package-linux.sh --version "$BYTEBACK_VERSION" --qt-bin "$QT_ROOT_DIR/bin"
 
       - name: Build rescue ISO
         run: |
           # live-build insists on running as root.
           sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            bash scripts/build-rescue-iso.sh --version 2.0.0 \
-            --shell-root "dist/byteback-2.0.0-linux-amd64"
-        env:
-          BYTEBACK_VERSION: 2.0.0
+            bash scripts/build-rescue-iso.sh --version "$BYTEBACK_VERSION" \
+            --shell-root "dist/byteback-$BYTEBACK_VERSION-linux-amd64"
 
       - name: Boot ISO in QEMU and require the serial boot marker
         timeout-minutes: 15
