@@ -66,8 +66,8 @@ else
   echo "      runtime into a directory, then pass --shell-root <staging dir>" >&2
   exit 1
 fi
-[[ -x config/includes.chroot/opt/byteback/bin/byteback-shell ]] || {
-  echo "rescue-iso: opt/byteback/bin/byteback-shell missing or not executable" >&2
+[[ -x config/includes.chroot/opt/byteback/byteback-shell ]] || {
+  echo "rescue-iso: opt/byteback/byteback-shell missing or not executable" >&2
   exit 1
 }
 
@@ -109,7 +109,7 @@ cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
 # Kiosk: openbox keeps the window manager chrome minimal; byteback-shell owns
 # the full screen. sshd is absent — this media is console-only by design.
 openbox-session &
-exec /opt/byteback/bin/byteback-shell -platform xcb
+exec /opt/byteback/byteback-shell -platform xcb
 EOF
 chmod +x config/includes.chroot/etc/skel/.xsession
 
