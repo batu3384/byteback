@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # CA-056: syntax-check platform-independent native TUs on Linux (g++ -fsyntax-only).
+# gnu++17 (not strict c++17) mirrors what CMake actually compiles — gcc extensions
+# mode predefines unix/linux as macros, so strict mode would hide real errors.
 # Source list is derived from the tree — not a hand-maintained manifest — so new
 # parsers/io modules cannot bypass the gate by omission.
 set -euo pipefail
@@ -32,7 +34,7 @@ fi
 echo "posix-syntax-check: ${#FILES[@]} translation units"
 for f in "${FILES[@]}"; do
   echo "syntax-check: $f"
-  g++ -fsyntax-only -std=c++17 \
+  g++ -fsyntax-only -std=gnu++17 \
     -DSQLITE_ENABLE_FTS5 -DSQLITE_THREADSAFE=1 \
     -I include -I third_party -I third_party/zlib \
     -I third_party/lz4 -I third_party/lzokay \

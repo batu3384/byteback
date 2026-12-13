@@ -57,7 +57,8 @@ jobs:
           BYTEBACK_VERSION: ${{ steps.version.outputs.version }}
         run: |
           cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
-            -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_BUILD_TESTS=ON
+            -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_BUILD_TESTS=ON \
+            -DBYTEBACK_VERSION=${{ steps.version.outputs.version }}
           cmake --build shell/build --parallel 4
 
       - name: Engine tests
