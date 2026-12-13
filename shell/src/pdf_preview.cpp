@@ -168,6 +168,11 @@ int probePdfPageCount(const QByteArray& pdfBytes)
 
 #else // !_WIN32
 
+// shortcut: POSIX pdf preview is a null stub — the pinned Qt 6.8.3 install
+// carries no QtPdf module and PDF rendering was specified Windows-native
+// (phase 2A). Upgrade path: add qtpdf to the aqt module list and implement
+// this branch over QPdfDocument.
+
 namespace byteback::shell {
 
 QImage renderPdfPage(const QByteArray&, int, int, int* pageCountOut)

@@ -555,11 +555,24 @@ TEST(ApiRecovery, DestOnEvidenceDiskRejected) {
     EXPECT_EQ(byteback::api::destEvidenceVerdict("\\\\?\\Z:\\nonexistent-bb", -2),
               DestEvidenceVerdict::clean);
 #else
-    // POSIX has no disk-extents machinery: always unclassifiable, so any
-    // future physical-drive scan fails closed rather than unguarded — while
-    // image scans stay exempt.
-    EXPECT_FALSE(byteback::api::destDiskNumbers(canon).has_value());
-    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, 0), DestEvidenceVerdict::unclassifiable);
+    // POSIX resolves through the mount table since phase 5A. Linux CI
+    // containers put the temp tree on overlayfs (no backing block device —
+    // resolution legitimately empty), so the strict backing pin is macOS,
+    // where CI runs on real APFS storage.
+    const auto disks = byteback::api::destDiskNumbers(canon);
+#ifdef __APPLE__
+    ASSERT_TRUE(disks.has_value()) << "macOS temp volume must resolve to its backing disk";
+    ASSERT_FALSE(disks->empty());
+#else
+    if (!disks.has_value() || disks->empty()) {
+        GTEST_SKIP() << "temp volume not disk-backed in this environment";
+    }
+#endif
+    for (const int d : *disks) {
+        EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, d), DestEvidenceVerdict::evidence)
+            << "dest on scanned disk " << d << " not rejected";
+    }
+    EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, 9999), DestEvidenceVerdict::clean);
     EXPECT_EQ(byteback::api::destEvidenceVerdict(canon, -2), DestEvidenceVerdict::clean);
 #endif
     std::filesystem::remove_all(dir);

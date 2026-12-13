@@ -46,6 +46,25 @@ int main()
 {
     const QByteArray pdf = minimalPdf();
 
+#ifndef _WIN32
+    // POSIX pdf preview is a deliberate stub in this generation (Windows uses
+    // WinRT, which needs no bundled renderer; the pinned Qt install carries
+    // no QtPdf). Pin the stub contract instead of render output: no crash on
+    // any input, always null, count zero.
+    if (!renderPdfPage(pdf, 0, 512).isNull()) {
+        std::fprintf(stderr, "stub must render null\n");
+        return 1;
+    }
+    if (probePdfPageCount(pdf) != 0) {
+        std::fprintf(stderr, "stub must report zero pages\n");
+        return 1;
+    }
+    renderPdfPage("not a pdf at all", 0, 512);
+    renderPdfPage(pdf.left(pdf.size() / 2), 0, 512);
+    std::fprintf(stderr, "PDF_PREVIEW_OK\n");
+    return 0;
+#endif
+
     int count = probePdfPageCount(pdf);
     if (count != 1) {
         std::fprintf(stderr, "probe count=%d\n", count);

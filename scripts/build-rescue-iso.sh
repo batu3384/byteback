@@ -49,6 +49,12 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1" >&2; exit 
 need lb
 need xorriso
 
+# --shell-root is usually passed relative; the build cd's into $WORK below,
+# so resolve it to an absolute path first.
+if [[ -n "$SHELL_ROOT" ]]; then
+  SHELL_ROOT="$(cd "$SHELL_ROOT" && pwd)" || { echo "--shell-root not found" >&2; exit 1; }
+fi
+
 echo "rescue-iso: version=$VERSION mirror=$DEBIAN_MIRROR"
 rm -rf "$WORK"
 mkdir -p "$WORK/config/includes.chroot/opt/byteback" \
