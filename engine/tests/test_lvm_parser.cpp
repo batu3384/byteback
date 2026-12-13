@@ -640,6 +640,74 @@ bool fillLvmRaidFourPvs(const char* raidType, std::vector<uint8_t>& pv0, std::ve
     return true;
 }
 
+constexpr uint64_t kSmallExtentSec = 8;
+constexpr uint64_t kSmallExtentBytes = kSmallExtentSec * 512;
+
+std::string vgTextTwoSegmentLinear() {
+    return std::string(
+        "contents = \"Text Format Volume Group\"\n"
+        "version = 1\n"
+        "vg0 {\n"
+        "extent_size = 8\n"
+        "physical_volumes {\n"
+        "pv0 { id = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" pe_start = 2048 }\n"
+        "pv1 { id = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\" pe_start = 2048 }\n"
+        "}\n"
+        "logical_volumes {\n"
+        "data {\n"
+        "segment_count = 2\n"
+        "segment2 {\n"
+        "start_extent = 2\n"
+        "extent_count = 3\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv1\", 2 ]\n"
+        "}\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 2\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 1 ]\n"
+        "}\n"
+        "}\n"
+        "}\n"
+        "}\n");
+}
+
+uint8_t segmentByte(uint8_t seed, size_t i) {
+    return static_cast<uint8_t>(seed + (i % 61));
+}
+
+void fillSegment(std::vector<uint8_t>& img, uint64_t off, uint64_t len, uint8_t seed) {
+    for (uint64_t i = 0; i < len; ++i) img[static_cast<size_t>(off + i)] = segmentByte(seed, static_cast<size_t>(i));
+}
+
+bool buildTwoSegmentLinearPvs(std::vector<uint8_t>& pv0, std::vector<uint8_t>& pv1) {
+    const uint64_t peBytes = kPeStartSec * 512;
+    const uint64_t pvBytes = peBytes + 8 * kSmallExtentBytes;
+    pv0.assign(static_cast<size_t>(pvBytes), 0);
+    pv1.assign(static_cast<size_t>(pvBytes), 0);
+    fillLabel(pv0.data() + 512, 1, peBytes, pv0.size() - peBytes, kMetaOff, 4096, pv0.size(), 'A');
+    fillLabel(pv1.data() + 512, 1, peBytes, pv1.size() - peBytes, kMetaOff, 4096, pv1.size(), 'B');
+    const std::string text = vgTextTwoSegmentLinear();
+    if (text.size() >= 4096) return false;
+    std::memcpy(pv0.data() + kMetaOff, text.data(), text.size());
+    std::memcpy(pv1.data() + kMetaOff, text.data(), text.size());
+    fillSegment(pv0, peBytes + kSmallExtentBytes, 2 * kSmallExtentBytes, 0x30);
+    fillSegment(pv1, peBytes + 2 * kSmallExtentBytes, 3 * kSmallExtentBytes, 0x80);
+    return true;
+}
+
+std::vector<uint8_t> expectedTwoSegmentLinear() {
+    std::vector<uint8_t> expected(5 * kSmallExtentBytes, 0);
+    for (size_t i = 0; i < 2 * kSmallExtentBytes; ++i)
+        expected[i] = segmentByte(0x30, i);
+    for (size_t i = 0; i < 3 * kSmallExtentBytes; ++i)
+        expected[2 * kSmallExtentBytes + i] = segmentByte(0x80, i);
+    return expected;
+}
+
 } // namespace
 
 TEST(LvmParser, ParseLvm2LabelReadsPeStart) {
@@ -1210,6 +1278,59 @@ TEST(LvmParser, AssemblesStripedLvFromTwoEvidenceFiles) {
     EXPECT_TRUE(found);
     std::filesystem::remove(p0);
     std::filesystem::remove(p1);
+}
+
+TEST(LvmParser, ParseLvm2TextOrdersMultiSegmentLinearMap) {
+    Lvm2Pv pv;
+    pv.peStartBytes = kPeStartSec * 512;
+    const std::string text = vgTextTwoSegmentLinear();
+    std::vector<Lvm2LinearLv> lvs;
+    ASSERT_TRUE(parseLvm2LinearLvs(text.data(), text.size(), pv, lvs));
+    ASSERT_EQ(lvs.size(), 1u);
+    ASSERT_EQ(lvs[0].linearSegments.size(), 2u);
+    EXPECT_EQ(lvs[0].name, "data");
+    EXPECT_EQ(lvs[0].extentSizeSectors, kSmallExtentSec);
+    EXPECT_EQ(lvs[0].sizeBytes, 5 * kSmallExtentBytes);
+    EXPECT_EQ(lvs[0].linearSegments[0].startExtent, 0u);
+    EXPECT_EQ(lvs[0].linearSegments[0].extentCount, 2u);
+    EXPECT_EQ(lvs[0].linearSegments[0].stripe.pvName, "pv0");
+    EXPECT_EQ(lvs[0].linearSegments[0].stripe.startPe, 1u);
+    EXPECT_EQ(lvs[0].linearSegments[0].stripe.pvUuid[0], static_cast<uint8_t>('A'));
+    EXPECT_EQ(lvs[0].linearSegments[1].startExtent, 2u);
+    EXPECT_EQ(lvs[0].linearSegments[1].extentCount, 3u);
+    EXPECT_EQ(lvs[0].linearSegments[1].stripe.pvName, "pv1");
+    EXPECT_EQ(lvs[0].linearSegments[1].stripe.startPe, 2u);
+    EXPECT_EQ(lvs[0].linearSegments[1].stripe.pvUuid[0], static_cast<uint8_t>('B'));
+}
+
+TEST(LvmParser, AssemblesMultiSegmentLinearLvAcrossSharedPvReaders) {
+    std::vector<uint8_t> img0, img1;
+    ASSERT_TRUE(buildTwoSegmentLinearPvs(img0, img1));
+    auto a = std::make_shared<DiskReader>();
+    auto b = std::make_shared<DiskReader>();
+    a->attachMemoryVolume(std::move(img0));
+    b->attachMemoryVolume(std::move(img1));
+    std::vector<Lvm2LinearLv> lvs;
+    ASSERT_TRUE(listLvm2LinearLvs(*a, 0, lvs));
+    ASSERT_EQ(lvs.size(), 1u);
+    auto volume = assembleLvmLinearLv({{a, 0}, {b, 0}}, lvs[0]);
+    ASSERT_NE(volume, nullptr);
+    const auto expected = expectedTwoSegmentLinear();
+    const auto got = volume->read(0, expected.size());
+    EXPECT_EQ(got, expected);
+}
+
+TEST(LvmParser, AssembleLvmFromOpenDisksConcatenatesMultiSegmentLinearLv) {
+    std::vector<uint8_t> img0, img1;
+    ASSERT_TRUE(buildTwoSegmentLinearPvs(img0, img1));
+    DiskReader a, b;
+    a.attachMemoryVolume(std::move(img0));
+    b.attachMemoryVolume(std::move(img1));
+    auto volume = assembleLvmFromOpenDisks({&a, &b});
+    ASSERT_NE(volume, nullptr);
+    const auto expected = expectedTwoSegmentLinear();
+    const auto got = volume->read(0, expected.size());
+    EXPECT_EQ(got, expected);
 }
 
 TEST(LvmParser, AssembleLvmFromEvidencePathsRejectsDevice) {

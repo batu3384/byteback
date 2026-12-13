@@ -97,6 +97,11 @@ struct ShrMdArray {
 // returned readers own cloned backing chains, independent of the input readers.
 std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disks);
 
+// Assemble the first data-bearing LVM linear LV found over the partition-md
+// arrays. System/swap md arrays are ignored naturally because they carry no PV.
+std::shared_ptr<DiskReader> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks);
+std::shared_ptr<DiskReader> assembleShrFromEvidencePaths(const std::vector<std::string>& paths);
+
 // Intel IMSM MPB — mdadm super-intel.c. Anchor at dsize-2*512.
 // Signature "Intel Raid ISM Cfg Sig. "; checksum = sum of le32 words minus field.
 struct ImsmSuper {

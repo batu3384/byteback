@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "byteback_io.h"
+#include "fs/lvm_parser.h"
 #include "fs/raid_layout.h"
 #include "io/volume_mapper_win.h"
 
@@ -1238,6 +1239,56 @@ std::vector<ShrMdArray> assembleShrMdArrays(const std::vector<DiskReader*>& disk
         }
     }
     return arrays;
+}
+
+std::shared_ptr<DiskReader> assembleShrFromOpenDisks(const std::vector<DiskReader*>& disks) {
+    const auto arrays = assembleShrMdArrays(disks);
+    if (arrays.empty()) return nullptr;
+
+    struct MetadataSource {
+        std::vector<Lvm2LinearLv> lvs;
+    };
+    std::vector<Lvm2PvDevice> pvs;
+    std::vector<MetadataSource> metadata;
+    for (const auto& array : arrays) {
+        if (!array.reader || !array.reader->isOpen()) continue;
+        Lvm2Pv pv;
+        if (!readLvm2Pv(*array.reader, 0, pv)) continue;
+        pvs.push_back({array.reader, 0});
+        MetadataSource source;
+        if (listLvm2LinearLvs(*array.reader, 0, source.lvs) && !source.lvs.empty())
+            metadata.push_back(std::move(source));
+    }
+    if (pvs.empty()) return nullptr;
+
+    for (const auto& source : metadata) {
+        for (const auto& lv : source.lvs) {
+            if (lv.linearSegments.empty()) continue;
+            auto volume = assembleLvmLinearLv(pvs, lv);
+            if (!volume) continue;
+            auto out = std::make_shared<DiskReader>();
+            out->setRaidBackend(std::move(volume));
+            return out;
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<DiskReader> assembleShrFromEvidencePaths(const std::vector<std::string>& paths) {
+    if (paths.empty() || paths.size() > 16) return nullptr;
+    std::vector<std::shared_ptr<DiskReader>> owned;
+    std::vector<DiskReader*> raw;
+    owned.reserve(paths.size());
+    raw.reserve(paths.size());
+    for (const auto& path : paths) {
+        if (path.size() > 4096 || !isEvidenceImagePath(path)) return nullptr;
+        auto reader = std::make_shared<DiskReader>();
+        std::string err;
+        if (!reader->attachEvidenceImage(path, &err)) return nullptr;
+        raw.push_back(reader.get());
+        owned.push_back(std::move(reader));
+    }
+    return assembleShrFromOpenDisks(raw);
 }
 
 raid_layout::Raid5Algorithm raid5AlgoFromMdadmLayout(uint32_t kernelLayout) {

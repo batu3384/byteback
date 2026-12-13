@@ -1,5 +1,6 @@
 #include "fs/lvm_parser.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -147,6 +148,186 @@ const Lvm2StripeCol* findPvByName(const std::vector<Lvm2StripeCol>& pvs, const s
     return nullptr;
 }
 
+bool lvmIdentChar(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '+' || c == '-';
+}
+
+size_t matchingBrace(const std::string& s, size_t open) {
+    if (open >= s.size() || s[open] != '{') return std::string::npos;
+    size_t depth = 0;
+    bool quoted = false;
+    for (size_t i = open; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
+bool nextChildBlock(const std::string& s, size_t parentClose, size_t& cursor,
+                    std::string& name, size_t& open, size_t& close) {
+    bool quoted = false;
+    while (cursor < parentClose) {
+        const char c = s[cursor];
+        if (c == '"') quoted = !quoted;
+        if (quoted || !lvmIdentChar(c)) {
+            ++cursor;
+            continue;
+        }
+        const size_t begin = cursor;
+        while (cursor < parentClose && lvmIdentChar(s[cursor])) ++cursor;
+        size_t q = cursor;
+        while (q < parentClose && std::isspace(static_cast<unsigned char>(s[q]))) ++q;
+        if (q >= parentClose || s[q] != '{') continue;
+        const size_t end = matchingBrace(s, q);
+        if (end == std::string::npos || end > parentClose) return false;
+        name = s.substr(begin, cursor - begin);
+        open = q;
+        close = end;
+        cursor = end + 1;
+        return true;
+    }
+    return false;
+}
+
+bool findNamedBlock(const std::string& s, const char* name, size_t& open, size_t& close) {
+    const size_t nameLen = std::strlen(name);
+    size_t pos = 0;
+    while ((pos = s.find(name, pos)) != std::string::npos) {
+        const bool leftIdent = pos > 0 && lvmIdentChar(s[pos - 1]);
+        size_t q = pos + nameLen;
+        const bool rightIdent = q < s.size() && lvmIdentChar(s[q]);
+        while (q < s.size() && std::isspace(static_cast<unsigned char>(s[q]))) ++q;
+        if (!leftIdent && !rightIdent && q < s.size() && s[q] == '{') {
+            const size_t end = matchingBrace(s, q);
+            if (end == std::string::npos) return false;
+            open = q;
+            close = end;
+            return true;
+        }
+        pos += nameLen;
+    }
+    return false;
+}
+
+bool parseU64At(const std::string& s, size_t pos, uint64_t& out) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+    if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+    uint64_t value = 0;
+    while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+        const uint64_t digit = static_cast<uint64_t>(s[pos] - '0');
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+        ++pos;
+    }
+    out = value;
+    return true;
+}
+
+bool hasMultiSegmentLv(const std::string& s) {
+    const char* key = "segment_count =";
+    size_t pos = 0;
+    while ((pos = s.find(key, pos)) != std::string::npos) {
+        uint64_t count = 0;
+        if (parseU64At(s, pos + std::strlen(key), count) && count > 1) return true;
+        ++pos;
+    }
+    return false;
+}
+
+bool parseLinearSegment(const std::string& seg, Lvm2LinearSegment& out) {
+    out = Lvm2LinearSegment{};
+    std::string type;
+    if (!parseQuotedAfter(seg, "type =", type)) return false;
+    uint64_t stripeCount = 1;
+    if (type == "striped") {
+        if (!parseU64After(seg, "stripe_count =", stripeCount)) return false;
+    } else if (type == "linear") {
+        if (seg.find("stripe_count =") != std::string::npos &&
+            !parseU64After(seg, "stripe_count =", stripeCount))
+            return false;
+    } else {
+        return false;
+    }
+    if (stripeCount != 1) return false;
+    if (!parseU64After(seg, "start_extent =", out.startExtent)) return false;
+    if (!parseU64After(seg, "extent_count =", out.extentCount) || out.extentCount == 0) return false;
+    std::vector<Lvm2StripeCol> cols;
+    if (!parseStripeCols(seg, "stripes = [", cols) || cols.size() != 1) return false;
+    out.stripe = std::move(cols.front());
+    return true;
+}
+
+bool parseMultiSegmentLinearLvs(const std::string& s, uint64_t extentSec,
+                                std::vector<Lvm2LinearLv>& out) {
+    out.clear();
+    size_t logicalOpen = 0, logicalClose = 0;
+    if (!findNamedBlock(s, "logical_volumes", logicalOpen, logicalClose)) return false;
+    std::vector<Lvm2StripeCol> pvs;
+    if (!parsePvIds(s, pvs)) return false;
+
+    size_t lvCursor = logicalOpen + 1;
+    std::string lvName;
+    size_t lvOpen = 0, lvClose = 0;
+    while (nextChildBlock(s, logicalClose, lvCursor, lvName, lvOpen, lvClose)) {
+        std::vector<Lvm2LinearSegment> segments;
+        bool valid = true;
+        size_t segCursor = lvOpen + 1;
+        std::string segName;
+        size_t segOpen = 0, segClose = 0;
+        while (nextChildBlock(s, lvClose, segCursor, segName, segOpen, segClose)) {
+            if (segName.compare(0, 7, "segment") != 0) continue;
+            Lvm2LinearSegment seg;
+            const std::string body = s.substr(segOpen + 1, segClose - segOpen - 1);
+            if (!parseLinearSegment(body, seg)) {
+                valid = false;
+                break;
+            }
+            const Lvm2StripeCol* meta = findPvByName(pvs, seg.stripe.pvName);
+            if (!meta) {
+                valid = false;
+                break;
+            }
+            std::memcpy(seg.stripe.pvUuid, meta->pvUuid, 32);
+            segments.push_back(std::move(seg));
+        }
+        if (!valid || segments.empty()) continue;
+        std::sort(segments.begin(), segments.end(), [](const Lvm2LinearSegment& a,
+                                                        const Lvm2LinearSegment& b) {
+            return a.startExtent < b.startExtent;
+        });
+        uint64_t expected = 0;
+        uint64_t totalExtents = 0;
+        for (const auto& seg : segments) {
+            if (seg.startExtent != expected || totalExtents > UINT64_MAX - seg.extentCount) {
+                valid = false;
+                break;
+            }
+            expected += seg.extentCount;
+            totalExtents += seg.extentCount;
+        }
+        if (!valid || extentSec > UINT64_MAX / 512 ||
+            totalExtents > UINT64_MAX / (extentSec * 512))
+            continue;
+
+        Lvm2LinearLv lv;
+        lv.name = std::move(lvName);
+        lv.stripeCount = 1;
+        lv.extentSizeSectors = extentSec;
+        lv.sizeBytes = totalExtents * extentSec * 512;
+        if (lv.sizeBytes < 512) continue;
+        lv.linearSegments = std::move(segments);
+        out.push_back(std::move(lv));
+    }
+    return !out.empty();
+}
+
 } // namespace
 
 bool parseLvm2PvLabel(const uint8_t* sector, size_t n, uint64_t expectedSector, Lvm2Pv& out) {
@@ -217,6 +398,7 @@ bool parseLvm2LinearLvs(const char* text, size_t n, const Lvm2Pv& pv, std::vecto
     uint64_t extentSec = 0, stripe = 0, startExt = 0, extCount = 0;
     if (!parseU64After(s, "extent_size =", extentSec) || extentSec == 0 || extentSec > 65536)
         return false;
+    if (hasMultiSegmentLv(s)) return parseMultiSegmentLinearLvs(s, extentSec, out);
     const bool isRaidSeg = s.find("type = \"raid\"") != std::string::npos;
     const bool isMirror = s.find("type = \"mirror\"") != std::string::npos;
     const bool isStriped = s.find("type = \"striped\"") != std::string::npos;
@@ -301,6 +483,17 @@ bool parseLvm2LinearLvs(const char* text, size_t n, const Lvm2Pv& pv, std::vecto
         std::vector<Lvm2StripeCol> linCols;
         if (parseStripeCols(s, "stripes = [", linCols) && !linCols.empty()) {
             physStartPe = linCols[0].startPe;
+            std::vector<Lvm2StripeCol> pvIds;
+            if (linCols.size() == 1 && parsePvIds(s, pvIds)) {
+                if (const Lvm2StripeCol* meta = findPvByName(pvIds, linCols[0].pvName)) {
+                    Lvm2LinearSegment seg;
+                    seg.startExtent = startExt;
+                    seg.extentCount = extCount;
+                    seg.stripe = linCols[0];
+                    std::memcpy(seg.stripe.pvUuid, meta->pvUuid, 32);
+                    lv.linearSegments.push_back(std::move(seg));
+                }
+            }
         }
         if (physStartPe > (UINT64_MAX / (extentSec * 512)) ||
             pv.peStartBytes > UINT64_MAX - physStartPe * extentSec * 512)
@@ -381,6 +574,91 @@ bool listLvm2LinearLvs(DiskReader& reader, uint64_t pvOffsetBytes, std::vector<L
     }
     if (hit == static_cast<size_t>(-1)) return false;
     return parseLvm2LinearLvs(reinterpret_cast<const char*>(meta.data() + hit), n - hit, pv, out);
+}
+
+namespace {
+
+template <typename Source, typename MakeMember>
+std::shared_ptr<VirtualRaid> assembleLvmLinearLvImpl(const std::vector<Source>& pvs,
+                                                     const Lvm2LinearLv& lv,
+                                                     MakeMember makeMember) {
+    if (lv.linearSegments.empty() || lv.extentSizeSectors == 0 ||
+        lv.extentSizeSectors > UINT64_MAX / 512)
+        return nullptr;
+    const uint64_t extentBytes = lv.extentSizeSectors * 512;
+    std::vector<Lvm2LinearSegment> segments = lv.linearSegments;
+    std::sort(segments.begin(), segments.end(), [](const Lvm2LinearSegment& a,
+                                                    const Lvm2LinearSegment& b) {
+        return a.startExtent < b.startExtent;
+    });
+    uint64_t expectedExtent = 0;
+    for (const auto& seg : segments) {
+        if (seg.startExtent != expectedExtent || seg.extentCount == 0 ||
+            seg.extentCount > UINT64_MAX / extentBytes ||
+            expectedExtent > UINT64_MAX - seg.extentCount)
+            return nullptr;
+        expectedExtent += seg.extentCount;
+    }
+
+    std::vector<std::shared_ptr<DiskReader>> members;
+    std::vector<uint64_t> offs;
+    std::vector<uint64_t> lens;
+    members.reserve(segments.size());
+    offs.reserve(segments.size());
+    lens.reserve(segments.size());
+    for (const auto& seg : segments) {
+        bool hit = false;
+        for (const auto& src : pvs) {
+            if (!src.disk || !src.disk->isOpen()) continue;
+            Lvm2Pv pv;
+            if (!readLvm2Pv(*src.disk, src.offsetBytes, pv)) continue;
+            if (std::memcmp(pv.uuid, seg.stripe.pvUuid, 32) != 0) continue;
+            if (seg.stripe.startPe > UINT64_MAX / extentBytes) return nullptr;
+            const uint64_t peOff = seg.stripe.startPe * extentBytes;
+            if (src.offsetBytes > UINT64_MAX - pv.peStartBytes ||
+                src.offsetBytes + pv.peStartBytes > UINT64_MAX - peOff)
+                return nullptr;
+            const uint64_t off = src.offsetBytes + pv.peStartBytes + peOff;
+            const uint64_t len = seg.extentCount * extentBytes;
+            if (off > UINT64_MAX - len) return nullptr;
+            const uint64_t diskSize = src.disk->getDiskSize();
+            if (off > diskSize || len > diskSize - off) return nullptr;
+            auto member = makeMember(src.disk);
+            if (!member) return nullptr;
+            members.push_back(std::move(member));
+            offs.push_back(off);
+            lens.push_back(len);
+            hit = true;
+            break;
+        }
+        if (!hit) return nullptr;
+    }
+    try {
+        return std::make_shared<VirtualRaid>(RaidLevel::JBOD, std::move(members), 0, 0,
+                                             raid_layout::Raid5Algorithm::LeftAsymmetric,
+                                             std::move(offs), std::move(lens));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+} // namespace
+
+std::shared_ptr<VirtualRaid> assembleLvmLinearLv(const std::vector<Lvm2PvDevice>& pvs,
+                                                 const Lvm2LinearLv& lv) {
+    return assembleLvmLinearLvImpl(pvs, lv, [](const std::shared_ptr<DiskReader>& disk) {
+        return disk;
+    });
+}
+
+static std::shared_ptr<VirtualRaid> assembleLvmLinearLvCloned(const std::vector<Lvm2PvExtent>& pvs,
+                                                              const Lvm2LinearLv& lv) {
+    return assembleLvmLinearLvImpl(pvs, lv, [](DiskReader* disk) -> std::shared_ptr<DiskReader> {
+        if (!disk) return nullptr;
+        auto cloned = disk->clone();
+        if (!cloned) return nullptr;
+        return std::shared_ptr<DiskReader>(std::move(cloned));
+    });
 }
 
 std::shared_ptr<VirtualRaid> assembleLvmStripedLv(const std::vector<Lvm2PvExtent>& pvs, const Lvm2LinearLv& lv) {
@@ -483,6 +761,11 @@ std::shared_ptr<VirtualRaid> assembleLvmFromOpenDisks(const std::vector<DiskRead
     }
     if (!got) return nullptr;
     for (const auto& lv : lvs) {
+        if (!lv.linearSegments.empty()) {
+            auto raid = assembleLvmLinearLvCloned(extents, lv);
+            if (raid) return raid;
+            continue;
+        }
         if (!lv.mirror && lv.stripeCount < 2) {
             if (lv.stripeCount == 1 && lv.dataStartBytes > 0 && lv.sizeBytes >= 512) {
                 const auto& ext = extents[lvSourceIdx];

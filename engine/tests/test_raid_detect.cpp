@@ -960,6 +960,148 @@ std::vector<std::vector<uint8_t>> buildShrRaid5Images(const uint8_t dataUuid[16]
     return images;
 }
 
+uint32_t lvmLabelCrc(const uint8_t* p, size_t n) {
+    static uint32_t tab[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tab[i] = c;
+        }
+        init = true;
+    }
+    uint32_t crc = 0xF597A6CFu;
+    for (size_t i = 0; i < n; ++i)
+        crc = tab[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return crc;
+}
+
+void fillLvmLabel(uint8_t* sec, uint64_t peBytes, uint64_t peSize, uint64_t metaOff,
+                  uint64_t metaSize, uint64_t devSize, char uuidCh) {
+    std::memset(sec, 0, 512);
+    std::memcpy(sec, "LABELONE", 8);
+    wr64(sec + 8, 1);
+    wr32(sec + 20, 32);
+    std::memcpy(sec + 24, "LVM2 001", 8);
+    std::memset(sec + 32, static_cast<unsigned char>(uuidCh), 32);
+    wr64(sec + 64, devSize);
+    wr64(sec + 72, peBytes);
+    wr64(sec + 80, peSize);
+    wr64(sec + 104, metaOff);
+    wr64(sec + 112, metaSize);
+    wr32(sec + 16, lvmLabelCrc(sec + 20, 492));
+}
+
+std::string shrExpansionVgText() {
+    return std::string(
+        "contents = \"Text Format Volume Group\"\n"
+        "version = 1\n"
+        "vg0 {\n"
+        "extent_size = 8\n"
+        "physical_volumes {\n"
+        "pv0 { id = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" pe_start = 2048 }\n"
+        "pv1 { id = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\" pe_start = 2048 }\n"
+        "}\n"
+        "logical_volumes {\n"
+        "data {\n"
+        "segment_count = 2\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 2\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 1 ]\n"
+        "}\n"
+        "segment2 {\n"
+        "start_extent = 2\n"
+        "extent_count = 3\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv1\", 2 ]\n"
+        "}\n"
+        "}\n"
+        "}\n"
+        "}\n");
+}
+
+void fillPattern(std::vector<uint8_t>& img, uint64_t off, uint64_t len, uint8_t seed) {
+    for (uint64_t i = 0; i < len; ++i)
+        img[static_cast<size_t>(off + i)] = static_cast<uint8_t>(seed + (i % 61));
+}
+
+std::vector<uint8_t> buildShrPvImage(char uuidCh, uint8_t seed, uint64_t startPe, uint64_t extentCount) {
+    constexpr uint64_t kPvSectors = 3000;
+    constexpr uint64_t kPeBytes = 2048 * 512;
+    constexpr uint64_t kExtentBytes = 8 * 512;
+    constexpr uint64_t kMetaOff = 4096;
+    std::vector<uint8_t> img(static_cast<size_t>(kPvSectors) * 512, 0);
+    fillLvmLabel(img.data() + 512, kPeBytes, img.size() - kPeBytes, kMetaOff, 4096,
+                 img.size(), uuidCh);
+    const std::string text = shrExpansionVgText();
+    if (text.size() >= 4096) return {};
+    std::memcpy(img.data() + kMetaOff, text.data(), text.size());
+    fillPattern(img, kPeBytes + startPe * kExtentBytes, extentCount * kExtentBytes, seed);
+    return img;
+}
+
+std::vector<std::vector<uint8_t>> buildShrRaid1ExpansionImages() {
+    constexpr uint32_t kDiskSectors = 16384;
+    constexpr uint32_t kSystemStart = 2048;
+    constexpr uint32_t kSystemSize = 2048;
+    constexpr uint32_t kExtendedStart = 6144;
+    constexpr uint32_t kExtendedSize = 8192;
+    constexpr uint32_t kDataPartSize = 4096;
+    constexpr uint32_t kDiskCount = 4;
+    constexpr uint64_t kDataSizeSectors = 3000;
+    const uint8_t systemUuid[16] = {0x51, 0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t dataUuidA[16] = {0xA1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t dataUuidB[16] = {0xB1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+
+    std::vector<std::vector<uint8_t>> images(
+        kDiskCount, std::vector<uint8_t>(static_cast<size_t>(kDiskSectors) * 512, 0));
+    for (uint32_t disk = 0; disk < kDiskCount; ++disk) {
+        auto& img = images[disk];
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        writeMbrEntry(img.data() + 446, 0xFD, kSystemStart, kSystemSize);
+        writeMbrEntry(img.data() + 446 + 16, 0x05, kExtendedStart, kExtendedSize);
+        uint8_t* ebr = img.data() + static_cast<size_t>(kExtendedStart) * 512;
+        ebr[510] = 0x55;
+        ebr[511] = 0xAA;
+        writeMbrEntry(ebr + 446, 0xFD, kShrDataPartStart - kExtendedStart, kDataPartSize);
+        plantMdadm1x(img, static_cast<uint64_t>(kSystemStart) * 512 + 4096, 8,
+                     1, 0, 0, kDiskCount, 16, disk, static_cast<uint16_t>(disk),
+                     systemUuid, 1024);
+        const bool firstArray = disk < 2;
+        const uint32_t dataRole = firstArray ? disk : disk - 2;
+        plantMdadm1x(img, static_cast<uint64_t>(kShrDataPartStart) * 512 + 4096, 8,
+                     1, 0, 0, 2, kShrDataOffsetSectors, dataRole,
+                     static_cast<uint16_t>(dataRole), firstArray ? dataUuidA : dataUuidB,
+                     kDataSizeSectors);
+    }
+
+    const auto pv0 = buildShrPvImage('A', 0x30, 1, 2);
+    const auto pv1 = buildShrPvImage('B', 0x80, 2, 3);
+    const size_t payloadOff = static_cast<size_t>(kShrDataPartStart + kShrDataOffsetSectors) * 512;
+    std::memcpy(images[0].data() + payloadOff, pv0.data(), pv0.size());
+    std::memcpy(images[1].data() + payloadOff, pv0.data(), pv0.size());
+    std::memcpy(images[2].data() + payloadOff, pv1.data(), pv1.size());
+    std::memcpy(images[3].data() + payloadOff, pv1.data(), pv1.size());
+    return images;
+}
+
+std::vector<uint8_t> expectedShrExpansionLv() {
+    constexpr uint64_t kExtentBytes = 8 * 512;
+    std::vector<uint8_t> expected(5 * kExtentBytes, 0);
+    for (size_t i = 0; i < 2 * kExtentBytes; ++i)
+        expected[i] = static_cast<uint8_t>(0x30 + (i % 61));
+    for (size_t i = 0; i < 3 * kExtentBytes; ++i)
+        expected[2 * kExtentBytes + i] = static_cast<uint8_t>(0x80 + (i % 61));
+    return expected;
+}
+
 } // namespace
 
 TEST(RaidDetect, ParseMdadm12ReadsLeftSymmetricLayout) {
@@ -1368,4 +1510,20 @@ TEST(RaidDetect, DoesNotAssembleIncompleteNonRedundantPartitionArray) {
     for (const auto& array : arrays) {
         EXPECT_NE(array.geometry.level, RaidLevel::RAID0);
     }
+}
+
+TEST(RaidDetect, AssemblesShrLvmAcrossPartitionMdArrays) {
+    std::shared_ptr<DiskReader> shr;
+    {
+        auto members = openMembers(buildShrRaid1ExpansionImages());
+        shr = assembleShrFromOpenDisks(raw(members));
+        ASSERT_NE(shr, nullptr);
+    } // input readers die here; the assembled chain must own its backing readers
+
+    const auto expected = expectedShrExpansionLv();
+    std::vector<uint8_t> got(expected.size(), 0);
+    const ReadResult rr = shr->readSectors(0, static_cast<uint32_t>(got.size()), got.data());
+    ASSERT_TRUE(rr.success);
+    ASSERT_EQ(rr.bytesRead, got.size());
+    EXPECT_EQ(got, expected);
 }

@@ -30,6 +30,12 @@ struct Lvm2StripeCol {
     uint8_t pvUuid[32]{};
 };
 
+struct Lvm2LinearSegment {
+    uint64_t startExtent = 0;
+    uint64_t extentCount = 0;
+    Lvm2StripeCol stripe;
+};
+
 struct Lvm2LinearLv {
     std::string name;
     bool mirror = false;
@@ -43,6 +49,9 @@ struct Lvm2LinearLv {
     uint64_t dataStartBytes = 0;
     uint64_t sizeBytes = 0;
     std::vector<Lvm2StripeCol> stripes;
+    // Ordered linear segment map when the backing PV UUID can be resolved.
+    // dataStartBytes remains the legacy single-segment fast path.
+    std::vector<Lvm2LinearSegment> linearSegments;
 };
 
 bool parseLvm2PvLabel(const uint8_t* sector, size_t n, uint64_t expectedSector, Lvm2Pv& out);
@@ -54,6 +63,17 @@ struct Lvm2PvExtent {
     DiskReader* disk = nullptr;
     uint64_t offsetBytes = 0;
 };
+
+struct Lvm2PvDevice {
+    std::shared_ptr<DiskReader> disk;
+    uint64_t offsetBytes = 0;
+};
+
+// Concatenate the ordered linear segments of a multi-segment LV. Shared
+// ownership is required because backing devices may themselves be assembled
+// RAID readers with otherwise unclonable backend chains.
+std::shared_ptr<VirtualRaid> assembleLvmLinearLv(const std::vector<Lvm2PvDevice>& pvs,
+                                                 const Lvm2LinearLv& lv);
 
 std::shared_ptr<VirtualRaid> assembleLvmStripedLv(DiskReader& disk, const std::vector<uint64_t>& pvOffsets,
                                                  const Lvm2LinearLv& lv);
