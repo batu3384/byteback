@@ -181,6 +181,7 @@ ln -sf ../byteback-boot-marker.service   config/includes.chroot/etc/systemd/syst
 mkdir -p config/package-lists
 cat > config/package-lists/byteback.list.chroot <<'EOF'
 xserver-xorg-core
+xserver-xorg-legacy
 xserver-xorg-video-fbdev
 xserver-xorg-video-vesa
 xserver-xorg-input-libinput
@@ -189,7 +190,9 @@ xauth
 x11-utils
 openbox
 dbus-x11
+user-setup
 libgl1
+libopengl0
 libgl1-mesa-dri
 libegl1
 libxkbcommon0
@@ -210,6 +213,8 @@ smartmontools
 isolinux
 syslinux
 syslinux-common
+user-setup
+sudo
 EOF
 
 # --- live-build configuration --------------------------------------------
@@ -229,6 +234,8 @@ EOF
 # Requires debian's live-build (>= 20230502); ubuntu's 3.0~a57 fork predates
 # bookworm (wrong security suite names, no --bootloaders). BIOS-only syslinux
 # keeps the boot path minimal; the QEMU gate exercises exactly that path.
+# live-config's xinit component otherwise installs a profile.d startx loop
+# that runs before ~/.profile; the kiosk .profile owns startx instead.
 lb config \
   --distribution bookworm \
   --architectures "$ARCH" \
@@ -242,7 +249,7 @@ lb config \
   --linux-flavours amd64 \
   --iso-application "Byteback Rescue $VERSION" \
   --iso-preparer "byteback build-rescue-iso.sh" \
-  --bootappend-live "boot=live components console=ttyS0 byteback.kiosk=1" \
+  --bootappend-live "boot=live components console=ttyS0 nox11autologin byteback.kiosk=1" \
   --apt-recommends false \
   --firmware-binary false \
   --firmware-chroot false
