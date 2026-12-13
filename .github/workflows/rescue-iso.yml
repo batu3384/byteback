@@ -5,12 +5,14 @@ name: Rescue ISO
 # on demand and weekly — live-build downloads the full bookworm package set,
 # so per-push would be wasteful.
 on:
+  push:
+    tags: ['v*.*.*']
   workflow_dispatch:
   schedule:
     - cron: '0 3 * * 0'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-and-boot:
@@ -94,3 +96,17 @@ jobs:
             exit 1
           }
           echo "QEMU boot + kiosk gates passed"
+
+      - name: Publish GitHub release
+        # Only a boot-validated ISO is ever published: this step runs after
+        # the QEMU gate, which fails the job before publish on any regression.
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          shopt -s nullglob
+          files=(byteback-rescue-*.iso SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
