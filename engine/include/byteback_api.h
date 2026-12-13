@@ -594,6 +594,27 @@ int bb_image_map_summary(bb_image_job* job, uint8_t* buckets_out, uint32_t bucke
  */
 int bb_ewf_verify(const char* ewf_path, char* md5_out, size_t md5_cap, int* out_verified);
 
+#define BB_SMART_MAX_ATTRIBUTES 30
+
+typedef enum {
+  BB_DRIVE_HEALTH_UNKNOWN = 0,
+  BB_DRIVE_HEALTH_OK      = 1,
+  BB_DRIVE_HEALTH_WARNING = 2,
+  BB_DRIVE_HEALTH_FAILING = 3
+} bb_drive_health_verdict;
+
+typedef struct {
+  uint8_t  id;
+  uint8_t  value;           // normalized current value
+  uint8_t  worst;           // normalized worst value
+  uint8_t  threshold;       // 0 when the drive reports no threshold
+  uint16_t flags;           // raw ATA status flags; bit 0 is pre-failure/advisory
+  uint8_t  is_prefailure;   // 1 pre-failure, 0 advisory (flags bit 0)
+  uint8_t  reserved;        // always 0
+  uint64_t raw_value;       // low 48 bits of the vendor raw value, little-endian
+  char     name[64];        // common name or Unknown_Attribute
+} bb_smart_attribute_info;
+
 typedef struct {
   int  valid;              // 1 when the drive reported SMART data
   char model[128];
@@ -605,11 +626,23 @@ typedef struct {
   int  is_ssd;             // 1 solid state, 0 rotational, -1 unknown
   int  is_nvme;
   int  percentage_used;    // NVMe endurance used in percent; -1 when not reported
+  bb_drive_health_verdict verdict; // threshold + NVMe critical-warning verdict
+  int  available_spare;            // NVMe spare percent; -1 when not reported
+  int  available_spare_threshold;  // NVMe spare threshold percent; -1 when not reported
+  int  critical_warning;           // NVMe bitmap: bit0 spare low, bit1 temperature, bit2 reliability,
+                                   // bit3 media readonly, bit4 volatile backup, bit5 persistent memory
+  uint64_t unsafe_shutdowns;       // NVMe; 0 for ATA/unknown
+  uint64_t media_errors;           // NVMe media/data integrity errors; 0 for ATA/unknown
+  uint64_t total_bytes_written;    // NVMe data units written; ATA host-write estimate when reported
+  uint32_t attribute_count;        // entries valid in attributes; ATA only
+  uint32_t reserved;               // always 0
+  bb_smart_attribute_info attributes[BB_SMART_MAX_ATTRIBUTES];
 } bb_drive_health_info;
 
 /*
- * SMART health of a physical drive. Images and non-Windows builds fail with a
- * negative error. Returns 0 when the query ran (read out->valid).
+ * SMART health of a physical drive. Images fail with a negative error.
+ * Returns 0 when the query ran (read out->valid); unsupported transport,
+ * missing permission, or a platform without a SMART interface yields valid=0.
  */
 int bb_drive_health(const char* source_id, bb_drive_health_info* out);
 

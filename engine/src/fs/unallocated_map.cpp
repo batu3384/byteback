@@ -1,5 +1,6 @@
 #include "fs/unallocated_map.h"
 #include "fs/ntfs_util.h"
+#include "fs/vmfs_parser.h"
 #include "byteback_db.h"
 #include <algorithm>
 #include <atomic>
@@ -755,6 +756,26 @@ std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOff
     return out;
 }
 
+std::vector<SectorRange> buildVmfsUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
+                                              uint64_t volSizeBytes) {
+    std::vector<SectorRange> out;
+    uint32_t sectorSize = reader.getSectorSize();
+    if (sectorSize == 0) sectorSize = 512;
+    VmfsParser vmfs;
+    if (!vmfs.open(reader, volOffsetBytes)) return out;
+    std::vector<std::pair<uint64_t, uint64_t>> byteRuns;
+    if (!vmfs.freeFileBlockRanges(volSizeBytes, byteRuns)) return out;
+    for (const auto& [rel, len] : byteRuns) {
+        if (len == 0 || rel > UINT64_MAX - volOffsetBytes) continue;
+        const uint64_t absStart = volOffsetBytes + rel;
+        const uint64_t startSector = absStart / sectorSize;
+        const uint64_t endSector = (absStart + len + sectorSize - 1) / sectorSize;
+        if (endSector > startSector) pushRange(out, startSector, endSector - startSector);
+    }
+    mergeSectorRangesInPlace(out);
+    return out;
+}
+
 } // namespace
 
 void mergeSectorRanges(std::vector<SectorRange>& ranges) {
@@ -773,6 +794,8 @@ std::vector<SectorRange> buildUnallocatedRanges(DiskReader& reader, VolumeFsKind
             return buildExFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Ext4:
             return buildExt4Unallocated(reader, volumeOffsetBytes, volumeSizeBytes);
+        case VolumeFsKind::Vmfs:
+            return buildVmfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Refs:
         case VolumeFsKind::Apfs:
         case VolumeFsKind::Hfs:

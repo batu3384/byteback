@@ -179,6 +179,7 @@ set(CORE_SOURCES
   src/fs/raid_layout.cpp
   src/fs/raid_detect.cpp
   src/fs/xfs_parser.cpp
+  src/fs/vmfs_parser.cpp
   src/fs/btrfs_parser.cpp
   src/imager/disk_imager.cpp
   src/imager/rescue_mapfile.cpp
@@ -209,6 +210,7 @@ set(CORE_SOURCES
   src/recovery/validation.cpp
   src/recovery/media_repair.cpp
   src/recovery/preview_reader.cpp
+  src/smart/smart_data.cpp
   src/api/api_drives.cpp
   src/api/api_expert.cpp
   src/api/api_scan.cpp
@@ -365,6 +367,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_fuzz_parsers.cpp
     tests/test_virtual_raid_io.cpp
     tests/test_xfs_parser.cpp
+    tests/test_vmfs_parser.cpp
     tests/test_btrfs_parser.cpp
     tests/test_raid_detect.cpp
     tests/test_signature_carve.cpp

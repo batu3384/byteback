@@ -112,5 +112,54 @@ bool harvestReferenceProfile(const uint8_t* data, size_t size, CodecProfile& out
 // (ftyp/wide boxes first). Returns false when no mdat header is found.
 bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, uint64_t& payloadLen);
 
+// Parsed sample-table evidence from a surviving standalone moov atom. Camera
+// moov atoms are the strongest oracle for de-interleaving clustered streams:
+// they give exact logical sample offsets/sizes, but not physical disk runs.
+enum class MoovSampleKind { Avc, Hevc, Devc };
+
+struct MoovSample {
+    uint64_t offset = 0;      // absolute offset in the original logical file
+    uint32_t size = 0;
+    MoovSampleKind kind = MoovSampleKind::Avc;
+    bool keyframe = false;
+};
+
+struct MoovSampleIndex {
+    CodecProfile profile;
+    uint64_t mediaEnd = 0;    // first byte after the media samples (usually moov)
+    std::vector<MoovSample> samples; // sorted by logical file offset
+};
+
+bool parseMoovSampleIndex(const uint8_t* data, size_t size, MoovSampleIndex& out);
+
+enum class MoovClusterValidation { Bad, Unknown, Ok };
+
+// Precomputed logical-cluster sample anchors for a filesystem cluster size.
+// Validating exact sample starts is deliberately conservative; sample payload
+// bytes are not entropy-decoded or guessed.
+class MoovClusterWalker {
+public:
+    MoovClusterWalker(const MoovSampleIndex& index, uint32_t clusterSize);
+
+    uint64_t clusterCount() const { return clusterCount_; }
+    MoovClusterValidation check(uint64_t logicalCluster, const uint8_t* data, size_t size) const;
+
+private:
+    struct Anchor {
+        uint64_t offset = 0;
+        uint32_t size = 0;
+        MoovSampleKind kind = MoovSampleKind::Avc;
+    };
+    uint32_t clusterSize_ = 0;
+    uint64_t clusterCount_ = 0;
+    std::vector<std::vector<Anchor>> anchors_;
+};
+
+// Convert a validated logical sample table into the existing recovery JSON
+// model. payloadOff is the logical mdat payload offset; only video samples are
+// materialized by the current recovery path (audio/GPMF remain validation
+// evidence, not output tracks).
+ReconstructionOutcome analyzeMoovSampleIndex(const MoovSampleIndex& index, uint64_t payloadOff);
+
 } // namespace carver
 } // namespace byteback

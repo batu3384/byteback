@@ -189,6 +189,17 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(sizeof(bb_file_filter), 80u);
     EXPECT_EQ(sizeof(bb_folder_entry), 528u);
     EXPECT_EQ(sizeof(bb_timeline_event), 432u);
+    EXPECT_EQ(sizeof(bb_smart_attribute_info), 80u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, flags), 4u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, raw_value), 8u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, name), 16u);
+    EXPECT_EQ(sizeof(bb_drive_health_info), 2624u);
+    EXPECT_EQ(offsetof(bb_drive_health_info, verdict), 176u);
+    EXPECT_EQ(offsetof(bb_drive_health_info, attributes), 224u);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_UNKNOWN), 0);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_OK), 1);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_WARNING), 2);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_FAILING), 3);
 
     // The enums cross the ABI inside bb_recover_result and the event
     // callback; their representation must stay int-sized.

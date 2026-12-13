@@ -72,68 +72,39 @@ bool nvmeHealth(int fd, SmartStatus& st) {
     st.unsafeShutdowns = le128lo64(log.unsafeShutdowns);
     st.mediaErrors = le128lo64(log.mediaErrors);
     st.totalBytesWritten = le128lo64(log.dataUnitsWritten) * 512000ull;
-    st.healthScore = (log.criticalWarning != 0) ? "Bad"
-        : (log.percentageUsed >= 100 || log.availableSpare <= log.availableSpareThreshold)
-            ? "Warning" : "Good";
     st.isValid = true;
     st.isSsd = true;
     st.seekPenaltyKnown = true;
     return true;
 }
 
-// ATA SMART READ DATA (D0h) via SAT PASS-THROUGH(16). Works behind most USB
-// bridges that implement SAT; fails cleanly elsewhere.
-bool ataSmartReadData(int fd, uint8_t (&out)[512]) {
+// ATA SMART data or thresholds via SAT PASS-THROUGH(16). Works behind most
+// USB bridges that implement SAT; fails cleanly elsewhere.
+bool ataSmartReadSector(int fd, uint8_t feature, uint8_t (&out)[512]) {
     uint8_t cdb[16] = {};
     cdb[0] = 0x85; // ATA PASS-THROUGH(16)
     cdb[1] = (4 << 1); // protocol: PIO data-in
-    cdb[2] = (1 << 3) | (1 << 2) | 2; // offline=0, ck_cond, t_dir=from device, byte_block=block, t_length=sector count
-    cdb[6] = 1;    // sector count
-    cdb[8] = 0;    // lba low
-    cdb[14] = 0xD0; // SMART READ DATA
-    // feature register
-    // (ATA PASS-THROUGH(16): features in cdb[3]/cdb[4]? — SAT layout:
-    //  cdb[3]=features(15:8), cdb[4]=features(7:0) — unused for READ DATA)
+    // t_dir=from device, byte_block=block, t_length=sector count. CK_COND is
+    // not set: the command result registers are not needed for the data sector.
+    cdb[2] = (1 << 3) | (1 << 2) | 2;
+    cdb[4] = feature; // SMART subcommand in the ATA features register
+    cdb[6] = 1;       // sector count
+    cdb[10] = 0x4F;   // SMART signature: LBA mid
+    cdb[12] = 0xC2;   // SMART signature: LBA high
+    cdb[14] = 0xB0;   // ATA SMART command
+
+    uint8_t sense[64] = {};
     sg_io_hdr_t hdr{};
     hdr.interface_id = 'S';
     hdr.cmd_len = sizeof(cdb);
-    hdr.mx_sb_len = 0;
+    hdr.mx_sb_len = sizeof(sense);
+    hdr.sbp = sense;
     hdr.dxfer_direction = SG_DXFER_FROM_DEV;
     hdr.dxfer_len = 512;
     hdr.dxferp = out;
     hdr.cmdp = cdb;
     hdr.timeout = 5000;
     return ioctl(fd, SG_IO, &hdr) == 0 && (hdr.info & SG_INFO_OK_MASK) == SG_INFO_OK;
-}
-
-void parseAtaSmart(const uint8_t (&data)[512], SmartStatus& st) {
-    // Attribute table starts at byte 2: 12 bytes per attribute.
-    int reallocated = -1;
-    int pending = -1;
-    int powerOn = -1;
-    int temperature = -1;
-    for (int off = 2; off + 12 <= 362; off += 12) {
-        const uint8_t id = data[off];
-        if (id == 0) continue;
-        const uint8_t* raw = data + off + 5; // 6 raw bytes, little-endian
-        const uint32_t rawLo = static_cast<uint32_t>(raw[0]) |
-                               (static_cast<uint32_t>(raw[1]) << 8) |
-                               (static_cast<uint32_t>(raw[2]) << 16) |
-                               (static_cast<uint32_t>(raw[3]) << 24);
-        switch (id) {
-        case 0x05: reallocated = static_cast<int>(rawLo); break;
-        case 0xC5: pending = static_cast<int>(rawLo); break;
-        case 0x09: powerOn = static_cast<int>(rawLo); break;
-        case 0xC2: temperature = static_cast<int>(rawLo & 0xFFFF); break;
-        default: break;
-        }
-    }
-    st.reallocatedSectors = reallocated < 0 ? 0 : reallocated;
-    st.pendingSectors = pending < 0 ? 0 : pending;
-    st.powerOnHours = powerOn < 0 ? 0 : powerOn;
-    st.temperatureC = temperature < 0 ? 0 : temperature;
-    st.healthScore = ataHealthFromDefects(st.reallocatedSectors, st.pendingSectors);
-    st.isValid = true;
 }
 
 #endif // __linux__
@@ -188,10 +159,18 @@ SmartStatus SmartMonitor::getSmartStatus(int driveIndex) {
     if (isNvme) {
         nvmeHealth(fd, st);
     } else {
-        uint8_t data[512]{};
-        if (ataSmartReadData(fd, data)) parseAtaSmart(data, st);
+        uint8_t values[512]{};
+        if (ataSmartReadSector(fd, 0xD0, values)) { // SMART READ DATA
+            uint8_t thresholds[512]{};
+            const bool haveThresholds = ataSmartReadSector(fd, 0xD1, thresholds); // SMART READ THRESHOLDS
+            st.attributes = parseAtaSmartAttributes(values, sizeof(values),
+                haveThresholds ? thresholds : nullptr, haveThresholds ? sizeof(thresholds) : 0);
+            applyAtaSmartAttributes(st);
+            st.isValid = true;
+        }
     }
     close(fd);
+    if (st.isValid) finalizeSmartHealth(st);
 #else
     (void)driveIndex;
     // macOS: no stable unprivileged SMART API — isValid stays false.

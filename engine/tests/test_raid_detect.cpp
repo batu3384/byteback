@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,8 +16,10 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "byteback_api.h"
 #include "byteback_io.h"
 #include "fixtures/volume_fixtures.h"
 #include "fs/raid_layout.h"
@@ -1138,6 +1141,36 @@ std::vector<std::vector<uint8_t>> buildShrRaid6Images(const uint8_t dataUuid[16]
     return images;
 }
 
+struct ShrPublicScanProbe {
+    std::atomic<int> terminal{0};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> foundNote{false};
+};
+
+void shrPublicScanProgress(const bb_scan_progress*, void*) {}
+
+void shrPublicScanResults(const bb_file_entry* batch, uint32_t count, void* user) {
+    auto* probe = static_cast<ShrPublicScanProbe*>(user);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::string(batch[i].name) == "note.txt") probe->foundNote = true;
+    }
+}
+
+void shrPublicScanEvents(bb_scan_event_kind kind, const char*, void* user) {
+    auto* probe = static_cast<ShrPublicScanProbe*>(user);
+    if (kind == BB_SCAN_EVENT_FAILED) probe->failed = true;
+    if (kind == BB_SCAN_EVENT_COMPLETED || kind == BB_SCAN_EVENT_STOPPED ||
+        kind == BB_SCAN_EVENT_FAILED)
+        ++probe->terminal;
+}
+
+struct ShrScanSessionGuard {
+    bb_scan_session* session = nullptr;
+    ~ShrScanSessionGuard() {
+        if (session) bb_scan_destroy(session);
+    }
+};
+
 } // namespace
 
 TEST(RaidDetect, ParseMdadm12ReadsLeftSymmetricLayout) {
@@ -1678,16 +1711,30 @@ TEST(RaidDetect, ScanRaidSourceAssemblesDegradedShrDespiteUnequalMembers) {
     const auto got = volume->read(0, expected.size());
     EXPECT_EQ(got, expected);
 
-    DiskReader lvReader;
-    lvReader.setRaidBackend(volume);
-    std::vector<std::string> names;
-    std::atomic<bool> running{true};
-    runQuickScan(lvReader, [&](const FileRecord& fr) {
-        if (!fr.name.empty()) names.push_back(fr.name);
-    }, [&](uint64_t, uint64_t) {}, &running, nullptr);
-    EXPECT_TRUE(std::find(names.begin(), names.end(), "note.txt") != names.end());
-
-    lvReader.closeDrive();
     volume.reset(); // Windows cannot remove evidence files while reader clones hold them open
+
+    const auto dbPath = bytebackTestTemp("bb_shr_public_scan", ".db");
+    std::filesystem::remove(dbPath);
+    const std::string db = dbPath.u8string();
+    ShrPublicScanProbe probe;
+    bb_scan_options opts{};
+    opts.source_id = source.c_str();
+    opts.deep = 0;
+    opts.db_path = db.c_str();
+    bb_scan_session* session = bb_scan_create(&opts);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ShrScanSessionGuard guard{session};
+    ASSERT_EQ(bb_scan_start(session, shrPublicScanProgress, shrPublicScanResults,
+                            shrPublicScanEvents, &probe), 0)
+        << bb_last_error();
+    for (int i = 0; i < 3000 && probe.terminal.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_NE(probe.terminal.load(), 0) << "public SHR scan never finished";
+    EXPECT_FALSE(probe.failed.load());
+    EXPECT_TRUE(probe.foundNote.load());
+
+    guard.session = nullptr;
+    bb_scan_destroy(session);
+    std::filesystem::remove(dbPath);
     for (const auto& path : paths) std::filesystem::remove(path);
 }

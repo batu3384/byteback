@@ -1,6 +1,6 @@
 // Expert-view reads that take no scan session: the partition table of a source,
 // a signature search for lost partitions, and the SMART health of a physical
-// drive. The health query is Windows-only.
+// drive.
 #include "byteback_api.h"
 #include "api_common.h"
 #include "api_session.h"
@@ -16,6 +16,7 @@
 #include "recovery/path_util.h"
 #include "search/hex_search.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -591,7 +592,8 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
     std::memset(out, 0, sizeof(*out));
     out->is_ssd = -1;
     out->percentage_used = -1;
-#ifdef _WIN32
+    out->available_spare = -1;
+    out->available_spare_threshold = -1;
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
@@ -615,9 +617,27 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
     out->is_ssd = st.seekPenaltyKnown ? (st.isSsd ? 1 : 0) : -1;
     out->is_nvme = st.isNvme ? 1 : 0;
     out->percentage_used = st.percentageUsed;
+    out->verdict = static_cast<bb_drive_health_verdict>(st.healthVerdict);
+    out->available_spare = st.availableSpare;
+    out->available_spare_threshold = st.availableSpareThreshold;
+    out->critical_warning = st.criticalWarning;
+    out->unsafe_shutdowns = st.unsafeShutdowns;
+    out->media_errors = st.mediaErrors;
+    out->total_bytes_written = st.totalBytesWritten;
+
+    const size_t attrCount = std::min<size_t>(st.attributes.size(), BB_SMART_MAX_ATTRIBUTES);
+    out->attribute_count = static_cast<uint32_t>(attrCount);
+    for (size_t i = 0; i < attrCount; ++i) {
+        const byteback::SmartAttribute& src = st.attributes[i];
+        bb_smart_attribute_info& dst = out->attributes[i];
+        dst.id = src.id;
+        dst.value = src.value;
+        dst.worst = src.worst;
+        dst.threshold = src.threshold;
+        dst.flags = src.flags;
+        dst.is_prefailure = src.preFailure ? 1 : 0;
+        dst.raw_value = src.rawValue;
+        copyText(dst.name, sizeof(dst.name), src.name);
+    }
     return 0;
-#else
-    setError("bb_drive_health: SMART health is only available on Windows");
-    return -1;
-#endif
 }

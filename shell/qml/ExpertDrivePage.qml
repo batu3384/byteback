@@ -15,6 +15,7 @@ Item {
     )
     readonly property var parts: page.scan.partitions
     readonly property var health: page.scan.health
+    readonly property var healthAttributes: page.health.attributes || []
     readonly property bool healthLoaded: page.health.model !== undefined || page.health.error !== undefined || page.health.valid !== undefined
     readonly property bool healthFailed: page.health.error !== undefined || page.health.valid === false
     readonly property string healthStatus: (page.health.health || "").toString()
@@ -32,8 +33,23 @@ Item {
         [qsTr("Reallocated sectors"), page.health.reallocatedSectors],
         [qsTr("Pending sectors"), page.health.pendingSectors],
         [qsTr("Solid state"), page.health.isSsd === 1 ? qsTr("Yes") : (page.health.isSsd === 0 ? qsTr("No") : qsTr("Unknown"))],
-        [qsTr("NVMe endurance used"), page.health.isNvme ? (page.health.percentageUsed >= 0 ? (page.health.percentageUsed + " %") : qsTr("Unknown")) : qsTr("Not an NVMe drive")]
+        [qsTr("NVMe endurance used"), page.health.isNvme ? (page.health.percentageUsed >= 0 ? (page.health.percentageUsed + " %") : qsTr("Unknown")) : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe critical warning"), page.health.isNvme ? page.formatHex(page.health.criticalWarning, 2) : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe available spare"), page.health.isNvme ? (page.health.availableSpare + " % / " + page.health.availableSpareThreshold + " %") : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe unsafe shutdowns"), page.health.isNvme ? page.health.unsafeShutdowns : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe media errors"), page.health.isNvme ? page.health.mediaErrors : qsTr("Not an NVMe drive")],
+        [qsTr("Total bytes written"), Format.formatSize(page.health.totalBytesWritten || 0)]
     ] : []
+
+    function formatHex(value, width) {
+        var s = Number(value).toString(16).toUpperCase()
+        while (s.length < width) s = "0" + s
+        return "0x" + s
+    }
+
+    function smartNameWidth(width) {
+        return Math.max(70, width - 368)
+    }
 
     function healthBadgeBg() {
         var s = page.healthStatus.toLowerCase()
@@ -415,6 +431,126 @@ Item {
                                         color: page.tokens.text
                                         textFormat: Text.PlainText
                                         text: String(modelData[1])
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Column {
+                        id: smartAttrTable
+                        width: parent.width
+                        visible: page.healthAttributes.length > 0
+                        height: visible ? implicitHeight : 0
+                        spacing: 4
+
+                        Text {
+                            font.pixelSize: Theme.fontSize.caption
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("SMART attributes")
+                        }
+
+                        Row {
+                            x: 8
+                            width: parent.width - 16
+                            spacing: 6
+
+                            Text {
+                                width: 34
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("ID")
+                            }
+                            Text {
+                                width: page.smartNameWidth(parent.width)
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Attribute")
+                            }
+                            Text {
+                                width: 100
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Value / worst / threshold")
+                            }
+                            Text {
+                                width: 100
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Raw")
+                            }
+                            Text {
+                                width: 110
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Flags")
+                            }
+                        }
+
+                        Repeater {
+                            model: page.healthAttributes
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: smartAttrTable.width
+                                height: 30
+                                radius: 6
+                                color: page.tokens.surfaceElevated
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 8
+                                    spacing: 6
+
+                                    Text {
+                                        width: 34
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.idHex
+                                    }
+                                    Text {
+                                        width: page.smartNameWidth(parent.width)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.name
+                                    }
+                                    Text {
+                                        width: 100
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.value + " / " + modelData.worst + " / " + modelData.threshold
+                                    }
+                                    Text {
+                                        width: 100
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: String(modelData.rawValue)
+                                    }
+                                    Text {
+                                        width: 110
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: (modelData.preFailure ? qsTr("Pre-failure") : qsTr("Advisory")) + " · " + page.formatHex(modelData.flags, 4)
                                     }
                                 }
                             }

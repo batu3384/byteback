@@ -5,21 +5,6 @@
 #include <cstring>
 #include <vector>
 
-#pragma pack(push, 1)
-struct SMART_ATTRIBUTE {
-    uint8_t Id;
-    uint16_t StatusFlags;
-    uint8_t CurrentValue;
-    uint8_t WorstValue;
-    uint8_t RawData[6];
-    uint8_t Reserved;
-};
-struct SMART_DATA {
-    uint16_t Version;
-    SMART_ATTRIBUTE Attributes[30];
-};
-#pragma pack(pop)
-
 namespace byteback {
 
 SmartMonitor::SmartMonitor() {}
@@ -175,53 +160,42 @@ bool SmartMonitor::queryAtaSmart(void* hDeviceRaw, SmartStatus& status, std::str
         }
     }
 
-    // ---- SMART attribute table ----
-    SENDCMDINPARAMS cmdIn = {};
-    DWORD returned = 0;
+    // ---- SMART attribute and threshold tables ----
+    auto readSmartSector = [&](uint8_t feature, uint32_t sectorSize, uint8_t (&out)[512]) {
+        SENDCMDINPARAMS cmdIn = {};
+        cmdIn.cBufferSize = sectorSize;
+        cmdIn.irDriveRegs.bFeaturesReg = feature;
+        cmdIn.irDriveRegs.bSectorCountReg = 1;
+        cmdIn.irDriveRegs.bSectorNumberReg = 1;
+        cmdIn.irDriveRegs.bCylLowReg = SMART_CYL_LOW;
+        cmdIn.irDriveRegs.bCylHighReg = SMART_CYL_HI;
+        cmdIn.irDriveRegs.bCommandReg = SMART_CMD;
 
-    cmdIn.cBufferSize = READ_ATTRIBUTE_BUFFER_SIZE;
-    cmdIn.irDriveRegs.bFeaturesReg = READ_ATTRIBUTES;
-    cmdIn.irDriveRegs.bSectorCountReg = 1;
-    cmdIn.irDriveRegs.bSectorNumberReg = 1;
-    cmdIn.irDriveRegs.bCylLowReg = SMART_CYL_LOW;
-    cmdIn.irDriveRegs.bCylHighReg = SMART_CYL_HI;
-    cmdIn.irDriveRegs.bCommandReg = SMART_CMD;
+        uint8_t buffer[sizeof(SENDCMDOUTPARAMS) + 512] = {};
+        DWORD returned = 0;
+        if (!DeviceIoControl(hDevice, SMART_RCV_DRIVE_DATA,
+                             &cmdIn, sizeof(SENDCMDINPARAMS),
+                             buffer, sizeof(buffer), &returned, NULL)) {
+            return false;
+        }
+        auto* pOut = reinterpret_cast<SENDCMDOUTPARAMS*>(buffer);
+        if (returned < offsetof(SENDCMDOUTPARAMS, bBuffer) + 512 ||
+            pOut->DriverStatus.bDriverError != 0) {
+            return false;
+        }
+        std::memcpy(out, pOut->bBuffer, 512);
+        return true;
+    };
 
-    uint8_t buffer[sizeof(SENDCMDOUTPARAMS) + READ_ATTRIBUTE_BUFFER_SIZE] = {};
-
-    if (!DeviceIoControl(hDevice, SMART_RCV_DRIVE_DATA,
-                         &cmdIn, sizeof(SENDCMDINPARAMS),
-                         buffer, sizeof(buffer), &returned, NULL)) {
+    uint8_t values[512] = {};
+    if (!readSmartSector(READ_ATTRIBUTES, READ_ATTRIBUTE_BUFFER_SIZE, values)) {
         return false;
     }
-
-    auto* pOut = reinterpret_cast<SENDCMDOUTPARAMS*>(buffer);
-    if (returned < offsetof(SENDCMDOUTPARAMS, bBuffer) + sizeof(SMART_DATA) ||
-        pOut->DriverStatus.bDriverError != 0) {
-        return false;
-    }
-    auto* pSmart = reinterpret_cast<SMART_DATA*>(pOut->bBuffer);
-
-    for (int i = 0; i < 30; ++i) {
-        auto& attr = pSmart->Attributes[i];
-        if (attr.Id == 0) continue;
-
-        uint64_t rawValue = 0;
-        for (int j = 0; j < 6; ++j) {
-            rawValue |= (static_cast<uint64_t>(attr.RawData[j]) << (j * 8));
-        }
-
-        switch (attr.Id) {
-            case 0x05: status.reallocatedSectors = static_cast<int>(rawValue); break;
-            case 0x09: status.powerOnHours = static_cast<int>(rawValue); break;
-            case 0xC2: status.temperatureC = static_cast<int>(rawValue & 0xFF); break;
-            case 0xC5: status.pendingSectors = static_cast<int>(rawValue); break;
-            // 0xF1 Total Host Writes (in GB on most vendors; some use sectors).
-            // Treated as GB — the dominant vendor convention.
-            case 0xF1: status.totalBytesWritten = rawValue * 1000000000ull; break;
-            default: break;
-        }
-    }
+    uint8_t thresholds[512] = {};
+    const bool haveThresholds = readSmartSector(READ_THRESHOLDS, READ_THRESHOLD_BUFFER_SIZE, thresholds);
+    status.attributes = parseAtaSmartAttributes(values, sizeof(values),
+        haveThresholds ? thresholds : nullptr, haveThresholds ? sizeof(thresholds) : 0);
+    applyAtaSmartAttributes(status);
     return true;
 }
 
@@ -273,25 +247,7 @@ SmartStatus SmartMonitor::getSmartStatus(int driveIndex) {
 
     status.isValid = true;
     status.driveModel = model;
-
-    // ---- Health scoring ----
-    if (status.isNvme) {
-        // NVMe: critical warning bits are authoritative; spare/percentageUsed
-        // carry wear information.
-        if (status.criticalWarning != 0) {
-            status.healthScore = "Bad";
-        } else if ((status.availableSpare >= 0 && status.availableSpareThreshold >= 0 &&
-                    status.availableSpare <= status.availableSpareThreshold) ||
-                   status.percentageUsed > 100) {
-            status.healthScore = "Warning";
-        } else {
-            status.healthScore = "Good";
-        }
-        return status;
-    }
-
-    // ATA ACS / Backblaze: SMART 0x05 realloc + 0xC5 pending. No Weibull.
-    status.healthScore = ataHealthFromDefects(status.reallocatedSectors, status.pendingSectors);
+    finalizeSmartHealth(status);
     return status;
 }
 

@@ -29,7 +29,9 @@ Item {
     readonly property bool needsSecret: page.effectiveEncryption > 0
     readonly property bool canStart: page.acknowledged && !page.encryptionProbing && (!page.needsSecret || secretField.text.length > 0)
     readonly property string driveHealth: (page.scan && page.scan.health && page.scan.health.health) ? page.scan.health.health : ""
-    readonly property bool healthUnhealthy: page.driveHealth === "Bad" || page.driveHealth === "Warning"
+    readonly property int driveHealthVerdict: (page.scan && page.scan.health && page.scan.health.verdict) ? page.scan.health.verdict : 0
+    readonly property bool healthUnhealthy: page.driveHealthVerdict === 2 || page.driveHealthVerdict === 3 ||
+                                            (page.driveHealthVerdict === 0 && (page.driveHealth === "Bad" || page.driveHealth === "Warning"))
     readonly property bool infoLoading: (page.scan && page.scan.driveInfoLoading === true)
     readonly property bool lostSearching: (page.scan && page.scan.tools && page.scan.tools.lostSearching === true)
     readonly property int lostProgress: (page.scan && page.scan.tools && page.scan.tools.lostProgress) ? page.scan.tools.lostProgress : 0
@@ -166,7 +168,7 @@ Item {
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
-                border.color: page.tokens.warningBorder
+                border.color: page.driveHealthVerdict === 3 ? page.tokens.dangerBorder : page.tokens.warningBorder
 
                 Row {
                     id: healthRow
@@ -182,7 +184,7 @@ Item {
                         height: 8
                         radius: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
+                        color: page.driveHealthVerdict === 3 ? page.tokens.danger : page.tokens.warning
                     }
 
                     Text {

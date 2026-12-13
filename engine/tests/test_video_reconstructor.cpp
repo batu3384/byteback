@@ -2,6 +2,7 @@
 #include "carver/avc_utils.h"
 #include "carver/structural_parsers.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 #include <fstream>

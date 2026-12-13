@@ -1037,6 +1037,31 @@ DriveInfo readDriveInfo(const QByteArray driveId)
     info.health.insert(QStringLiteral("isSsd"), h.is_ssd);
     info.health.insert(QStringLiteral("isNvme"), h.is_nvme != 0);
     info.health.insert(QStringLiteral("percentageUsed"), h.percentage_used);
+    info.health.insert(QStringLiteral("verdict"), static_cast<int>(h.verdict));
+    info.health.insert(QStringLiteral("availableSpare"), h.available_spare);
+    info.health.insert(QStringLiteral("availableSpareThreshold"), h.available_spare_threshold);
+    info.health.insert(QStringLiteral("criticalWarning"), h.critical_warning);
+    info.health.insert(QStringLiteral("unsafeShutdowns"), static_cast<qulonglong>(h.unsafe_shutdowns));
+    info.health.insert(QStringLiteral("mediaErrors"), static_cast<qulonglong>(h.media_errors));
+    info.health.insert(QStringLiteral("totalBytesWritten"), static_cast<qulonglong>(h.total_bytes_written));
+
+    QVariantList attributes;
+    const uint32_t attributeCount = std::min<uint32_t>(h.attribute_count, static_cast<uint32_t>(BB_SMART_MAX_ATTRIBUTES));
+    for (uint32_t i = 0; i < attributeCount; ++i) {
+        const bb_smart_attribute_info& attr = h.attributes[i];
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), attr.id);
+        row.insert(QStringLiteral("idHex"), QStringLiteral("%1").arg(static_cast<int>(attr.id), 2, 16, QLatin1Char('0')).toUpper());
+        row.insert(QStringLiteral("name"), QString::fromUtf8(attr.name));
+        row.insert(QStringLiteral("value"), attr.value);
+        row.insert(QStringLiteral("worst"), attr.worst);
+        row.insert(QStringLiteral("threshold"), attr.threshold);
+        row.insert(QStringLiteral("flags"), attr.flags);
+        row.insert(QStringLiteral("preFailure"), attr.is_prefailure != 0);
+        row.insert(QStringLiteral("rawValue"), static_cast<qulonglong>(attr.raw_value));
+        attributes.append(row);
+    }
+    info.health.insert(QStringLiteral("attributes"), attributes);
     return info;
 }
 

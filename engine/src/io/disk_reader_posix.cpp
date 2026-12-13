@@ -1,6 +1,7 @@
 #ifndef _WIN32
 // ponytail: minimal POSIX disk reader — memory + file/EWF backends; no PhysicalDrive yet.
 #include "byteback_io.h"
+#include "io/sector_mutation.h"
 #include "imager/ewf_reader.h"
 #include "io/byte_source.h"
 #include "io/vhd_source.h"
@@ -145,18 +146,16 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
         // floor — size is fixed up by a probe open below when readable.
         info.model = name;
 #endif
-        if (info.sizeBytes == 0) {
-            const std::string dev = "/dev/" + name;
-            const int fd = open(dev.c_str(), O_RDONLY);
-            if (fd >= 0) {
-                uint64_t sz = 0;
-                uint32_t ss = 512;
-                if (queryBlockGeometry(fd, sz, ss)) {
-                    info.sizeBytes = sz;
-                    info.sectorSize = ss;
-                }
-                close(fd);
+        const std::string dev = "/dev/" + name;
+        const int fd = open(dev.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            uint64_t sz = 0;
+            uint32_t ss = 512;
+            if (queryBlockGeometry(fd, sz, ss)) {
+                info.sizeBytes = mutatedLogicalSize(sz, ss);
+                info.sectorSize = isMutatedSectorSize(ss) ? 512 : ss;
             }
+            close(fd);
         }
         out.push_back(info);
     }
@@ -180,8 +179,9 @@ bool DiskReader::openDrive(int index) {
         return false;
     }
     handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
-    diskSize_ = sz;
-    sectorSize_ = ss;
+    physicalSectorSize_ = ss;
+    sectorSize_ = isMutatedSectorSize(ss) ? 512 : ss;
+    diskSize_ = mutatedLogicalSize(sz, ss);
     currentDriveIndex_ = index;
     return true;
 }
@@ -200,8 +200,9 @@ bool DiskReader::openVolumePath(const std::string& path) {
         return false;
     }
     handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
-    diskSize_ = sz;
-    sectorSize_ = ss;
+    physicalSectorSize_ = ss;
+    sectorSize_ = isMutatedSectorSize(ss) ? 512 : ss;
+    diskSize_ = mutatedLogicalSize(sz, ss);
     currentDriveIndex_ = -1;
     volumePath_ = path;
     return true;
@@ -218,6 +219,7 @@ void DiskReader::closeDriveUnlocked() {
         handle_ = reinterpret_cast<void*>(-1);
     }
     diskSize_ = 0;
+    physicalSectorSize_ = 0;
     currentDriveIndex_ = -1;
     shareWrite_ = false;
     volumePath_.clear();
@@ -249,6 +251,7 @@ void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
     if (raidBackend_) {
         diskSize_ = raidBackend_->capacity();
         sectorSize_ = 512;
+        physicalSectorSize_ = 0;
         currentDriveIndex_ = -1;
         if (handle_ != reinterpret_cast<void*>(-1)) {
             close(static_cast<int>(reinterpret_cast<intptr_t>(handle_)));
@@ -640,27 +643,61 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             noteBadRead(offsetBytes, sizeBytes);
             return result;
         }
+        const bool mutateSectors = sectorSize_ == 512 && isMutatedSectorSize(physicalSectorSize_);
+        uint64_t deviceOffset = offsetBytes;
+        uint64_t deviceReadSize = sizeBytes;
+        std::vector<uint8_t> mutationScratch;
+        uint8_t* deviceBuffer = buffer;
+        if (mutateSectors) {
+            MutatedSectorReadPlan plan;
+            if (!planMutatedSectorRead(offsetBytes, sizeBytes, physicalSectorSize_, plan) ||
+                plan.physicalSize > UINT32_MAX) {
+                result.error = "sector mutation read out of range";
+                return result;
+            }
+            if (plan.physicalSize == 0) {
+                result.success = true;
+                return result;
+            }
+            mutationScratch.resize(static_cast<size_t>(plan.physicalSize));
+            deviceOffset = plan.physicalOffset;
+            deviceReadSize = plan.physicalSize;
+            deviceBuffer = mutationScratch.data();
+        }
+
         const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle_));
-        size_t done = 0;
-        while (done < sizeBytes) {
-            const ssize_t n = pread(fd, buffer + done, sizeBytes - done,
-                                    static_cast<off_t>(offsetBytes + done));
+        uint64_t done = 0;
+        while (done < deviceReadSize) {
+            const ssize_t n = pread(fd, deviceBuffer + done,
+                                    static_cast<size_t>(deviceReadSize - done),
+                                    static_cast<off_t>(deviceOffset + done));
             if (n < 0) {
                 if (errno == EINTR) continue;
                 result.error = std::string("drive read failed: ") + std::strerror(errno);
-                noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
+                if (mutateSectors) noteBadRead(offsetBytes, sizeBytes);
+                else noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
                 return result;
             }
             if (n == 0) {
                 result.error = "drive read returned eof early";
-                noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
+                if (mutateSectors) noteBadRead(offsetBytes, sizeBytes);
+                else noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
                 return result;
             }
-            done += static_cast<size_t>(n);
+            done += static_cast<uint64_t>(n);
         }
         result.success = true;
-        result.bytesRead = sizeBytes;
-        maybeDecryptXts(offsetBytes, sizeBytes, buffer);
+        if (mutateSectors) {
+            result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), done,
+                                                       offsetBytes, sizeBytes,
+                                                       physicalSectorSize_, buffer);
+            if (result.bytesRead > 0) {
+                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+            }
+        } else {
+            result.bytesRead = sizeBytes;
+            maybeDecryptXts(offsetBytes, sizeBytes, buffer);
+        }
         return result;
     }
     result.error = "No drive opened";

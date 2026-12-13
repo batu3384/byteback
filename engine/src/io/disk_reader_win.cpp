@@ -1,4 +1,5 @@
 #include "byteback_io.h"
+#include "io/sector_mutation.h"
 #include "fs/virtual_raid.h"
 #include "crypto/byteback_aes.h"
 #include "imager/ewf_reader.h"
@@ -56,8 +57,9 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
         DWORD bytesReturned = 0;
         if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                 NULL, 0, &geo, sizeof(geo), &bytesReturned, NULL)) {
-            info.sizeBytes = geo.DiskSize.QuadPart;
-            info.sectorSize = geo.Geometry.BytesPerSector;
+            const uint32_t physicalSectorSize = geo.Geometry.BytesPerSector;
+            info.sizeBytes = mutatedLogicalSize(static_cast<uint64_t>(geo.DiskSize.QuadPart), physicalSectorSize);
+            info.sectorSize = isMutatedSectorSize(physicalSectorSize) ? 512 : physicalSectorSize;
         } else {
             info.sizeBytes = 0;
             info.sectorSize = 512;
@@ -188,12 +190,18 @@ bool DiskReader::openDrive(int driveIndex) {
     ewfPathIsHttp_ = false;
 
     // Get geometry via OVERLAPPED-safe IOCTL (handle_ is FILE_FLAG_OVERLAPPED).
+    sectorSize_ = 512;
+    physicalSectorSize_ = 0;
     DISK_GEOMETRY_EX geo{};
     DWORD bytesReturned = 0;
     if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                             &geo, sizeof(geo), &bytesReturned)) {
         diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
-        if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
+        if (geo.Geometry.BytesPerSector) {
+            physicalSectorSize_ = geo.Geometry.BytesPerSector;
+            sectorSize_ = isMutatedSectorSize(physicalSectorSize_) ? 512 : physicalSectorSize_;
+            diskSize_ = mutatedLogicalSize(diskSize_, physicalSectorSize_);
+        }
     } else {
         GET_LENGTH_INFORMATION len{};
         if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_LENGTH_INFO,
@@ -243,6 +251,7 @@ bool DiskReader::openVolumePath(const std::string& path) {
     handle_ = h;
     currentDriveIndex_ = -1;
     sectorSize_ = 512;
+    physicalSectorSize_ = 0;
     diskSize_ = 0;
     volumePath_ = path;
     rawFilePath_.clear();
@@ -254,7 +263,11 @@ bool DiskReader::openVolumePath(const std::string& path) {
     if (ioctlSyncOverlapped(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                             &geo, sizeof(geo), &bytesReturned)) {
         diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
-        if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
+        if (geo.Geometry.BytesPerSector) {
+            physicalSectorSize_ = geo.Geometry.BytesPerSector;
+            sectorSize_ = isMutatedSectorSize(physicalSectorSize_) ? 512 : physicalSectorSize_;
+            diskSize_ = mutatedLogicalSize(diskSize_, physicalSectorSize_);
+        }
         return true;
     }
 
@@ -282,6 +295,7 @@ void DiskReader::closeDriveUnlocked() {
         handle_ = INVALID_HANDLE_VALUE;
     }
     diskSize_ = 0;
+    physicalSectorSize_ = 0;
     currentDriveIndex_ = -1;
     shareWrite_ = false;
     volumePath_.clear();
@@ -308,6 +322,7 @@ void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
     if (raidBackend_) {
         diskSize_ = raidBackend_->capacity();
         sectorSize_ = 512;
+        physicalSectorSize_ = 0;
         currentDriveIndex_ = -1;
         if (handle_ != INVALID_HANDLE_VALUE) {
             CloseHandle(static_cast<HANDLE>(handle_));
@@ -765,6 +780,28 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         return result;
     }
 
+    const bool mutateSectors = sectorSize_ == 512 && isMutatedSectorSize(physicalSectorSize_);
+    uint64_t deviceOffset = offsetBytes;
+    uint64_t deviceReadSize = sizeBytes;
+    std::vector<uint8_t> mutationScratch;
+    uint8_t* deviceBuffer = buffer;
+    if (mutateSectors) {
+        MutatedSectorReadPlan plan;
+        if (!planMutatedSectorRead(offsetBytes, sizeBytes, physicalSectorSize_, plan) ||
+            plan.physicalSize > UINT32_MAX) {
+            result.error = "sector mutation read out of range";
+            return result;
+        }
+        if (plan.physicalSize == 0) {
+            result.success = true;
+            return result;
+        }
+        mutationScratch.resize(static_cast<size_t>(plan.physicalSize));
+        deviceOffset = plan.physicalOffset;
+        deviceReadSize = plan.physicalSize;
+        deviceBuffer = mutationScratch.data();
+    }
+
     if (readEvent_ == nullptr) {
         readEvent_ = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!readEvent_) {
@@ -777,11 +814,12 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
     HANDLE hEvent = static_cast<HANDLE>(readEvent_);
 
     OVERLAPPED ol = {0};
-    ol.Offset = static_cast<DWORD>(offsetBytes & 0xFFFFFFFF);
-    ol.OffsetHigh = static_cast<DWORD>(offsetBytes >> 32);
+    ol.Offset = static_cast<DWORD>(deviceOffset & 0xFFFFFFFF);
+    ol.OffsetHigh = static_cast<DWORD>(deviceOffset >> 32);
     ol.hEvent = hEvent;
 
-    BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), buffer, sizeBytes, NULL, &ol);
+    BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), deviceBuffer,
+                          static_cast<DWORD>(deviceReadSize), NULL, &ol);
     DWORD err = bRead ? ERROR_SUCCESS : GetLastError();
     DWORD bytesRead = 0;
 
@@ -811,8 +849,17 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
 
     if (bRead) {
         result.success = true;
-        result.bytesRead = bytesRead;
-        maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+        if (mutateSectors) {
+            result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), bytesRead,
+                                                       offsetBytes, sizeBytes,
+                                                       physicalSectorSize_, buffer);
+            if (result.bytesRead > 0) {
+                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+            }
+        } else {
+            result.bytesRead = bytesRead;
+            maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+        }
     } else {
         result.error = "ReadFile failed: error " + std::to_string(err);
         if (err == ERROR_CRC || err == ERROR_IO_DEVICE) {

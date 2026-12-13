@@ -89,6 +89,24 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
         }
     }
 
+    // VMFS: VOLINFO magic at +1 MiB, confirmed by FSINFO/VMFS-L magic at
+    // +2 MiB (the same two-stage probe as util-linux libblkid superblocks/vmfs.c).
+    {
+        uint8_t vi[4] = {};
+        auto vres = reader.readBytes(partitionOffsetBytes + 0x100000, sizeof(vi), vi);
+        if (readComplete(vres, sizeof(vi)) &&
+            vi[0] == 0x0D && vi[1] == 0xD0 && vi[2] == 0x01 && vi[3] == 0xC0) {
+            uint8_t fs[4] = {};
+            auto fres = reader.readBytes(partitionOffsetBytes + 0x200000, sizeof(fs), fs);
+            if (!readComplete(fres, sizeof(fs))) return VolumeFsKind::Unread;
+            const uint32_t magic = static_cast<uint32_t>(fs[0]) |
+                                   (static_cast<uint32_t>(fs[1]) << 8) |
+                                   (static_cast<uint32_t>(fs[2]) << 16) |
+                                   (static_cast<uint32_t>(fs[3]) << 24);
+            if (magic == 0x2FABF15E || magic == 0x2FABF15F) return VolumeFsKind::Vmfs;
+        }
+    }
+
     uint32_t hfsRead = ((1024 + 2 + sectorSize - 1) / sectorSize) * sectorSize;
     std::vector<uint8_t> hfsBuf(hfsRead);
     if (!readComplete(reader.readSectors(partitionOffsetBytes, hfsRead, hfsBuf.data()), hfsRead)) {
@@ -197,6 +215,7 @@ std::vector<PartitionInfo> PartitionScanner::parseMBR() {
             case 0x83: info.type = "EXT"; break;
             case 0xEE: info.type = "GPT Protective"; break;
             case 0x42: info.type = "LDM"; break;
+            case 0xFB: info.type = "VMFS"; break;
             default: info.type = "Unknown (0x" + std::to_string(entry->sysId) + ")"; break;
         }
         
@@ -338,6 +357,7 @@ std::vector<PartitionInfo> PartitionScanner::parseGPT() {
         else if (guid1 == 0xAF9B60A0) info.type = "LDM Data";
         else if (guid1 == 0x5808C8AA) info.type = "LDM Metadata";
         else if (guid1 == 0xE75CAF8F) info.type = "Storage Spaces";
+        else if (guid1 == 0xAA31E02A) info.type = "VMFS";
         else info.type = "Unknown GUID";
 
         std::string label;
@@ -505,6 +525,28 @@ std::vector<PartitionInfo> PartitionScanner::scanForPartitions(uint32_t stepSect
                     const uint64_t total = rd64(bsb.data() + 0x70);
                     info.sizeInSectors = (total + sectorSize - 1) / sectorSize;
                     return true;
+                }
+
+                // VMFS partitions normally begin with a zero/reserved first
+                // sector; VOLINFO is at +1 MiB and FSINFO confirms at +2 MiB.
+                uint8_t vi[4] = {};
+                auto vres = reader_->readBytes(sector * sectorSize + 0x100000, sizeof(vi), vi);
+                if (readComplete(vres, sizeof(vi)) && rd32(vi) == 0xC001D00D) {
+                    uint8_t fsig[4] = {};
+                    auto fres = reader_->readBytes(sector * sectorSize + 0x200000, sizeof(fsig), fsig);
+                    if (!readComplete(fres, sizeof(fsig))) {
+                        scanUnread_ = true;
+                    } else if (rd32(fsig) == 0x2FABF15E || rd32(fsig) == 0x2FABF15F) {
+                        info.type = "VMFS";
+                        uint8_t lvmSize[8] = {};
+                        auto lres = reader_->readBytes(sector * sectorSize + 0x100200,
+                                                       sizeof(lvmSize), lvmSize);
+                        if (readComplete(lres, sizeof(lvmSize))) {
+                            const uint64_t bytes = rd64(lvmSize);
+                            info.sizeInSectors = (bytes + sectorSize - 1) / sectorSize;
+                        }
+                        return true;
+                    }
                 }
             }
             // EXT superblock + HFS+ volume header both sit at +1024 — one

@@ -178,7 +178,26 @@ static_assert(sizeof(bb_partition_info) == 224, "bb_partition_info size changed"
 static_assert(offsetof(bb_drive_health_info, model) == 4, "bb_drive_health_info.model offset changed");
 static_assert(offsetof(bb_drive_health_info, health) == 132, "bb_drive_health_info.health offset changed");
 static_assert(offsetof(bb_drive_health_info, percentage_used) == 172, "bb_drive_health_info.percentage_used offset changed");
-static_assert(sizeof(bb_drive_health_info) == 176, "bb_drive_health_info size changed");
+static_assert(offsetof(bb_drive_health_info, verdict) == 176, "bb_drive_health_info.verdict offset changed");
+static_assert(offsetof(bb_drive_health_info, unsafe_shutdowns) == 192, "bb_drive_health_info.unsafe_shutdowns offset changed");
+static_assert(offsetof(bb_drive_health_info, attribute_count) == 216, "bb_drive_health_info.attribute_count offset changed");
+static_assert(offsetof(bb_drive_health_info, attributes) == 224, "bb_drive_health_info.attributes offset changed");
+static_assert(sizeof(bb_drive_health_info) == 2624, "bb_drive_health_info size changed");
+static_assert(BB_SMART_MAX_ATTRIBUTES == 30, "BB_SMART_MAX_ATTRIBUTES value changed");
+static_assert(sizeof(bb_drive_health_verdict) == sizeof(int), "bb_drive_health_verdict representation changed");
+static_assert(BB_DRIVE_HEALTH_UNKNOWN == 0 && BB_DRIVE_HEALTH_OK == 1 &&
+              BB_DRIVE_HEALTH_WARNING == 2 && BB_DRIVE_HEALTH_FAILING == 3,
+              "bb_drive_health_verdict values changed");
+static_assert(offsetof(bb_smart_attribute_info, flags) == 4, "bb_smart_attribute_info.flags offset changed");
+static_assert(offsetof(bb_smart_attribute_info, raw_value) == 8, "bb_smart_attribute_info.raw_value offset changed");
+static_assert(offsetof(bb_smart_attribute_info, name) == 16, "bb_smart_attribute_info.name offset changed");
+static_assert(sizeof(bb_smart_attribute_info) == 80, "bb_smart_attribute_info size changed");
+static_assert(std::is_trivially_copyable<bb_smart_attribute_info>::value &&
+              std::is_standard_layout<bb_smart_attribute_info>::value,
+              "bb_smart_attribute_info ABI safety");
+static_assert(std::is_trivially_copyable<bb_drive_health_info>::value &&
+              std::is_standard_layout<bb_drive_health_info>::value,
+              "bb_drive_health_info ABI safety");
 
 static_assert(sizeof(bb_file_entry) > 0, "bb_content_match_cb entry type missing");
 static_assert(sizeof(bb_continue_cb) == sizeof(void*), "bb_continue_cb must be a plain function pointer");

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <string>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // windows.h is deliberately NOT included here: its kernel32 declarations
 // (GetVersion et al.) collide with same-named NAPI bridge functions in
@@ -10,14 +12,39 @@
 
 namespace byteback {
 
+constexpr size_t kMaxAtaSmartAttributes = 30;
+
+enum class SmartHealthVerdict {
+    Unknown = 0,
+    Ok = 1,
+    Warning = 2,
+    Failing = 3
+};
+
+struct SmartAttribute {
+    uint8_t id = 0;
+    std::string name;
+    uint8_t value = 0;
+    uint8_t worst = 0;
+    uint8_t threshold = 0;
+    // ATA attribute status flags. Bit 0 is the pre-failure/advisory bit;
+    // the remaining bits are preserved for expert consumers.
+    uint16_t flags = 0;
+    bool preFailure = false;
+    // Low 48 bits of the vendor raw field, little-endian as on disk.
+    uint64_t rawValue = 0;
+};
+
 struct SmartStatus {
     std::string driveModel;
-    std::string healthScore; // "Good", "Warning", "Bad"
+    std::string healthScore; // legacy "Good", "Warning", "Bad" form of healthVerdict
     int temperatureC = 0;
     int powerOnHours = 0;
     int reallocatedSectors = 0;
     int pendingSectors = 0;
     bool isValid = false;
+    SmartHealthVerdict healthVerdict = SmartHealthVerdict::Unknown;
+    std::vector<SmartAttribute> attributes;
 
     // --- NVMe Health Info Log (Log ID 0x02) fields; ATA drives leave these
     // at their defaults. ---
@@ -27,8 +54,9 @@ struct SmartStatus {
     // Available spare as % of capacity; -1 when not reported.
     int availableSpare = -1;
     int availableSpareThreshold = -1;
-    // Bitmap: bit0 readonly, bit1 volatile memory backup failed,
-    // bit2 media readonly, bit3 volatile memory degraded.
+    // Bitmap: bit0 spare below threshold, bit1 temperature outside threshold,
+    // bit2 reliability degraded, bit3 media readonly, bit4 volatile backup failed,
+    // bit5 persistent memory readonly or unreliable.
     uint8_t criticalWarning = 0;
     uint64_t unsafeShutdowns = 0;
     uint64_t mediaErrors = 0;
@@ -60,6 +88,20 @@ inline const char* ataHealthFromDefects(int reallocatedSectors, int pendingSecto
     if (reallocatedSectors > 0 || pendingSectors > 0) return "Warning";
     return "Good";
 }
+
+// Platform-independent ATA SMART decoding. values is the 512-byte SMART READ
+// DATA sector; thresholds, when present, is the SMART READ THRESHOLDS sector.
+// Truncated input still yields every complete attribute entry.
+std::vector<SmartAttribute> parseAtaSmartAttributes(
+    const uint8_t* values, size_t valuesLen,
+    const uint8_t* thresholds = nullptr, size_t thresholdsLen = 0);
+
+// Copies the full-table fields used by the legacy summary members
+// (reallocated/pending sectors, temperature, power-on hours, host writes).
+void applyAtaSmartAttributes(SmartStatus& status);
+
+SmartHealthVerdict evaluateSmartHealth(const SmartStatus& status);
+void finalizeSmartHealth(SmartStatus& status);
 
 class SmartMonitor {
 public:

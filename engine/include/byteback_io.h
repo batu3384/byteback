@@ -397,6 +397,7 @@ private:
     void* readEvent_ = nullptr; // persistent OVERLAPPED event HANDLE on Windows
     uint64_t diskSize_;
     uint32_t sectorSize_;
+    uint32_t physicalSectorSize_ = 0; // physical drives only; 520/524/528 trigger mutation
     int currentDriveIndex_ = -1;
     bool shareWrite_ = false;
     std::shared_ptr<VirtualVolume> raidBackend_;

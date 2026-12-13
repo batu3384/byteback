@@ -12,6 +12,7 @@
 #include "fs/bitlocker_fve.h"
 #include "fs/luks.h"
 #include "fs/xfs_parser.h"
+#include "fs/vmfs_parser.h"
 #include "fs/zfs_parser.h"
 #include "fs/iso9660_parser.h"
 #include "fs/udf_parser.h"
@@ -239,6 +240,85 @@ void emitXfsRecord(const std::string& path, uint64_t inodeNo, uint64_t sizeBytes
     cb(fr);
 }
 
+// VmfsParser uses the XFS callback shape and partition-relative byte runs.
+// Inline small files are unaligned, so preserve both the per-run byte offset
+// and exact byte count instead of pretending they are sector-sized extents.
+void emitVmfsRecord(const std::string& path, uint64_t fdId, uint64_t sizeBytes, bool isDirectory,
+                    const std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                    uint64_t partitionOffsetBytes, uint32_t sectorSize,
+                    const FileSystemParser::FileRecordCallback& cb, int confidence,
+                    int64_t modifiedAt) {
+    auto systemRecord = [&](const char* name, const char* sentinelPath, const char* source) {
+        FileRecord fr;
+        fr.id = -1;
+        fr.name = name;
+        fr.path = sentinelPath;
+        fr.status = 0;
+        fr.confidence = 20;
+        fr.category = "System";
+        fr.source = source;
+        cb(fr);
+    };
+    if (path == kVmfsDirUnreadPath) {
+        systemRecord("Vmfs_DirectoryUnread", kVmfsDirUnreadPath, kVmfsDirUnreadSource);
+        return;
+    }
+    if (path == kVmfsFdUnreadPath) {
+        systemRecord("Vmfs_FdUnread", kVmfsFdUnreadPath, kVmfsFdUnreadSource);
+        return;
+    }
+    if (path == kVmfsBitmapUnreadPath) {
+        systemRecord("Vmfs_BitmapUnread", kVmfsBitmapUnreadPath, kVmfsBitmapUnreadSource);
+        return;
+    }
+    if (path.rfind(kVmfsVolNamePathPrefix, 0) == 0) {
+        FileRecord fr;
+        fr.id = -1;
+        fr.name = path.substr(std::strlen(kVmfsVolNamePathPrefix));
+        fr.path = "/";
+        fr.status = 1;
+        fr.confidence = 5;
+        fr.category = "System";
+        fr.source = kVmfsVolNameSource;
+        cb(fr);
+        return;
+    }
+    if (isDirectory) return;
+
+    FileRecord fr;
+    fr.id = static_cast<int64_t>(fdId & 0x7FFFFFFFFFFFFFFFLL);
+    const size_t slash = path.find_last_of('/');
+    fr.name = slash == std::string::npos ? path : path.substr(slash + 1);
+    fr.path = path;
+    const size_t dotPos = fr.name.find_last_of('.');
+    fr.extension = (dotPos != std::string::npos && dotPos + 1 < fr.name.size())
+                       ? fr.name.substr(dotPos + 1)
+                       : "";
+    fr.sizeBytes = sizeBytes;
+    for (const auto& [byteOff, len] : runs) {
+        if (len == 0 || byteOff > UINT64_MAX - partitionOffsetBytes) continue;
+        const uint64_t abs = partitionOffsetBytes + byteOff;
+        FileRecord::DataRun r;
+        r.startSector = abs / sectorSize;
+        r.byteOffset = abs % sectorSize;
+        r.byteCount = len;
+        r.sectorCount = (r.byteOffset + len + sectorSize - 1) / sectorSize;
+        fr.runs.push_back(r);
+    }
+    if (!fr.runs.empty()) {
+        fr.startSector = fr.runs.front().startSector;
+        fr.endSector = fr.runs.back().startSector + fr.runs.back().sectorCount;
+        fr.startByteOffset = fr.runs.front().byteOffset;
+    }
+    const bool deleted = path.rfind(kVmfsDeletedPathPrefix, 0) == 0;
+    fr.status = deleted ? 0 : 1;
+    fr.confidence = confidence;
+    fr.category = "File";
+    fr.source = deleted ? kVmfsDeletedSource : "vmfs_fd";
+    fr.modifiedAt = modifiedAt;
+    cb(fr);
+}
+
 void emitUnallocMapUnread(const FileSystemParser::FileRecordCallback& cb) {
     FileRecord fr;
     fr.id = -1;
@@ -367,6 +447,19 @@ bool isVideoCarveCandidate(const FileRecord& fr) {
     return fr.extension == "mp4" || fr.extension == "mov" || fr.extension == "braw";
 }
 
+struct DiskByteChunk { uint64_t diskOff = 0; uint32_t len = 0; };
+
+void appendChunksJson(std::string& json, const std::vector<DiskByteChunk>& chunks) {
+    if (json.empty() || json.back() != (char)0x7d || chunks.empty()) return;
+    json.pop_back();
+    json += ",\"chunks\":[";
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (i) json += ",";
+        json += "[" + std::to_string(chunks[i].diskOff) + "," + std::to_string(chunks[i].len) + "]";
+    }
+    json += "]}";
+}
+
 // Fragmented chain: when the contiguous walk ends mid-stream (a slice NAL
 // is open but its bytes run out), the rest of the recording lives in later
 // unallocated clusters. Chain them by cluster-aligned continuation search:
@@ -430,8 +523,7 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
     if (headStreamLen > headLen) return none; // carve too short for the hypothesis
     std::vector<uint8_t> logical(head, head + headStreamLen);
 
-    struct Chunk { uint64_t diskOff; uint32_t len; };
-    std::vector<Chunk> chunks;
+    std::vector<DiskByteChunk> chunks;
     chunks.push_back({streamAbsOff, static_cast<uint32_t>(headStreamLen)});
 
     uint64_t searchFrom = chunkEndAbs;
@@ -499,15 +591,368 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
     if (!outcome.ok) return none;
     // Inject the physical chunk map into the persisted parameters; frames stay
     // logical-stream relative, recovery resolves them through the chunk table.
-    if (!outcome.paramsJson.empty() && outcome.paramsJson.back() == (char)0x7d) {
-        outcome.paramsJson.pop_back();
-        outcome.paramsJson += ",\"chunks\":[";
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            if (i) outcome.paramsJson += ",";
-            outcome.paramsJson += "[" + std::to_string(chunks[i].diskOff) + "," + std::to_string(chunks[i].len) + "]";
+    appendChunksJson(outcome.paramsJson, chunks);
+    return outcome;
+}
+
+// --- camera moov-guided de-interleaving ------------------------------------
+//
+// GoPro writes the high-resolution MP4 and low-resolution LRV in alternating
+// filesystem-cluster bursts; DJI handheld/drone cameras show the same MP4/LRF
+// cross-interleaving pattern. A surviving finalized moov is the oracle: its
+// sample table states exact logical file offsets, while this walk decides only
+// which physical clusters realize those logical clusters.
+
+struct CameraMoovAtom {
+    uint64_t diskOff = 0;
+    carver::MoovSampleIndex index;
+};
+
+uint32_t scanRdBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+uint16_t scanRdLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+// Scan free-space ranges for standalone moov atoms. scan.py in the public
+// GoPro recovery reference uses the same strong shape: a moov whose first
+// child is mvhd. Full sample-table parsing then rejects random byte matches.
+std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
+                                                const std::vector<SectorRange>& ranges,
+                                                std::atomic<bool>* isRunning) {
+    std::vector<CameraMoovAtom> out;
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    const uint64_t diskSize = reader.getDiskSize();
+    const uint64_t diskSectors = diskSize / ss;
+    constexpr uint64_t kChunk = 1ull << 20;
+    constexpr size_t kOverlap = 64;
+    constexpr uint32_t kMaxMoov = 16u << 20;
+
+    for (const auto& range : ranges) {
+        if (out.size() >= 128) break;
+        if (isRunning && !(*isRunning)) break;
+        if (range.start >= diskSectors) continue;
+        const uint64_t sectorCount = std::min<uint64_t>(range.count, diskSectors - range.start);
+        const uint64_t begin = range.start * static_cast<uint64_t>(ss);
+        const uint64_t end = std::min<uint64_t>(diskSize, begin + sectorCount * static_cast<uint64_t>(ss));
+        uint64_t pos = begin;
+        std::vector<uint8_t> tail;
+        while (pos < end) {
+            if (isRunning && !(*isRunning)) return out;
+            const uint64_t want64 = std::min<uint64_t>(kChunk, end - pos);
+            const uint32_t want = static_cast<uint32_t>(want64);
+            std::vector<uint8_t> fresh(want);
+            const auto rr = reader.readBytes(pos, want, fresh.data());
+            if (!rr.success || rr.bytesRead == 0) break;
+            fresh.resize(rr.bytesRead);
+
+            std::vector<uint8_t> buf;
+            buf.reserve(tail.size() + fresh.size());
+            buf.insert(buf.end(), tail.begin(), tail.end());
+            buf.insert(buf.end(), fresh.begin(), fresh.end());
+            const uint64_t base = pos - tail.size();
+            for (size_t i = 4; i + 12 <= buf.size(); ++i) {
+                if (buf[i] != 'm' || std::memcmp(buf.data() + i, "moov", 4) != 0) continue;
+                if (std::memcmp(buf.data() + i + 8, "mvhd", 4) != 0) continue;
+                const uint32_t boxLen = scanRdBe32(buf.data() + i - 4);
+                if (boxLen < 96 || boxLen > kMaxMoov) continue;
+                const uint64_t typeAbs = base + i;
+                const uint64_t boxAbs = typeAbs - 4;
+                if (boxAbs < begin || boxAbs + boxLen > diskSize) continue;
+                bool duplicate = false;
+                for (const auto& prior : out) {
+                    if (prior.diskOff == boxAbs) { duplicate = true; break; }
+                }
+                if (duplicate) continue;
+
+                std::vector<uint8_t> moov(boxLen);
+                const auto mr = reader.readBytes(boxAbs, boxLen, moov.data());
+                if (!mr.success || mr.bytesRead != boxLen) continue;
+                CameraMoovAtom atom;
+                atom.diskOff = boxAbs;
+                if (!carver::parseMoovSampleIndex(moov.data(), moov.size(), atom.index)) continue;
+                out.push_back(std::move(atom));
+                if (out.size() >= 128) break;
+            }
+            if (buf.size() > kOverlap) {
+                tail.assign(buf.end() - static_cast<std::ptrdiff_t>(kOverlap), buf.end());
+            } else {
+                tail = std::move(buf);
+            }
+            pos += rr.bytesRead;
+            if (rr.bytesRead < want) break;
         }
-        outcome.paramsJson += "]}";
     }
+    return out;
+}
+
+struct VolumeClusterGeometry {
+    uint64_t startSector = 0;
+    uint64_t endSector = 0;
+    uint32_t clusterBytes = 0;
+};
+
+bool exFatClusterBytesFromBoot(const uint8_t* boot, size_t len, uint32_t sectorSize, uint32_t& out) {
+    if (len < 512 || std::memcmp(boot + 3, "EXFAT   ", 8) != 0) return false;
+    const uint8_t bpsShift = boot[108];
+    const uint8_t spcShift = boot[109];
+    if (bpsShift < 9 || bpsShift > 16 || spcShift > 25 || bpsShift + spcShift > 25) return false;
+    const uint32_t bytesPerSector = 1u << bpsShift;
+    if (bytesPerSector != sectorSize) return false;
+    const uint64_t bytes = 1ull << (bpsShift + spcShift);
+    if (bytes == 0 || bytes > (32u << 20)) return false;
+    out = static_cast<uint32_t>(bytes);
+    return true;
+}
+
+bool fatClusterBytesFromBoot(const uint8_t* boot, size_t len, uint32_t sectorSize, uint32_t& out) {
+    if (len < 512) return false;
+    const bool fat16 = std::memcmp(boot + 54, "FAT", 3) == 0;
+    const bool fat32 = std::memcmp(boot + 82, "FAT", 3) == 0;
+    if (!fat16 && !fat32) return false;
+    const uint16_t bytesPerSector = scanRdLe16(boot + 11);
+    const uint8_t sectorsPerCluster = boot[13];
+    if (bytesPerSector != sectorSize || sectorsPerCluster == 0 ||
+        (sectorsPerCluster & (sectorsPerCluster - 1)) != 0) return false;
+    const uint64_t bytes = static_cast<uint64_t>(bytesPerSector) * sectorsPerCluster;
+    if (bytes > (32u << 20)) return false;
+    out = static_cast<uint32_t>(bytes);
+    return true;
+}
+
+bool clusterBytesFromVolumeBoot(DiskReader& reader, uint64_t startSector, uint32_t sectorSize, uint32_t& out) {
+    std::vector<uint8_t> boot(sectorSize);
+    for (uint64_t bootSector : {startSector, startSector + 12}) { // exFAT backup boot is +12
+        const uint64_t at = bootSector * static_cast<uint64_t>(sectorSize);
+        const auto rr = reader.readBytes(at, sectorSize, boot.data());
+        if (!rr.success || rr.bytesRead < 512) continue;
+        if (exFatClusterBytesFromBoot(boot.data(), rr.bytesRead, sectorSize, out)) return true;
+        if (fatClusterBytesFromBoot(boot.data(), rr.bytesRead, sectorSize, out)) return true;
+    }
+    return false;
+}
+
+std::vector<VolumeClusterGeometry> collectVolumeClusterGeometries(DiskReader& reader) {
+    std::vector<VolumeClusterGeometry> out;
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    PartitionScanner scanner(&reader);
+    const auto parts = scanner.parseTables();
+    for (const auto& p : parts) {
+        uint32_t clusterBytes = 0;
+        if (!clusterBytesFromVolumeBoot(reader, p.startSector, ss, clusterBytes)) continue;
+        VolumeClusterGeometry g;
+        g.startSector = p.startSector;
+        g.endSector = p.startSector + p.sizeInSectors;
+        g.clusterBytes = clusterBytes;
+        out.push_back(g);
+    }
+    if (out.empty()) {
+        uint32_t clusterBytes = 0;
+        if (clusterBytesFromVolumeBoot(reader, 0, ss, clusterBytes)) {
+            out.push_back({0, reader.getDiskSize() / ss, clusterBytes});
+        }
+    }
+    return out;
+}
+
+uint32_t clusterSizeForFileStart(const std::vector<VolumeClusterGeometry>& geometries,
+                                 uint64_t fileStart, uint32_t sectorSize) {
+    const uint64_t sector = fileStart / sectorSize;
+    for (const auto& g : geometries) {
+        if (sector >= g.startSector && sector < g.endSector) return g.clusterBytes;
+    }
+    return 0;
+}
+
+struct ClusterWalkResult {
+    bool complete = false;
+    std::vector<uint64_t> physicalIndex; // logical cluster -> physical clusters after fileStart
+    std::vector<uint8_t> quality;        // 1 = anchor-validated, 2 = tentative unknown
+    size_t anchored = 0;
+    size_t unknown = 0;
+    size_t foreign = 0;
+    size_t evictions = 0;
+};
+
+// Walk forward from the fixed file-start cluster. Foreign JPEG/LRV/MP4 bursts
+// fail exact sample-start validation and are skipped. Anchorless continuation
+// clusters are tentative; one bad insertion is evicted when the next cluster
+// validates the shifted logical position. This mirrors the documented public
+// GoPro de-interleaver, with backtracking intentionally bounded.
+ClusterWalkResult walkCameraClusters(DiskReader& reader,
+                                     uint64_t fileStart,
+                                     const carver::MoovSampleIndex& index,
+                                     const carver::MoovClusterWalker& walker,
+                                     uint32_t clusterSize,
+                                     uint64_t maxLogicalClusters,
+                                     std::atomic<bool>* isRunning) {
+    ClusterWalkResult result;
+    if (clusterSize == 0 || walker.clusterCount() == 0) return result;
+    const uint64_t target = maxLogicalClusters == 0
+        ? walker.clusterCount()
+        : std::min<uint64_t>(walker.clusterCount(), maxLogicalClusters);
+    if (target == 0) return result;
+    const uint64_t slack = std::max<uint64_t>(64, target / 3);
+    const uint64_t physicalLimit = target + slack;
+    const uint64_t diskSize = reader.getDiskSize();
+
+    for (uint64_t physical = 0;
+         result.physicalIndex.size() < target && physical < physicalLimit;
+         ++physical) {
+        if (isRunning && !(*isRunning)) return result;
+        const uint64_t logical = result.physicalIndex.size();
+        const uint64_t logicalBytesLeft = index.mediaEnd - logical * static_cast<uint64_t>(clusterSize);
+        const uint32_t need = static_cast<uint32_t>(std::min<uint64_t>(clusterSize, logicalBytesLeft));
+        if (fileStart > diskSize || physical > (UINT64_MAX - fileStart) / clusterSize) break;
+        const uint64_t diskOff = fileStart + physical * static_cast<uint64_t>(clusterSize);
+        if (diskOff >= diskSize) break;
+        std::vector<uint8_t> buf(need);
+        const auto rr = reader.readBytes(diskOff, need, buf.data());
+        if (!rr.success || rr.bytesRead < std::min<uint32_t>(need, 512u)) break;
+        buf.resize(rr.bytesRead);
+
+        // JPEG/photo-preview bursts are documented between camera video runs.
+        if (buf.size() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) {
+            ++result.foreign;
+            continue;
+        }
+        const auto validation = walker.check(logical, buf.data(), buf.size());
+        if (validation == carver::MoovClusterValidation::Bad && physical == 0) {
+            return result; // fileStart is fixed evidence; never resynchronize it forward
+        }
+        if (validation == carver::MoovClusterValidation::Ok) {
+            result.physicalIndex.push_back(physical);
+            result.quality.push_back(1);
+            continue;
+        }
+        if (validation == carver::MoovClusterValidation::Unknown) {
+            result.physicalIndex.push_back(physical);
+            result.quality.push_back(2);
+            continue;
+        }
+
+        size_t trailingUnknown = 0;
+        for (auto it = result.quality.rbegin(); it != result.quality.rend() && *it == 2; ++it) ++trailingUnknown;
+        bool evicted = false;
+        if (trailingUnknown > 0 && !result.physicalIndex.empty()) {
+            const uint64_t shiftedLogical = result.physicalIndex.size() - 1;
+            if (walker.check(shiftedLogical, buf.data(), buf.size()) == carver::MoovClusterValidation::Ok) {
+                const size_t evictAt = result.physicalIndex.size() - trailingUnknown;
+                result.physicalIndex.erase(result.physicalIndex.begin() + static_cast<std::ptrdiff_t>(evictAt));
+                result.quality.erase(result.quality.begin() + static_cast<std::ptrdiff_t>(evictAt));
+                result.physicalIndex.push_back(physical);
+                result.quality.push_back(1);
+                ++result.evictions;
+                evicted = true;
+            }
+        }
+        if (!evicted) ++result.foreign;
+    }
+
+    result.complete = result.physicalIndex.size() == target;
+    for (uint8_t q : result.quality) {
+        if (q == 1) ++result.anchored;
+        else if (q == 2) ++result.unknown;
+    }
+    return result;
+}
+
+bool betterClusterProbe(const ClusterWalkResult& a, const ClusterWalkResult& b) {
+    if (a.anchored != b.anchored) return a.anchored > b.anchored;
+    if (a.evictions != b.evictions) return a.evictions < b.evictions;
+    if (a.foreign != b.foreign) return a.foreign < b.foreign;
+    return a.physicalIndex.size() > b.physicalIndex.size();
+}
+
+// Convert the validated logical->physical cluster map into the compact byte
+// chunks already understood by RecoveryEngine::readLogicalStream. Frames stay
+// logical-mdat-relative; only their backing storage becomes fragmented.
+std::vector<DiskByteChunk> chunksFromClusterMap(uint64_t fileStart,
+                                                const carver::MoovSampleIndex& index,
+                                                const ClusterWalkResult& walk,
+                                                uint32_t clusterSize,
+                                                uint64_t payloadOff) {
+    std::vector<DiskByteChunk> chunks;
+    for (size_t logical = 0; logical < walk.physicalIndex.size(); ++logical) {
+        const uint64_t logicalStart = static_cast<uint64_t>(logical) * clusterSize;
+        const uint64_t logicalEnd = std::min<uint64_t>(logicalStart + clusterSize, index.mediaEnd);
+        const uint64_t start = std::max<uint64_t>(logicalStart, payloadOff);
+        if (start >= logicalEnd) continue;
+        const uint64_t len64 = logicalEnd - start;
+        if (len64 == 0 || len64 > UINT32_MAX) continue;
+        DiskByteChunk c;
+        c.diskOff = fileStart + walk.physicalIndex[logical] * static_cast<uint64_t>(clusterSize) +
+                    (start - logicalStart);
+        c.len = static_cast<uint32_t>(len64);
+        if (!chunks.empty() && chunks.back().diskOff + chunks.back().len == c.diskOff &&
+            static_cast<uint64_t>(chunks.back().len) + c.len <= UINT32_MAX) {
+            chunks.back().len += c.len;
+        } else {
+            chunks.push_back(c);
+        }
+    }
+    return chunks;
+}
+
+carver::ReconstructionOutcome tryMoovGuidedDeinterleave(
+        DiskReader& reader,
+        uint64_t fileStart,
+        uint64_t payloadOff,
+        const std::vector<CameraMoovAtom>& moovs,
+        const std::vector<VolumeClusterGeometry>& geometries,
+        std::atomic<bool>* isRunning) {
+    carver::ReconstructionOutcome none;
+    if (moovs.empty()) return none;
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    const uint32_t detected = clusterSizeForFileStart(geometries, fileStart, ss);
+    std::vector<uint32_t> clusterSizes;
+    if (detected != 0) {
+        clusterSizes.push_back(detected);
+    } else {
+        // Documented card geometries: 32 KiB on small GoPro cards, 128 KiB on
+        // 64 GiB+ exFAT GoPro/DJI media. Filesystem boot evidence is preferred;
+        // these are fallback probes for images with lost partition metadata.
+        clusterSizes.push_back(128u * 1024u);
+        clusterSizes.push_back(32u * 1024u);
+    }
+
+    const CameraMoovAtom* bestMoov = nullptr;
+    uint32_t bestClusterSize = 0;
+    ClusterWalkResult bestProbe;
+    for (const auto& moov : moovs) {
+        if (moov.index.mediaEnd <= payloadOff) continue;
+        for (uint32_t clusterSize : clusterSizes) {
+            if (isRunning && !(*isRunning)) return none;
+            carver::MoovClusterWalker walker(moov.index, clusterSize);
+            if (walker.clusterCount() == 0) continue;
+            auto probe = walkCameraClusters(reader, fileStart, moov.index, walker,
+                                            clusterSize, 24, isRunning);
+            if (!probe.complete || probe.anchored == 0) continue;
+            if (!bestMoov || betterClusterProbe(probe, bestProbe)) {
+                bestMoov = &moov;
+                bestClusterSize = clusterSize;
+                bestProbe = std::move(probe);
+            }
+        }
+    }
+    if (!bestMoov) return none;
+
+    carver::MoovClusterWalker walker(bestMoov->index, bestClusterSize);
+    auto full = walkCameraClusters(reader, fileStart, bestMoov->index, walker,
+                                   bestClusterSize, 0, isRunning);
+    if (!full.complete || full.anchored == 0) return none;
+    if (walker.clusterCount() > 2 && full.anchored < 2) return none;
+
+    auto outcome = carver::analyzeMoovSampleIndex(bestMoov->index, payloadOff);
+    if (!outcome.ok) return none;
+    const auto chunks = chunksFromClusterMap(fileStart, bestMoov->index, full, bestClusterSize, payloadOff);
+    uint64_t covered = 0;
+    for (const auto& c : chunks) covered += c.len;
+    if (covered != bestMoov->index.mediaEnd - payloadOff) return none;
+    appendChunksJson(outcome.paramsJson, chunks);
     return outcome;
 }
 
@@ -556,6 +1001,16 @@ void runVideoReconstructionPass(DiskReader& reader,
         if (p.codec == CodecProfile::Avc && !refAvc) { refAvcStore = p; refAvc = &refAvcStore; }
         if (p.codec == CodecProfile::Hevc && !refHevc) { refHevcStore = p; refHevc = &refHevcStore; }
     }
+
+    std::vector<SectorRange> wholeDiskMoovRange;
+    const std::vector<SectorRange>* moovRanges = unalloc;
+    if (!moovRanges || moovRanges->empty()) {
+        wholeDiskMoovRange.push_back({0, reader.getDiskSize() / sectorSize});
+        moovRanges = &wholeDiskMoovRange;
+    }
+    const auto standaloneMoovs = scanStandaloneMoovs(reader, *moovRanges, isRunning);
+    const auto clusterGeometries = collectVolumeClusterGeometries(reader);
+
     for (const auto& cand : candidates) {
         if (isRunning && !(*isRunning)) break;
         if (emitted >= 512) break;
@@ -569,29 +1024,37 @@ void runVideoReconstructionPass(DiskReader& reader,
 
         uint64_t mdatOff = 0, mdatLen = 0;
         if (!locateMdatPayload(buf.data(), buf.size(), mdatOff, mdatLen)) continue;
-        auto outcome = carver::analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refAvc);
+
+        // Exact sample-table evidence wins over stream-shape heuristics. The
+        // moov-guided path also emits the logical->physical chunk map needed
+        // for cluster-interleaved GoPro/DJI media.
+        auto outcome = tryMoovGuidedDeinterleave(reader, fileStart, mdatOff,
+                                                 standaloneMoovs, clusterGeometries, isRunning);
         if (!outcome.ok) {
-            // HEVC streams (GoPro HERO11+, DJI, mirrorless H.265 modes) use a
-            // 2-byte NAL header; the AVC walk finds no frames in them.
-            outcome = carver::analyzeHevcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refHevc);
-        }
-        // Fragmented recordings: when the stream is cut mid-frame the tail
-        // lives in later clusters. Chain wins when it finds more frames.
-        {
-            const uint64_t streamAbsOff = fileStart + mdatOff;
-            bool hevcStream = outcome.paramsJson.find("\"codec\":\"hevc\"") != std::string::npos;
+            outcome = carver::analyzeAvcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refAvc);
             if (!outcome.ok) {
-                // Undecided stream: whichever walk yields frames decides the codec.
-                const auto wA = carver::walkAvcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
-                const auto wH = carver::walkHevcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
-                hevcStream = wH.frames.size() > wA.frames.size();
+                // HEVC streams (GoPro HERO11+, DJI, mirrorless H.265 modes) use a
+                // 2-byte NAL header; the AVC walk finds no frames in them.
+                outcome = carver::analyzeHevcMdatPayload(buf.data() + mdatOff, static_cast<size_t>(mdatLen), refHevc);
             }
-            auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
-                                                 buf.data() + mdatOff, static_cast<size_t>(mdatLen),
-                                                 isRunning, hevcStream,
-                                                 hevcStream ? refHevc : refAvc, unalloc);
-            if (chained.ok && chained.frameCount > outcome.frameCount) {
-                outcome = std::move(chained);
+            // Fragmented recordings: when the stream is cut mid-frame the tail
+            // lives in later clusters. Chain wins when it finds more frames.
+            {
+                const uint64_t streamAbsOff = fileStart + mdatOff;
+                bool hevcStream = outcome.paramsJson.find("\"codec\":\"hevc\"") != std::string::npos;
+                if (!outcome.ok) {
+                    // Undecided stream: whichever walk yields frames decides the codec.
+                    const auto wA = carver::walkAvcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+                    const auto wH = carver::walkHevcStream(buf.data() + mdatOff, static_cast<size_t>(mdatLen));
+                    hevcStream = wH.frames.size() > wA.frames.size();
+                }
+                auto chained = tryFragmentedAvcChain(reader, streamAbsOff,
+                                                     buf.data() + mdatOff, static_cast<size_t>(mdatLen),
+                                                     isRunning, hevcStream,
+                                                     hevcStream ? refHevc : refAvc, unalloc);
+                if (chained.ok && chained.frameCount > outcome.frameCount) {
+                    outcome = std::move(chained);
+                }
             }
         }
         if (!outcome.ok) continue;
@@ -895,6 +1358,19 @@ void runQuickScan(DiskReader& reader,
                 }
                 break;
             }
+            case VolumeFsKind::Vmfs: {
+                VmfsParser vmfs;
+                if (vmfs.open(reader, offsetBytes)) {
+                    anyFsScanned = vmfs.walkTree([&](const std::string& path, uint64_t fdId,
+                                                     uint64_t sizeBytes, bool isDirectory,
+                                                     const std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                                                     int confidence, int64_t modifiedAt) {
+                        emitVmfsRecord(path, fdId, sizeBytes, isDirectory, runs, offsetBytes,
+                                       sectorSize, callbackWrapper, confidence, modifiedAt);
+                    });
+                }
+                break;
+            }
             case VolumeFsKind::Btrfs: {
                 BtrfsParser btrfs;
                 if (btrfs.scanAuto(reader, callbackWrapper, isRunning, offsetBytes, partSizeBytes))
@@ -1097,6 +1573,19 @@ void runQuickScan(DiskReader& reader,
                                      int confidence, int64_t modifiedAt) {
                         emitXfsRecord(path, inodeNo, sizeBytes, isDirectory, runs, 0, sectorSize,
                                       callbackWrapper, confidence, modifiedAt);
+                    });
+                }
+                break;
+            }
+            case VolumeFsKind::Vmfs: {
+                VmfsParser vmfs;
+                if (vmfs.open(reader, 0)) {
+                    vmfs.walkTree([&](const std::string& path, uint64_t fdId,
+                                      uint64_t sizeBytes, bool isDirectory,
+                                      const std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                                      int confidence, int64_t modifiedAt) {
+                        emitVmfsRecord(path, fdId, sizeBytes, isDirectory, runs, 0, sectorSize,
+                                       callbackWrapper, confidence, modifiedAt);
                     });
                 }
                 break;
