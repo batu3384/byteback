@@ -99,7 +99,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v1
         with:
-          subject-path: dist/*.AppImage
+          subject-path: dist/*.deb
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -119,6 +119,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          gh release create "$GITHUB_REF_NAME" *.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json \
+          # nullglob: the AppImage is best-effort and expands away when absent.
+          shopt -s nullglob
+          files=(*.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
-          gh release upload "$GITHUB_REF_NAME" *.AppImage *.deb SHA256SUMS.txt SBOM.cyclonedx.json --clobber
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
