@@ -15,7 +15,9 @@ permissions:
 jobs:
   build-and-boot:
     name: Build rescue ISO and boot-test in QEMU
-    runs-on: ubuntu-latest
+    # bookworm has glibc 2.36; ubuntu-latest now builds binaries requiring 2.38.
+    # shortcut: ubuntu-22.04 is deprecated after 2027-04-17, replace it with a bookworm sysroot build before then.
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
       BYTEBACK_VERSION: 2.0.0

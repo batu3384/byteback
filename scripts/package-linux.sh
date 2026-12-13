@@ -62,8 +62,13 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
   # kiosk dies at startup without it. libQt6DBus is xcb's runtime companion
   # for session integration.
   for lib in libQt6Core libQt6Gui libQt6Quick libQt6QuickControls2 libQt6Qml \
-             libQt6QmlModels libQt6Network libQt6Concurrent libQt6Pdf \
+             libQt6QmlModels libQt6QmlMeta libQt6QmlWorkerScript \
+             libQt6Network libQt6Concurrent libQt6Pdf \
              libQt6Svg libQt6OpenGL libQt6QuickLayouts libQt6QuickTemplates2 \
+             libQt6QuickControls2Impl libQt6QuickControls2Basic \
+             libQt6QuickControls2BasicStyleImpl libQt6QuickDialogs2 \
+             libQt6QuickDialogs2QuickImpl libQt6QuickDialogs2Utils \
+             libQt6QuickShapes libQt6QuickEffects \
              libQt6XcbQpa libQt6DBus libQt6Widgets \
              libQt6LabsFolderListModel libicui18n libicuuc libicudata; do
     for f in "$QT_LIB/${lib}".so*; do
