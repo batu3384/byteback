@@ -52,9 +52,13 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
   [[ -f "$GCCRT" ]] && cp -L "$GCCRT" "$LIBDIR/" 2>/dev/null || true
   # Core Qt6 shared libraries the shell links (copy what exists — modules
   # vary by Qt packaging).
+  # libQt6XcbQpa is mandatory since Qt 6.5 — libqxcb.so links it, and the
+  # kiosk dies at startup without it. libQt6DBus is xcb's runtime companion
+  # for session integration.
   for lib in libQt6Core libQt6Gui libQt6Quick libQt6QuickControls2 libQt6Qml \
              libQt6QmlModels libQt6Network libQt6Concurrent libQt6Pdf \
              libQt6Svg libQt6OpenGL libQt6QuickLayouts libQt6QuickTemplates2 \
+             libQt6XcbQpa libQt6DBus libQt6Widgets \
              libQt6LabsFolderListModel libicui18n libicuuc libicudata; do
     for f in "$QT_LIB/${lib}".so*; do
       [[ -e "$f" ]] && cp -L "$f" "$LIBDIR/" 2>/dev/null || true
