@@ -109,7 +109,15 @@ cat > config/includes.chroot/etc/skel/.xsession <<'EOF'
 # Kiosk: openbox keeps the window manager chrome minimal; byteback-shell owns
 # the full screen. sshd is absent — this media is console-only by design.
 openbox-session &
-exec /opt/byteback/byteback-shell -platform xcb
+/opt/byteback/byteback-shell -platform xcb &
+SHELL_PID=$!
+# Kiosk-alive marker for the QEMU gate: the shell surviving 5s past startup
+# means the bundled Qt runtime resolved and the UI process is alive.
+( sleep 5
+  if kill -0 "$SHELL_PID" 2>/dev/null; then
+      echo BYTEBACK_KIOSK_OK > /dev/ttyS0 2>/dev/null || true
+  fi ) &
+wait "$SHELL_PID"
 EOF
 chmod +x config/includes.chroot/etc/skel/.xsession
 
@@ -131,7 +139,7 @@ After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'echo BYTEBACK_BOOT_OK > /dev/ttyS0'
+ExecStart=/bin/sh -c 'echo BYTEBACK_BOOT_OK > /dev/ttyS0; chmod 666 /dev/ttyS0'
 
 [Install]
 WantedBy=multi-user.target
@@ -142,11 +150,25 @@ ln -sf ../byteback-boot-marker.service   config/includes.chroot/etc/systemd/syst
 mkdir -p config/package-lists
 cat > config/package-lists/byteback.list.chroot <<'EOF'
 xserver-xorg-core
+xserver-xorg-video-fbdev
+xserver-xorg-input-libinput
 xinit
 openbox
 libgl1
 libegl1
 libxkbcommon0
+libxkbcommon-x11-0
+libxcb-cursor0
+libxcb-icccm4
+libxcb-image0
+libxcb-keysyms1
+libxcb-randr0
+libxcb-render-util0
+libxcb-shape0
+libxcb-sync1
+libxcb-xfixes0
+libxcb-xinerama0
+libxcb-xkb1
 fonts-dejavu-core
 smartmontools
 EOF

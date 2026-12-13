@@ -42,6 +42,14 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
   QT_LIB="$QT_BIN/../lib"
   QT_QML="$QT_BIN/../qml"
   QT_PLUGINS="$QT_BIN/../plugins"
+  # Compiler runtimes: a binary built on a newer distro (CI ubuntu) needs a
+  # newer libstdc++ than bookworm-era systems ship. Bundling them is what
+  # makes the portable tree work there — glibc itself stays a system
+  # requirement (its symbol floor is low for C++17).
+  CXXRT="$(gcc -print-file-name=libstdc++.so.6 2>/dev/null || true)"
+  GCCRT="$(gcc -print-file-name=libgcc_s.so.1 2>/dev/null || true)"
+  [[ -f "$CXXRT" ]] && cp -L "$CXXRT" "$LIBDIR/" 2>/dev/null || true
+  [[ -f "$GCCRT" ]] && cp -L "$GCCRT" "$LIBDIR/" 2>/dev/null || true
   # Core Qt6 shared libraries the shell links (copy what exists — modules
   # vary by Qt packaging).
   for lib in libQt6Core libQt6Gui libQt6Quick libQt6QuickControls2 libQt6Qml \

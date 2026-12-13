@@ -67,7 +67,11 @@ jobs:
             echo "::error::boot marker missing — ISO did not reach multi-user in 10 minutes"
             exit 1
           }
-          echo "QEMU boot gate passed"
+          grep -q BYTEBACK_KIOSK_OK qemu-boot.log || {
+            echo "::error::kiosk marker missing — byteback-shell did not survive startup"
+            exit 1
+          }
+          echo "QEMU boot + kiosk gates passed"
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
