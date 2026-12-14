@@ -30,9 +30,13 @@ class HealthVaultService : public QObject
     Q_PROPERTY(int vaultFileCount READ vaultFileCount NOTIFY vaultChanged)
     Q_PROPERTY(QString vaultLastEvent READ vaultLastEvent NOTIFY vaultChanged)
     Q_PROPERTY(QVariantList vaultVersions READ vaultVersions NOTIFY vaultChanged)
+    Q_PROPERTY(bool runAtLogin READ runAtLogin WRITE setRunAtLogin NOTIFY vaultChanged)
+    Q_PROPERTY(bool explorerContextMenu READ explorerContextMenu WRITE setExplorerContextMenu NOTIFY vaultChanged)
 
 public:
-    explicit HealthVaultService(QObject* parent = nullptr, const QString& customVaultRoot = QString());
+    explicit HealthVaultService(QObject* parent = nullptr,
+                                const QString& customVaultRoot = QString(),
+                                bool daemonMode = false);
     ~HealthVaultService() override;
 
     bool smartMonitorEnabled() const { return smartMonitorEnabled_; }
@@ -47,6 +51,10 @@ public:
     int vaultFileCount() const { return vaultFileCount_; }
     QString vaultLastEvent() const { return vaultLastEvent_; }
     QVariantList vaultVersions() const { return vaultVersions_; }
+    bool runAtLogin() const;
+    void setRunAtLogin(bool enabled);
+    bool explorerContextMenu() const;
+    void setExplorerContextMenu(bool enabled);
 
     // Deterministic 16-hex-char SHA-256 folder tag (stable across process restarts).
     static QString folderTag(const QString& folderPath);

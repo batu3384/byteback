@@ -95,6 +95,11 @@ descriptor_cleanup:
   WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+
+  ; Windows Explorer folder context menu ("Protect with Byteback Recovery Vault")
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault" "" "Protect with Byteback Recovery Vault"
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault" "Icon" '"$INSTDIR\${APP_EXE}",0'
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault\command" "" '"$INSTDIR\${APP_EXE}" --add-vault-folder "%1"'
   Goto install_done
 install_write_failed:
   RMDir /r "$INSTDIR"
@@ -123,6 +128,7 @@ do_uninstall:
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   DeleteRegKey HKLM "${UNINST_KEY}"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault"
   Goto uninstall_done
 
 app_in_use:

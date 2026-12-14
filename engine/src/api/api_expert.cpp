@@ -1044,26 +1044,26 @@ uint8_t mbrTypeForFs(const std::string& fs) {
     return 0x07u; // NTFS / exFAT / ReFS
 }
 
-bool writeRawSectorsAtZero(const std::string& sourceId, bool isPhysicalDrive, int physIdx,
-                           const std::string& rawImagePath, const uint8_t* data, size_t len,
-                           std::string& errOut) {
+bool writeRawSectorsAtOffset(const std::string& sourceId, bool isPhysicalDrive, int physIdx,
+                             const std::string& rawImagePath, uint64_t byteOffset,
+                             const uint8_t* data, size_t len, std::string& errOut) {
     if (!isPhysicalDrive) {
         std::fstream f(byteback::utf8Path(rawImagePath), std::ios::binary | std::ios::in | std::ios::out);
         if (!f.is_open()) {
             errOut = "cannot open image file for read/write";
             return false;
         }
-        f.seekp(0, std::ios::beg);
+        f.seekp(static_cast<std::streamoff>(byteOffset), std::ios::beg);
         f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
         f.flush();
         if (!f.good()) {
-            errOut = "failed writing partition table sectors to image";
+            errOut = "failed writing sectors to image";
             return false;
         }
         return true;
     }
 #ifdef _WIN32
-    // Lock/dismount volumes on target physical disk before writing partition table sectors.
+    // Lock/dismount volumes on target physical disk before writing raw sectors.
     std::vector<HANDLE> locked;
     auto unlockAll = [&]() {
         for (HANDLE h : locked) {
@@ -1117,6 +1117,14 @@ bool writeRawSectorsAtZero(const std::string& sourceId, bool isPhysicalDrive, in
         errOut = "cannot open physical drive for raw write (admin rights required)";
         return false;
     }
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(byteOffset);
+    if (!SetFilePointerEx(dh, li, nullptr, FILE_BEGIN)) {
+        CloseHandle(dh);
+        unlockAll();
+        errOut = "SetFilePointerEx failed on physical drive";
+        return false;
+    }
     auto* aligned = static_cast<uint8_t*>(VirtualAlloc(nullptr, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!aligned) {
         CloseHandle(dh);
@@ -1139,10 +1147,16 @@ bool writeRawSectorsAtZero(const std::string& sourceId, bool isPhysicalDrive, in
     }
     return true;
 #else
-    (void)sourceId; (void)physIdx;
-    errOut = "raw physical drive partition repair is only supported on Windows";
+    (void)sourceId; (void)physIdx; (void)byteOffset; (void)data; (void)len;
+    errOut = "raw physical drive sector write is only supported on Windows";
     return false;
 #endif
+}
+
+bool writeRawSectorsAtZero(const std::string& sourceId, bool isPhysicalDrive, int physIdx,
+                           const std::string& rawImagePath, const uint8_t* data, size_t len,
+                           std::string& errOut) {
+    return writeRawSectorsAtOffset(sourceId, isPhysicalDrive, physIdx, rawImagePath, 0, data, len, errOut);
 }
 
 bool resolveWritableRepairTarget(const char* fnName, const char* source_id,
@@ -1476,6 +1490,197 @@ int bb_restore_partition_table_undo(const char* source_id, const char* undo_back
     if (!writeRawSectorsAtZero(source_id, isPhysical, physIdx, imagePath,
                                payload.data(), payload.size(), writeErr)) {
         setError("bb_restore_partition_table_undo: " + writeErr);
+        return -1;
+    }
+    return 0;
+}
+
+int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
+                          const uint8_t* bytes, uint32_t length,
+                          const char* undo_backup_path) {
+    if (!source_id || source_id[0] == '\0' || !bytes || length == 0 || length > 65536u ||
+        !undo_backup_path || undo_backup_path[0] == '\0') {
+        setError("bb_apply_sector_patch: invalid argument (length must be 1..65536)");
+        return -1;
+    }
+    bool isPhysical = false;
+    int physIdx = -1;
+    std::string imagePath;
+    if (!resolveWritableRepairTarget("bb_apply_sector_patch", source_id,
+                                     isPhysical, physIdx, imagePath)) {
+        return -1;
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path undoP = byteback::utf8Path(undo_backup_path);
+    if (!undoP.has_filename()) {
+        setError("bb_apply_sector_patch: undo_backup_path must name a file");
+        return -1;
+    }
+    const std::string undoFolder = byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(undoP.parent_path()));
+    if (undoFolder.empty()) {
+        setError("bb_apply_sector_patch: undo backup directory does not exist");
+        return -1;
+    }
+    const std::string canonicalUndo = byteback::pathToUtf8(byteback::utf8Path(undoFolder) / undoP.filename());
+    if (const char* v = byteback::api::destPolicyViolation(canonicalUndo)) {
+        setError(std::string("bb_apply_sector_patch: undo path rejected: ") + v);
+        return -1;
+    }
+    if (isPhysical && byteback::api::destEvidenceVerdict(canonicalUndo, physIdx) != byteback::api::DestEvidenceVerdict::clean) {
+        setError("bb_apply_sector_patch: undo backup must reside on a different disk");
+        return -1;
+    }
+
+    byteback::DiskReader reader;
+    if (!openSource("bb_apply_sector_patch", source_id, reader)) return -1;
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    const uint64_t diskBytes = reader.getDiskSize();
+    if (byte_offset >= diskBytes || static_cast<uint64_t>(length) > diskBytes - byte_offset) {
+        setError("bb_apply_sector_patch: patch range exceeds target size");
+        return -1;
+    }
+
+    const uint64_t alignedStart = (byte_offset / ss) * ss;
+    const size_t inSectorOff = static_cast<size_t>(byte_offset - alignedStart);
+    const uint64_t patchEnd = byte_offset + static_cast<uint64_t>(length);
+    const uint64_t alignedEnd = ((patchEnd + ss - 1) / ss) * ss;
+    const size_t alignedLen = static_cast<size_t>(std::min<uint64_t>(alignedEnd, diskBytes) - alignedStart);
+    if (isPhysical && (alignedEnd > diskBytes || (alignedLen % ss) != 0)) {
+        setError("bb_apply_sector_patch: patch exceeds sector-aligned physical drive boundary");
+        return -1;
+    }
+
+    std::vector<uint8_t> origAligned(alignedLen, 0);
+    const auto rr = reader.readBytes(alignedStart, static_cast<uint32_t>(alignedLen), origAligned.data());
+    if (!rr.success || rr.bytesRead < inSectorOff + length) {
+        setError("bb_apply_sector_patch: failed reading original target bytes");
+        return -1;
+    }
+    reader.closeDrive();
+
+    // Write verified "BBHXUNDO" undo backup BEFORE mutating target.
+    {
+        uint8_t hdr[40]{};
+        std::memcpy(hdr, "BBHXUNDO", 8);
+        putLe32(hdr + 8, 1u);
+        putLe32(hdr + 12, ss);
+        putLe64(hdr + 16, byte_offset);
+        putLe32(hdr + 24, length);
+        putLe32(hdr + 28, ieeeCrc32(origAligned.data() + inSectorOff, length));
+        putLe64(hdr + 32, diskBytes);
+        std::ofstream uf(byteback::utf8Path(canonicalUndo), std::ios::binary | std::ios::out | std::ios::trunc);
+        if (!uf.is_open()) {
+            setError("bb_apply_sector_patch: cannot create undo backup file");
+            return -1;
+        }
+        uf.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        uf.write(reinterpret_cast<const char*>(origAligned.data() + inSectorOff), static_cast<std::streamsize>(length));
+        uf.flush();
+        if (!uf.good()) {
+            setError("bb_apply_sector_patch: failed writing undo backup file");
+            return -1;
+        }
+    }
+
+    std::vector<uint8_t> patched = origAligned;
+    std::memcpy(patched.data() + inSectorOff, bytes, length);
+
+    std::string writeErr;
+    const uint64_t writeOff = isPhysical ? alignedStart : byte_offset;
+    const uint8_t* writePtr = isPhysical ? patched.data() : bytes;
+    const size_t writeLen = isPhysical ? patched.size() : static_cast<size_t>(length);
+    if (!writeRawSectorsAtOffset(source_id, isPhysical, physIdx, imagePath,
+                                 writeOff, writePtr, writeLen, writeErr)) {
+        setError("bb_apply_sector_patch: " + writeErr);
+        return -1;
+    }
+    return 0;
+}
+
+int bb_restore_sector_patch_undo(const char* source_id, const char* undo_backup_path) {
+    if (!source_id || source_id[0] == '\0' || !undo_backup_path || undo_backup_path[0] == '\0') {
+        setError("bb_restore_sector_patch_undo: invalid argument");
+        return -1;
+    }
+    bool isPhysical = false;
+    int physIdx = -1;
+    std::string imagePath;
+    if (!resolveWritableRepairTarget("bb_restore_sector_patch_undo", source_id,
+                                     isPhysical, physIdx, imagePath)) {
+        return -1;
+    }
+
+    std::ifstream uf(byteback::utf8Path(undo_backup_path), std::ios::binary);
+    if (!uf.is_open()) {
+        setError("bb_restore_sector_patch_undo: cannot open undo backup file");
+        return -1;
+    }
+    uint8_t hdr[40]{};
+    uf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (uf.gcount() != sizeof(hdr) || std::memcmp(hdr, "BBHXUNDO", 8) != 0) {
+        setError("bb_restore_sector_patch_undo: invalid undo backup header");
+        return -1;
+    }
+    const uint32_t ver = getLe32(hdr + 8);
+    const uint32_t ss = getLe32(hdr + 12);
+    const uint64_t byteOffset = getLe64(hdr + 16);
+    const uint32_t length = getLe32(hdr + 24);
+    const uint32_t expectedCrc = getLe32(hdr + 28);
+    const uint64_t expectedDiskBytes = getLe64(hdr + 32);
+    if (ver != 1u || (ss != 512u && ss != 4096u) || length == 0 || length > 65536u) {
+        setError("bb_restore_sector_patch_undo: corrupt undo metadata");
+        return -1;
+    }
+    std::vector<uint8_t> payload(length);
+    uf.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(length));
+    if (static_cast<uint32_t>(uf.gcount()) != length) {
+        setError("bb_restore_sector_patch_undo: truncated undo backup");
+        return -1;
+    }
+    if (ieeeCrc32(payload.data(), payload.size()) != expectedCrc) {
+        setError("bb_restore_sector_patch_undo: undo backup CRC-32 mismatch");
+        return -1;
+    }
+
+    byteback::DiskReader probe;
+    if (!openSource("bb_restore_sector_patch_undo", source_id, probe)) return -1;
+    const uint64_t diskBytes = probe.getDiskSize();
+    const uint32_t liveSs = probe.getSectorSize() ? probe.getSectorSize() : ss;
+    if (diskBytes != expectedDiskBytes || byteOffset >= diskBytes ||
+        static_cast<uint64_t>(length) > diskBytes - byteOffset) {
+        setError("bb_restore_sector_patch_undo: target disk size or offset does not match undo backup");
+        return -1;
+    }
+
+    std::vector<uint8_t> writeBuf;
+    uint64_t writeOff = byteOffset;
+    if (isPhysical) {
+        const uint64_t alignedStart = (byteOffset / liveSs) * liveSs;
+        const size_t inSectorOff = static_cast<size_t>(byteOffset - alignedStart);
+        const uint64_t alignedEnd = ((byteOffset + static_cast<uint64_t>(length) + liveSs - 1) / liveSs) * liveSs;
+        if (alignedEnd > diskBytes) {
+            setError("bb_restore_sector_patch_undo: aligned restore exceeds physical drive size");
+            return -1;
+        }
+        const size_t alignedLen = static_cast<size_t>(alignedEnd - alignedStart);
+        writeBuf.resize(alignedLen, 0);
+        const auto rr = probe.readBytes(alignedStart, static_cast<uint32_t>(alignedLen), writeBuf.data());
+        if (!rr.success || rr.bytesRead < inSectorOff + length) {
+            setError("bb_restore_sector_patch_undo: failed reading target sectors before restore");
+            return -1;
+        }
+        std::memcpy(writeBuf.data() + inSectorOff, payload.data(), length);
+        writeOff = alignedStart;
+    } else {
+        writeBuf = std::move(payload);
+    }
+    probe.closeDrive();
+
+    std::string writeErr;
+    if (!writeRawSectorsAtOffset(source_id, isPhysical, physIdx, imagePath,
+                                 writeOff, writeBuf.data(), writeBuf.size(), writeErr)) {
+        setError("bb_restore_sector_patch_undo: " + writeErr);
         return -1;
     }
     return 0;

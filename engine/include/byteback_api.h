@@ -949,6 +949,24 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
 int bb_restore_partition_table_undo(const char* source_id, const char* undo_backup_path);
 
 /*
+ * Apply a raw byte patch at `byte_offset` (1..65536 bytes) to a raw disk image
+ * or non-system physical drive. Writes a CRC-32-verified undo backup ("BBHXUNDO")
+ * containing the original bytes to `undo_backup_path` BEFORE modifying the target.
+ * Refuses container images, virtual RAID/LVM/VSS, and the active Windows system
+ * disk (fail-closed). Returns 0 on success, -1 on error.
+ */
+int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
+                          const uint8_t* bytes, uint32_t length,
+                          const char* undo_backup_path);
+
+/*
+ * Restore original bytes from a backup created by bb_apply_sector_patch after
+ * verifying its magic header ("BBHXUNDO"), disk size, and CRC-32.
+ * Refuses the active Windows system disk (fail-closed). Returns 0 on success, -1 on error.
+ */
+int bb_restore_sector_patch_undo(const char* source_id, const char* undo_backup_path);
+
+/*
  * Sector-for-sector disk-to-disk clone from `source_id` to a different
  * physical drive `target_drive_id` (e.g. "\\.\PhysicalDrive2"). Refuses
  * if target == source, target is the Windows system disk, or target is smaller

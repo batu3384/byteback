@@ -2,6 +2,7 @@
 
 #include "byteback_api.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -28,6 +29,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 namespace byteback::shell {
@@ -86,7 +88,7 @@ QString HealthVaultService::folderTag(const QString& folderPath)
     return QString::fromLatin1(digest.left(16));
 }
 
-HealthVaultService::HealthVaultService(QObject* parent, const QString& customVaultRoot)
+HealthVaultService::HealthVaultService(QObject* parent, const QString& customVaultRoot, bool daemonMode)
     : QObject(parent)
     , vaultStorageDir_(customVaultRoot.isEmpty() ? defaultVaultRootPath() : QDir::cleanPath(customVaultRoot))
 {
@@ -152,9 +154,15 @@ HealthVaultService::HealthVaultService(QObject* parent, const QString& customVau
 #endif
 
     const bool headless = QGuiApplication::platformName().compare(QStringLiteral("offscreen"), Qt::CaseInsensitive) == 0;
-    if (!headless) {
-        if (smartMonitorEnabled_) smartTimer_.start();
-        if (vaultEnabled_) syncWatcher();
+    if (daemonMode || !headless) {
+        if (smartMonitorEnabled_) {
+            smartTimer_.start();
+            if (daemonMode) checkSmartNow();
+        }
+        if (vaultEnabled_) {
+            syncWatcher();
+            if (daemonMode) snapshotVaultNow();
+        }
     }
     const VaultRunResult initial = scanVaultIndex(vaultStorageDir_, 0);
     vaultFileCount_ = initial.totalFiles;
@@ -285,6 +293,99 @@ void HealthVaultService::openVaultFolder()
 {
     QDir().mkpath(vaultStorageDir_);
     QDesktopServices::openUrl(QUrl::fromLocalFile(vaultStorageDir_));
+}
+
+bool HealthVaultService::runAtLogin() const
+{
+#ifdef _WIN32
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    const LONG rc = RegQueryValueExW(hk, L"BytebackVault", nullptr, &type, nullptr, &cb);
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > sizeof(wchar_t);
+#else
+    return QSettings().value(QStringLiteral("recoveryVault/runAtLogin"), false).toBool();
+#endif
+}
+
+void HealthVaultService::setRunAtLogin(bool enabled)
+{
+#ifdef _WIN32
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        if (enabled) {
+            const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+            const std::wstring cmd = (QStringLiteral("\"%1\" --vault-daemon").arg(exe)).toStdWString();
+            RegSetValueExW(hk, L"BytebackVault", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteValueW(hk, L"BytebackVault");
+        }
+        RegCloseKey(hk);
+    }
+#else
+    QSettings().setValue(QStringLiteral("recoveryVault/runAtLogin"), enabled);
+#endif
+    emit vaultChanged();
+}
+
+bool HealthVaultService::explorerContextMenu() const
+{
+#ifdef _WIN32
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Classes\\Directory\\shell\\BytebackRecoveryVault\\command",
+                      0, KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    const LONG rc = RegQueryValueExW(hk, nullptr, nullptr, &type, nullptr, &cb);
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > sizeof(wchar_t);
+#else
+    return QSettings().value(QStringLiteral("recoveryVault/explorerContextMenu"), false).toBool();
+#endif
+}
+
+void HealthVaultService::setExplorerContextMenu(bool enabled)
+{
+#ifdef _WIN32
+    constexpr const wchar_t* kBaseKey = L"Software\\Classes\\Directory\\shell\\BytebackRecoveryVault";
+    constexpr const wchar_t* kCmdKey  = L"Software\\Classes\\Directory\\shell\\BytebackRecoveryVault\\command";
+    if (enabled) {
+        const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        const std::wstring label = L"Protect with Byteback Recovery Vault";
+        const std::wstring icon = (QStringLiteral("\"%1\",0").arg(exe)).toStdWString();
+        const std::wstring cmd = (QStringLiteral("\"%1\" --add-vault-folder \"%2\"").arg(exe, QStringLiteral("%1"))).toStdWString();
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kBaseKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hk, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(label.c_str()),
+                           static_cast<DWORD>((label.size() + 1) * sizeof(wchar_t)));
+            RegSetValueExW(hk, L"Icon", 0, REG_SZ, reinterpret_cast<const BYTE*>(icon.c_str()),
+                           static_cast<DWORD>((icon.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hk);
+        }
+        HKEY ck = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kCmdKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &ck, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(ck, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(ck);
+        }
+    } else {
+        RegDeleteTreeW(HKEY_CURRENT_USER, kBaseKey);
+    }
+#else
+    QSettings().setValue(QStringLiteral("recoveryVault/explorerContextMenu"), enabled);
+#endif
+    emit vaultChanged();
 }
 
 QVariantList HealthVaultService::listVaultVersions(const QString& folderPath) const

@@ -1,3 +1,4 @@
+#include "byteback_api.h"
 #include "crypto/veracrypt_ciphers.h"
 #include "fs/storage_spaces.h"
 #include "fs/ufs_parser.h"
@@ -11,6 +12,8 @@
 #include <mbedtls/gcm.h>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 using namespace byteback;
@@ -267,4 +270,72 @@ TEST(PhaseKEnterprise, BsdUfs2LiveTreeDeletedInodeAndHexTemplate) {
     }
     EXPECT_TRUE(foundLive);
     EXPECT_TRUE(foundDel);
+}
+
+TEST(PhaseKEnterprise, UndoBackedHexSectorPatcherAndGuardrails) {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "byteback_test_hex_patch";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir);
+
+    const fs::path rawImg = tmpDir / "disk.raw";
+    const fs::path undoFile = tmpDir / "patch.hxundo";
+    const fs::path fakeE01 = tmpDir / "readonly.e01";
+
+    std::vector<uint8_t> orig(4096);
+    for (size_t i = 0; i < orig.size(); ++i) orig[i] = static_cast<uint8_t>(i & 0xFF);
+    {
+        std::ofstream f(rawImg, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(orig.data()), static_cast<std::streamsize>(orig.size()));
+    }
+    {
+        std::ofstream f(fakeE01, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(orig.data()), static_cast<std::streamsize>(orig.size()));
+    }
+
+    const std::string imgUtf8 = rawImg.u8string();
+    const std::string undoUtf8 = undoFile.u8string();
+    const std::string e01Utf8 = fakeE01.u8string();
+
+    // 1. Refuse container image (.e01)
+    const uint8_t patchBytes[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x55, 0xAA};
+    EXPECT_NE(bb_apply_sector_patch(e01Utf8.c_str(), 510, patchBytes, 6, undoUtf8.c_str()), 0);
+
+    // 2. Refuse out-of-bounds offset
+    EXPECT_NE(bb_apply_sector_patch(imgUtf8.c_str(), 4094, patchBytes, 6, undoUtf8.c_str()), 0);
+
+    // 3. Apply valid cross-sector patch at offset 510 (spans sector 0 and sector 1)
+    ASSERT_EQ(bb_apply_sector_patch(imgUtf8.c_str(), 510, patchBytes, 6, undoUtf8.c_str()), 0)
+        << bb_last_error();
+    ASSERT_TRUE(fs::exists(undoFile));
+
+    auto readImg = [&]() {
+        std::vector<uint8_t> buf(4096);
+        std::ifstream f(rawImg, std::ios::binary);
+        f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        return buf;
+    };
+    const auto afterPatch = readImg();
+    EXPECT_EQ(std::memcmp(afterPatch.data() + 510, patchBytes, 6), 0);
+    EXPECT_EQ(afterPatch[509], orig[509]);
+    EXPECT_EQ(afterPatch[516], orig[516]);
+
+    // 4. Tampered undo backup CRC MUST be rejected
+    const fs::path badUndo = tmpDir / "bad.hxundo";
+    fs::copy_file(undoFile, badUndo, fs::copy_options::overwrite_existing);
+    {
+        std::fstream bf(badUndo, std::ios::binary | std::ios::in | std::ios::out);
+        bf.seekp(40, std::ios::beg);
+        char flipped = static_cast<char>(orig[510] ^ 0xFF);
+        bf.write(&flipped, 1);
+    }
+    EXPECT_NE(bb_restore_sector_patch_undo(imgUtf8.c_str(), badUndo.u8string().c_str()), 0);
+
+    // 5. Valid undo restores exact original bytes
+    ASSERT_EQ(bb_restore_sector_patch_undo(imgUtf8.c_str(), undoUtf8.c_str()), 0)
+        << bb_last_error();
+    EXPECT_EQ(readImg(), orig);
+
+    fs::remove_all(tmpDir, ec);
 }

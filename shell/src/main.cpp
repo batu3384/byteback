@@ -686,7 +686,46 @@ int main(int argc, char* argv[])
         return runDriveSmoke();
     }
 
+    const int addVaultIdx = arguments.indexOf(QStringLiteral("--add-vault-folder"));
+    if (addVaultIdx >= 0) {
+        if (addVaultIdx + 1 >= arguments.size()) {
+            std::fprintf(stderr, "Usage: byteback-shell --add-vault-folder <directory>\n");
+            return 1;
+        }
+        const QString folder = arguments.at(addVaultIdx + 1);
+        byteback::shell::HealthVaultService hv;
+        hv.setVaultEnabled(true);
+        if (!hv.addVaultFolder(folder)) {
+            std::fprintf(stderr, "Failed to add folder to Recovery Vault: %s\n",
+                         folder.toUtf8().constData());
+            return 1;
+        }
+        QEventLoop waitLoop;
+        QTimer waitTimer;
+        waitTimer.setSingleShot(true);
+        QObject::connect(&waitTimer, &QTimer::timeout, &waitLoop, &QEventLoop::quit);
+        QObject::connect(&hv, &byteback::shell::HealthVaultService::vaultChanged, &waitLoop, &QEventLoop::quit);
+        waitTimer.start(15000);
+        waitLoop.exec();
+        std::printf("VAULT_ADDED=%s\n", folder.toUtf8().constData());
+        return 0;
+    }
+
     const QString userTag = QString::fromUtf8(qgetenv("USERNAME").isEmpty() ? qgetenv("USER") : qgetenv("USERNAME"));
+    if (arguments.contains(QStringLiteral("--vault-daemon"))) {
+        const QString daemonLockName = userTag.isEmpty()
+            ? QStringLiteral("byteback-vault-daemon.lock")
+            : QStringLiteral("byteback-vault-daemon-%1.lock").arg(userTag);
+        QLockFile daemonLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                                 .filePath(daemonLockName));
+        daemonLock.setStaleLockTime(0);
+        if (!daemonLock.tryLock(500)) {
+            return 0; // daemon already running for this user
+        }
+        byteback::shell::HealthVaultService daemonVault(nullptr, QString(), true);
+        return app.exec();
+    }
+
     const QString lockName = userTag.isEmpty()
         ? QStringLiteral("byteback-shell.lock")
         : QStringLiteral("byteback-shell-%1.lock").arg(userTag);
