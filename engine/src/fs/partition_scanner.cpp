@@ -1,5 +1,6 @@
 #include "fs/partition_scanner.h"
 #include "fs/ufs_parser.h"
+#include "fs/f2fs_parser.h"
 #include "fs/luks.h"
 #include "fs/ldm_parser.h"
 #include <algorithm>
@@ -113,6 +114,10 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
         ufs::UfsSuperblock ufsSb;
         if (ufs::probeUfsSuperblock(reader, partitionOffsetBytes, ufsSb)) {
             return VolumeFsKind::Ufs;
+        }
+        f2fs::F2fsSuperblock f2fsSb;
+        if (f2fs::probeF2fsSuperblock(reader, partitionOffsetBytes, f2fsSb)) {
+            return VolumeFsKind::F2fs;
         }
     }
 

@@ -186,6 +186,7 @@ set(CORE_SOURCES
   src/fs/raid_detect.cpp
   src/fs/xfs_parser.cpp
   src/fs/ufs_parser.cpp
+  src/fs/f2fs_parser.cpp
   src/fs/vmfs_parser.cpp
   src/fs/btrfs_parser.cpp
   src/imager/disk_imager.cpp
@@ -416,6 +417,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_phase_k_enterprise.cpp
     tests/test_phase_o_raid_zfs.cpp
     tests/test_phase_p_nas_crypto.cpp
+    tests/test_phase_q_modern_fs.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE

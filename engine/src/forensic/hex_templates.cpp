@@ -303,6 +303,20 @@ const FieldDef kUfsSuperblock[] = {
     {"Magic (fs_magic)", 1372, 4, FieldType::Hex},
 };
 
+const FieldDef kF2fsSuperblock[] = {
+    {"Magic (0xF2F52010)", 0, 4, FieldType::Hex},
+    {"Major version", 4, 2, FieldType::U16LE},
+    {"Minor version", 6, 2, FieldType::U16LE},
+    {"Log sector size", 8, 4, FieldType::U32LE},
+    {"Log block size", 16, 4, FieldType::U32LE},
+    {"Segment count", 36, 4, FieldType::U32LE},
+    {"NAT segment count", 48, 4, FieldType::U32LE},
+    {"Checkpoint block addr", 72, 4, FieldType::U32LE},
+    {"NAT block addr", 80, 4, FieldType::U32LE},
+    {"Main area block addr", 88, 4, FieldType::U32LE},
+    {"Root inode (root_ino)", 92, 4, FieldType::U32LE},
+};
+
 const FieldDef kGpt[] = {
     {"Signature", 0, 8, FieldType::Ascii},
     {"Revision", 8, 4, FieldType::Hex},
@@ -424,6 +438,7 @@ HexTemplateResult decodeHexTemplate(const uint8_t* data, uint32_t len, const cha
     if (name == "bitlocker_fve") return decodeFields(name.c_str(), data, len, kBitlockerFve, ARRAY_LEN(kBitlockerFve));
     if (name == "luks") return decodeFields(name.c_str(), data, len, kLuks, ARRAY_LEN(kLuks));
     if (name == "ufs_superblock") return decodeFields(name.c_str(), data, len, kUfsSuperblock, ARRAY_LEN(kUfsSuperblock));
+    if (name == "f2fs_superblock") return decodeFields(name.c_str(), data, len, kF2fsSuperblock, ARRAY_LEN(kF2fsSuperblock));
     if (name == "gpt") return decodeFields(name.c_str(), data, len, kGpt, ARRAY_LEN(kGpt));
     if (name == "mbr") return decodeFields(name.c_str(), data, len, kMbr, ARRAY_LEN(kMbr));
     if (name == "refs_boot") return decodeFields(name.c_str(), data, len, kRefsBoot, ARRAY_LEN(kRefsBoot));
@@ -510,6 +525,8 @@ HexTemplateResult detectHexTemplate(const uint8_t* data, uint32_t len)
     }
     if (len >= 1376 && (le32(data + 1372) == 0x19540119u || le32(data + 1372) == 0x00011954u))
         return decodeHexTemplate(data, len, "ufs_superblock");
+    if (len >= 96 && le32(data) == 0xF2F52010u && le32(data + 16) == 12u)
+        return decodeHexTemplate(data, len, "f2fs_superblock");
     if (len >= 58 && le16(data + 56) == 0xEF53)
         return decodeHexTemplate(data, len, "ext4_superblock");
     if (bytesAt(data, len, 82, "FAT32   ", 8))

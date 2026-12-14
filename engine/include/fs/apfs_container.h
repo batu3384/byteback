@@ -55,4 +55,14 @@ bool probeApfsVolumeEncryption(DiskReader& reader, uint64_t apsbOffsetBytes,
 bool unlockApfsContainerWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
                                      const char* password, uint8_t vekOut[32]);
 
+// Apple Fusion Drive (2-device APFS Tier-0 SSD + Tier-1 HDD container):
+// maps container logical block addresses across SSD (Tier-0) and HDD (Tier-1)
+// honoring the APFS Fusion Middle Tree (nx_fusion_mt_oid @1376) extent redirections.
+std::shared_ptr<VirtualVolume> assembleApfsFusionVolume(
+    std::shared_ptr<DiskReader> ssdTier0, std::shared_ptr<DiskReader> hddTier1,
+    std::string& errOut);
+
+std::shared_ptr<VirtualVolume> assembleApfsFusionFromEvidencePaths(
+    const std::string& ssdPath, const std::string& hddPath, std::string& errOut);
+
 } // namespace byteback

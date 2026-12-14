@@ -13,6 +13,7 @@
 #include "fs/luks.h"
 #include "fs/xfs_parser.h"
 #include "fs/ufs_parser.h"
+#include "fs/f2fs_parser.h"
 #include "fs/vmfs_parser.h"
 #include "fs/zfs_parser.h"
 #include "fs/iso9660_parser.h"
@@ -1422,6 +1423,11 @@ void runQuickScan(DiskReader& reader,
                     anyFsScanned = true;
                 break;
             }
+            case VolumeFsKind::F2fs: {
+                if (f2fs::scanF2fsAt(reader, callbackWrapper, isRunning, offsetBytes, partSizeBytes))
+                    anyFsScanned = true;
+                break;
+            }
             case VolumeFsKind::Iso9660: {
                 Iso9660Parser iso;
                 if (iso.scanAt(reader, callbackWrapper, isRunning, offsetBytes)) anyFsScanned = true;
@@ -1640,6 +1646,9 @@ void runQuickScan(DiskReader& reader,
                 break;
             case VolumeFsKind::Ufs:
                 ufs::scanUfsAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
+                break;
+            case VolumeFsKind::F2fs:
+                f2fs::scanF2fsAt(reader, callbackWrapper, isRunning, 0, reader.getDiskSize());
                 break;
             case VolumeFsKind::Iso9660: {
                 Iso9660Parser iso;

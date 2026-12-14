@@ -1164,6 +1164,7 @@ constexpr const char kRawVssPrefix[] = "rawvss:";
 constexpr const char kIosBackupPrefix[] = "iosbackup:";
 constexpr const char kAndroidPrefix[] = "android:";
 constexpr const char kEcryptFsPrefix[] = "ecryptfs:";
+constexpr const char kFusionPrefix[] = "fusion:";
 constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
 
 bool isLiveVssPath(const std::string& sourceId) {
@@ -1231,6 +1232,7 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kIosBackupPrefix) ||
            startsWithNoCase(sourceId, kAndroidPrefix) ||
            startsWithNoCase(sourceId, kEcryptFsPrefix) ||
+           startsWithNoCase(sourceId, kFusionPrefix) ||
            isLiveVssPath(sourceId);
 }
 
@@ -1580,6 +1582,15 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             start = bar + 1;
         }
         return byteback::VmfsParser::assembleMultiExtent(paths, err);
+    }
+    if (startsWithNoCase(sourceId, kFusionPrefix)) {
+        const std::string body = sourceId.substr(sizeof(kFusionPrefix) - 1);
+        const size_t bar = body.find('|');
+        if (bar == std::string::npos || bar == 0 || bar + 1 >= body.size()) {
+            err = "Apple Fusion Drive requires fusion:<ssd_tier0>|<hdd_tier1>";
+            return nullptr;
+        }
+        return byteback::assembleApfsFusionFromEvidencePaths(body.substr(0, bar), body.substr(bar + 1), err);
     }
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);

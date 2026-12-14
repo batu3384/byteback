@@ -1,5 +1,6 @@
 #include "fs/refs_parser.h"
 #include "fs/refs_integrity.h"
+#include "fs/ntfs_efs_dedup.h"
 #include "fs/ntfs_util.h"
 #include <algorithm>
 #include <cstring>
@@ -336,6 +337,7 @@ struct RefsFileEntry {
     std::vector<FileRecord::DataRun> runs;
     std::vector<uint8_t> resident;
     std::vector<RefsAdsStream> adsStreams;
+    ntfs::DedupReparseInfo dedupInfo;
     bool stale = false;
 };
 
@@ -354,6 +356,21 @@ void parseFileAttributes(const RefsLayout& fs, const uint8_t* nodeData, size_t n
     for (const auto& r : node.records) {
         if (!r.key || r.keyLen < 12) continue;
         const uint32_t attrType = readLe32(r.key + 8);
+        if (attrType == 0xC0 && r.val && r.valLen >= 16) {
+            // ReFS $REPARSE_POINT: Windows Server Data Deduplication (IO_REPARSE_TAG_DEDUP 0x80000013).
+            const uint32_t dataOff = readLe32(r.val + 4);
+            const uint32_t dataSize = readLe32(r.val + 8);
+            if (dataOff + dataSize <= r.valLen && dataSize >= 16) {
+                auto di = ntfs::parseDedupReparsePoint(r.val + dataOff, dataSize);
+                if (di.valid) {
+                    out.dedupInfo = std::move(di);
+                    if (out.dedupInfo.logicalFileSize > out.sizeBytes) {
+                        out.sizeBytes = out.dedupInfo.logicalFileSize;
+                    }
+                }
+            }
+            continue;
+        }
         if (attrType != 0x80) continue; // $DATA (unnamed main stream + named ADS)
         const bool named = r.keyLen > 14;
         std::string adsName;
@@ -722,7 +739,44 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 fr.status = 0;
                 fr.confidence = firstPass ? 85 : 48;
                 fr.category = "Document";
-                fr.source = firstPass ? "refs_file" : "refs_file_stale";
+                fr.source = fe.dedupInfo.valid
+                                ? (firstPass ? "refs_dedup" : "refs_dedup_stale")
+                                : (firstPass ? "refs_file" : "refs_file_stale");
+                if (fe.dedupInfo.valid && fr.residentData.empty() && !fe.dedupInfo.inlineStreamMap.empty()) {
+                    std::vector<ntfs::DedupChunkRef> chunks;
+                    if (ntfs::parseDedupStreamMap(fe.dedupInfo.inlineStreamMap.data(),
+                                                  fe.dedupInfo.inlineStreamMap.size(), chunks)) {
+                        std::vector<uint8_t> rebuilt;
+                        for (const auto& ch : chunks) {
+                            for (const auto& cand : st.files) {
+                                if (cand.runs.empty() && cand.resident.empty()) continue;
+                                if (cand.name.find(".ccc") == std::string::npos &&
+                                    cand.dirPath.find("Dedup") == std::string::npos) continue;
+                                if (!cand.resident.empty()) {
+                                    if (ch.offsetInContainer + ch.compressedSize <= cand.resident.size()) {
+                                        rebuilt.insert(rebuilt.end(),
+                                                       cand.resident.begin() + static_cast<ptrdiff_t>(ch.offsetInContainer),
+                                                       cand.resident.begin() + static_cast<ptrdiff_t>(ch.offsetInContainer + ch.compressedSize));
+                                        break;
+                                    }
+                                } else {
+                                    std::vector<uint8_t> cbuf(ch.compressedSize);
+                                    const uint64_t off = cand.runs[0].startSector * sectorSize + ch.offsetInContainer;
+                                    if (reader.readBytes(off, ch.compressedSize, cbuf.data()).success) {
+                                        rebuilt.insert(rebuilt.end(), cbuf.begin(), cbuf.end());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!rebuilt.empty()) {
+                            if (fe.sizeBytes > 0 && rebuilt.size() > fe.sizeBytes) {
+                                rebuilt.resize(static_cast<size_t>(fe.sizeBytes));
+                            }
+                            fr.residentData = std::move(rebuilt);
+                        }
+                    }
+                }
                 if (!fr.runs.empty()) {
                     fr.startSector = fr.runs.front().startSector;
                     fr.endSector = fr.runs.back().startSector + fr.runs.back().sectorCount;

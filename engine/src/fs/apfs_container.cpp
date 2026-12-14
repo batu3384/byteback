@@ -1180,4 +1180,150 @@ bool unlockApfsContainerWithPassword(DiskReader& reader, uint64_t containerOffse
     return false;
 }
 
+// ---- Apple Fusion Drive (Tier-0 SSD + Tier-1 HDD APFS Container) -----------
+
+namespace {
+
+uint16_t rdFusion16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+struct FusionMtExtent {
+    uint64_t logicalStartBlock = 0; // Tier-1 logical block index
+    uint64_t blockCount = 0;
+    uint64_t tier0Block = 0;        // cached location on Tier-0 SSD
+};
+
+class ApfsFusionVolume final : public VirtualVolume {
+public:
+    ApfsFusionVolume(std::shared_ptr<DiskReader> ssd, std::shared_ptr<DiskReader> hdd,
+                     uint32_t blockSize, uint64_t ssdBlocks, uint64_t totalBlocks,
+                     std::vector<FusionMtExtent> mtExtents)
+        : ssd_(std::move(ssd)), hdd_(std::move(hdd)),
+          blockSize_(blockSize), ssdBlocks_(ssdBlocks),
+          totalCapacity_(totalBlocks * blockSize), mtExtents_(std::move(mtExtents)) {}
+
+    uint64_t capacity() const override { return totalCapacity_; }
+    std::string resumeKey() const override {
+        return "apfs-fusion:bs=" + std::to_string(blockSize_) + ":sz=" + std::to_string(totalCapacity_);
+    }
+
+    std::vector<uint8_t> read(size_t offset, size_t length) const override {
+        if (length == 0 || offset >= totalCapacity_) return {};
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(length, totalCapacity_ - offset));
+        std::vector<uint8_t> out(want, 0);
+        size_t done = 0;
+        while (done < want) {
+            const uint64_t cur = static_cast<uint64_t>(offset) + done;
+            const uint64_t blk = cur / blockSize_;
+            const uint64_t inBlk = cur % blockSize_;
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(want - done, blockSize_ - inBlk));
+            // Check Fusion Middle Tree redirection (hot HDD blocks promoted to Tier-0 SSD).
+            bool redirected = false;
+            for (const auto& mt : mtExtents_) {
+                if (blk >= mt.logicalStartBlock && blk < mt.logicalStartBlock + mt.blockCount) {
+                    const uint64_t t0Off = (mt.tier0Block + (blk - mt.logicalStartBlock)) * blockSize_ + inBlk;
+                    (void)ssd_->readBytes(t0Off, static_cast<uint32_t>(take), out.data() + done);
+                    redirected = true;
+                    break;
+                }
+            }
+            if (!redirected) {
+                if (blk < ssdBlocks_) {
+                    (void)ssd_->readBytes(cur, static_cast<uint32_t>(take), out.data() + done);
+                } else {
+                    const uint64_t hddOff = (blk - ssdBlocks_) * blockSize_ + inBlk;
+                    (void)hdd_->readBytes(hddOff, static_cast<uint32_t>(take), out.data() + done);
+                }
+            }
+            done += take;
+        }
+        return out;
+    }
+
+private:
+    std::shared_ptr<DiskReader> ssd_;
+    std::shared_ptr<DiskReader> hdd_;
+    uint32_t blockSize_ = 4096;
+    uint64_t ssdBlocks_ = 0;
+    uint64_t totalCapacity_ = 0;
+    std::vector<FusionMtExtent> mtExtents_;
+};
+
+} // namespace
+
+std::shared_ptr<VirtualVolume> assembleApfsFusionVolume(
+    std::shared_ptr<DiskReader> ssdTier0, std::shared_ptr<DiskReader> hddTier1,
+    std::string& errOut) {
+    if (!ssdTier0 || !hddTier1 || !ssdTier0->isOpen() || !hddTier1->isOpen()) {
+        errOut = "Apple Fusion Drive requires open Tier-0 SSD and Tier-1 HDD readers";
+        return nullptr;
+    }
+    uint8_t nx[4096]{};
+    if (!ssdTier0->readBytes(0, sizeof(nx), nx).success || std::memcmp(nx + 32, "NXSB", 4) != 0) {
+        errOut = "Tier-0 device does not start with an APFS NXSB superblock";
+        return nullptr;
+    }
+    uint32_t blockSize = readLe32(nx + 36);
+    if (blockSize < 4096 || blockSize > 65536 || (blockSize & (blockSize - 1)) != 0) blockSize = 4096;
+
+    // nx_fusion_uuid @1336 (16 bytes), nx_fusion_mt_oid @1376 (uint64_t)
+    const uint64_t fusionMtOid = readLe64(nx + 1376);
+    const uint64_t ssdBlocks = ssdTier0->getDiskSize() / blockSize;
+    const uint64_t hddBlocks = hddTier1->getDiskSize() / blockSize;
+    uint64_t totalBlocks = readLe64(nx + 40);
+    if (totalBlocks < ssdBlocks) totalBlocks = ssdBlocks + hddBlocks;
+    totalBlocks = std::min<uint64_t>(totalBlocks, ssdBlocks + hddBlocks);
+
+    // Optional Fusion Middle Tree leaf parsing (btree_node_phys_t at block fusionMtOid on Tier-0):
+    // each entry maps fusion_mt_key_t (u64 logicalBlock) -> fusion_mt_val_t (u64 tier0Block, u32 blockCount, u32 flags)
+    std::vector<FusionMtExtent> mtExtents;
+    if (fusionMtOid > 0 && fusionMtOid < ssdBlocks) {
+        std::vector<uint8_t> mtBlk(blockSize, 0);
+        if (ssdTier0->readBytes(fusionMtOid * blockSize, blockSize, mtBlk.data()).success) {
+            const uint16_t flags = rdFusion16(mtBlk.data() + 32);
+            const uint32_t nKeys = readLe32(mtBlk.data() + 36);
+            const uint16_t tocOff = rdFusion16(mtBlk.data() + 40);
+            const uint16_t tocLen = rdFusion16(mtBlk.data() + 42);
+            const bool isLeaf = (flags & 0x0002u) != 0;
+            const bool isFixed = (flags & 0x0004u) != 0;
+            if (isLeaf && isFixed && nKeys > 0 && nKeys <= 256) {
+                const size_t keyAreaStart = 56u + tocOff + tocLen;
+                const size_t valAreaEnd = (flags & 0x0001u) ? (blockSize - 40u) : blockSize;
+                for (uint32_t i = 0; i < nKeys; ++i) {
+                    const size_t tocPos = 56u + tocOff + i * 4u;
+                    if (tocPos + 4 > blockSize) break;
+                    const uint16_t kOff = rdFusion16(mtBlk.data() + tocPos);
+                    const uint16_t vOff = rdFusion16(mtBlk.data() + tocPos + 2);
+                    if (keyAreaStart + kOff + 8 > blockSize || vOff > valAreaEnd || valAreaEnd - vOff < 16) continue;
+                    const uint64_t logBlk = readLe64(mtBlk.data() + keyAreaStart + kOff);
+                    const uint64_t t0Blk = readLe64(mtBlk.data() + valAreaEnd - vOff);
+                    const uint32_t cnt = readLe32(mtBlk.data() + valAreaEnd - vOff + 8);
+                    if (cnt > 0 && t0Blk < ssdBlocks && cnt <= ssdBlocks - t0Blk) {
+                        mtExtents.push_back({logBlk, cnt, t0Blk});
+                    }
+                }
+            }
+        }
+    }
+    return std::make_shared<ApfsFusionVolume>(std::move(ssdTier0), std::move(hddTier1),
+                                              blockSize, ssdBlocks, totalBlocks, std::move(mtExtents));
+}
+
+std::shared_ptr<VirtualVolume> assembleApfsFusionFromEvidencePaths(
+    const std::string& ssdPath, const std::string& hddPath, std::string& errOut) {
+    auto ssd = std::make_shared<DiskReader>();
+    auto hdd = std::make_shared<DiskReader>();
+    std::string e;
+    if (!ssd->attachEvidenceImage(ssdPath, &e)) {
+        errOut = "cannot open Fusion Drive Tier-0 SSD image: " + e;
+        return nullptr;
+    }
+    if (!hdd->attachEvidenceImage(hddPath, &e)) {
+        errOut = "cannot open Fusion Drive Tier-1 HDD image: " + e;
+        return nullptr;
+    }
+    return assembleApfsFusionVolume(std::move(ssd), std::move(hdd), errOut);
+}
+
 } // namespace byteback
