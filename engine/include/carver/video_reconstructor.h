@@ -188,5 +188,28 @@ private:
 // evidence, not output tracks).
 ReconstructionOutcome analyzeMoovSampleIndex(const MoovSampleIndex& index, uint64_t payloadOff);
 
+// ACR (Advanced Camera Recovery) camera-specific stream profiles & moovless
+// multi-fragment H.264/HEVC synthesis.
+enum class CameraProfile { Generic = 0, SonyXavc, CanonCrm, Insta360Insv, GoPro, Dji };
+
+// Detect camera stream brand/profile from container/cluster metadata markers.
+CameraProfile detectCameraProfile(const uint8_t* data, size_t size);
+
+// Camera-aware cluster continuation scorer (awards profile bonuses for Sony XAVC
+// RTMD/LPCM interleaves, Canon XF-AVC/CRM markers, and Insta360/HEVC boundaries).
+int scoreCameraClusterContinuation(CameraProfile profile, const uint8_t* data, size_t size,
+                                   uint32_t skip, bool hevc);
+
+// Preserve Insta360 trailing gyro/metadata UUID trailer (8db42d694ccc418790edff439fe026bf)
+// onto a reconstructed .insv movie buffer when present in the source tail.
+bool preserveInsta360Trailer(const uint8_t* srcTail, size_t tailSize, std::vector<uint8_t>& outMovie);
+
+// Moovless multi-fragment video reconstruction: scans scattered non-contiguous
+// camera clusters, chains best-scoring continuation clusters, and synthesizes a
+// complete playable [ftyp][mdat][moov] MP4/MOV without requiring an original moov.
+std::vector<uint8_t> reconstructMoovlessFragmentedVideo(
+    const std::vector<std::vector<uint8_t>>& clusters,
+    bool hevc, CameraProfile profile, const CodecProfile* donorProfile = nullptr);
+
 } // namespace carver
 } // namespace byteback

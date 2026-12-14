@@ -1998,5 +1998,171 @@ ReconstructionOutcome analyzeVideoMdatStreaming(
     return makeReconstructionOutcome(profile, allFrames);
 }
 
+CameraProfile detectCameraProfile(const uint8_t* data, size_t size) {
+    if (!data || size < 16) return CameraProfile::Generic;
+    auto hasTag = [&](const char* tag, size_t tagLen) {
+        if (size < tagLen) return false;
+        const size_t scanMax = std::min<size_t>(size, 65536u);
+        for (size_t i = 0; i + tagLen <= scanMax; ++i) {
+            if (std::memcmp(data + i, tag, tagLen) == 0) return true;
+        }
+        return false;
+    };
+    static constexpr uint8_t kInsta360Magic[16] = {
+        0x8d, 0xb4, 0x2d, 0x69, 0x4c, 0xcc, 0x41, 0x87,
+        0x90, 0xed, 0xff, 0x43, 0x9f, 0xe0, 0x26, 0xbf
+    };
+    if (size >= 16) {
+        const size_t tailOff = (size > 4096) ? (size - 4096) : 0;
+        for (size_t i = tailOff; i + 16 <= size; ++i) {
+            if (std::memcmp(data + i, kInsta360Magic, 16) == 0) return CameraProfile::Insta360Insv;
+        }
+    }
+    if (hasTag("XAVC", 4) || hasTag("rtmd", 4)) return CameraProfile::SonyXavc;
+    if (hasTag("crx ", 4) || hasTag("CNTH", 4) || hasTag("CANON", 5)) return CameraProfile::CanonCrm;
+    if (hasTag("gpmd", 4) || hasTag("GoPro", 5)) return CameraProfile::GoPro;
+    if (hasTag("djmd", 4) || hasTag("DJI.", 4)) return CameraProfile::Dji;
+    if (hasTag("insv", 4)) return CameraProfile::Insta360Insv;
+    return CameraProfile::Generic;
+}
+
+int scoreCameraClusterContinuation(CameraProfile profile, const uint8_t* data, size_t size,
+                                   uint32_t skip, bool hevc) {
+    if (!data || skip > size) return 0;
+    if (skip == size) return 1; // entire cluster completes a split NAL exactly at boundary
+    int base = scoreAvcContinuation(data, size, skip, hevc);
+    if (base <= 0) {
+        // High-bitrate 4K/8K frames frequently span 2+ clusters: after finishing the
+        // previous partial NAL at `skip`, the next NAL starts cleanly here and itself
+        // extends into the following cluster (`partialNalRemaining > 0`).
+        const auto w = hevc ? walkHevcStream(data + skip, size - skip, false)
+                            : walkAvcStream(data + skip, size - skip, false);
+        if (w.partialNalRemaining > 0 && w.validEnd == size - skip) {
+            base = 1;
+        } else {
+            return 0;
+        }
+    }
+    const uint8_t* p = data + skip;
+    const size_t rem = size - skip;
+    if (profile == CameraProfile::SonyXavc) {
+        // Sony XAVC-S/HS interleaves 4-byte BE NAL units with RTMD/LPCM markers.
+        if (rem >= 8 && (std::memcmp(p, "rtmd", 4) == 0 || (p[0] == 0 && p[1] == 0))) base += 2;
+    } else if (profile == CameraProfile::CanonCrm) {
+        if (rem >= 8 && (std::memcmp(p + 4, "crx ", 4) == 0 || (p[0] == 0 && p[1] == 0))) base += 2;
+    } else if (profile == CameraProfile::Insta360Insv) {
+        if (hevc && rem >= 6 && p[0] == 0 && p[1] == 0) base += 2;
+    }
+    return base;
+}
+
+bool preserveInsta360Trailer(const uint8_t* srcTail, size_t tailSize, std::vector<uint8_t>& outMovie) {
+    static constexpr uint8_t kInsta360Magic[16] = {
+        0x8d, 0xb4, 0x2d, 0x69, 0x4c, 0xcc, 0x41, 0x87,
+        0x90, 0xed, 0xff, 0x43, 0x9f, 0xe0, 0x26, 0xbf
+    };
+    if (!srcTail || tailSize < 24 || outMovie.empty()) return false;
+    for (size_t i = tailSize - 16; ; --i) {
+        if (std::memcmp(srcTail + i, kInsta360Magic, 16) == 0) {
+            // Insta360 trailer stores le32 total trailer size 16+8 bytes before end (or starts at i-8).
+            const size_t start = (i >= 8) ? (i - 8) : i;
+            outMovie.insert(outMovie.end(), srcTail + start, srcTail + tailSize);
+            return true;
+        }
+        if (i == 0) break;
+    }
+    return false;
+}
+
+std::vector<uint8_t> reconstructMoovlessFragmentedVideo(
+    const std::vector<std::vector<uint8_t>>& clusters,
+    bool hevc, CameraProfile profile, const CodecProfile* donorProfile) {
+    if (clusters.empty()) return {};
+
+    // 1. Find seed cluster containing a valid keyframe (and inline SPS/PPS/VPS if no donor).
+    size_t seedIdx = std::string::npos;
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        if (clusters[i].size() < 16) continue;
+        const auto w = hevc ? walkHevcStream(clusters[i].data(), clusters[i].size(), false)
+                            : walkAvcStream(clusters[i].data(), clusters[i].size(), false);
+        bool hasKey = false;
+        for (const auto& f : w.frames) {
+            if (f.keyframe) { hasKey = true; break; }
+        }
+        if (hasKey) { seedIdx = i; break; }
+    }
+    if (seedIdx == std::string::npos) return {};
+
+    // 2. Greedily chain non-contiguous continuation clusters by scoring partial-NAL handoffs.
+    std::vector<bool> used(clusters.size(), false);
+    used[seedIdx] = true;
+    std::vector<uint8_t> stitched = clusters[seedIdx];
+    for (size_t step = 0; step < clusters.size(); ++step) {
+        const auto w = hevc ? walkHevcStream(stitched.data(), stitched.size(), false)
+                            : walkAvcStream(stitched.data(), stitched.size(), false);
+        const uint32_t skip = w.partialNalRemaining;
+        size_t bestCand = std::string::npos;
+        int bestScore = 0;
+        for (size_t c = 0; c < clusters.size(); ++c) {
+            if (used[c] || clusters[c].size() < skip) continue;
+            const int sc = scoreCameraClusterContinuation(
+                profile, clusters[c].data(), clusters[c].size(), skip, hevc);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestCand = c;
+            }
+        }
+        if (bestCand == std::string::npos) break;
+        used[bestCand] = true;
+        stitched.insert(stitched.end(), clusters[bestCand].begin(), clusters[bestCand].end());
+    }
+
+    // 3. Classify frames across the stitched payload and synthesize a complete playable MP4.
+    const auto finalWalk = hevc ? walkHevcStream(stitched.data(), stitched.size(), true)
+                                : walkAvcStream(stitched.data(), stitched.size(), true);
+    if (finalWalk.frames.empty()) return {};
+
+    CodecProfile prof;
+    if (donorProfile && !donorProfile->spsPps.empty()) {
+        prof = *donorProfile;
+    } else {
+        prof.codec = hevc ? CodecProfile::Hevc : CodecProfile::Avc;
+        prof.timescale = 90000;
+        prof.frameDuration = 3000;
+        size_t pOff = 0;
+        bool sawSps = false, sawPps = false, sawVps = !hevc;
+        while (pOff + 6 <= stitched.size() && pOff < (1u << 20)) {
+            const uint32_t len = rdBe32(stitched.data() + pOff);
+            if (len == 0 || len > stitched.size() - pOff - 4) break;
+            if (hevc) {
+                const uint8_t t = (stitched[pOff + 4] >> 1) & 0x3F;
+                if (t <= 21) break;
+                if (t == 32) sawVps = true;
+                if (t == 33) { sawSps = true; parseHevcSpsDimensions(stitched.data() + pOff + 4, len, prof.width, prof.height); }
+                if (t == 34) sawPps = true;
+                if (t == 32 || t == 33 || t == 34) {
+                    prof.spsPps.insert(prof.spsPps.end(), stitched.begin() + static_cast<ptrdiff_t>(pOff),
+                                       stitched.begin() + static_cast<ptrdiff_t>(pOff + 4 + len));
+                }
+            } else {
+                const uint8_t t = stitched[pOff + 4] & 0x1F;
+                if (t == 1 || t == 5) break;
+                if (t == 7) { sawSps = true; parseAvcSpsDimensions(stitched.data() + pOff + 4, len, prof.width, prof.height); }
+                if (t == 8) sawPps = true;
+                if (t == 7 || t == 8) {
+                    prof.spsPps.insert(prof.spsPps.end(), stitched.begin() + static_cast<ptrdiff_t>(pOff),
+                                       stitched.begin() + static_cast<ptrdiff_t>(pOff + 4 + len));
+                }
+            }
+            pOff += 4 + len;
+        }
+        if (!sawVps || !sawSps || !sawPps) return {};
+        if (prof.width == 0 || prof.height == 0) { prof.width = 1920; prof.height = 1080; }
+    }
+
+    VideoReconstructor vr;
+    return vr.assembleMovie(prof, finalWalk.frames, stitched);
+}
+
 } // namespace carver
 } // namespace byteback

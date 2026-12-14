@@ -930,6 +930,28 @@ int bb_nsrl_check_md5(const char* md5_hex);
 int bb_scan_set_hide_known_os(bb_scan_session* session, int hide);
 
 /*
+ * Enable Runtime On-the-Fly Imaging for a created (not yet started) scan
+ * session: every block read during scanning/recovery is cached once into
+ * `dest_image_path` (+ ".rtmap" and ddrescue ".map" sidecars) so degrading
+ * hardware is never read twice. Pass NULL or "" to disable. Returns 0 or -1.
+ */
+int bb_scan_set_runtime_image(bb_scan_session* session, const char* dest_image_path);
+
+/*
+ * Configure automatic thermal overheating protection for a scan session:
+ * when drive SMART temperature >= `max_temp_c` (0 = disabled, valid 45..90 C),
+ * the scan pauses until the drive cools by 5 C. Returns 0 on success, -1 on error.
+ */
+int bb_scan_set_thermal_limit(bb_scan_session* session, int max_temp_c);
+
+/*
+ * Configure selective OS I/O error-code skipping and retry budget for raw
+ * physical drive reads (e.g., Win32 ERROR_CRC=23, ERROR_SECTOR_NOT_FOUND=27,
+ * ERROR_SEM_TIMEOUT=121, ERROR_IO_DEVICE=1117). Pass count=0 to reset defaults.
+ */
+int bb_set_io_error_policy(const uint32_t* skip_codes, uint32_t count, int max_retries);
+
+/*
  * Generate a safe, non-destructive JSON partition table repair plan for
  * `source_id` by comparing live partition entries with lost-partition scan
  * candidates. Never modifies the source disk. Returns 0 on success, -1 on error.

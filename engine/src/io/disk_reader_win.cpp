@@ -5,6 +5,8 @@
 #include "imager/ewf_reader.h"
 #include "io/byte_source.h"
 #include "io/vhd_source.h"
+#include "io/aff4_source.h"
+#include "io/io_error_policy.h"
 #include <cstring>
 #include <thread>
 #include <chrono>
@@ -507,7 +509,15 @@ bool DiskReader::attachRawFile(const std::string& path, std::string* errOut) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
     std::string err;
-    auto src = openFileByteSource(path, err);
+    std::unique_ptr<ByteSource> src;
+    const bool isAff4Ext = path.size() >= 5 &&
+                           (path.compare(path.size() - 5, 5, ".aff4") == 0 ||
+                            path.compare(path.size() - 5, 5, ".AFF4") == 0);
+    if (isAff4Ext) {
+        src = aff4::openAff4ByteSource(path, err);
+    } else {
+        src = openFileByteSource(path, err);
+    }
     if (!src) {
         if (errOut) *errOut = err;
         return false;
@@ -984,8 +994,58 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
         }
     } else {
+        // Selective OS I/O error-code skip/retry policy (DMDE 4.4 parity):
+        // retry transient errors up to io_policy::maxErrorRetries() unless skipped.
+        const int maxRetries = io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))
+                                   ? 0
+                                   : io_policy::maxErrorRetries();
+        for (int attempt = 0; attempt < maxRetries && !bRead; ++attempt) {
+            ResetEvent(hEvent);
+            OVERLAPPED retryOl{};
+            retryOl.Offset = static_cast<DWORD>(deviceOffset & 0xFFFFFFFF);
+            retryOl.OffsetHigh = static_cast<DWORD>((deviceOffset >> 32) & 0xFFFFFFFF);
+            retryOl.hEvent = hEvent;
+            DWORD retryBytes = 0;
+            BOOL rb = ReadFile(static_cast<HANDLE>(handle_), deviceBuffer,
+                               static_cast<DWORD>(deviceReadSize), &retryBytes, &retryOl);
+            DWORD rerr = rb ? ERROR_SUCCESS : GetLastError();
+            if (!rb && rerr == ERROR_IO_PENDING) {
+                const DWORD waitMs = readTimeoutMs_ ? readTimeoutMs_ : 5000u;
+                if (WaitForSingleObject(hEvent, waitMs) == WAIT_OBJECT_0) {
+                    rb = GetOverlappedResult(static_cast<HANDLE>(handle_), &retryOl, &retryBytes, FALSE);
+                    if (!rb) rerr = GetLastError();
+                } else {
+                    CancelIoEx(static_cast<HANDLE>(handle_), &retryOl);
+                    GetOverlappedResult(static_cast<HANDLE>(handle_), &retryOl, &retryBytes, TRUE);
+                    rb = FALSE;
+                    rerr = ERROR_SEM_TIMEOUT;
+                }
+            }
+            if (rb) {
+                bRead = TRUE;
+                bytesRead = retryBytes;
+                break;
+            }
+            err = rerr;
+            if (io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))) break;
+        }
+        if (bRead) {
+            result.success = true;
+            if (mutateSectors) {
+                result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), bytesRead,
+                                                           offsetBytes, sizeBytes,
+                                                           physicalSectorSize_, buffer);
+                if (result.bytesRead > 0) {
+                    maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+                }
+            } else {
+                result.bytesRead = bytesRead;
+                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+            }
+            return result;
+        }
         result.error = "ReadFile failed: error " + std::to_string(err);
-        if (err == ERROR_CRC || err == ERROR_IO_DEVICE) {
+        if (err == ERROR_CRC || err == ERROR_IO_DEVICE || io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))) {
             result.bytesRead = 0;
             result.error += " (bad sector)";
         }

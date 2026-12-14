@@ -40,6 +40,9 @@
 #include "io/network_source.h"
 #include "crypto/ecryptfs.h"
 #include "crypto/wd_bridge.h"
+#include "io/runtime_image_volume.h"
+#include "io/io_error_policy.h"
+#include "imager/thermal_guard.h"
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
@@ -1078,14 +1081,58 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
         target.partitionStartSector = s->partitionStartSector;
         target.partitionSizeSectors = s->partitionSizeSectors;
     }
+
+    // Parse physical drive index from drivePath ("\\\\.\\PhysicalDriveN") when present.
+    int physDriveIdx = -1;
+    {
+        const auto pos = drivePath.rfind("PhysicalDrive");
+        if (pos != std::string::npos) {
+            const char* digits = drivePath.c_str() + pos + 13;
+            int val = -1;
+            auto res = std::from_chars(digits, drivePath.c_str() + drivePath.size(), val);
+            if (res.ec == std::errc() && val >= 0) physDriveIdx = val;
+        }
+    }
+
+    // Runtime On-the-Fly Imaging: wrap the target source in RuntimeImageVolume so
+    // every sector read during this scan is cached once into the local sparse image.
+    if (!s->runtimeImagePath.empty() && !s->raid) {
+        auto srcReader = std::make_shared<byteback::DiskReader>();
+        bool opened = false;
+        if (!target.imagePath.empty()) {
+            opened = srcReader->attachEvidenceImage(target.imagePath);
+        } else if (!target.volumePath.empty()) {
+            opened = srcReader->openVolumePath(target.volumePath);
+        } else if (physDriveIdx >= 0) {
+            opened = srcReader->openDrive(physDriveIdx);
+        }
+        if (opened) {
+            try {
+                s->raid = std::make_shared<byteback::RuntimeImageVolume>(srcReader, s->runtimeImagePath);
+            } catch (...) {
+                // Fall back to direct read if destination cache path cannot be created.
+            }
+        }
+    }
+
+    // Optional thermal auto-pause guard for physical drives during long scans.
+    std::shared_ptr<byteback::ThermalGuard> thermalGuard;
+    if (s->thermalMaxTempC > 0 && physDriveIdx >= 0) {
+        thermalGuard = std::make_shared<byteback::ThermalGuard>(s->thermalMaxTempC);
+        thermalGuard->setDriveIndex(physDriveIdx);
+    }
+
     auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
-    auto onProgress = [s](uint64_t cur, uint64_t total) {
+    auto onProgress = [s, thermalGuard](uint64_t cur, uint64_t total) {
         if (!s->scanBadSectorsScratch.empty()) {
             std::lock_guard<std::mutex> lk(s->badSectorMu);
             s->badSectorLbas = s->scanBadSectorsScratch;
             s->badSectorCount = s->badSectorLbas.size();
         }
         scanProgress(s, cur, total);
+        if (thermalGuard) {
+            thermalGuard->waitIfOverheatedUntilCancelled(s->cancelRequested);
+        }
     };
     auto onFinished = [s](int status) {
         if (!s->scanBadSectorsScratch.empty()) {
@@ -2704,6 +2751,31 @@ int bb_scan_set_hide_known_os(bb_scan_session* session, int hide) {
         return -1;
     }
     session->hideKnownOs.store(hide != 0);
+    return 0;
+}
+
+int bb_scan_set_runtime_image(bb_scan_session* session, const char* image_path) {
+    if (!session) {
+        setError("bb_scan_set_runtime_image: null session");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(session->lifecycleMu);
+    session->runtimeImagePath = image_path ? image_path : "";
+    return 0;
+}
+
+int bb_scan_set_thermal_limit(bb_scan_session* session, int max_temp_c) {
+    if (!session) {
+        setError("bb_scan_set_thermal_limit: null session");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(session->lifecycleMu);
+    session->thermalMaxTempC = (max_temp_c > 0 && max_temp_c <= 120) ? max_temp_c : 0;
+    return 0;
+}
+
+int bb_set_io_error_policy(const uint32_t* skip_codes, uint32_t count, int max_retries) {
+    byteback::io_policy::setErrorPolicy(skip_codes, count, max_retries);
     return 0;
 }
 

@@ -61,6 +61,8 @@ struct bb_scan_session {
     uint64_t unlockSizeSectors = 0;
     int64_t partitionStartSector = -1; // optional explicit partition scan start
     uint64_t partitionSizeSectors = 0;
+    std::string runtimeImagePath;      // optional on-the-fly sparse cache image path
+    int thermalMaxTempC = 0;           // 0 = disabled; 45..90 C auto-pause threshold
     std::atomic<bool> holdsScanSlot{false};
 
     byteback::MetadataStore store;

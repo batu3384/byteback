@@ -129,6 +129,8 @@ set(CORE_SOURCES
   src/io/disk_reader_xts.cpp
   src/io/vhd_source.cpp
   src/io/vhdx_source.cpp
+  src/io/aff4_source.cpp
+  src/io/runtime_image_volume.cpp
   src/agent/net_sock.cpp
   src/agent/tls_channel.cpp
   src/agent/remote_protocol.cpp
@@ -192,6 +194,7 @@ set(CORE_SOURCES
   src/imager/disk_imager.cpp
   src/imager/rescue_mapfile.cpp
   src/imager/disk_imager_rescue.cpp
+  src/imager/thermal_guard.cpp
   src/crypto/md5.cpp
   src/crypto/aes_xts.cpp
   src/crypto/veracrypt_ciphers.cpp
@@ -418,6 +421,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_phase_o_raid_zfs.cpp
     tests/test_phase_p_nas_crypto.cpp
     tests/test_phase_q_modern_fs.cpp
+    tests/test_phase_r_imaging_acr.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE
