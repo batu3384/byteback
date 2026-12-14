@@ -17,6 +17,16 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace byteback {
 namespace {
 
@@ -1049,6 +1059,110 @@ std::shared_ptr<VirtualVolume> assembleLogicalFolderVolume(
         if (entries.size() >= 65000) break;
     }
     return buildLogicalIsoVolume(volumeLabel, "folder:" + folderDir, std::move(entries), errOut);
+}
+
+std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
+    std::vector<IosUsbDevice> out;
+#ifdef _WIN32
+    wchar_t found[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"idevice_id.exe", nullptr, MAX_PATH, found, nullptr) == 0) {
+        return out;
+    }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rdPipe = nullptr, wrPipe = nullptr;
+    if (!CreatePipe(&rdPipe, &wrPipe, &sa, 0)) return out;
+    SetHandleInformation(rdPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wrPipe;
+    si.hStdError = wrPipe;
+
+    std::wstring cmd = std::wstring(L"\"") + found + L"\" -l";
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(found, cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wrPipe);
+    if (!ok) {
+        CloseHandle(rdPipe);
+        return out;
+    }
+    std::string output;
+    if (WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0) {
+        char buf[1024];
+        DWORD avail = 0;
+        while (PeekNamedPipe(rdPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            if (!ReadFile(rdPipe, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+            output.append(buf, got);
+            if (output.size() > 16384) break;
+        }
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(rdPipe);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    std::istringstream iss(output);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() >= 20 && line.find(' ') == std::string::npos) {
+            IosUsbDevice dev;
+            dev.udid = line;
+            dev.name = "iOS USB Device (" + line.substr(0, 8) + ")";
+            out.push_back(std::move(dev));
+        }
+    }
+#endif
+    return out;
+}
+
+bool triggerIosUsbBackup(const std::string& udid, const std::string& destDir, std::string& errOut) {
+#ifdef _WIN32
+    if (udid.empty() || destDir.empty()) {
+        errOut = "UDID and destination directory are required";
+        return false;
+    }
+    wchar_t found[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"idevicebackup2.exe", nullptr, MAX_PATH, found, nullptr) == 0) {
+        errOut = "idevicebackup2.exe not installed on PATH; use Apple Devices / iTunes local backup";
+        return false;
+    }
+    std::wstring wudid(udid.begin(), udid.end());
+    std::wstring wdest = utf8Path(destDir).wstring();
+    std::wstring cmd = std::wstring(L"\"") + found + L"\" -u " + wudid +
+                       L" backup \"" + wdest + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(found, cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        errOut = "failed to launch idevicebackup2.exe";
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 600000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exitCode != 0) {
+        errOut = "idevicebackup2 exited with code " + std::to_string(exitCode);
+        return false;
+    }
+    return true;
+#else
+    (void)udid; (void)destDir;
+    errOut = "direct iOS USB backup is Windows-only";
+    return false;
+#endif
 }
 
 } // namespace byteback

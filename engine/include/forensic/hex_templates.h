@@ -11,8 +11,9 @@ struct HexTemplateField {
     std::string name;
     uint32_t offset = 0;
     uint32_t length = 0;
-    std::string rawHex;   // hex dump of the raw bytes (up to 32 bytes)
-    std::string decoded;  // plain decoded value
+    std::string rawHex;    // hex dump of the raw bytes (up to 32 bytes)
+    std::string decoded;   // plain decoded value
+    std::string fieldType; // "u8", "i8", "u16le", "u32le", "u64le", "u16be", "u32be", "u64be", "ascii", "hex", "guid"
 };
 
 struct HexTemplateResult {
@@ -35,6 +36,12 @@ HexTemplateResult detectHexTemplate(const uint8_t* data, uint32_t len);
 // Serializes a decode result as JSON:
 // {"template":"ntfs_boot","fields":[{"name","offset","length","hex","value"}]}
 std::string hexTemplateToJson(const HexTemplateResult& result);
+
+// Encodes `newValue` into the named field of `templateName` inside `buf[0..len)`.
+// Automatically recalculates the GPT Header IEEE CRC-32 when patching "gpt".
+bool encodeHexTemplateField(const char* templateName, const char* fieldName,
+                            const char* newValue, uint8_t* buf, uint32_t len,
+                            std::string& errOut);
 
 } // namespace byteback
 

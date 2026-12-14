@@ -4,7 +4,9 @@
 // to fewer fields, never to a crash.
 #include "forensic/hex_templates.h"
 
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace byteback {
@@ -78,44 +80,55 @@ bool decodeField(const uint8_t* data, uint32_t len, const FieldDef& def, HexTemp
     char num[48];
     switch (def.type) {
     case FieldType::U8:
+        out.fieldType = "u8";
         std::snprintf(num, sizeof num, "%u", p[0]);
         out.decoded = num;
         break;
     case FieldType::I8:
+        out.fieldType = "i8";
         std::snprintf(num, sizeof num, "%d", static_cast<int8_t>(p[0]));
         out.decoded = num;
         break;
     case FieldType::U16LE:
+        out.fieldType = "u16le";
         std::snprintf(num, sizeof num, "%u", le16(p));
         out.decoded = num;
         break;
     case FieldType::U32LE:
+        out.fieldType = "u32le";
         std::snprintf(num, sizeof num, "%u", le32(p));
         out.decoded = num;
         break;
     case FieldType::U64LE:
+        out.fieldType = "u64le";
         std::snprintf(num, sizeof num, "%llu", static_cast<unsigned long long>(le64(p)));
         out.decoded = num;
         break;
     case FieldType::U16BE:
+        out.fieldType = "u16be";
         std::snprintf(num, sizeof num, "%u", be16(p));
         out.decoded = num;
         break;
     case FieldType::U32BE:
+        out.fieldType = "u32be";
         std::snprintf(num, sizeof num, "%u", be32(p));
         out.decoded = num;
         break;
     case FieldType::U64BE:
+        out.fieldType = "u64be";
         std::snprintf(num, sizeof num, "%llu", static_cast<unsigned long long>(be64(p)));
         out.decoded = num;
         break;
     case FieldType::Ascii:
+        out.fieldType = "ascii";
         out.decoded = asciiOf(p, def.length);
         break;
     case FieldType::Hex:
+        out.fieldType = "hex";
         out.decoded = hexOf(p, def.length);
         break;
     case FieldType::Guid: {
+        out.fieldType = "guid";
         if (def.length < 16) return false;
         std::snprintf(num, sizeof num,
                       "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
@@ -583,6 +596,156 @@ std::string hexTemplateToJson(const HexTemplateResult& result)
     }
     out += "]}";
     return out;
+}
+
+namespace {
+
+uint32_t templateIeeeCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+bool parseU64Val(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    int base = 10;
+    const char* ptr = s.c_str();
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        ptr += 2;
+    }
+    unsigned long long v = std::strtoull(ptr, &end, base);
+    if (!end || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool parseHexBytes(const std::string& hex, std::vector<uint8_t>& out) {
+    std::string clean;
+    for (char c : hex) {
+        if (c == ' ' || c == '-' || c == ':') continue;
+        clean.push_back(c);
+    }
+    if (clean.size() >= 2 && clean[0] == '0' && (clean[1] == 'x' || clean[1] == 'X')) {
+        clean.erase(0, 2);
+    }
+    if (clean.empty() || (clean.size() & 1u) != 0) return false;
+    out.clear();
+    out.reserve(clean.size() / 2);
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < clean.size(); i += 2) {
+        const int hi = hv(clean[i]);
+        const int lo = hv(clean[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+} // namespace
+
+bool encodeHexTemplateField(const char* templateName, const char* fieldName,
+                            const char* newValue, uint8_t* buf, uint32_t len,
+                            std::string& errOut)
+{
+    if (!templateName || !fieldName || !newValue || !buf || len == 0) {
+        errOut = "invalid arguments";
+        return false;
+    }
+    const HexTemplateResult decoded = decodeHexTemplate(buf, len, templateName);
+    if (!decoded.matched) {
+        errOut = std::string("unknown template: ") + templateName;
+        return false;
+    }
+    const HexTemplateField* target = nullptr;
+    for (const auto& f : decoded.fields) {
+        if (f.name == fieldName) { target = &f; break; }
+    }
+    if (!target) {
+        errOut = std::string("field not found in template: ") + fieldName;
+        return false;
+    }
+    if (target->offset >= len || len - target->offset < target->length) {
+        errOut = "field lies outside buffer";
+        return false;
+    }
+
+    uint8_t* dst = buf + target->offset;
+    const std::string val(newValue);
+    const std::string& ft = target->fieldType;
+
+    if (ft == "u8" || ft == "u16le" || ft == "u32le" || ft == "u64le" ||
+        ft == "u16be" || ft == "u32be" || ft == "u64be") {
+        uint64_t v = 0;
+        if (!parseU64Val(val, v)) {
+            errOut = "invalid unsigned integer value";
+            return false;
+        }
+        if (ft == "u8") {
+            dst[0] = static_cast<uint8_t>(v & 0xFFu);
+        } else if (ft == "u16le") {
+            dst[0] = static_cast<uint8_t>(v & 0xFFu);
+            dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        } else if (ft == "u32le") {
+            for (int b = 0; b < 4; ++b) dst[b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+        } else if (ft == "u64le") {
+            for (int b = 0; b < 8; ++b) dst[b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+        } else if (ft == "u16be") {
+            dst[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            dst[1] = static_cast<uint8_t>(v & 0xFFu);
+        } else if (ft == "u32be") {
+            for (int b = 0; b < 4; ++b) dst[3 - b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+        } else {
+            for (int b = 0; b < 8; ++b) dst[7 - b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+        }
+    } else if (ft == "i8") {
+        char* end = nullptr;
+        long v = std::strtol(val.c_str(), &end, 10);
+        if (!end || *end != '\0' || v < -128 || v > 127) {
+            errOut = "invalid signed byte value";
+            return false;
+        }
+        dst[0] = static_cast<uint8_t>(static_cast<int8_t>(v));
+    } else if (ft == "ascii") {
+        std::memset(dst, ' ', target->length);
+        const size_t copyN = std::min<size_t>(val.size(), target->length);
+        std::memcpy(dst, val.data(), copyN);
+    } else if (ft == "hex") {
+        std::vector<uint8_t> bytes;
+        if (!parseHexBytes(val, bytes) || bytes.size() != target->length) {
+            errOut = "hex value must match exact field byte length";
+            return false;
+        }
+        std::memcpy(dst, bytes.data(), target->length);
+    } else {
+        errOut = "field type is read-only: " + ft;
+        return false;
+    }
+
+    // Automatic integrity checksum update for GPT headers ("EFI PART").
+    if (decoded.templateName == "gpt" && len >= 92u && std::memcmp(buf, "EFI PART", 8) == 0) {
+        const uint32_t hdrSize = le32(buf + 12);
+        if (hdrSize >= 92u && hdrSize <= len) {
+            buf[16] = buf[17] = buf[18] = buf[19] = 0;
+            const uint32_t crc = templateIeeeCrc32(buf, hdrSize);
+            buf[16] = static_cast<uint8_t>(crc & 0xFFu);
+            buf[17] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+            buf[18] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
+            buf[19] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
+        }
+    }
+    return true;
 }
 
 } // namespace byteback

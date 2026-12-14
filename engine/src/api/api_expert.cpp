@@ -10,6 +10,8 @@
 #include "byteback_smart.h"
 #include "forensic/hex_templates.h"
 #include "forensic/nsrl_lookup.h"
+#include "forensic/sqlite_forensics.h"
+#include "crypto/byteback_sha256.h"
 #include "fs/ntfs_efs_dedup.h"
 #include "fs/partition_scanner.h"
 #include "fs/raid_detect.h"
@@ -1755,4 +1757,288 @@ bb_image_job* bb_clone_disk_raw(const char* source_id, const char* target_drive_
     job->imager->startImagingFromReader(*job->reader, target_drive_id, onProgress,
                                         byteback::ImageFormat::Raw, byteback::EwfOptions());
     return job.release();
+}
+
+namespace {
+
+std::string expertJsonEsc(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string sha256FilePartialOrFull(const std::filesystem::path& p, uint64_t fsize, bool partialOnly) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f.is_open()) return {};
+    byteback::crypto::Sha256 hasher;
+    uint8_t buf[65536];
+    if (partialOnly && fsize > 8192u) {
+        f.read(reinterpret_cast<char*>(buf), 4096);
+        hasher.update(buf, static_cast<size_t>(f.gcount()));
+        f.seekg(static_cast<std::streamoff>(fsize - 4096u), std::ios::beg);
+        f.read(reinterpret_cast<char*>(buf), 4096);
+        hasher.update(buf, static_cast<size_t>(f.gcount()));
+    } else {
+        while (f.good()) {
+            f.read(reinterpret_cast<char*>(buf), sizeof(buf));
+            const auto got = static_cast<size_t>(f.gcount());
+            if (got == 0) break;
+            hasher.update(buf, got);
+        }
+    }
+    return hasher.finalHex();
+}
+
+} // namespace
+
+int bb_extract_mobile_artifacts(const char* db_path, char* json_out, size_t json_cap) {
+    if (!db_path || db_path[0] == '\0' || !json_out || json_cap < 16) {
+        setError("bb_extract_mobile_artifacts: invalid arguments");
+        return -1;
+    }
+    byteback::forensic::MobileArtifactSummary summary;
+    std::string err;
+    if (!byteback::forensic::extractMobileArtifacts(db_path, summary, err)) {
+        setError("bb_extract_mobile_artifacts: " + err);
+        return -1;
+    }
+    if (summary.json.size() + 1u > json_cap) {
+        std::memcpy(json_out, summary.json.data(), json_cap - 1u);
+        json_out[json_cap - 1u] = '\0';
+        return 0;
+    }
+    std::memcpy(json_out, summary.json.data(), summary.json.size() + 1u);
+    return 0;
+}
+
+int bb_find_duplicates(const char* folder_path, char* json_out, size_t json_cap) {
+    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap < 16) {
+        setError("bb_find_duplicates: invalid arguments");
+        return -1;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = byteback::utf8Path(folder_path);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+        setError("bb_find_duplicates: folder does not exist");
+        return -1;
+    }
+
+    std::unordered_map<uint64_t, std::vector<fs::path>> bySize;
+    size_t visited = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) { ec.clear(); continue; }
+        if (entry.is_symlink(ec) || !entry.is_regular_file(ec)) continue;
+        const uint64_t sz = entry.file_size(ec);
+        if (ec || sz == 0) continue;
+        bySize[sz].push_back(entry.path());
+        if (++visited >= 200000u) break;
+    }
+
+    struct DupGroup {
+        std::string hash;
+        uint64_t size = 0;
+        std::vector<std::string> files;
+    };
+    std::vector<DupGroup> groups;
+    uint64_t totalWasted = 0;
+    size_t totalDupFiles = 0;
+
+    for (const auto& kv : bySize) {
+        if (kv.second.size() < 2u) continue;
+        std::unordered_map<std::string, std::vector<fs::path>> byPartial;
+        for (const auto& p : kv.second) {
+            const std::string ph = sha256FilePartialOrFull(p, kv.first, true);
+            if (!ph.empty()) byPartial[ph].push_back(p);
+        }
+        for (const auto& pkv : byPartial) {
+            if (pkv.second.size() < 2u) continue;
+            std::unordered_map<std::string, std::vector<std::string>> byFull;
+            for (const auto& p : pkv.second) {
+                const std::string fh = (kv.first <= 8192u)
+                    ? pkv.first
+                    : sha256FilePartialOrFull(p, kv.first, false);
+                if (!fh.empty()) byFull[fh].push_back(byteback::pathToUtf8(p));
+            }
+            for (auto& fkv : byFull) {
+                if (fkv.second.size() < 2u) continue;
+                std::sort(fkv.second.begin(), fkv.second.end());
+                totalDupFiles += fkv.second.size() - 1u;
+                totalWasted += kv.first * static_cast<uint64_t>(fkv.second.size() - 1u);
+                groups.push_back({fkv.first, kv.first, std::move(fkv.second)});
+            }
+        }
+    }
+
+    std::sort(groups.begin(), groups.end(), [](const DupGroup& a, const DupGroup& b) {
+        return (a.size * (a.files.size() - 1u)) > (b.size * (b.files.size() - 1u));
+    });
+
+    std::string out = "{\"totalGroups\":" + std::to_string(groups.size()) +
+                      ",\"totalDuplicateFiles\":" + std::to_string(totalDupFiles) +
+                      ",\"totalWastedBytes\":" + std::to_string(totalWasted) +
+                      ",\"groups\":[";
+    const size_t limit = std::min<size_t>(groups.size(), 500u);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i > 0) out += ",";
+        const uint64_t wasted = groups[i].size * static_cast<uint64_t>(groups[i].files.size() - 1u);
+        out += "{\"sha256\":\"" + groups[i].hash +
+               "\",\"size\":" + std::to_string(groups[i].size) +
+               ",\"wastedBytes\":" + std::to_string(wasted) + ",\"files\":[";
+        for (size_t k = 0; k < groups[i].files.size(); ++k) {
+            if (k > 0) out += ",";
+            out += "\"" + expertJsonEsc(groups[i].files[k]) + "\"";
+        }
+        out += "]}";
+    }
+    out += "]}";
+    if (out.size() + 1u > json_cap) {
+        std::memcpy(json_out, out.data(), json_cap - 1u);
+        json_out[json_cap - 1u] = '\0';
+        return 0;
+    }
+    std::memcpy(json_out, out.data(), out.size() + 1u);
+    return 0;
+}
+
+int bb_analyze_folder_space(const char* folder_path, char* json_out, size_t json_cap) {
+    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap < 16) {
+        setError("bb_analyze_folder_space: invalid arguments");
+        return -1;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = byteback::utf8Path(folder_path);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+        setError("bb_analyze_folder_space: folder does not exist");
+        return -1;
+    }
+
+    uint64_t totalBytes = 0;
+    uint64_t fileCount = 0;
+    std::unordered_map<std::string, uint64_t> folderBytes;
+    std::unordered_map<std::string, uint64_t> folderFiles;
+    std::unordered_map<std::string, uint64_t> extBytes;
+
+    for (const auto& entry : fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) { ec.clear(); continue; }
+        if (entry.is_symlink(ec) || !entry.is_regular_file(ec)) continue;
+        const uint64_t sz = entry.file_size(ec);
+        if (ec) continue;
+        totalBytes += sz;
+        ++fileCount;
+
+        const fs::path rel = fs::relative(entry.path(), root, ec);
+        std::string bucket = "(root)";
+        if (!ec && !rel.empty()) {
+            auto it = rel.begin();
+            auto next = it;
+            ++next;
+            if (next != rel.end()) bucket = byteback::pathToUtf8(*it);
+        }
+        folderBytes[bucket] += sz;
+        folderFiles[bucket] += 1u;
+
+        std::string ext = entry.path().extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext.empty()) ext = "(none)";
+        extBytes[ext] += sz;
+        if (fileCount >= 300000u) break;
+    }
+
+    std::vector<std::pair<std::string, uint64_t>> sortedFolders(folderBytes.begin(), folderBytes.end());
+    std::sort(sortedFolders.begin(), sortedFolders.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::vector<std::pair<std::string, uint64_t>> sortedExts(extBytes.begin(), extBytes.end());
+    std::sort(sortedExts.begin(), sortedExts.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    std::string out = "{\"root\":\"" + expertJsonEsc(folder_path) +
+                      "\",\"totalBytes\":" + std::to_string(totalBytes) +
+                      ",\"fileCount\":" + std::to_string(fileCount) + ",\"folders\":[";
+    const size_t fLim = std::min<size_t>(sortedFolders.size(), 100u);
+    for (size_t i = 0; i < fLim; ++i) {
+        if (i > 0) out += ",";
+        out += "{\"name\":\"" + expertJsonEsc(sortedFolders[i].first) +
+               "\",\"bytes\":" + std::to_string(sortedFolders[i].second) +
+               ",\"files\":" + std::to_string(folderFiles[sortedFolders[i].first]) + "}";
+    }
+    out += "],\"byExtension\":[";
+    const size_t eLim = std::min<size_t>(sortedExts.size(), 50u);
+    for (size_t i = 0; i < eLim; ++i) {
+        if (i > 0) out += ",";
+        out += "{\"ext\":\"" + expertJsonEsc(sortedExts[i].first) +
+               "\",\"bytes\":" + std::to_string(sortedExts[i].second) + "}";
+    }
+    out += "]}";
+    if (out.size() + 1u > json_cap) {
+        std::memcpy(json_out, out.data(), json_cap - 1u);
+        json_out[json_cap - 1u] = '\0';
+        return 0;
+    }
+    std::memcpy(json_out, out.data(), out.size() + 1u);
+    return 0;
+}
+
+int bb_patch_hex_template_field(const char* source_id, uint64_t struct_offset,
+                                const char* template_name, const char* field_name,
+                                const char* new_value, const char* undo_backup_path) {
+    if (!source_id || !template_name || !field_name || !new_value || !undo_backup_path) {
+        setError("bb_patch_hex_template_field: null argument");
+        return -1;
+    }
+    // Read 4096 bytes (covers all 23 filesystem/boot/superblock templates including 1376-byte UFS).
+    std::vector<uint8_t> buf(4096u, 0);
+    uint32_t got = 0;
+    if (bb_read_source_range(source_id, struct_offset, static_cast<uint32_t>(buf.size()),
+                             buf.data(), &got) != 0 || got == 0) {
+        return -1;
+    }
+    buf.resize(got);
+    const std::vector<uint8_t> before = buf;
+
+    std::string err;
+    if (!byteback::encodeHexTemplateField(template_name, field_name, new_value,
+                                          buf.data(), static_cast<uint32_t>(buf.size()), err)) {
+        setError("bb_patch_hex_template_field: " + err);
+        return -1;
+    }
+
+    // Compute minimal dirty span so undo backup & write touch only changed bytes (including GPT CRC).
+    size_t firstDiff = buf.size();
+    size_t lastDiff = 0;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        if (buf[i] != before[i]) {
+            if (firstDiff == buf.size()) firstDiff = i;
+            lastDiff = i + 1u;
+        }
+    }
+    if (firstDiff >= lastDiff) {
+        // Value unchanged: write a 1-byte no-op undo backup or return cleanly.
+        return 0;
+    }
+    return bb_apply_sector_patch(source_id, struct_offset + firstDiff,
+                                 buf.data() + firstDiff,
+                                 static_cast<uint32_t>(lastDiff - firstDiff),
+                                 undo_backup_path);
 }

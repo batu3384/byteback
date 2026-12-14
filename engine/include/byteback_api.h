@@ -1003,6 +1003,38 @@ int bb_restore_sector_patch_undo(const char* source_id, const char* undo_backup_
 bb_image_job* bb_clone_disk_raw(const char* source_id, const char* target_drive_id,
                                 int read_timeout_ms, bb_image_progress_cb cb, void* user);
 
+/*
+ * Parse a mobile/SQLite database (iOS sms.db, AddressBook.sqlitedb,
+ * CallHistory.storedata, WhatsApp ChatStorage.sqlite / msgstore.db, or generic
+ * SQLite) extracting both live rows and deleted freeblock/unallocated/freelist/WAL
+ * records into a UTF-8 JSON document. Returns 0 on success, -1 on error.
+ */
+int bb_extract_mobile_artifacts(const char* db_path, char* json_out, size_t json_cap);
+
+/*
+ * Scan `folder_path` recursively for exact duplicate files (size bucket ->
+ * 4 KiB head/tail partial SHA-256 -> full SHA-256) and write a UTF-8 JSON report
+ * with groups and wasted byte totals. Returns 0 on success, -1 on error.
+ */
+int bb_find_duplicates(const char* folder_path, char* json_out, size_t json_cap);
+
+/*
+ * Analyze directory space usage recursively under `folder_path`, returning top
+ * folders and per-extension byte totals as UTF-8 JSON. Returns 0 on success, -1 on error.
+ */
+int bb_analyze_folder_space(const char* folder_path, char* json_out, size_t json_cap);
+
+/*
+ * Interactive template-guided hex field patcher: reads the structure at
+ * `struct_offset` in `source_id`, encodes `new_value` into `field_name` of
+ * `template_name` (automatically recalculating GPT header CRC-32 when patching
+ * "gpt"), writes a CRC-32-verified undo backup to `undo_backup_path`, and commits
+ * safely via bb_apply_sector_patch (refuses active Windows system disk).
+ */
+int bb_patch_hex_template_field(const char* source_id, uint64_t struct_offset,
+                                const char* template_name, const char* field_name,
+                                const char* new_value, const char* undo_backup_path);
+
 // error strings
 /*
  * Return the most recent error string for the calling thread.

@@ -1210,6 +1210,7 @@ constexpr const char kLayeredPrefix[] = "layered:";
 constexpr const char kRawVssPrefix[] = "rawvss:";
 constexpr const char kIosBackupPrefix[] = "iosbackup:";
 constexpr const char kAndroidPrefix[] = "android:";
+constexpr const char kAndroidAbPrefix[] = "androidab:";
 constexpr const char kEcryptFsPrefix[] = "ecryptfs:";
 constexpr const char kFusionPrefix[] = "fusion:";
 constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
@@ -1278,6 +1279,7 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kRawVssPrefix) ||
            startsWithNoCase(sourceId, kIosBackupPrefix) ||
            startsWithNoCase(sourceId, kAndroidPrefix) ||
+           startsWithNoCase(sourceId, kAndroidAbPrefix) ||
            startsWithNoCase(sourceId, kEcryptFsPrefix) ||
            startsWithNoCase(sourceId, kFusionPrefix) ||
            isLiveVssPath(sourceId);
@@ -1509,6 +1511,16 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     if (startsWithNoCase(sourceId, kAndroidPrefix)) {
         const std::string body = sourceId.substr(sizeof(kAndroidPrefix) - 1);
         return byteback::assembleAndroidSourceVolume(body, err);
+    }
+    if (startsWithNoCase(sourceId, kAndroidAbPrefix)) {
+        std::string body = sourceId.substr(sizeof(kAndroidAbPrefix) - 1);
+        std::string pwd;
+        const size_t sep = body.find("|pass=");
+        if (sep != std::string::npos) {
+            pwd = body.substr(sep + 6);
+            body.resize(sep);
+        }
+        return byteback::assembleAndroidAbVolume(body, pwd, err);
     }
     if (startsWithNoCase(sourceId, kRawVssPrefix)) {
         // Format: "rawvss:<volOff>:<storeGuidHex>|<baseSourceId>"

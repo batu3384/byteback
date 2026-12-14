@@ -19,6 +19,14 @@
 #include <cstring>
 #include <memory>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winsvc.h>
+#endif
+
 #include "app_version.h"
 #include "byteback_api.h"
 #include "diagnostics.h"
@@ -648,10 +656,154 @@ int runScanSmoke(const QString& imagePath)
     return 0;
 }
 
+#ifdef _WIN32
+constexpr wchar_t kVaultServiceName[] = L"BytebackVaultService";
+constexpr wchar_t kVaultServiceDisplay[] = L"Byteback Recovery Vault & Health Monitor";
+
+SERVICE_STATUS_HANDLE g_svcStatusHandle = nullptr;
+SERVICE_STATUS g_svcStatus{};
+QCoreApplication* g_svcApp = nullptr;
+
+void WINAPI vaultServiceCtrlHandler(DWORD ctrlCode)
+{
+    if (ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) {
+        g_svcStatus.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
+        if (g_svcApp) {
+            QMetaObject::invokeMethod(g_svcApp, &QCoreApplication::quit, Qt::QueuedConnection);
+        }
+    }
+}
+
+void WINAPI vaultServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/)
+{
+    g_svcStatusHandle = RegisterServiceCtrlHandlerW(kVaultServiceName, vaultServiceCtrlHandler);
+    if (!g_svcStatusHandle) return;
+
+    g_svcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svcStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svcStatus.dwCurrentState = SERVICE_RUNNING;
+    g_svcStatus.dwWin32ExitCode = NO_ERROR;
+    SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
+
+    int fakeArgc = 1;
+    char appName[] = "byteback-shell";
+    char* fakeArgv[] = { appName, nullptr };
+    QCoreApplication svcApp(fakeArgc, fakeArgv);
+    QCoreApplication::setOrganizationName(QStringLiteral("Byteback"));
+    QCoreApplication::setApplicationName(QStringLiteral("Byteback"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(BYTEBACK_APP_VERSION));
+    g_svcApp = &svcApp;
+
+    byteback::shell::HealthVaultService vaultSvc(nullptr, QString(), true);
+    svcApp.exec();
+    g_svcApp = nullptr;
+
+    g_svcStatus.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
+}
+
+int installWindowsVaultService()
+{
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+        std::fprintf(stderr, "SERVICE_INSTALL_FAIL cannot resolve executable path\n");
+        return 1;
+    }
+    const std::wstring binCmd = std::wstring(L"\"") + exePath + L"\" --vault-service";
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        std::fprintf(stderr, "SERVICE_INSTALL_FAIL OpenSCManager failed (admin rights required, err=%lu)\n",
+                     static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    SC_HANDLE svc = CreateServiceW(
+        scm, kVaultServiceName, kVaultServiceDisplay,
+        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+        binCmd.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (!svc && GetLastError() == ERROR_SERVICE_EXISTS) {
+        svc = OpenServiceW(scm, kVaultServiceName, SERVICE_CHANGE_CONFIG | SERVICE_START);
+        if (svc) {
+            ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                 SERVICE_ERROR_NORMAL, binCmd.c_str(),
+                                 nullptr, nullptr, nullptr, nullptr, nullptr, kVaultServiceDisplay);
+        }
+    }
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        std::fprintf(stderr, "SERVICE_INSTALL_FAIL CreateService failed (err=%lu)\n",
+                     static_cast<unsigned long>(err));
+        return 1;
+    }
+    StartServiceW(svc, 0, nullptr);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    std::printf("SERVICE_INSTALLED=%ls\n", kVaultServiceName);
+    return 0;
+}
+
+int uninstallWindowsVaultService()
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        std::fprintf(stderr, "SERVICE_UNINSTALL_FAIL OpenSCManager failed (admin rights required, err=%lu)\n",
+                     static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kVaultServiceName, SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
+            std::printf("SERVICE_UNINSTALLED=%ls\n", kVaultServiceName);
+            return 0;
+        }
+        std::fprintf(stderr, "SERVICE_UNINSTALL_FAIL OpenService failed (err=%lu)\n",
+                     static_cast<unsigned long>(err));
+        return 1;
+    }
+    SERVICE_STATUS st{};
+    ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    const BOOL delOk = DeleteService(svc);
+    const DWORD err = GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!delOk && err != ERROR_SERVICE_MARKED_FOR_DELETE) {
+        std::fprintf(stderr, "SERVICE_UNINSTALL_FAIL DeleteService failed (err=%lu)\n",
+                     static_cast<unsigned long>(err));
+        return 1;
+    }
+    std::printf("SERVICE_UNINSTALLED=%ls\n", kVaultServiceName);
+    return 0;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--install-service") == 0) {
+            return installWindowsVaultService();
+        }
+        if (std::strcmp(argv[i], "--uninstall-service") == 0) {
+            return uninstallWindowsVaultService();
+        }
+        if (std::strcmp(argv[i], "--vault-service") == 0) {
+            SERVICE_TABLE_ENTRYW table[] = {
+                { const_cast<LPWSTR>(kVaultServiceName), vaultServiceMain },
+                { nullptr, nullptr }
+            };
+            if (!StartServiceCtrlDispatcherW(table)) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+#endif
     // Qt 6.8.3 ships its Fluent implementation as FluentWinUI3; no "Fluent"
     // style module exists in the pinned toolchain.
     QQuickStyle::setStyle("FluentWinUI3");

@@ -59,4 +59,17 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(
 std::shared_ptr<VirtualVolume> assembleLogicalFolderVolume(
     const std::string& folderDir, const std::string& volumeLabel, std::string& errOut);
 
+struct IosUsbDevice {
+    std::string udid;
+    std::string name;
+};
+
+// Detect connected USB iOS devices via libimobiledevice (`idevice_id -l`) if
+// installed on the host. Never blocks > 2s; returns empty list when absent.
+std::vector<IosUsbDevice> listConnectedIosUsbDevices();
+
+// Trigger a local backup of a connected USB iOS device using `idevicebackup2`
+// when installed. Returns true on success.
+bool triggerIosUsbBackup(const std::string& udid, const std::string& destDir, std::string& errOut);
+
 } // namespace byteback

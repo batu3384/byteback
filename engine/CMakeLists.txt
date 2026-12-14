@@ -221,6 +221,7 @@ set(CORE_SOURCES
   src/forensic/audit_logger.cpp
   src/forensic/hex_templates.cpp
   src/forensic/nsrl_lookup.cpp
+  src/forensic/sqlite_forensics.cpp
   src/recovery/recovery_engine.cpp
   src/recovery/path_util.cpp
   src/recovery/validation.cpp
@@ -422,6 +423,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_phase_p_nas_crypto.cpp
     tests/test_phase_q_modern_fs.cpp
     tests/test_phase_r_imaging_acr.cpp
+    tests/test_phase_s_forensics.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE
