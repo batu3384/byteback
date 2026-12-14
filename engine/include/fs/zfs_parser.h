@@ -83,11 +83,40 @@ struct Blkptr {
     uint8_t type = 0;
     uint8_t level = 0;
     bool embedded = false;
+    bool encrypted = false;
+    bool authenticated = false;
     bool byteSwapped = false;
     uint64_t birth = 0;
     uint64_t fill = 0;
-    uint64_t cksum[4]{};
+    uint8_t cryptSalt[8]{};  // OpenZFS blk_pad[0] when BP_IS_ENCRYPTED
+    uint8_t cryptIv[12]{};   // OpenZFS blk_dva[2] (12 bytes) when BP_IS_ENCRYPTED
+    uint64_t cksum[4]{};     // cksum[2..3] holds 16-byte AEAD MAC when BP_IS_ENCRYPTED
 };
+
+// Multi-vdev pool descriptor: maps top-level vdev id -> (reader, partition start).
+struct ZfsVdevSource {
+    uint64_t vdevId = 0;
+    DiskReader* reader = nullptr;
+    uint64_t partStart = 0;
+};
+
+// OpenZFS native encryption dataset key (AES-128/192/256 GCM or CCM).
+struct ZfsCryptoKey {
+    std::vector<uint8_t> key; // 16, 24, or 32 bytes
+    bool useCcm = false;      // false = AES-GCM (OpenZFS default), true = AES-CCM
+};
+
+// Derive an OpenZFS dataset wrapping key from passphrase + 8-byte salt + iterations
+// using PBKDF2-HMAC-SHA1 (matches OpenZFS libzfs_crypto.c).
+bool deriveZfsPassphraseKey(const std::string& passphrase, const uint8_t salt[8],
+                            uint32_t iterations, size_t keyBytes,
+                            std::vector<uint8_t>& keyOut);
+
+// Decrypt & authenticate one OpenZFS native-encrypted block (AES-128/192/256 GCM or CCM)
+// using the blkptr's 12-byte IV (blk_dva[2]) and 16-byte MAC (cksum[2..3]).
+bool zfsDecryptBlock(const Blkptr& bp, const ZfsCryptoKey& key,
+                     const uint8_t* cipher, size_t cipherLen,
+                     std::vector<uint8_t>& plainOut);
 
 void decodeBlkptr(const uint8_t raw[128], Blkptr& out);
 
@@ -164,6 +193,12 @@ struct ZfsWalkResult {
 // Full pipeline: scan uberblocks at [partStart, partStart+partSize), walk the
 // MOS into the first ZPL dataset, emit nodes. vdev 0 only.
 ZfsWalkResult walkZfs(DiskReader& reader, uint64_t partStart, uint64_t partSize);
+
+// Multi-vdev & optional native-encrypted ZFS pool walk: resolves DVAs across all
+// top-level vdevs (`dvaVdev > 0`) and decrypts encrypted blocks with `cryptoKey`.
+ZfsWalkResult walkZfsMultiVdev(const std::vector<ZfsVdevSource>& vdevs,
+                               uint64_t primaryPartSize,
+                               const ZfsCryptoKey* cryptoKey = nullptr);
 
 // Walk the best TXG plus older surviving TXG uberblocks; nodes that only
 // exist in an older transaction are emitted with deleted=true.
@@ -271,7 +306,13 @@ bool scanZfsAt(DiskReader& reader,
 // Lower-level object reader exposed for tests.
 class ZfsObjects {
 public:
-    ZfsObjects(DiskReader& reader, uint64_t partStart) : reader_(reader), partStart_(partStart) {}
+    ZfsObjects(DiskReader& reader, uint64_t partStart)
+        : reader_(reader), partStart_(partStart) {
+        vdevs_.push_back({0, &reader, partStart});
+    }
+    ZfsObjects(std::vector<ZfsVdevSource> vdevs, const ZfsCryptoKey* cryptoKey = nullptr)
+        : reader_(*vdevs.front().reader), partStart_(vdevs.front().partStart),
+          vdevs_(std::move(vdevs)), cryptoKey_(cryptoKey) {}
     // Read the block a blkptr points at; decompressed to lsize. First
     // readable DVA wins. Sets checksumOk=false when the checksum mismatches.
     bool readBlock(const Blkptr& bp, std::vector<uint8_t>& out, bool* checksumOk = nullptr) const;
@@ -282,6 +323,8 @@ public:
 private:
     DiskReader& reader_;
     uint64_t partStart_;
+    std::vector<ZfsVdevSource> vdevs_;
+    const ZfsCryptoKey* cryptoKey_ = nullptr;
 };
 
 } // namespace zfs

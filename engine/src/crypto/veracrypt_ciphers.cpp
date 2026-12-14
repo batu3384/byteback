@@ -1,6 +1,8 @@
 #include "crypto/veracrypt_ciphers.h"
 #include "crypto/byteback_aes.h"
 
+#include <mbedtls/camellia.h>
+
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -605,6 +607,34 @@ void xtsTwofish256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
     }
 }
 
+void camellia256EncryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
+    mbedtls_camellia_context ctx;
+    mbedtls_camellia_init(&ctx);
+    mbedtls_camellia_setkey_enc(&ctx, key, 256);
+    mbedtls_camellia_crypt_ecb(&ctx, MBEDTLS_CAMELLIA_ENCRYPT, in, out);
+    mbedtls_camellia_free(&ctx);
+}
+
+void camellia256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
+    mbedtls_camellia_context ctx;
+    mbedtls_camellia_init(&ctx);
+    mbedtls_camellia_setkey_dec(&ctx, key, 256);
+    mbedtls_camellia_crypt_ecb(&ctx, MBEDTLS_CAMELLIA_DECRYPT, in, out);
+    mbedtls_camellia_free(&ctx);
+}
+
+void xtsCamellia256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
+                                uint32_t cipherBlock, const uint8_t* in, uint8_t* out,
+                                size_t len, bool encrypt) {
+    if (encrypt) {
+        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
+                               camellia256EncryptBlock, camellia256EncryptBlock);
+    } else {
+        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
+                               camellia256EncryptBlock, camellia256DecryptBlock);
+    }
+}
+
 bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t keyLen,
                               const uint8_t tweak[16], uint32_t cipherBlock,
                               const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
@@ -620,13 +650,15 @@ bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t
             xtsAes256CryptAtBlock(pair, tweak, cipherBlock, src, dst, len, enc);
         } else if (kind == 1) {
             xtsSerpent256CryptAtBlock(pair, tweak, cipherBlock, src, dst, len, enc);
-        } else {
+        } else if (kind == 2) {
             xtsTwofish256CryptAtBlock(pair, tweak, cipherBlock, src, dst, len, enc);
+        } else {
+            xtsCamellia256CryptAtBlock(pair, tweak, cipherBlock, src, dst, len, enc);
         }
         scrubLocal(pair, sizeof(pair));
     };
 
-    // VeraCrypt cipher-cascade ordering (0=AES, 1=Serpent, 2=Twofish):
+    // VeraCrypt cipher-cascade ordering (0=AES, 1=Serpent, 2=Twofish, 3=Camellia):
     // Each cascade specifies stages in encrypt order (innermost first); decrypt runs reverse.
     int stages[3]{};
     int count = 1;
@@ -634,9 +666,11 @@ bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t
         case VeraCryptCipher::Aes:               stages[0] = 0; count = 1; break;
         case VeraCryptCipher::Serpent:           stages[0] = 1; count = 1; break;
         case VeraCryptCipher::Twofish:           stages[0] = 2; count = 1; break;
+        case VeraCryptCipher::Camellia:          stages[0] = 3; count = 1; break;
         case VeraCryptCipher::AesTwofish:        stages[0] = 0; stages[1] = 2; count = 2; break;
         case VeraCryptCipher::SerpentAes:        stages[0] = 1; stages[1] = 0; count = 2; break;
         case VeraCryptCipher::TwofishSerpent:    stages[0] = 2; stages[1] = 1; count = 2; break;
+        case VeraCryptCipher::CamelliaSerpent:   stages[0] = 3; stages[1] = 1; count = 2; break;
         case VeraCryptCipher::AesTwofishSerpent: stages[0] = 0; stages[1] = 2; stages[2] = 1; count = 3; break;
         case VeraCryptCipher::SerpentTwofishAes: stages[0] = 1; stages[1] = 2; stages[2] = 0; count = 3; break;
     }

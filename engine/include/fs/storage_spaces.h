@@ -149,6 +149,17 @@ bool buildPool(const Database& db, Pool& out, std::string& err);
 // the partition itself). False when no partition is found.
 bool findPartition(DiskReader& reader, uint64_t& startOut, uint64_t& sizeOut);
 
+struct JournalOverlayEntry {
+    uint64_t virtualOffset = 0;
+    uint64_t seq = 0;
+    std::vector<uint8_t> data;
+};
+
+// Parse committed dirty-stripe journal records ("SJRN") from a Storage Spaces
+// journal slab or buffer. Each record is CRC-32 verified; higher `seq` wins.
+bool parseParityJournalRecords(const uint8_t* buf, size_t len,
+                               std::vector<JournalOverlayEntry>& out);
+
 } // namespace sspaces
 
 // Scan member disks, assemble the pool, and return the user data space as a

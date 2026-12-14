@@ -186,6 +186,8 @@ DiskReader::DiskCipherMode cipherToDiskMode(crypto::VeraCryptCipher cipher) {
         case crypto::VeraCryptCipher::TwofishSerpent:    return DiskReader::DiskCipherMode::VeraCryptTwofishSerpent;
         case crypto::VeraCryptCipher::AesTwofishSerpent: return DiskReader::DiskCipherMode::VeraCryptAesTwofishSerpent;
         case crypto::VeraCryptCipher::SerpentTwofishAes: return DiskReader::DiskCipherMode::VeraCryptSerpentTwofishAes;
+        case crypto::VeraCryptCipher::Camellia:          return DiskReader::DiskCipherMode::VeraCryptCamellia;
+        case crypto::VeraCryptCipher::CamelliaSerpent:   return DiskReader::DiskCipherMode::VeraCryptCamelliaSerpent;
     }
     return DiskReader::DiskCipherMode::Xts;
 }
@@ -326,9 +328,11 @@ VeraCryptUnlockResult unlockVeraCryptWithOptions(DiskReader& reader, const std::
         crypto::VeraCryptCipher::Aes,
         crypto::VeraCryptCipher::Serpent,
         crypto::VeraCryptCipher::Twofish,
+        crypto::VeraCryptCipher::Camellia,
         crypto::VeraCryptCipher::AesTwofish,
         crypto::VeraCryptCipher::SerpentAes,
         crypto::VeraCryptCipher::TwofishSerpent,
+        crypto::VeraCryptCipher::CamelliaSerpent,
         crypto::VeraCryptCipher::AesTwofishSerpent,
         crypto::VeraCryptCipher::SerpentTwofishAes,
     };
@@ -342,8 +346,8 @@ VeraCryptUnlockResult unlockVeraCryptWithOptions(DiskReader& reader, const std::
             scrub(derivedKey);
             return false;
         }
-        const size_t startCi = cascades ? 3u : 0u;
-        const size_t endCi = cascades ? (sizeof(kAllCiphers) / sizeof(kAllCiphers[0])) : 3u;
+        const size_t startCi = cascades ? 4u : 0u;
+        const size_t endCi = cascades ? (sizeof(kAllCiphers) / sizeof(kAllCiphers[0])) : 4u;
         for (size_t ci = startCi; ci < endCi; ++ci) {
             if (parseValidHeaderWithKey(encryptedHeader, derivedKey.data(), kAllCiphers[ci],
                                         opts.pim, systemEnc, result, volumeOffsetBytes, hiddenHeader)) {

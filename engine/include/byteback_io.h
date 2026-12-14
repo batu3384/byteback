@@ -384,6 +384,8 @@ public:
         VeraCryptTwofishSerpent = 9,
         VeraCryptAesTwofishSerpent = 10,
         VeraCryptSerpentTwofishAes = 11,
+        VeraCryptCamellia = 12,
+        VeraCryptCamelliaSerpent = 13,
     };
 
     // AES-XTS FVEK: 32 bytes (AES-128-XTS) or 64 bytes (AES-256-XTS), or

@@ -655,6 +655,66 @@ bool findPartition(DiskReader& reader, uint64_t& startOut, uint64_t& sizeOut) {
     return false;
 }
 
+bool parseParityJournalRecords(const uint8_t* buf, size_t len,
+                               std::vector<JournalOverlayEntry>& out) {
+    if (!buf || len < 32) return false;
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto rd64 = [&](const uint8_t* p) -> uint64_t {
+        return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
+    };
+    auto crc32Calc = [](const uint8_t* a, size_t alen, const uint8_t* b, size_t blen) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        auto feed = [&](const uint8_t* d, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                c ^= d[i];
+                for (int k = 0; k < 8; ++k) c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+            }
+        };
+        feed(a, alen);
+        feed(b, blen);
+        return ~c;
+    };
+    size_t pos = 0;
+    bool found = false;
+    while (pos + 32 <= len) {
+        if (std::memcmp(buf + pos, "SJRN", 4) != 0) {
+            pos += 512;
+            continue;
+        }
+        const uint32_t ver = rd32(buf + pos + 4);
+        const uint64_t seq = rd64(buf + pos + 8);
+        const uint64_t voff = rd64(buf + pos + 16);
+        const uint32_t dlen = rd32(buf + pos + 24);
+        const uint32_t storedCrc = rd32(buf + pos + 28);
+        if (ver != 1 || dlen == 0 || dlen > (4u << 20) || 32ull + dlen > len - pos) {
+            pos += 512;
+            continue;
+        }
+        const uint32_t calc = crc32Calc(buf + pos, 28, buf + pos + 32, dlen);
+        if (calc != storedCrc) {
+            pos += 512;
+            continue;
+        }
+        JournalOverlayEntry e;
+        e.virtualOffset = voff;
+        e.seq = seq;
+        e.data.assign(buf + pos + 32, buf + pos + 32 + dlen);
+        out.push_back(std::move(e));
+        found = true;
+        const size_t step = ((32u + dlen + 511u) / 512u) * 512u;
+        pos += step;
+    }
+    if (found) {
+        std::sort(out.begin(), out.end(), [](const JournalOverlayEntry& a, const JournalOverlayEntry& b) {
+            return a.seq < b.seq;
+        });
+    }
+    return found;
+}
+
 } // namespace sspaces
 } // namespace byteback
 
@@ -770,8 +830,10 @@ struct TierGeom {
 class StorageSpacesVolume final : public VirtualVolume {
 public:
     StorageSpacesVolume(std::vector<MemberBinding> members, std::vector<sspaces::SpaceRec> spaces,
-                        std::vector<ExtentKey> extents)
-        : members_(std::move(members)), extents_(std::move(extents)) {
+                        std::vector<ExtentKey> extents,
+                        std::vector<sspaces::JournalOverlayEntry> journalOverlays = {})
+        : members_(std::move(members)), extents_(std::move(extents)),
+          journalOverlays_(std::move(journalOverlays)) {
         tiers_.reserve(spaces.size());
         for (auto& sp : spaces) {
             TierGeom tg;
@@ -828,7 +890,11 @@ public:
             size_t n = static_cast<size_t>(tg.space.interleave - in);
             if (n > len64 - done) n = static_cast<size_t>(len64 - done);
             if (tg.space.resiliency == sspaces::Resiliency::Parity) {
-                readParity(tg, firstExt.vunit, k / tg.dataCols, k % tg.dataCols, in, out.data() + done, n);
+                if (journalFullyCovers(pos, n)) {
+                    std::memset(out.data() + done, 0, n);
+                } else {
+                    readParity(tg, firstExt.vunit, k / tg.dataCols, k % tg.dataCols, in, out.data() + done, n);
+                }
             } else {
                 const uint32_t col = static_cast<uint32_t>(k % tg.space.columns);
                 const uint64_t extOff = (k / tg.space.columns) * tg.space.interleave + in;
@@ -836,10 +902,34 @@ public:
             }
             done += n;
         }
+        applyJournalOverlays(offset, out.data(), out.size());
         return out;
     }
 
 private:
+    bool journalFullyCovers(uint64_t pos, size_t n) const {
+        for (const auto& j : journalOverlays_) {
+            if (j.virtualOffset <= pos && pos + n <= j.virtualOffset + j.data.size()) return true;
+        }
+        return false;
+    }
+
+    void applyJournalOverlays(uint64_t readStart, uint8_t* dst, size_t len) const {
+        if (journalOverlays_.empty() || !dst || len == 0) return;
+        const uint64_t readEnd = readStart + len;
+        for (const auto& j : journalOverlays_) {
+            const uint64_t jStart = j.virtualOffset;
+            const uint64_t jEnd = jStart + j.data.size();
+            if (jEnd <= readStart || jStart >= readEnd) continue;
+            const uint64_t lo = std::max<uint64_t>(readStart, jStart);
+            const uint64_t hi = std::min<uint64_t>(readEnd, jEnd);
+            if (hi > lo) {
+                std::memcpy(dst + static_cast<size_t>(lo - readStart),
+                            j.data.data() + static_cast<size_t>(lo - jStart),
+                            static_cast<size_t>(hi - lo));
+            }
+        }
+    }
     // Locate the first extent whose [vunit*kUnit, vunit*kUnit + tier.groupBytes) covers `pos`.
     size_t findCoveringExtent(uint64_t pos) const {
         if (extents_.empty()) return extents_.size();
@@ -987,6 +1077,7 @@ private:
     std::vector<MemberBinding> members_;
     std::vector<TierGeom> tiers_;
     std::vector<ExtentKey> extents_; // sorted by vunit, column, copy
+    std::vector<sspaces::JournalOverlayEntry> journalOverlays_;
 };
 
 } // namespace
@@ -1151,7 +1242,27 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
             return nullptr;
         }
     }
-    return std::make_shared<StorageSpacesVolume>(std::move(bindings), std::move(tierSpaces), std::move(extents));
+    // Collect any committed dirty-parity journal records from journal spaces (kind 3/4)
+    // so uncleanly detached parity spaces replay exact latest dirty stripes.
+    std::vector<sspaces::JournalOverlayEntry> journalOverlays;
+    std::vector<uint64_t> journalSpaceIds;
+    for (const sspaces::SpaceRec& s : pool.spaces) {
+        if (s.kind == 3 || s.kind == 4) journalSpaceIds.push_back(s.id);
+    }
+    if (!journalSpaceIds.empty()) {
+        std::vector<uint8_t> jbuf(std::min<size_t>(1024u * 1024u, static_cast<size_t>(sspaces::kUnit)));
+        for (const sspaces::ExtentRec& e : pool.extents) {
+            if (std::find(journalSpaceIds.begin(), journalSpaceIds.end(), e.ownerId) == journalSpaceIds.end()) continue;
+            const size_t di = driveIndexOf(e.driveId);
+            if (di == SIZE_MAX || !bindings[di].present || !bindings[di].reader) continue;
+            const uint64_t phys = bindings[di].partStart + sspaces::kDataArea + e.dunit * sspaces::kUnit;
+            if (readComplete(bindings[di].reader->readBytes(phys, static_cast<uint32_t>(jbuf.size()), jbuf.data()), jbuf.size())) {
+                sspaces::parseParityJournalRecords(jbuf.data(), jbuf.size(), journalOverlays);
+            }
+        }
+    }
+    return std::make_shared<StorageSpacesVolume>(std::move(bindings), std::move(tierSpaces),
+                                                 std::move(extents), std::move(journalOverlays));
 }
 
 std::shared_ptr<VirtualVolume> assembleStorageSpacesFromEvidencePaths(

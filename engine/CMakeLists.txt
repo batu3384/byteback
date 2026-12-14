@@ -185,6 +185,7 @@ set(CORE_SOURCES
   src/fs/raid_layout.cpp
   src/fs/raid_detect.cpp
   src/fs/xfs_parser.cpp
+  src/fs/ufs_parser.cpp
   src/fs/vmfs_parser.cpp
   src/fs/btrfs_parser.cpp
   src/imager/disk_imager.cpp
@@ -410,6 +411,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_luks.cpp
     tests/test_veracrypt.cpp
     tests/test_mobile_network.cpp
+    tests/test_phase_k_enterprise.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE

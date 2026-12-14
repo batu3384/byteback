@@ -108,7 +108,17 @@ void decodeBlkptr(const uint8_t raw[128], Blkptr& out) {
     out.checksum = static_cast<uint8_t>((prop >> 40) & 0xFF);
     out.type = static_cast<uint8_t>((prop >> 48) & 0xFF);
     out.level = static_cast<uint8_t>((prop >> 56) & 0x1F);
+    out.encrypted = ((prop >> 61) & 1) != 0;
+    out.authenticated = ((prop >> 62) & 1) != 0;
     out.byteSwapped = ((prop >> 63) & 1) != 0;
+    std::memcpy(out.cryptSalt, raw + 56, 8);
+    if (out.encrypted) {
+        // OpenZFS zio_crypt_decode_params_bp: 12-byte IV stored in blk_dva[2] (bytes 32..43).
+        std::memcpy(out.cryptIv, raw + 32, 12);
+        out.dvaAsize[2] = 0; // dva[2] holds IV, not a 3rd DVA copy
+    } else {
+        std::memset(out.cryptIv, 0, sizeof(out.cryptIv));
+    }
     out.birth = rdLe64(raw + 64);
     out.fill = rdLe64(raw + 72);
     for (int i = 0; i < 4; ++i) out.cksum[i] = rdLe64(raw + 80 + i * 8);

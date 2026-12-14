@@ -288,6 +288,21 @@ const FieldDef kLuks[] = {
     {"UUID", 168, 40, FieldType::Ascii},
 };
 
+const FieldDef kUfsSuperblock[] = {
+    {"Superblock offset (fs_sblkno)", 8, 4, FieldType::U32LE},
+    {"Cylinder group offset (fs_cblkno)", 12, 4, FieldType::U32LE},
+    {"Inode table offset (fs_iblkno)", 16, 4, FieldType::U32LE},
+    {"Cylinder group count (fs_ncg)", 44, 4, FieldType::U32LE},
+    {"Block size (fs_bsize)", 48, 4, FieldType::U32LE},
+    {"Fragment size (fs_fsize)", 52, 4, FieldType::U32LE},
+    {"Fragments per block (fs_frag)", 56, 4, FieldType::U32LE},
+    {"Inodes per CG (fs_ipg)", 184, 4, FieldType::U32LE},
+    {"Fragments per CG (fs_fpg)", 188, 4, FieldType::U32LE},
+    {"Volume name (fs_volname)", 680, 32, FieldType::Ascii},
+    {"UFS2 total fragments (fs_size)", 1088, 8, FieldType::U64LE},
+    {"Magic (fs_magic)", 1372, 4, FieldType::Hex},
+};
+
 const FieldDef kGpt[] = {
     {"Signature", 0, 8, FieldType::Ascii},
     {"Revision", 8, 4, FieldType::Hex},
@@ -408,6 +423,7 @@ HexTemplateResult decodeHexTemplate(const uint8_t* data, uint32_t len, const cha
     if (name == "apfs_nxsb") return decodeFields(name.c_str(), data, len, kApfsNxsb, ARRAY_LEN(kApfsNxsb));
     if (name == "bitlocker_fve") return decodeFields(name.c_str(), data, len, kBitlockerFve, ARRAY_LEN(kBitlockerFve));
     if (name == "luks") return decodeFields(name.c_str(), data, len, kLuks, ARRAY_LEN(kLuks));
+    if (name == "ufs_superblock") return decodeFields(name.c_str(), data, len, kUfsSuperblock, ARRAY_LEN(kUfsSuperblock));
     if (name == "gpt") return decodeFields(name.c_str(), data, len, kGpt, ARRAY_LEN(kGpt));
     if (name == "mbr") return decodeFields(name.c_str(), data, len, kMbr, ARRAY_LEN(kMbr));
     if (name == "refs_boot") return decodeFields(name.c_str(), data, len, kRefsBoot, ARRAY_LEN(kRefsBoot));
@@ -492,6 +508,8 @@ HexTemplateResult detectHexTemplate(const uint8_t* data, uint32_t len)
         if (peOff + 4 <= len && bytesAt(data, len, peOff, "PE\0\0", 4))
             return decodeHexTemplate(data, len, "pe");
     }
+    if (len >= 1376 && (le32(data + 1372) == 0x19540119u || le32(data + 1372) == 0x00011954u))
+        return decodeHexTemplate(data, len, "ufs_superblock");
     if (len >= 58 && le16(data + 56) == 0xEF53)
         return decodeHexTemplate(data, len, "ext4_superblock");
     if (bytesAt(data, len, 82, "FAT32   ", 8))

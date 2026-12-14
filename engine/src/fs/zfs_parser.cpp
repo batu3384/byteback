@@ -8,6 +8,9 @@
 #include "lz4.h"
 #include "zlib.h"
 #include "zstd.h"
+#include <mbedtls/ccm.h>
+#include <mbedtls/gcm.h>
+#include <mbedtls/pkcs5.h>
 
 #include <algorithm>
 #include <cstring>
@@ -71,27 +74,54 @@ bool parseDnode(const uint8_t slot[512], Dnode& dn) {
 class ObjsetReader {
 public:
     ObjsetReader(DiskReader& reader, uint64_t partStart)
-        : reader_(reader), partStart_(partStart) {}
+        : reader_(reader), partStart_(partStart) {
+        vdevs_.push_back({0, &reader, partStart});
+    }
+    ObjsetReader(std::vector<ZfsVdevSource> vdevs, const ZfsCryptoKey* cryptoKey = nullptr)
+        : reader_(*vdevs.front().reader), partStart_(vdevs.front().partStart),
+          vdevs_(std::move(vdevs)), cryptoKey_(cryptoKey) {}
 
-    // Read and decompress the block a blkptr points at. Uses the first DVA
-    // copy that reads cleanly.
+    const ZfsVdevSource* findVdev(uint64_t vdevId) const {
+        for (const auto& v : vdevs_) {
+            if (v.vdevId == vdevId && v.reader) return &v;
+        }
+        return nullptr;
+    }
+
+    // Read and decompress the block a blkptr points at. Supports multi-vdev pools
+    // (dvaVdev >= 0) and OpenZFS native AES-GCM/CCM encrypted blocks.
     bool readBlock(const Blkptr& bp, std::vector<uint8_t>& out, bool* checksumOk) {
         if (bp.embedded || bp.byteSwapped) return false;
-        for (int d = 0; d < 3; ++d) {
+        const int maxDvas = bp.encrypted ? 2 : 3;
+        for (int d = 0; d < maxDvas; ++d) {
             if (bp.dvaAsize[d] == 0) continue;
-            if (bp.dvaVdev[d] != 0) continue; // single-vdev scope — raidz pools
-                                                // arrive through the volume backend
+            const ZfsVdevSource* vdev = findVdev(bp.dvaVdev[d]);
+            if (!vdev) continue;
             const uint64_t psize = bp.psize;
             if (psize == 0 || psize > (128ull << 20)) continue;
             std::vector<uint8_t> raw;
             {
-                const uint64_t phys = partStart_ + kDataStart + (bp.dvaOffset[d] << 9);
+                const uint64_t phys = vdev->partStart + kDataStart + (bp.dvaOffset[d] << 9);
                 raw.resize(static_cast<size_t>(psize));
-                if (!readComplete(reader_.readBytes(phys, static_cast<uint32_t>(psize), raw.data()), psize))
+                if (!readComplete(vdev->reader->readBytes(phys, static_cast<uint32_t>(psize), raw.data()), psize))
                     continue;
             }
             bool sumOk = true;
-            if (bp.checksum == kSumFletcher4 && bp.psize >= 8) {
+            if (bp.encrypted) {
+                if (!cryptoKey_ || cryptoKey_->key.empty()) {
+                    if (checksumOk) *checksumOk = false;
+                    return false;
+                }
+                std::vector<uint8_t> plain;
+                if (!zfsDecryptBlock(bp, *cryptoKey_, raw.data(), raw.size(), plain)) {
+                    if (d + 1 == maxDvas || bp.dvaAsize[d + 1] == 0) {
+                        if (checksumOk) *checksumOk = false;
+                        return false;
+                    }
+                    continue;
+                }
+                raw = std::move(plain);
+            } else if (bp.checksum == kSumFletcher4 && bp.psize >= 8) {
                 uint64_t sum[4];
                 fletcher4(raw.data(), raw.size(), sum);
                 sumOk = sum[0] == bp.cksum[0] && sum[1] == bp.cksum[1] &&
@@ -239,10 +269,13 @@ public:
                 }
                 std::memcpy(out.data() + done, block.data() + inBlock, static_cast<size_t>(chunk));
                 if (runs && leaf.level == 0) {
-                    for (int d = 0; d < 3; ++d) {
-                        if (leaf.dvaAsize[d] == 0 || leaf.dvaVdev[d] != 0) continue;
+                    const int maxD = leaf.encrypted ? 2 : 3;
+                    for (int d = 0; d < maxD; ++d) {
+                        if (leaf.dvaAsize[d] == 0) continue;
+                        const ZfsVdevSource* vd = findVdev(leaf.dvaVdev[d]);
+                        if (!vd) continue;
                         ZfsNode::Run r;
-                        r.physByte = partStart_ + kDataStart + (leaf.dvaOffset[d] << 9);
+                        r.physByte = vd->partStart + kDataStart + (leaf.dvaOffset[d] << 9);
                         r.physBytes = leaf.psize;
                         r.logicalBytes = leaf.lsize;
                         r.fileOffset = fileBase + blkid * dbsize;
@@ -335,6 +368,8 @@ public:
 private:
     DiskReader& reader_;
     uint64_t partStart_;
+    std::vector<ZfsVdevSource> vdevs_;
+    const ZfsCryptoKey* cryptoKey_ = nullptr;
 };
 
 // ---- ZAP enumeration -------------------------------------------------------
@@ -504,11 +539,68 @@ SaAttrs parseSaBonus(const uint8_t* bonus, size_t len,
 
 // ---- top-level walk ---------------------------------------------------------
 
-ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSize,
-                          const Uberblock& ub) {
+bool deriveZfsPassphraseKey(const std::string& passphrase, const uint8_t salt[8],
+                            uint32_t iterations, size_t keyBytes,
+                            std::vector<uint8_t>& keyOut) {
+    if (passphrase.empty() || !salt || iterations == 0 ||
+        (keyBytes != 16 && keyBytes != 24 && keyBytes != 32)) {
+        return false;
+    }
+    keyOut.assign(keyBytes, 0);
+    const int rc = mbedtls_pkcs5_pbkdf2_hmac_ext(
+        MBEDTLS_MD_SHA1,
+        reinterpret_cast<const unsigned char*>(passphrase.data()), passphrase.size(),
+        salt, 8, iterations, static_cast<uint32_t>(keyBytes), keyOut.data());
+    if (rc != 0) {
+        keyOut.clear();
+        return false;
+    }
+    return true;
+}
+
+bool zfsDecryptBlock(const Blkptr& bp, const ZfsCryptoKey& key,
+                     const uint8_t* cipher, size_t cipherLen,
+                     std::vector<uint8_t>& plainOut) {
+    if (!cipher || cipherLen == 0) return false;
+    const size_t klen = key.key.size();
+    if (klen != 16 && klen != 24 && klen != 32) return false;
+    uint8_t tag[16]{};
+    for (int w = 0; w < 2; ++w) {
+        for (int b = 0; b < 8; ++b) {
+            tag[w * 8 + b] = static_cast<uint8_t>((bp.cksum[2 + w] >> (b * 8)) & 0xFFu);
+        }
+    }
+    plainOut.assign(cipherLen, 0);
+    int rc = -1;
+    if (key.useCcm) {
+        mbedtls_ccm_context ccm;
+        mbedtls_ccm_init(&ccm);
+        if (mbedtls_ccm_setkey(&ccm, MBEDTLS_CIPHER_ID_AES, key.key.data(),
+                               static_cast<unsigned int>(klen * 8)) == 0) {
+            rc = mbedtls_ccm_auth_decrypt(&ccm, cipherLen, bp.cryptIv, 12,
+                                          nullptr, 0, cipher, plainOut.data(), tag, 16);
+        }
+        mbedtls_ccm_free(&ccm);
+    } else {
+        mbedtls_gcm_context gcm;
+        mbedtls_gcm_init(&gcm);
+        if (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key.key.data(),
+                               static_cast<unsigned int>(klen * 8)) == 0) {
+            rc = mbedtls_gcm_auth_decrypt(&gcm, cipherLen, bp.cryptIv, 12,
+                                          nullptr, 0, tag, 16, cipher, plainOut.data());
+        }
+        mbedtls_gcm_free(&gcm);
+    }
+    if (rc != 0) {
+        plainOut.clear();
+        return false;
+    }
+    return true;
+}
+
+ZfsWalkResult walkZfsWithReader(ObjsetReader& osr, const Uberblock& ub) {
     ZfsWalkResult res;
     res.txg = ub.txg;
-    ObjsetReader osr(reader, partStart);
 
     // 1. MOS root objset
     Blkptr rootbp;
@@ -672,10 +764,13 @@ ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSiz
                         node.unsupportedCodec = true;
                         continue;
                     }
-                    for (int d = 0; d < 3; ++d) {
-                        if (leaf.dvaAsize[d] == 0 || leaf.dvaVdev[d] != 0) continue;
+                    const int maxD = leaf.encrypted ? 2 : 3;
+                    for (int d = 0; d < maxD; ++d) {
+                        if (leaf.dvaAsize[d] == 0) continue;
+                        const ZfsVdevSource* vd = osr.findVdev(leaf.dvaVdev[d]);
+                        if (!vd) continue;
                         ZfsNode::Run r;
-                        r.physByte = partStart + kDataStart + (leaf.dvaOffset[d] << 9);
+                        r.physByte = vd->partStart + kDataStart + (leaf.dvaOffset[d] << 9);
                         r.physBytes = leaf.psize;
                         r.logicalBytes = leaf.lsize;
                         r.fileOffset = b * dbsize;
@@ -703,6 +798,30 @@ ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSiz
     }
     res.ok = true;
     return res;
+}
+
+ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSize,
+                        const Uberblock& ub) {
+    (void)partSize;
+    ObjsetReader osr(reader, partStart);
+    return walkZfsWithReader(osr, ub);
+}
+
+ZfsWalkResult walkZfsMultiVdev(const std::vector<ZfsVdevSource>& vdevs,
+                               uint64_t primaryPartSize,
+                               const ZfsCryptoKey* cryptoKey) {
+    ZfsWalkResult res;
+    if (vdevs.empty() || !vdevs[0].reader) {
+        res.err = "no ZFS vdevs supplied";
+        return res;
+    }
+    UberScan scan = scanUberblocks(*vdevs[0].reader, vdevs[0].partStart, primaryPartSize);
+    if (!scan.found) {
+        res.err = "no valid ZFS uberblock found";
+        return res;
+    }
+    ObjsetReader osr(vdevs, cryptoKey);
+    return walkZfsWithReader(osr, scan.best);
 }
 
 ZfsWalkResult walkZfs(DiskReader& reader, uint64_t partStart, uint64_t partSize) {
@@ -748,7 +867,7 @@ ZfsWalkResult walkZfsWithHistory(DiskReader& reader, uint64_t partStart, uint64_
 }
 
 bool ZfsObjects::readBlock(const Blkptr& bp, std::vector<uint8_t>& out, bool* checksumOk) const {
-    ObjsetReader osr(reader_, partStart_);
+    ObjsetReader osr(vdevs_, cryptoKey_);
     return osr.readBlock(bp, out, checksumOk);
 }
 

@@ -1,4 +1,5 @@
 #include "fs/partition_scanner.h"
+#include "fs/ufs_parser.h"
 #include "fs/luks.h"
 #include "fs/ldm_parser.h"
 #include <algorithm>
@@ -104,6 +105,14 @@ VolumeFsKind probeVolumeAt(DiskReader& reader, uint64_t partitionOffsetBytes, ui
                                    (static_cast<uint32_t>(fs[2]) << 16) |
                                    (static_cast<uint32_t>(fs[3]) << 24);
             if (magic == 0x2FABF15E || magic == 0x2FABF15F) return VolumeFsKind::Vmfs;
+        }
+    }
+
+    // BSD UFS1 (0x00011954) / UFS2 (0x19540119) superblock at +8 KiB / +64 KiB / +256 KiB.
+    {
+        ufs::UfsSuperblock ufsSb;
+        if (ufs::probeUfsSuperblock(reader, partitionOffsetBytes, ufsSb)) {
+            return VolumeFsKind::Ufs;
         }
     }
 

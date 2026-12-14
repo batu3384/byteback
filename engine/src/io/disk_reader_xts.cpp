@@ -18,6 +18,8 @@ bool mapVeraCryptMode(DiskReader::DiskCipherMode mode, crypto::VeraCryptCipher& 
         case DiskReader::DiskCipherMode::VeraCryptTwofishSerpent:   out = crypto::VeraCryptCipher::TwofishSerpent; return true;
         case DiskReader::DiskCipherMode::VeraCryptAesTwofishSerpent:out = crypto::VeraCryptCipher::AesTwofishSerpent; return true;
         case DiskReader::DiskCipherMode::VeraCryptSerpentTwofishAes:out = crypto::VeraCryptCipher::SerpentTwofishAes; return true;
+        case DiskReader::DiskCipherMode::VeraCryptCamellia:         out = crypto::VeraCryptCipher::Camellia; return true;
+        case DiskReader::DiskCipherMode::VeraCryptCamelliaSerpent:  out = crypto::VeraCryptCipher::CamelliaSerpent; return true;
         default: return false;
     }
 }

@@ -65,6 +65,7 @@ const char* volumeFsKindLabel(VolumeFsKind kind) {
         case VolumeFsKind::Luks: return "luks";
         case VolumeFsKind::Spaces: return "spaces";
         case VolumeFsKind::Vmfs: return "vmfs";
+        case VolumeFsKind::Ufs: return "ufs";
         default: return "unknown";
     }
 }
