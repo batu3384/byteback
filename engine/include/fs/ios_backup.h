@@ -13,6 +13,8 @@ struct LogicalFileEntry {
     std::string hostPath;     // UTF-8 host file path on disk
     uint64_t sizeBytes = 0;
     int64_t modifiedAt = 0;   // Unix epoch seconds
+    bool encrypted = false;   // true -> hostPath is AES-256-CBC encrypted (zero IV)
+    uint8_t aesKey[32]{};     // unwrapped per-file 256-bit key when encrypted
 };
 
 struct IosBackupInfo {
@@ -40,10 +42,17 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
 // (plus any caller-supplied roots for testing).
 std::vector<IosBackupInfo> discoverIosBackups(const std::vector<std::string>& extraRoots = {});
 
-// Open an unencrypted iOS local backup folder (Manifest.db + <xx>/<fileID>
-// layout) as a scannable & recoverable VirtualVolume.
+// Returns true when Manifest.plist in `backupDir` declares IsEncrypted = true.
+bool isIosBackupEncrypted(const std::string& backupDir);
+
+// Open an unencrypted OR encrypted iOS local backup folder (Manifest.db +
+// <xx>/<fileID> layout) as a scannable & recoverable VirtualVolume.
+// For encrypted iOS 10.2+ backups, `password` unlocks BackupKeyBag (double
+// PBKDF2-HMAC-SHA256/SHA1 + RFC 3394 AES-KeyWrap), decrypts Manifest.db in RAM,
+// and streams per-file AES-256-CBC decryption on demand.
 std::shared_ptr<VirtualVolume> assembleIosBackupVolume(
-    const std::string& backupDir, std::string& errOut);
+    const std::string& backupDir, std::string& errOut,
+    const std::string& password = {});
 
 // Open any local folder (e.g. pulled Android backup / logical dump) as a
 // scannable & recoverable VirtualVolume.

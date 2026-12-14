@@ -1,6 +1,10 @@
 #include "fs/ios_backup.h"
+#include "crypto/byteback_aes_kwp.h"
 #include "recovery/path_util.h"
 #include "../../third_party/sqlite3.h"
+
+#include <mbedtls/aes.h>
+#include <mbedtls/pkcs5.h>
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 
 namespace byteback {
 namespace {
@@ -167,6 +172,8 @@ struct BackingExtent {
     uint64_t isoOffset = 0;
     uint64_t byteLength = 0;
     std::string hostPath;
+    bool encrypted = false;
+    uint8_t aesKey[32]{};
 };
 
 class LogicalIsoVolume final : public VirtualVolume {
@@ -175,6 +182,13 @@ public:
                      uint64_t totalCapacity, std::string key)
         : meta_(std::move(meta)), extents_(std::move(extents)),
           capacity_(totalCapacity), key_(std::move(key)) {}
+
+    ~LogicalIsoVolume() override {
+        for (auto& ex : extents_) {
+            volatile uint8_t* p = ex.aesKey;
+            for (size_t i = 0; i < sizeof(ex.aesKey); ++i) p[i] = 0;
+        }
+    }
 
     std::vector<uint8_t> read(size_t offset, size_t len) const override {
         if (len == 0 || offset >= capacity_) return {};
@@ -211,8 +225,36 @@ public:
             const size_t take = static_cast<size_t>(std::min<uint64_t>(avail - pos, it->byteLength - rel));
             std::ifstream f(utf8Path(it->hostPath), std::ios::binary);
             if (f.is_open()) {
-                f.seekg(static_cast<std::streamoff>(rel), std::ios::beg);
-                f.read(reinterpret_cast<char*>(out.data() + pos), static_cast<std::streamsize>(take));
+                if (!it->encrypted) {
+                    f.seekg(static_cast<std::streamoff>(rel), std::ios::beg);
+                    f.read(reinterpret_cast<char*>(out.data() + pos), static_cast<std::streamsize>(take));
+                } else {
+                    // Random-access AES-256-CBC decryption (zero IV at block 0; previous ciphertext block otherwise).
+                    const uint64_t blkStart = (rel / 16ull) * 16ull;
+                    const uint64_t blkEnd = ((rel + take + 15ull) / 16ull) * 16ull;
+                    const size_t ctLen = static_cast<size_t>(blkEnd - blkStart);
+                    uint8_t iv[16]{};
+                    if (blkStart >= 16ull) {
+                        f.seekg(static_cast<std::streamoff>(blkStart - 16ull), std::ios::beg);
+                        f.read(reinterpret_cast<char*>(iv), 16);
+                    }
+                    std::vector<uint8_t> ct(ctLen, 0), pt(ctLen, 0);
+                    f.seekg(static_cast<std::streamoff>(blkStart), std::ios::beg);
+                    f.read(reinterpret_cast<char*>(ct.data()), static_cast<std::streamsize>(ctLen));
+                    const size_t got = static_cast<size_t>(f.gcount());
+                    const size_t decLen = (got / 16u) * 16u;
+                    if (decLen > 0) {
+                        mbedtls_aes_context aes;
+                        mbedtls_aes_init(&aes);
+                        if (mbedtls_aes_setkey_dec(&aes, it->aesKey, 256) == 0) {
+                            mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, decLen, iv, ct.data(), pt.data());
+                            const size_t skip = static_cast<size_t>(rel - blkStart);
+                            const size_t copyN = std::min<size_t>(take, decLen > skip ? decLen - skip : 0u);
+                            if (copyN > 0) std::memcpy(out.data() + pos, pt.data() + skip, copyN);
+                        }
+                        mbedtls_aes_free(&aes);
+                    }
+                }
             }
             pos += take;
         }
@@ -228,6 +270,372 @@ private:
     uint64_t capacity_ = 0;
     std::string key_;
 };
+
+void scrubMem(void* p, size_t n) {
+    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) q[i] = 0;
+}
+
+uint32_t rdBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
+uint32_t rdLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t rdBeN(const uint8_t* p, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+std::vector<uint8_t> decodeBase64(const std::string& in) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    int buf = 0, bits = -8;
+    for (char c : in) {
+        if (c == '=') break;
+        const int v = val(c);
+        if (v < 0) continue;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> extractPlistXmlData(const std::string& xml, const std::string& key) {
+    const std::string needle = "<key>" + key + "</key>";
+    size_t p = xml.find(needle);
+    if (p == std::string::npos) return {};
+    size_t s = xml.find("<data>", p + needle.size());
+    if (s == std::string::npos) return {};
+    s += 6;
+    size_t e = xml.find("</data>", s);
+    if (e == std::string::npos) return {};
+    return decodeBase64(xml.substr(s, e - s));
+}
+
+// Minimal self-contained binary plist ("bplist00") reader for Apple Manifest.plist & MBFile blobs.
+struct BplistReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    uint8_t offSize = 0;
+    uint8_t refSize = 0;
+    uint64_t numObjs = 0;
+    uint64_t topObj = 0;
+    uint64_t offTbl = 0;
+
+    bool init(const uint8_t* d, size_t n) {
+        if (!d || n < 40 || std::memcmp(d, "bplist00", 8) != 0) return false;
+        data = d; size = n;
+        const uint8_t* tr = d + n - 32;
+        offSize = tr[6];
+        refSize = tr[7];
+        numObjs = rdBeN(tr + 8, 8);
+        topObj = rdBeN(tr + 16, 8);
+        offTbl = rdBeN(tr + 24, 8);
+        if (offSize == 0 || offSize > 8 || refSize == 0 || refSize > 8 || numObjs == 0 ||
+            topObj >= numObjs || offTbl >= n - 32 || numObjs > (n - 32 - offTbl) / offSize) {
+            return false;
+        }
+        return true;
+    }
+
+    bool objOffset(uint64_t idx, size_t& out) const {
+        if (idx >= numObjs) return false;
+        const uint64_t off = rdBeN(data + offTbl + idx * offSize, offSize);
+        if (off < 8 || off >= offTbl) return false;
+        out = static_cast<size_t>(off);
+        return true;
+    }
+
+    bool readCount(size_t& pos, uint8_t lo, uint64_t& cntOut) const {
+        if (lo < 0x0Fu) { cntOut = lo; return true; }
+        if (pos >= offTbl) return false;
+        const uint8_t marker = data[pos++];
+        if ((marker & 0xF0u) != 0x10u) return false;
+        const size_t nbytes = size_t{1} << (marker & 0x0Fu);
+        if (nbytes > 8 || pos + nbytes > offTbl) return false;
+        cntOut = rdBeN(data + pos, nbytes);
+        pos += nbytes;
+        return true;
+    }
+
+    bool readString(uint64_t idx, std::string& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        const uint8_t m = data[pos++];
+        const uint8_t hi = m >> 4;
+        uint64_t cnt = 0;
+        if (!readCount(pos, m & 0x0Fu, cnt)) return false;
+        if (hi == 5) {
+            if (cnt > offTbl - pos) return false;
+            out.assign(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(cnt));
+            return true;
+        }
+        if (hi == 6) {
+            if (cnt > (offTbl - pos) / 2) return false;
+            out.clear();
+            for (uint64_t i = 0; i < cnt; ++i) {
+                const uint16_t ch = static_cast<uint16_t>((data[pos + i * 2] << 8) | data[pos + i * 2 + 1]);
+                if (ch < 0x80) out.push_back(static_cast<char>(ch));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool readData(uint64_t idx, std::vector<uint8_t>& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        const uint8_t m = data[pos++];
+        if ((m >> 4) != 4) return false;
+        uint64_t cnt = 0;
+        if (!readCount(pos, m & 0x0Fu, cnt) || cnt > offTbl - pos) return false;
+        out.assign(data + pos, data + pos + static_cast<size_t>(cnt));
+        return true;
+    }
+
+    bool readInt(uint64_t idx, uint64_t& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        const uint8_t m = data[pos++];
+        if ((m >> 4) == 1) {
+            const size_t nbytes = size_t{1} << (m & 0x0Fu);
+            if (nbytes > 8 || pos + nbytes > offTbl) return false;
+            out = rdBeN(data + pos, nbytes);
+            return true;
+        }
+        if ((m >> 4) == 8) { // UID (NSKeyedArchiver CF$UID)
+            const size_t nbytes = (m & 0x0Fu) + 1u;
+            if (nbytes > 8 || pos + nbytes > offTbl) return false;
+            out = rdBeN(data + pos, nbytes);
+            return true;
+        }
+        return false;
+    }
+
+    bool readBool(uint64_t idx, bool& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        if (data[pos] == 0x08) { out = false; return true; }
+        if (data[pos] == 0x09) { out = true; return true; }
+        return false;
+    }
+
+    bool readDict(uint64_t idx, std::map<std::string, uint64_t>& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        const uint8_t m = data[pos++];
+        if ((m >> 4) != 0x0Du) return false;
+        uint64_t cnt = 0;
+        if (!readCount(pos, m & 0x0Fu, cnt) || cnt > 4096 || cnt * 2ull * refSize > offTbl - pos) return false;
+        for (uint64_t i = 0; i < cnt; ++i) {
+            const uint64_t kRef = rdBeN(data + pos + i * refSize, refSize);
+            const uint64_t vRef = rdBeN(data + pos + (cnt + i) * refSize, refSize);
+            std::string k;
+            if (readString(kRef, k)) out[k] = vRef;
+        }
+        return true;
+    }
+
+    bool readArray(uint64_t idx, std::vector<uint64_t>& out) const {
+        size_t pos = 0;
+        if (!objOffset(idx, pos)) return false;
+        const uint8_t m = data[pos++];
+        if ((m >> 4) != 0x0Au) return false;
+        uint64_t cnt = 0;
+        if (!readCount(pos, m & 0x0Fu, cnt) || cnt > 65536 || cnt * refSize > offTbl - pos) return false;
+        out.clear();
+        for (uint64_t i = 0; i < cnt; ++i) {
+            out.push_back(rdBeN(data + pos + i * refSize, refSize));
+        }
+        return true;
+    }
+};
+
+struct IosManifestPlist {
+    bool isEncrypted = false;
+    std::vector<uint8_t> keybag;
+    std::vector<uint8_t> manifestKey;
+};
+
+bool extractPlistBool(const std::string& xml, const std::string& key);
+
+bool parseManifestPlist(const std::filesystem::path& path, IosManifestPlist& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.empty()) return false;
+    BplistReader bp;
+    if (bp.init(raw.data(), raw.size())) {
+        std::map<std::string, uint64_t> root;
+        if (!bp.readDict(bp.topObj, root)) return false;
+        if (root.count("IsEncrypted")) bp.readBool(root["IsEncrypted"], out.isEncrypted);
+        if (root.count("BackupKeyBag")) bp.readData(root["BackupKeyBag"], out.keybag);
+        if (root.count("ManifestKey")) bp.readData(root["ManifestKey"], out.manifestKey);
+        return true;
+    }
+    const std::string xml(raw.begin(), raw.end());
+    out.isEncrypted = extractPlistBool(xml, "IsEncrypted");
+    out.keybag = extractPlistXmlData(xml, "BackupKeyBag");
+    out.manifestKey = extractPlistXmlData(xml, "ManifestKey");
+    return true;
+}
+
+// Unlock Apple iOS BackupKeyBag (double PBKDF2-SHA256/SHA1 + RFC 3394 AES-256-KeyWrap).
+bool unlockIosKeybag(const std::vector<uint8_t>& keybag, const std::string& password,
+                     std::unordered_map<uint32_t, std::vector<uint8_t>>& classKeysOut) {
+    if (keybag.size() < 24 || password.empty()) return false;
+    std::vector<uint8_t> salt, dpsl;
+    uint32_t iter = 0, dpic = 0;
+    struct RawClassKey { uint32_t clas = 0; uint32_t wrap = 0; std::vector<uint8_t> wpky; };
+    std::vector<RawClassKey> rawKeys;
+    RawClassKey cur;
+    bool inClass = false;
+
+    size_t pos = 0;
+    while (pos + 8 <= keybag.size()) {
+        const std::string tag(reinterpret_cast<const char*>(keybag.data() + pos), 4);
+        const uint32_t len = rdBe32(keybag.data() + pos + 4);
+        pos += 8;
+        if (len > keybag.size() - pos) break;
+        const uint8_t* val = keybag.data() + pos;
+        pos += len;
+
+        if (tag == "SALT" && !inClass) { salt.assign(val, val + len); }
+        else if (tag == "ITER" && !inClass && len == 4) { iter = rdBe32(val); }
+        else if (tag == "DPSL" && !inClass) { dpsl.assign(val, val + len); }
+        else if (tag == "DPIC" && !inClass && len == 4) { dpic = rdBe32(val); }
+        else if (tag == "UUID") {
+            if (inClass && cur.clas != 0 && cur.wpky.size() == 40) rawKeys.push_back(cur);
+            cur = RawClassKey{};
+            inClass = true;
+        } else if (tag == "CLAS" && inClass && len == 4) { cur.clas = rdBe32(val); }
+        else if (tag == "WRAP" && inClass && len == 4) { cur.wrap = rdBe32(val); }
+        else if (tag == "WPKY" && inClass) { cur.wpky.assign(val, val + len); }
+    }
+    if (inClass && cur.clas != 0 && cur.wpky.size() == 40) rawKeys.push_back(cur);
+
+    if (salt.empty() || iter == 0 || rawKeys.empty()) return false;
+
+    uint8_t step1[32]{};
+    uint8_t passcodeKey[32]{};
+    const uint8_t* pbkdfIn = reinterpret_cast<const uint8_t*>(password.data());
+    size_t pbkdfInLen = password.size();
+    if (!dpsl.empty() && dpic > 0) {
+        if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pbkdfIn, pbkdfInLen,
+                                          dpsl.data(), dpsl.size(), dpic, 32, step1) != 0) {
+            return false;
+        }
+        pbkdfIn = step1;
+        pbkdfInLen = 32;
+    }
+    if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA1, pbkdfIn, pbkdfInLen,
+                                      salt.data(), salt.size(), iter, 32, passcodeKey) != 0) {
+        scrubMem(step1, sizeof(step1));
+        return false;
+    }
+    scrubMem(step1, sizeof(step1));
+
+    classKeysOut.clear();
+    for (const auto& rk : rawKeys) {
+        if ((rk.wrap & 2u) == 0 || rk.wpky.size() != 40) continue;
+        std::vector<uint8_t> ck(32, 0);
+        size_t outLen = 0;
+        if (crypto::aesKwpUnwrap(passcodeKey, 32, rk.wpky.data(), rk.wpky.size(),
+                                 ck.data(), ck.size(), &outLen) && outLen == 32) {
+            classKeysOut[rk.clas] = std::move(ck);
+        }
+    }
+    scrubMem(passcodeKey, sizeof(passcodeKey));
+    return !classKeysOut.empty();
+}
+
+bool unwrapIosKeyBlob(const std::vector<uint8_t>& blob,
+                      const std::unordered_map<uint32_t, std::vector<uint8_t>>& classKeys,
+                      uint8_t outKey[32]) {
+    if (blob.size() < 44) return false;
+    const uint32_t clas = rdLe32(blob.data());
+    auto it = classKeys.find(clas);
+    if (it == classKeys.end() || it->second.size() != 32) return false;
+    size_t outLen = 0;
+    return crypto::aesKwpUnwrap(it->second.data(), 32, blob.data() + 4, 40, outKey, 32, &outLen) && outLen == 32;
+}
+
+bool decryptAes256CbcZeroIvUnpad(const uint8_t key[32], const uint8_t* ct, size_t ctLen,
+                                 std::vector<uint8_t>& ptOut) {
+    if (!ct || ctLen == 0 || (ctLen % 16) != 0) return false;
+    ptOut.assign(ctLen, 0);
+    uint8_t iv[16]{};
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    const int rc1 = mbedtls_aes_setkey_dec(&aes, key, 256);
+    const int rc2 = (rc1 == 0) ? mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, ctLen, iv, ct, ptOut.data()) : -1;
+    mbedtls_aes_free(&aes);
+    if (rc2 != 0) { ptOut.clear(); return false; }
+    const uint8_t pad = ptOut.back();
+    if (pad == 0 || pad > 16 || pad > ptOut.size()) return true; // tolerate unpadded raw DB
+    bool validPad = true;
+    for (size_t i = 0; i < pad; ++i) {
+        if (ptOut[ptOut.size() - 1 - i] != pad) { validPad = false; break; }
+    }
+    if (validPad) ptOut.resize(ptOut.size() - pad);
+    return true;
+}
+
+// Parse per-file MBFile binary plist (flat dict or NSKeyedArchiver $objects) for EncryptionKey & Size.
+bool parseMbFileEncryptionMeta(const uint8_t* blob, size_t blobLen,
+                               std::vector<uint8_t>& encKeyOut, uint64_t& sizeOut) {
+    BplistReader bp;
+    if (!bp.init(blob, blobLen)) return false;
+    std::map<std::string, uint64_t> root;
+    if (!bp.readDict(bp.topObj, root)) return false;
+    if (root.count("EncryptionKey")) {
+        bp.readData(root["EncryptionKey"], encKeyOut);
+        if (root.count("Size")) bp.readInt(root["Size"], sizeOut);
+        return !encKeyOut.empty();
+    }
+    if (root.count("$objects")) {
+        std::vector<uint64_t> objs;
+        if (!bp.readArray(root["$objects"], objs)) return false;
+        for (uint64_t objRef : objs) {
+            std::map<std::string, uint64_t> d;
+            if (!bp.readDict(objRef, d)) continue;
+            if (d.count("EncryptionKey")) {
+                if (d.count("Size")) bp.readInt(d["Size"], sizeOut);
+                uint64_t ekRef = d["EncryptionKey"];
+                if (!bp.readData(ekRef, encKeyOut)) {
+                    uint64_t uid = 0;
+                    if (bp.readInt(ekRef, uid) && uid < objs.size()) {
+                        if (!bp.readData(objs[uid], encKeyOut)) {
+                            std::map<std::string, uint64_t> kd;
+                            if (bp.readDict(objs[uid], kd) && kd.count("NS.data")) {
+                                bp.readData(kd["NS.data"], encKeyOut);
+                            }
+                        }
+                    }
+                }
+                if (!encKeyOut.empty()) return true;
+            }
+        }
+    }
+    return false;
+}
 
 std::string extractPlistString(const std::string& xml, const std::string& key) {
     const std::string needle = "<key>" + key + "</key>";
@@ -350,6 +758,8 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
             ex.isoOffset = static_cast<uint64_t>(nextLba) * kIsoSector;
             ex.byteLength = f.sizeBytes;
             ex.hostPath = entries[f.entryIdx].hostPath;
+            ex.encrypted = entries[f.entryIdx].encrypted;
+            if (ex.encrypted) std::memcpy(ex.aesKey, entries[f.entryIdx].aesKey, 32);
             extents.push_back(std::move(ex));
             nextLba += (f.sizeBytes + kIsoSector - 1) / kIsoSector;
         }
@@ -480,7 +890,15 @@ std::vector<IosBackupInfo> discoverIosBackups(const std::vector<std::string>& ex
     return out;
 }
 
-std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backupDir, std::string& errOut) {
+bool isIosBackupEncrypted(const std::string& backupDir) {
+    namespace fs = std::filesystem;
+    IosManifestPlist mp;
+    if (!parseManifestPlist(utf8Path(backupDir) / "Manifest.plist", mp)) return false;
+    return mp.isEncrypted;
+}
+
+std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backupDir, std::string& errOut,
+                                                       const std::string& password) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path dir = utf8Path(backupDir);
@@ -488,31 +906,79 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backup
         errOut = "iOS backup directory does not exist: " + backupDir;
         return nullptr;
     }
-    const std::string manifestXml = readTextFileHead(dir / "Manifest.plist");
-    if (extractPlistBool(manifestXml, "IsEncrypted")) {
-        errOut = "iOS backup is encrypted; decrypt it in iTunes/Apple Devices before scanning";
-        return nullptr;
-    }
+    IosManifestPlist mp;
+    parseManifestPlist(dir / "Manifest.plist", mp);
+
     const fs::path manifestDb = dir / "Manifest.db";
     if (!fs::exists(manifestDb, ec)) {
         errOut = "Manifest.db not found in iOS backup directory";
         return nullptr;
     }
 
+    std::unordered_map<uint32_t, std::vector<uint8_t>> classKeys;
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(pathToUtf8(manifestDb).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-        errOut = "cannot open iOS Manifest.db";
-        if (db) sqlite3_close(db);
-        return nullptr;
+    unsigned char* sqliteMemBuf = nullptr;
+
+    if (mp.isEncrypted) {
+        if (password.empty()) {
+            errOut = "iOS backup is encrypted; enter the backup password to unlock";
+            return nullptr;
+        }
+        if (!unlockIosKeybag(mp.keybag, password, classKeys)) {
+            errOut = "could not unlock iOS BackupKeyBag: check the backup password";
+            return nullptr;
+        }
+        uint8_t manifestAesKey[32]{};
+        if (!unwrapIosKeyBlob(mp.manifestKey, classKeys, manifestAesKey)) {
+            errOut = "could not unwrap iOS ManifestKey with unlocked keybag";
+            return nullptr;
+        }
+        std::ifstream mbf(manifestDb, std::ios::binary);
+        std::vector<uint8_t> encDb((std::istreambuf_iterator<char>(mbf)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> decDb;
+        const bool decOk = decryptAes256CbcZeroIvUnpad(manifestAesKey, encDb.data(), encDb.size(), decDb);
+        scrubMem(manifestAesKey, sizeof(manifestAesKey));
+        if (!decOk || decDb.size() < 16 || std::memcmp(decDb.data(), "SQLite format 3\0", 16) != 0) {
+            errOut = "decrypted Manifest.db is not a valid SQLite database (wrong password?)";
+            return nullptr;
+        }
+        if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+            errOut = "cannot open in-memory SQLite for decrypted Manifest.db";
+            if (db) sqlite3_close(db);
+            return nullptr;
+        }
+        sqliteMemBuf = static_cast<unsigned char*>(sqlite3_malloc64(decDb.size()));
+        if (!sqliteMemBuf) {
+            sqlite3_close(db);
+            errOut = "out of memory loading decrypted Manifest.db";
+            return nullptr;
+        }
+        std::memcpy(sqliteMemBuf, decDb.data(), decDb.size());
+        if (sqlite3_deserialize(db, "main", sqliteMemBuf, static_cast<sqlite3_int64>(decDb.size()),
+                                static_cast<sqlite3_int64>(decDb.size()),
+                                SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
+            sqlite3_free(sqliteMemBuf);
+            sqlite3_close(db);
+            errOut = "cannot deserialize decrypted iOS Manifest.db";
+            return nullptr;
+        }
+    } else {
+        if (sqlite3_open_v2(pathToUtf8(manifestDb).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            errOut = "cannot open iOS Manifest.db";
+            if (db) sqlite3_close(db);
+            return nullptr;
+        }
     }
 
     std::vector<LogicalFileEntry> entries;
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT fileID, domain, relativePath FROM Files WHERE flags = 1;", -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT fileID, domain, relativePath, file FROM Files WHERE flags = 1;", -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char* fid = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
             const char* dom = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
             const char* rel = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
+            const uint8_t* fblob = static_cast<const uint8_t*>(sqlite3_column_blob(st, 3));
+            const int fblobLen = sqlite3_column_bytes(st, 3);
             if (!fid || fid[0] == '\0' || !rel || rel[0] == '\0') continue;
             const std::string fileId(fid);
             fs::path hostFile;
@@ -530,11 +996,27 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backup
             e.hostPath = pathToUtf8(hostFile);
             e.sizeBytes = fs::file_size(hostFile, ec);
             e.modifiedAt = fileMtimeUnix(hostFile);
+
+            if (mp.isEncrypted && fblob && fblobLen > 0) {
+                std::vector<uint8_t> encKeyBlob;
+                uint64_t plainSize = 0;
+                if (parseMbFileEncryptionMeta(fblob, static_cast<size_t>(fblobLen), encKeyBlob, plainSize)) {
+                    if (unwrapIosKeyBlob(encKeyBlob, classKeys, e.aesKey)) {
+                        e.encrypted = true;
+                        if (plainSize > 0 && plainSize <= e.sizeBytes) {
+                            e.sizeBytes = plainSize;
+                        }
+                    } else {
+                        continue; // skip files whose class key could not be unwrapped
+                    }
+                }
+            }
             entries.push_back(std::move(e));
         }
         sqlite3_finalize(st);
     }
     sqlite3_close(db);
+    for (auto& kv : classKeys) scrubMem(kv.second.data(), kv.second.size());
 
     if (entries.empty()) {
         errOut = "no readable backup payload files found in Manifest.db";

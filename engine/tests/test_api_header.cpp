@@ -230,6 +230,8 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_FAILING), 3);
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_BEK), 7);
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_CLEARKEY), 8);
+    EXPECT_EQ(static_cast<int>(BB_UNLOCK_IOS_BACKUP), 9);
+    EXPECT_EQ(static_cast<int>(BB_ENCRYPTION_IOS_BACKUP), 6);
     EXPECT_EQ(sizeof(bb_vss_snapshot_info), 408u);
     EXPECT_EQ(sizeof(bb_image_options_v3), 1960u);
     EXPECT_EQ(offsetof(bb_image_options_v3, split_size_bytes), 32u);

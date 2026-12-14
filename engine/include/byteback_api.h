@@ -82,7 +82,8 @@ typedef enum {
   BB_UNLOCK_LUKS2              = 5, // LUKS2 passphrase, for a container at the start of the source
   BB_UNLOCK_VERACRYPT          = 6, // VeraCrypt password (explicit kind; no reliable magic exists)
   BB_UNLOCK_BITLOCKER_BEK      = 7, // BitLocker external startup key (.BEK file path)
-  BB_UNLOCK_BITLOCKER_CLEARKEY = 8  // BitLocker suspended / clear-key protector (no secret required)
+  BB_UNLOCK_BITLOCKER_CLEARKEY = 8, // BitLocker suspended / clear-key protector (no secret required)
+  BB_UNLOCK_IOS_BACKUP         = 9  // Encrypted iOS iTunes/Finder backup password (BackupKeyBag)
 } bb_unlock_kind;
 
 typedef struct {
@@ -742,7 +743,8 @@ typedef enum {
   BB_ENCRYPTION_LUKS1    = 2,
   BB_ENCRYPTION_FILEVAULT2 = 3, // APFS container whose keybag holds an encrypted volume
   BB_ENCRYPTION_LUKS2    = 4,
-  BB_ENCRYPTION_VERACRYPT = 5 // reserved for explicitly identified VeraCrypt sources; no reliable magic exists
+  BB_ENCRYPTION_VERACRYPT = 5, // reserved for explicitly identified VeraCrypt sources; no reliable magic exists
+  BB_ENCRYPTION_IOS_BACKUP = 6 // encrypted iOS iTunes/Finder backup (Manifest.plist IsEncrypted=true)
 } bb_encryption_kind;
 
 /*

@@ -991,6 +991,10 @@ bool unlockSession(bb_scan_session* s) {
             return false;
         }
         configurePayloadScan(unlocked.payloadOffsetBytes, 0);
+    } else if (s->unlockKind == BB_UNLOCK_IOS_BACKUP) {
+        // Encrypted iOS backups are decrypted inside the virtual ISO volume assembled at session creation.
+        scrubSecret();
+        return true;
     } else if (s->unlockKind == BB_UNLOCK_VERACRYPT) {
         byteback::VeraCryptUnlockResult unlocked =
             byteback::unlockVeraCryptWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
@@ -1796,7 +1800,7 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_BITLOCKER_CLEARKEY) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_IOS_BACKUP) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
@@ -1811,7 +1815,15 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     }
     if (byteback::api::isRaidSourceId(s->sourceId)) {
         std::string err;
-        s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
+        if (s->sourceId.size() > 10 &&
+            (s->sourceId[0] == 'i' || s->sourceId[0] == 'I') &&
+            (s->sourceId[1] == 'o' || s->sourceId[1] == 'O') &&
+            (s->sourceId[2] == 's' || s->sourceId[2] == 'S') &&
+            s->sourceId.compare(3, 7, "backup:") == 0) {
+            s->raid = byteback::assembleIosBackupVolume(s->sourceId.substr(10), err, s->unlockSecret);
+        } else {
+            s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
+        }
         if (!s->raid) {
             setError("bb_scan_create: " + err);
             delete s;
@@ -1873,7 +1885,8 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
             unlock_kind != BB_UNLOCK_FILEVAULT2_PASSWORD &&
             unlock_kind != BB_UNLOCK_VERACRYPT &&
             unlock_kind != BB_UNLOCK_BITLOCKER_BEK &&
-            unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY) {
+            unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY &&
+            unlock_kind != BB_UNLOCK_IOS_BACKUP) {
             setError("bb_scan_open: unsupported unlock kind");
             return nullptr;
         }
@@ -1896,7 +1909,15 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
     }
     if (byteback::api::isRaidSourceId(s->sourceId)) {
         std::string err;
-        s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
+        if (s->sourceId.size() > 10 &&
+            (s->sourceId[0] == 'i' || s->sourceId[0] == 'I') &&
+            (s->sourceId[1] == 'o' || s->sourceId[1] == 'O') &&
+            (s->sourceId[2] == 's' || s->sourceId[2] == 'S') &&
+            s->sourceId.compare(3, 7, "backup:") == 0) {
+            s->raid = byteback::assembleIosBackupVolume(s->sourceId.substr(10), err, s->unlockSecret);
+        } else {
+            s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
+        }
         if (!s->raid) {
             setError("bb_scan_open: " + err);
             delete s;
@@ -2921,6 +2942,16 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
     if (!source_id || source_id[0] == '\0') {
         setError("bb_detect_encryption: source_id is empty");
         return -1;
+    }
+    const std::string srcStr(source_id);
+    if (srcStr.size() > 10 &&
+        (srcStr[0] == 'i' || srcStr[0] == 'I') &&
+        (srcStr[1] == 'o' || srcStr[1] == 'O') &&
+        (srcStr[2] == 's' || srcStr[2] == 'S') &&
+        srcStr.compare(3, 7, "backup:") == 0) {
+        return byteback::isIosBackupEncrypted(srcStr.substr(10))
+                   ? BB_ENCRYPTION_IOS_BACKUP
+                   : BB_ENCRYPTION_NONE;
     }
     byteback::DiskReader reader;
     if (byteback::api::isRaidSourceId(source_id)) {
