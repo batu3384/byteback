@@ -2729,12 +2729,13 @@ TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
     const std::string single = "raid:" + m[0];
     opts.source_id = single.c_str();
     EXPECT_EQ(bb_scan_create(&opts), nullptr);
-    EXPECT_NE(std::string(bb_last_error()).find("2 to 16"), std::string::npos) << bb_last_error();
+    EXPECT_NE(std::string(bb_last_error()).find("2 to 64"), std::string::npos) << bb_last_error();
 
-    const std::string drive = "raid:\\\\.\\PhysicalDrive0|" + m[1] + "|" + m[2];
+    // Non-existent physical drive member fails cleanly at open time (live physical drives are allowed).
+    const std::string drive = "raid:\\\\.\\PhysicalDrive99|" + m[1] + "|" + m[2];
     opts.source_id = drive.c_str();
     EXPECT_EQ(bb_scan_create(&opts), nullptr);
-    EXPECT_NE(std::string(bb_last_error()).find("must be image files"), std::string::npos) << bb_last_error();
+    EXPECT_NE(std::string(bb_last_error()).find("cannot open RAID member"), std::string::npos) << bb_last_error();
 
     // RAID sources now support unlock (BitLocker/LUKS/VeraCrypt inside RAID):
     // bb_scan_create accepts the session, while bb_scan_start rejects a wrong secret.

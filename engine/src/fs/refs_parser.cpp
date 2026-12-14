@@ -74,6 +74,7 @@ struct RefsBlockRef {
 struct RefsLayout {
     DiskReader* reader = nullptr;
     uint64_t partOff = 0;
+    uint32_t sectorSize = 512;
     uint32_t clusterSize = 4096;
     uint32_t metaBlockSize = 4096;     // one fragment
     uint32_t logicalBlockSize = 16384; // assembled logical metadata block
@@ -319,6 +320,13 @@ RefsParser::~RefsParser() = default;
 
 namespace {
 
+struct RefsAdsStream {
+    std::string streamName;
+    uint64_t sizeBytes = 0;
+    std::vector<FileRecord::DataRun> runs;
+    std::vector<uint8_t> resident;
+};
+
 // Accumulator for one scanned file entry.
 struct RefsFileEntry {
     std::string name;
@@ -327,6 +335,7 @@ struct RefsFileEntry {
     uint64_t objId = 0;
     std::vector<FileRecord::DataRun> runs;
     std::vector<uint8_t> resident;
+    std::vector<RefsAdsStream> adsStreams;
     bool stale = false;
 };
 
@@ -345,46 +354,75 @@ void parseFileAttributes(const RefsLayout& fs, const uint8_t* nodeData, size_t n
     for (const auto& r : node.records) {
         if (!r.key || r.keyLen < 12) continue;
         const uint32_t attrType = readLe32(r.key + 8);
-        if (attrType != 0x80) continue; // $DATA only; named streams skipped
-        // Nameless $DATA: key bytes after +12 are the UTF-16 stream name
-        // (empty for the default stream).
+        if (attrType != 0x80) continue; // $DATA (unnamed main stream + named ADS)
         const bool named = r.keyLen > 14;
-        if (named) continue;
+        std::string adsName;
+        if (named) {
+            adsName = sanitizeRefsName(utf16Name(r.key + 12, r.keyLen - 12));
+            if (adsName.empty()) continue;
+        }
         if (!r.val) continue;
+        std::vector<FileRecord::DataRun>* targetRuns = &out.runs;
+        std::vector<uint8_t>* targetResident = &out.resident;
+        RefsAdsStream adsEntry;
+        if (named) {
+            adsEntry.streamName = adsName;
+            targetRuns = &adsEntry.runs;
+            targetResident = &adsEntry.resident;
+        }
         if ((r.flags & 0x0008) != 0) {
             // Non-resident: value is an embedded ministore node of data runs.
+            // Shared/block-cloned extents (FSCTL_DUPLICATE_EXTENTS_TO_FILE) point to
+            // valid physical blocks and are preserved verbatim per file/stream.
             RefsNode drNode;
             if (!parseMinistoreNode(r.val, r.valLen, fs.majorVer == 3, drNode)) continue;
+            uint64_t nextLogical = 0;
+            const uint32_t ss = fs.sectorSize ? fs.sectorSize : 512;
             for (const auto& dr : drNode.records) {
                 if (!dr.val || dr.valLen < 24) continue;
                 const uint64_t logical = readLe64(dr.val);
                 const uint64_t numBlocks = readLe64(dr.val + 8);
                 const uint64_t physVirt = readLe64(dr.val + 16);
-                (void)logical; // runs are emitted in tree order; holes stay sparse
                 if (numBlocks == 0) continue;
+                if (logical > nextLogical) {
+                    const uint64_t holeBytes = (logical - nextLogical) * fs.metaBlockSize;
+                    if (holeBytes >= ss) {
+                        FileRecord::DataRun hole;
+                        hole.startSector = UINT64_MAX;
+                        hole.sectorCount = holeBytes / ss;
+                        targetRuns->push_back(hole);
+                    }
+                }
+                nextLogical = logical + numBlocks;
                 FileRecord::DataRun run;
                 if (physVirt == 0) {
-                    // Sparse hole: no physical allocation. Encode as zero-length
-                    // run — recovery zero-fills gaps between logical offsets.
+                    run.startSector = UINT64_MAX;
+                    run.sectorCount = (numBlocks * fs.metaBlockSize) / ss;
+                    if (run.sectorCount > 0) targetRuns->push_back(run);
                     continue;
                 }
                 bool ok = false;
                 const uint64_t phys = xlateBlock(fs, physVirt, ok);
                 if (!ok) continue;
                 const uint64_t byteOff = fs.partOff + phys * fs.metaBlockSize;
-                run.startSector = byteOff / 512;
-                run.sectorCount = (numBlocks * fs.metaBlockSize) / 512;
-                out.runs.push_back(run);
+                run.startSector = byteOff / ss;
+                run.sectorCount = (numBlocks * fs.metaBlockSize) / ss;
+                targetRuns->push_back(run);
             }
+            if (named) adsEntry.sizeBytes = nextLogical * fs.metaBlockSize;
         } else {
             // Resident: +4 data offset (rel value start), +8 data size.
             if (r.valLen >= 12) {
                 const uint32_t dataOff = readLe32(r.val + 4);
                 const uint32_t dataSize = readLe32(r.val + 8);
                 if (dataOff + dataSize <= r.valLen && dataSize > 0) {
-                    out.resident.assign(r.val + dataOff, r.val + dataOff + dataSize);
+                    targetResident->assign(r.val + dataOff, r.val + dataOff + dataSize);
+                    if (named) adsEntry.sizeBytes = dataSize;
                 }
             }
+        }
+        if (named && (!adsEntry.runs.empty() || !adsEntry.resident.empty())) {
+            out.adsStreams.push_back(std::move(adsEntry));
         }
     }
 }
@@ -568,6 +606,7 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     RefsLayout fs;
     fs.reader = &reader;
     fs.partOff = partitionOffsetBytes;
+    fs.sectorSize = sectorSize;
     fs.clusterSize = static_cast<uint32_t>(clusterSize);
     fs.majorVer = boot[40];
     const int minorVer = boot[41];
@@ -689,6 +728,23 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                     fr.endSector = fr.runs.back().startSector + fr.runs.back().sectorCount;
                 }
                 callback(fr);
+                for (auto& ads : fe.adsStreams) {
+                    FileRecord adsFr = fr;
+                    adsFr.id = ++fileIndex;
+                    adsFr.name = fe.name + ":" + ads.streamName;
+                    adsFr.extension = ads.streamName;
+                    adsFr.path = fe.dirPath + adsFr.name;
+                    adsFr.sizeBytes = ads.sizeBytes;
+                    adsFr.runs = std::move(ads.runs);
+                    adsFr.residentData = std::move(ads.resident);
+                    adsFr.source = "refs_ads";
+                    adsFr.confidence = std::max(0, fr.confidence - 5);
+                    if (!adsFr.runs.empty()) {
+                        adsFr.startSector = adsFr.runs.front().startSector;
+                        adsFr.endSector = adsFr.runs.back().startSector + adsFr.runs.back().sectorCount;
+                    }
+                    callback(adsFr);
+                }
                 emittedTreeFiles = true;
             }
             firstPass = false;

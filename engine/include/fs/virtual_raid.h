@@ -18,7 +18,10 @@ enum class RaidLevel {
     RAID6,
     RAID10,
     JBOD,   // mdadm LINEAR / concat; Disk Drill JBOD
-    RAID1E  // 2-copy near; slot=D*2+copy; NAPI 6
+    RAID1E, // 2-copy near; slot=D*2+copy; NAPI 6
+    RAID50, // stripe of RAID-5 spans (2+ spans of >=3 disks each)
+    RAID60, // stripe of RAID-6 spans (2+ spans of >=4 disks each)
+    RAID5E  // RAID-5 with rotating distributed hot-spare slot
 };
 
 // Reconstruct IPC trust boundary: power-of-two stripe, 512 B .. 1 MiB.
@@ -68,6 +71,18 @@ public:
                                          size_t block_size, uint64_t data_offset_bytes = 0,
                                          raid_layout::Raid5Algorithm raid5_algorithm = raid_layout::Raid5Algorithm::LeftAsymmetric);
 
+    // Layered / nested RAID: assemble a RAID level over already-assembled
+    // VirtualVolumes (e.g. RAID-0 over RAID-5, mdadm over Storage Spaces,
+    // or BitLocker over RAID-50/60).
+    static std::shared_ptr<VirtualRaid> fromVirtualVolumes(
+        RaidLevel level, std::vector<std::shared_ptr<VirtualVolume>> layers,
+        size_t block_size, uint64_t data_offset_bytes = 0,
+        raid_layout::Raid5Algorithm raid5_algorithm = raid_layout::Raid5Algorithm::LeftAsymmetric);
+
+    // Span width (disks per parity group) for RAID50 (default 3+) / RAID60 (default 4+).
+    void setSpanWidth(size_t spanWidth);
+    size_t spanWidth() const { return span_width_; }
+
     // Reads are read-only; write() always throws (forensic mode).
     void write(size_t offset, const std::vector<uint8_t>& data);
     std::vector<uint8_t> read(size_t offset, size_t length) const override;
@@ -95,12 +110,15 @@ private:
     size_t num_disks_;
     uint64_t disk_size_;
     size_t block_size_;
+    size_t span_width_ = 0; // 0 = auto (num_disks / 2 for RAID50/60)
     uint64_t data_offset_bytes_ = 0;
     std::vector<uint64_t> member_data_offsets_;
     std::vector<uint64_t> member_data_lengths_;
     raid_layout::Raid5Algorithm raid5_algorithm_ = raid_layout::Raid5Algorithm::LeftAsymmetric;
     std::vector<std::shared_ptr<byteback::DiskReader>> disk_readers_;
     mutable std::vector<bool> disk_active_;
+    mutable std::vector<std::shared_ptr<VirtualRaid>> cached_spans_;
+    void rebuildSpans() const;
 
     // Sector-aligned read of [offset, offset+length) from one member disk.
     // DiskReader::readSectors rejects unaligned offsets/sizes, and RAID
@@ -122,6 +140,9 @@ private:
     std::vector<uint8_t> read_raid10(size_t offset, size_t length) const;
     std::vector<uint8_t> read_jbod(size_t offset, size_t length) const;
     std::vector<uint8_t> read_raid1e(size_t offset, size_t length) const;
+    std::vector<uint8_t> read_raid50_or_60(size_t offset, size_t length, bool isRaid60) const;
+    std::vector<uint8_t> read_raid5e(size_t offset, size_t length) const;
+    size_t resolvedSpanWidth(bool isRaid60) const;
     uint64_t memberExtentBytes(size_t disk_idx) const;
 };
 

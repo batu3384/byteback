@@ -622,32 +622,35 @@ bool findPartition(DiskReader& reader, uint64_t& startOut, uint64_t& sizeOut) {
         sizeOut = reader.getDiskSize();
         return true;
     }
-    // GPT scan: entries at LBA 2.., 128 bytes each, type GUID first 16 bytes.
-    // shortcut: assumes 512-byte logical blocks; on 4Kn members the GPT sits at
-    // byte 4096 and is missed. Upgrade by probing both block sizes when 4Kn
-    // pool members show up in the field.
-    uint8_t sector[512];
-    if (!readComplete(reader.readBytes(512, 512, sector), 512) || std::memcmp(sector, "EFI PART", 8) != 0)
-        return false;
-    uint64_t entriesLba = 0;
-    uint32_t numEntries = 0, entrySize = 0;
-    std::memcpy(&entriesLba, sector + 0x48, 8);
-    std::memcpy(&numEntries, sector + 0x50, 4);
-    std::memcpy(&entrySize, sector + 0x54, 4);
-    if (entrySize < 48 || entrySize > 128 || numEntries == 0 || numEntries > 4096) return false;
-    for (uint32_t i = 0; i < numEntries; ++i) {
-        const uint64_t off = entriesLba * 512 + static_cast<uint64_t>(i) * entrySize;
-        uint8_t ent[128];
-        if (entrySize > sizeof(ent)) break;
-        if (!readComplete(reader.readBytes(off, entrySize, ent), entrySize)) break;
-        if (std::memcmp(ent, kPartitionTypeGuid, 16) != 0) continue;
-        uint64_t firstLba = 0, lastLba = 0;
-        std::memcpy(&firstLba, ent + 0x20, 8);
-        std::memcpy(&lastLba, ent + 0x28, 8);
-        if (lastLba < firstLba) return false;
-        startOut = firstLba * 512;
-        sizeOut = (lastLba - firstLba + 1) * 512;
-        return true;
+    // GPT scan: probe both 512-byte (512e/legacy) and 4096-byte (4Kn enterprise)
+    // logical block sizes so 4Kn SAS/NVMe Storage Spaces members are discovered.
+    for (uint64_t lbaBytes : {uint64_t{512}, uint64_t{4096}}) {
+        uint8_t sector[512];
+        if (!readComplete(reader.readBytes(lbaBytes, 512, sector), 512) ||
+            std::memcmp(sector, "EFI PART", 8) != 0) {
+            continue;
+        }
+        uint64_t entriesLba = 0;
+        uint32_t numEntries = 0, entrySize = 0;
+        std::memcpy(&entriesLba, sector + 0x48, 8);
+        std::memcpy(&numEntries, sector + 0x50, 4);
+        std::memcpy(&entrySize, sector + 0x54, 4);
+        if (entrySize < 48 || entrySize > 128 || numEntries == 0 || numEntries > 4096) continue;
+        for (uint32_t i = 0; i < numEntries; ++i) {
+            if (entriesLba > UINT64_MAX / lbaBytes) break;
+            const uint64_t off = entriesLba * lbaBytes + static_cast<uint64_t>(i) * entrySize;
+            uint8_t ent[128];
+            if (entrySize > sizeof(ent)) break;
+            if (!readComplete(reader.readBytes(off, entrySize, ent), entrySize)) break;
+            if (std::memcmp(ent, kPartitionTypeGuid, 16) != 0) continue;
+            uint64_t firstLba = 0, lastLba = 0;
+            std::memcpy(&firstLba, ent + 0x20, 8);
+            std::memcpy(&lastLba, ent + 0x28, 8);
+            if (lastLba < firstLba || firstLba > UINT64_MAX / lbaBytes) return false;
+            startOut = firstLba * lbaBytes;
+            sizeOut = (lastLba - firstLba + 1) * lbaBytes;
+            return true;
+        }
     }
     return false;
 }
@@ -754,56 +757,82 @@ struct ExtentKey {
     uint32_t copy = 0;
     size_t member = 0;   // index into members
     uint64_t dunit = 0;
+    size_t tierIdx = 0;  // index into StorageSpacesVolume::tiers_ (0 = root, 1.. = child tiers)
+};
+
+struct TierGeom {
+    sspaces::SpaceRec space;
+    uint32_t dataCols = 1;
+    uint64_t groupBytes = 0;
+    uint8_t coeffs[15]{};
 };
 
 class StorageSpacesVolume final : public VirtualVolume {
 public:
-    StorageSpacesVolume(std::vector<MemberBinding> members, sspaces::SpaceRec space,
+    StorageSpacesVolume(std::vector<MemberBinding> members, std::vector<sspaces::SpaceRec> spaces,
                         std::vector<ExtentKey> extents)
-        : members_(std::move(members)), space_(std::move(space)), extents_(std::move(extents)) {
-        dataCols_ = space_.resiliency == sspaces::Resiliency::Parity
-                        ? space_.columns - space_.redundancy
-                        : space_.columns;
-        groupBytes_ = dataCols_ * space_.colExtent;
-        if (space_.resiliency == sspaces::Resiliency::Parity && space_.redundancy == 2) {
-            gf16Coeffs(dataCols_, coeffs_);
+        : members_(std::move(members)), extents_(std::move(extents)) {
+        tiers_.reserve(spaces.size());
+        for (auto& sp : spaces) {
+            TierGeom tg;
+            tg.space = std::move(sp);
+            tg.dataCols = tg.space.resiliency == sspaces::Resiliency::Parity
+                              ? tg.space.columns - tg.space.redundancy
+                              : tg.space.columns;
+            tg.groupBytes = static_cast<uint64_t>(tg.dataCols) * tg.space.colExtent;
+            if (tg.space.resiliency == sspaces::Resiliency::Parity && tg.space.redundancy == 2) {
+                gf16Coeffs(tg.dataCols, tg.coeffs);
+            }
+            tiers_.push_back(std::move(tg));
         }
     }
 
-    uint64_t capacity() const override { return space_.size; }
+    uint64_t capacity() const override { return tiers_[0].space.size; }
 
     std::string resumeKey() const override {
-        std::string k = "ss:col=" + std::to_string(space_.columns);
-        k += ":il=" + std::to_string(space_.interleave);
-        k += ":ce=" + std::to_string(space_.colExtent);
-        k += ":sz=" + std::to_string(space_.size);
-        k += ":res=" + std::to_string(static_cast<uint32_t>(space_.resiliency));
+        const auto& sp = tiers_[0].space;
+        std::string k = "ss:col=" + std::to_string(sp.columns);
+        k += ":il=" + std::to_string(sp.interleave);
+        k += ":ce=" + std::to_string(sp.colExtent);
+        k += ":sz=" + std::to_string(sp.size);
+        k += ":res=" + std::to_string(static_cast<uint32_t>(sp.resiliency));
+        k += ":tiers=" + std::to_string(tiers_.size());
         return k;
     }
 
     std::vector<uint8_t> read(size_t offset, size_t length) const override {
-        if (offset >= space_.size) return {};
-        const uint64_t len64 = std::min<uint64_t>(length, space_.size - offset);
+        const auto& rootSp = tiers_[0].space;
+        if (offset >= rootSp.size) return {};
+        const uint64_t len64 = std::min<uint64_t>(length, rootSp.size - offset);
         std::vector<uint8_t> out(static_cast<size_t>(len64));
         uint64_t done = 0;
         while (done < len64) {
             const uint64_t pos = offset + done;
-            const uint64_t groupIndex = pos / groupBytes_;
-            const uint64_t x = pos % groupBytes_;
-            const uint64_t k = x / space_.interleave;
-            const uint64_t in = x % space_.interleave;
-            size_t n = static_cast<size_t>(space_.interleave - in);
-            if (n > len64 - done) n = static_cast<size_t>(len64 - done);
-            const uint64_t vunit = groupIndex * (groupBytes_ / sspaces::kUnit);
-            if (!groupAllocated(vunit)) {
-                if (!space_.thin) throw std::runtime_error("storage spaces: unallocated group in a fixed space");
+            // Find the slab/extent group covering `pos` (preserving per-tier geometry
+            // for mixed SSD-Mirror + HDD-Parity tiered virtual disks).
+            const size_t extIdx = findCoveringExtent(pos);
+            if (extIdx >= extents_.size()) {
+                if (!rootSp.thin) throw std::runtime_error("storage spaces: unallocated group in a fixed space");
+                const uint64_t nextEnd = ((pos / tiers_[0].groupBytes) + 1) * tiers_[0].groupBytes;
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(len64 - done, nextEnd - pos));
                 std::memset(out.data() + done, 0, n);
-            } else if (space_.resiliency == sspaces::Resiliency::Parity) {
-                readParity(vunit, k / dataCols_, k % dataCols_, in, out.data() + done, n);
+                done += n;
+                continue;
+            }
+            const ExtentKey& firstExt = extents_[extIdx];
+            const TierGeom& tg = tiers_[firstExt.tierIdx];
+            const uint64_t slabStart = firstExt.vunit * sspaces::kUnit;
+            const uint64_t x = pos - slabStart;
+            const uint64_t k = x / tg.space.interleave;
+            const uint64_t in = x % tg.space.interleave;
+            size_t n = static_cast<size_t>(tg.space.interleave - in);
+            if (n > len64 - done) n = static_cast<size_t>(len64 - done);
+            if (tg.space.resiliency == sspaces::Resiliency::Parity) {
+                readParity(tg, firstExt.vunit, k / tg.dataCols, k % tg.dataCols, in, out.data() + done, n);
             } else {
-                const uint32_t col = static_cast<uint32_t>(k % space_.columns);
-                const uint64_t extOff = (k / space_.columns) * space_.interleave + in;
-                readMirrorPiece(vunit, col, extOff, out.data() + done, n);
+                const uint32_t col = static_cast<uint32_t>(k % tg.space.columns);
+                const uint64_t extOff = (k / tg.space.columns) * tg.space.interleave + in;
+                readMirrorPiece(firstExt.vunit, col, extOff, out.data() + done, n);
             }
             done += n;
         }
@@ -811,8 +840,24 @@ public:
     }
 
 private:
-    bool groupAllocated(uint64_t vunit) const {
-        return groupFirst(vunit) < extents_.size() && extents_[groupFirst(vunit)].vunit == vunit;
+    // Locate the first extent whose [vunit*kUnit, vunit*kUnit + tier.groupBytes) covers `pos`.
+    size_t findCoveringExtent(uint64_t pos) const {
+        if (extents_.empty()) return extents_.size();
+        const uint64_t posUnit = pos / sspaces::kUnit;
+        // Upper bound on vunit > posUnit
+        size_t lo = 0, hi = extents_.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (extents_[mid].vunit <= posUnit) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return extents_.size();
+        const uint64_t candVunit = extents_[lo - 1].vunit;
+        const size_t first = groupFirst(candVunit);
+        const TierGeom& tg = tiers_[extents_[first].tierIdx];
+        const uint64_t slabStart = candVunit * sspaces::kUnit;
+        if (pos >= slabStart && pos - slabStart < tg.groupBytes) return first;
+        return extents_.size();
     }
 
     // First extent index of the group, or extents_.size() when absent.
@@ -862,39 +907,40 @@ private:
 
     // Load one parity row (every column piece at rowNum), rebuild missing
     // pieces from P/Q, then copy len bytes of the wanted data piece.
-    void readParity(uint64_t vunit, uint64_t rowNum, uint64_t pieceInRow, uint64_t in,
+    void readParity(const TierGeom& tg, uint64_t vunit, uint64_t rowNum, uint64_t pieceInRow, uint64_t in,
                     uint8_t* dst, size_t len) const {
-        const size_t il = static_cast<size_t>(space_.interleave);
-        const uint32_t n = space_.columns;
+        const size_t il = static_cast<size_t>(tg.space.interleave);
+        const uint32_t n = tg.space.columns;
+        const uint32_t dataCols = tg.dataCols;
         std::vector<uint8_t> row(static_cast<size_t>(n) * il);
         uint64_t missing = 0;
         unsigned nmiss = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t col = static_cast<uint32_t>((dataCols_ * rowNum + i) % n);
-            if (!readColumnRaw(vunit, col, rowNum * space_.interleave,
+            const uint32_t col = static_cast<uint32_t>((dataCols * rowNum + i) % n);
+            if (!readColumnRaw(vunit, col, rowNum * tg.space.interleave,
                                row.data() + static_cast<size_t>(i) * il, il)) {
                 missing |= (1ULL << i);
                 ++nmiss;
             }
         }
-        if (nmiss > space_.redundancy)
+        if (nmiss > tg.space.redundancy)
             throw std::runtime_error("storage spaces: too many pieces of a parity row missing");
 
         // Verify/rebuild: P' = P + present data pieces must end zero; Q'
         // likewise in GF(16). A missing parity piece (zeros in the row
         // buffer) is excluded from its own accumulator.
-        const bool dual = space_.redundancy == 2;
+        const bool dual = tg.space.redundancy == 2;
         std::vector<uint8_t> pacc(il), qacc(il);
-        std::memcpy(pacc.data(), row.data() + static_cast<size_t>(dataCols_) * il, il);
+        std::memcpy(pacc.data(), row.data() + static_cast<size_t>(dataCols) * il, il);
         if (dual)
-            std::memcpy(qacc.data(), row.data() + static_cast<size_t>(dataCols_ + 1) * il, il);
-        const bool pGone = ((missing >> dataCols_) & 1) != 0;
-        const bool qGone = dual && (((missing >> (dataCols_ + 1)) & 1) != 0);
+            std::memcpy(qacc.data(), row.data() + static_cast<size_t>(dataCols + 1) * il, il);
+        const bool pGone = ((missing >> dataCols) & 1) != 0;
+        const bool qGone = dual && (((missing >> (dataCols + 1)) & 1) != 0);
         if (pGone) std::memset(pacc.data(), 0, il);
         if (qGone) std::memset(qacc.data(), 0, il);
         unsigned nd = 0;
         uint32_t a = 0, b = 0;
-        for (uint32_t j = 0; j < dataCols_; ++j) {
+        for (uint32_t j = 0; j < dataCols; ++j) {
             if ((missing >> j) & 1) {
                 if (nd++) b = j;
                 else a = j;
@@ -902,7 +948,7 @@ private:
             }
             const uint8_t* piece = row.data() + static_cast<size_t>(j) * il;
             for (size_t x = 0; x < il; ++x) pacc[x] ^= piece[x];
-            if (dual) gf16MulPiece(qacc.data(), piece, coeffs_[j], il, true);
+            if (dual) gf16MulPiece(qacc.data(), piece, tg.coeffs[j], il, true);
         }
         auto zero = [](const uint8_t* p, size_t z) {
             for (size_t x = 0; x < z; ++x)
@@ -916,20 +962,20 @@ private:
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
             std::memcpy(pieceA, pacc.data(), il);
             if (dual && !qGone) {
-                gf16MulPiece(qacc.data(), pieceA, coeffs_[a], il, true);
+                gf16MulPiece(qacc.data(), pieceA, tg.coeffs[a], il, true);
                 if (!zero(qacc.data(), il))
                     throw std::runtime_error("storage spaces: rebuilt piece fails Q");
             }
         } else if (nd == 1 && pGone && dual && !qGone) {
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
-            gf16MulPiece(pieceA, qacc.data(), gf16Inv(coeffs_[a]), il, false);
+            gf16MulPiece(pieceA, qacc.data(), gf16Inv(tg.coeffs[a]), il, false);
         } else if (nd == 2 && dual && !pGone && !qGone) {
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
             uint8_t* pieceB = row.data() + static_cast<size_t>(b) * il;
             std::vector<uint8_t> t1(il);
-            gf16MulPiece(t1.data(), pacc.data(), coeffs_[a], il, false);
+            gf16MulPiece(t1.data(), pacc.data(), tg.coeffs[a], il, false);
             for (size_t x = 0; x < il; ++x) t1[x] ^= qacc[x];
-            gf16MulPiece(pieceB, t1.data(), gf16Inv(static_cast<uint8_t>(coeffs_[a] ^ coeffs_[b])), il, false);
+            gf16MulPiece(pieceB, t1.data(), gf16Inv(static_cast<uint8_t>(tg.coeffs[a] ^ tg.coeffs[b])), il, false);
             std::memcpy(pieceA, pacc.data(), il);
             for (size_t x = 0; x < il; ++x) pieceA[x] ^= pieceB[x];
         } else {
@@ -939,11 +985,8 @@ private:
     }
 
     std::vector<MemberBinding> members_;
-    sspaces::SpaceRec space_;
+    std::vector<TierGeom> tiers_;
     std::vector<ExtentKey> extents_; // sorted by vunit, column, copy
-    uint32_t dataCols_ = 1;
-    uint64_t groupBytes_ = 0;
-    uint8_t coeffs_[15]{};
 };
 
 } // namespace
@@ -1000,20 +1043,35 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
     sspaces::Pool pool;
     if (!sspaces::buildPool(best->db, pool, err)) return nullptr;
 
-    // The user data space: kind 2 (largest when several).
+    // The user data space: kind 2 (prefer root virtual disk space; support tiered
+    // SSD+HDD spaces by collecting extents from both the space and its child tiers).
     const sspaces::SpaceRec* space = nullptr;
     for (const sspaces::SpaceRec& s : pool.spaces) {
         if (s.kind != 2) continue;
-        if (!space || s.size > space->size) space = &s;
+        if (!space || (s.parentId == 0 && space->parentId != 0) ||
+            ((s.parentId == 0) == (space->parentId == 0) && s.size > space->size)) {
+            space = &s;
+        }
     }
     if (!space) {
         err = "the pool has no user data space";
         return nullptr;
     }
-    if (space->parentId != 0) {
-        err = "tiered spaces are not supported";
-        return nullptr;
+    // Preserve root space at index 0 plus every child tier SpaceRec with its
+    // own resiliency/columns/interleave (SSD Mirror + HDD Parity tiered spaces).
+    std::vector<sspaces::SpaceRec> tierSpaces;
+    tierSpaces.push_back(*space);
+    for (const sspaces::SpaceRec& s : pool.spaces) {
+        if (s.parentId == space->id && s.id != space->id) {
+            tierSpaces.push_back(s);
+        }
     }
+    auto tierIndexForOwner = [&](uint64_t ownerId) -> size_t {
+        for (size_t ti = 0; ti < tierSpaces.size(); ++ti) {
+            if (tierSpaces[ti].id == ownerId) return ti;
+        }
+        return SIZE_MAX;
+    };
 
     // Bind drive records to present members by drive GUID.
     std::vector<MemberBinding> bindings(pool.drives.size());
@@ -1036,11 +1094,14 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
         return SIZE_MAX;
     };
 
-    // Collect the space's extents, sorted by (vunit, column, copy).
+    // Collect extents for the root space and all child tiers, validating each
+    // extent against its OWN tier SpaceRec geometry.
     std::vector<ExtentKey> extents;
     for (const sspaces::ExtentRec& e : pool.extents) {
-        if (e.ownerId != space->id) continue;
-        if (e.column >= space->columns) {
+        const size_t ti = tierIndexForOwner(e.ownerId);
+        if (ti == SIZE_MAX) continue;
+        const sspaces::SpaceRec& ownerSp = tierSpaces[ti];
+        if (e.column >= ownerSp.columns) {
             err = "extent column outside its space";
             return nullptr;
         }
@@ -1055,6 +1116,7 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
         k.copy = e.copy;
         k.member = di;
         k.dunit = e.dunit;
+        k.tierIdx = ti;
         extents.push_back(k);
     }
     std::sort(extents.begin(), extents.end(), [](const ExtentKey& a, const ExtentKey& b) {
@@ -1066,23 +1128,30 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
         err = "the space has no extents";
         return nullptr;
     }
-    // Geometry sanity: groups start at multiples of their size in the space.
-    const uint32_t dataCols = space->resiliency == sspaces::Resiliency::Parity
-                                  ? space->columns - space->redundancy
-                                  : space->columns;
-    const uint64_t groupBytes = static_cast<uint64_t>(dataCols) * space->colExtent;
-    const uint64_t groupUnits = groupBytes / sspaces::kUnit;
+    // Validate each tier's geometry and extent bounds against its own tier space.
+    for (size_t ti = 0; ti < tierSpaces.size(); ++ti) {
+        const auto& sp = tierSpaces[ti];
+        const uint32_t dc = sp.resiliency == sspaces::Resiliency::Parity
+                                ? sp.columns - sp.redundancy
+                                : sp.columns;
+        if (sp.resiliency == sspaces::Resiliency::Parity && sp.redundancy == 2 && dc > 15) {
+            err = "dual parity with more than 15 data columns unsupported";
+            return nullptr;
+        }
+    }
     for (const ExtentKey& k : extents) {
-        if (k.vunit % groupUnits != 0 || k.vunit * sspaces::kUnit >= space->size) {
+        const auto& sp = tierSpaces[k.tierIdx];
+        const uint32_t dc = sp.resiliency == sspaces::Resiliency::Parity
+                                ? sp.columns - sp.redundancy
+                                : sp.columns;
+        const uint64_t gBytes = static_cast<uint64_t>(dc) * sp.colExtent;
+        const uint64_t gUnits = gBytes / sspaces::kUnit;
+        if ((gUnits > 0 && (k.vunit % gUnits != 0)) || k.vunit * sspaces::kUnit >= space->size) {
             err = "extent group outside its space";
             return nullptr;
         }
     }
-    if (space->resiliency == sspaces::Resiliency::Parity && space->redundancy == 2 && dataCols > 15) {
-        err = "dual parity with more than 15 data columns unsupported";
-        return nullptr;
-    }
-    return std::make_shared<StorageSpacesVolume>(std::move(bindings), *space, std::move(extents));
+    return std::make_shared<StorageSpacesVolume>(std::move(bindings), std::move(tierSpaces), std::move(extents));
 }
 
 std::shared_ptr<VirtualVolume> assembleStorageSpacesFromEvidencePaths(

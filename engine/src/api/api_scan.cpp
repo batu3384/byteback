@@ -27,6 +27,7 @@
 #include "fs/ldm_parser.h"
 #include "fs/lvm_parser.h"
 #include "fs/storage_spaces.h"
+#include "fs/vmfs_parser.h"
 #include "fs/zfs_parser.h"
 #include "io/remote_source.h"
 #include "agent/remote_protocol.h"
@@ -1053,6 +1054,8 @@ constexpr const char kRemotePrefix[] = "remote://";
 constexpr const char kSsPrefix[] = "ss:";
 constexpr const char kZfsPrefix[] = "zfs:";
 constexpr const char kBtrfsPrefix[] = "btrfs:";
+constexpr const char kVmfsPrefix[] = "vmfs:";
+constexpr const char kLayeredPrefix[] = "layered:";
 constexpr const char kRawVssPrefix[] = "rawvss:";
 constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
 
@@ -1115,6 +1118,8 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kSsPrefix) ||
            startsWithNoCase(sourceId, kZfsPrefix) ||
            startsWithNoCase(sourceId, kBtrfsPrefix) ||
+           startsWithNoCase(sourceId, kVmfsPrefix) ||
+           startsWithNoCase(sourceId, kLayeredPrefix) ||
            startsWithNoCase(sourceId, kRawVssPrefix) ||
            isLiveVssPath(sourceId);
 }
@@ -1250,7 +1255,8 @@ bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
 
 namespace byteback::api {
 
-static bool parseRaidLayout(std::string_view fields, size_t memberCount, byteback::RaidGeometry& geometry) {
+static bool parseRaidLayout(std::string_view fields, size_t memberCount, byteback::RaidGeometry& geometry,
+                            size_t* spanWidthOut = nullptr) {
     const auto take = [&fields](std::string_view key, char delimiter, uint64_t& value) {
         if (fields.substr(0, key.size()) != key) return false;
         fields.remove_prefix(key.size());
@@ -1267,8 +1273,12 @@ static bool parseRaidLayout(std::string_view fields, size_t memberCount, bytebac
         !take("stripe=", ';', stripe) || stripe < 512 || stripe > 1024 * 1024 ||
         (stripe & (stripe - 1)) != 0 ||
         !take("offset=", ';', offset) || offset > UINT64_MAX / 512 ||
-        !take("algorithm=", ';', algorithm) || algorithm > 3 ||
-        fields.substr(0, 6) != "order=") return false;
+        !take("algorithm=", ';', algorithm) || algorithm > 3) return false;
+    uint64_t spanWidth = 0;
+    if (fields.substr(0, 5) == "span=") {
+        if (!take("span=", ';', spanWidth) || spanWidth < 3 || spanWidth > 32) return false;
+    }
+    if (fields.substr(0, 6) != "order=") return false;
     fields.remove_prefix(6);
     if (memberCount > 64) return false;
     uint64_t used = 0;
@@ -1283,6 +1293,7 @@ static bool parseRaidLayout(std::string_view fields, size_t memberCount, bytebac
     geometry.blockSize = static_cast<size_t>(stripe);
     geometry.dataOffsetSectors = offset;
     geometry.raid5Algorithm = static_cast<byteback::raid_layout::Raid5Algorithm>(algorithm);
+    if (spanWidthOut) *spanWidthOut = static_cast<size_t>(spanWidth);
     return true;
 }
 
@@ -1369,6 +1380,69 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         }
         err = "rawvss snapshot guid not found: " + wantGuid;
         return nullptr;
+    }
+    if (startsWithNoCase(sourceId, kLayeredPrefix)) {
+        // Format: "layered:level=<L>;stripe=<S>;offset=<O>;algorithm=<A>||<subUri0>||<subUri1>..."
+        const std::string body = sourceId.substr(sizeof(kLayeredPrefix) - 1);
+        std::vector<std::string> parts;
+        for (size_t pos = 0;;) {
+            const size_t sep = body.find("||", pos);
+            parts.push_back(body.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos));
+            if (sep == std::string::npos) break;
+            pos = sep + 2;
+        }
+        if (parts.size() < 3) {
+            err = "layered RAID requires layout header and at least 2 sub-volumes";
+            return nullptr;
+        }
+        const size_t subCount = parts.size() - 1;
+        std::string layoutStr = parts[0];
+        if (layoutStr.find("order=") == std::string::npos) {
+            layoutStr += ";order=";
+            for (size_t i = 0; i < subCount; ++i) {
+                if (i) layoutStr += ",";
+                layoutStr += std::to_string(i);
+            }
+        }
+        byteback::RaidGeometry g;
+        size_t spanW = 0;
+        if (!parseRaidLayout(layoutStr, subCount, g, &spanW)) {
+            err = "invalid layered RAID layout header";
+            return nullptr;
+        }
+        std::vector<std::shared_ptr<byteback::VirtualVolume>> subs;
+        subs.reserve(subCount);
+        for (size_t i = 0; i < subCount; ++i) {
+            const std::string& subUri = parts[1 + g.memberOrder[i]];
+            std::string subErr;
+            auto subVol = assembleRaidSet(subUri, subErr);
+            if (!subVol) {
+                err = "layered sub-volume failed: " + subErr;
+                return nullptr;
+            }
+            subs.push_back(std::move(subVol));
+        }
+        try {
+            auto layered = byteback::VirtualRaid::fromVirtualVolumes(
+                g.level, std::move(subs), g.blockSize, g.dataOffsetSectors * 512, g.raid5Algorithm);
+            if (spanW > 0) layered->setSpanWidth(spanW);
+            return layered;
+        } catch (const std::exception& e) {
+            err = std::string("layered RAID assembly failed: ") + e.what();
+            return nullptr;
+        }
+    }
+    if (startsWithNoCase(sourceId, kVmfsPrefix)) {
+        const std::string memberList = sourceId.substr(sizeof(kVmfsPrefix) - 1);
+        std::vector<std::string> paths;
+        for (size_t start = 0;;) {
+            const size_t bar = memberList.find('|', start);
+            const std::string item = memberList.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+            if (!item.empty()) paths.push_back(item);
+            if (bar == std::string::npos) break;
+            start = bar + 1;
+        }
+        return byteback::VmfsParser::assembleMultiExtent(paths, err);
     }
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
@@ -1458,7 +1532,8 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         return nullptr;
     }
     byteback::RaidGeometry geometry;
-    if (!layout.empty() && !parseRaidLayout(layout, paths.size(), geometry)) {
+    size_t manualSpanWidth = 0;
+    if (!layout.empty() && !parseRaidLayout(layout, paths.size(), geometry, &manualSpanWidth)) {
         err = "invalid manual RAID layout";
         return nullptr;
     }
@@ -1468,10 +1543,11 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         for (unsigned char c : s) lo.push_back(asciiLower(static_cast<char>(c)));
         return lo == "missing" || lo == "fail" || lo == "offline";
     };
-    std::vector<std::unique_ptr<byteback::DiskReader>> owned;
+    std::vector<std::shared_ptr<byteback::DiskReader>> slotReaders(paths.size());
     std::vector<byteback::DiskReader*> members;
     size_t missingCount = 0;
-    for (const std::string& path : paths) {
+    for (size_t idx = 0; idx < paths.size(); ++idx) {
+        const std::string& path = paths[idx];
         if (isMissingToken(path)) {
             ++missingCount;
             continue;
@@ -1479,16 +1555,20 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         byteback::ScanTarget target;
         std::string drivePath;
         int driveIndex = 0;
-        if (!resolveSource(path, drivePath, target, driveIndex) || target.imagePath.empty()) {
-            err = "RAID members must be image files: " + path;
+        if (!resolveSource(path, drivePath, target, driveIndex)) {
+            err = "invalid RAID member source: " + path;
             return nullptr;
         }
-        owned.push_back(std::make_unique<byteback::DiskReader>());
-        if (!owned.back()->attachEvidenceImage(target.imagePath, &err)) {
+        auto r = std::make_shared<byteback::DiskReader>();
+        const bool opened = !target.imagePath.empty()
+                                ? r->attachEvidenceImage(target.imagePath, &err)
+                                : r->openDrive(driveIndex);
+        if (!opened) {
             err = "cannot open RAID member: " + path;
             return nullptr;
         }
-        members.push_back(owned.back().get());
+        members.push_back(r.get());
+        slotReaders[idx] = std::move(r);
     }
     if (members.empty()) {
         err = "degraded RAID requires at least one readable member";
@@ -1546,14 +1626,29 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             return nullptr;
         }
     }
-    // Assembled slot i is input member memberOrder[i]; an empty order is the input order.
-    std::vector<std::string> ordered;
+    // Assembled slot i is input member memberOrder[i]; reuse already-opened
+    // readers so BOTH evidence images AND live physical drives work without double-open.
+    const uint32_t siblingSector = members[0]->getSectorSize() ? members[0]->getSectorSize() : 512u;
+    std::vector<std::shared_ptr<byteback::DiskReader>> orderedReaders;
+    std::vector<size_t> missingSlots;
+    orderedReaders.reserve(paths.size());
     for (size_t slot = 0; slot < paths.size(); ++slot) {
-        ordered.push_back(paths[geometry.memberOrder.empty() ? slot : geometry.memberOrder[slot]]);
+        const size_t srcIdx = geometry.memberOrder.empty() ? slot : geometry.memberOrder[slot];
+        if (!slotReaders[srcIdx]) {
+            auto dummy = std::make_shared<byteback::DiskReader>();
+            dummy->attachZeroVolume(size, siblingSector);
+            orderedReaders.push_back(std::move(dummy));
+            missingSlots.push_back(slot);
+        } else {
+            orderedReaders.push_back(slotReaders[srcIdx]);
+        }
     }
     try {
-        auto raid = std::make_shared<byteback::VirtualRaid>(byteback::VirtualRaid::fromEvidencePaths(
-            geometry.level, ordered, geometry.blockSize, geometry.dataOffsetSectors * 512, geometry.raid5Algorithm));
+        auto raid = std::make_shared<byteback::VirtualRaid>(
+            geometry.level, std::move(orderedReaders), geometry.blockSize,
+            geometry.dataOffsetSectors * 512, geometry.raid5Algorithm);
+        for (size_t ms : missingSlots) raid->fail_disk(ms);
+        if (manualSpanWidth > 0) raid->setSpanWidth(manualSpanWidth);
         if (raid->read(0, 512).size() < 512) {
             err = "the RAID volume could not be read from its members";
             return nullptr;

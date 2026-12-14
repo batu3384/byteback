@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include "fs/zfs_parser.h"
+#include "zstd.h"
 #include "byteback_io.h"
 #include "byteback_recovery.h"
 #include "scan_coordinator.h"
@@ -1015,4 +1016,176 @@ TEST(ZfsParser, ZleInflateRoundtrip) {
     EXPECT_EQ(out[2], 'C');
     for (int i = 3; i < 8; ++i) EXPECT_EQ(out[i], 0) << "zero run at " << i;
     EXPECT_EQ(out[8], 'Z');
+}
+
+#include "io/simd_scan.h"
+
+TEST(Phase3SimdAndGf, ZfsGfTablesAndAvx2HelpersMatchScalar) {
+    // Exhaustive spot-check of O(1) GF(2^8) mul/pow2 against Russian-peasant reference.
+    auto refMul = [](uint8_t a, uint8_t b) {
+        uint8_t r = 0;
+        while (b) {
+            if (b & 1) r ^= a;
+            a = static_cast<uint8_t>((a << 1) ^ ((a & 0x80) ? 0x1d : 0));
+            b >>= 1;
+        }
+        return r;
+    };
+    for (int a = 0; a < 256; a += 7) {
+        for (int b = 0; b < 256; b += 11) {
+            EXPECT_EQ(byteback::zfs::zfsGfMul(static_cast<uint8_t>(a), static_cast<uint8_t>(b)),
+                      refMul(static_cast<uint8_t>(a), static_cast<uint8_t>(b)));
+        }
+    }
+    EXPECT_EQ(byteback::zfs::zfsGfPow2(0), 1u);
+    EXPECT_EQ(byteback::zfs::zfsGfPow2(8), 0x1du);
+
+    // AVX2 / SSE2 isAllZeroBlock & xorBuffers
+    std::vector<uint8_t> zeros(4113, 0);
+    EXPECT_TRUE(byteback::simd::isAllZeroBlock(zeros.data(), zeros.size()));
+    zeros[4112] = 1;
+    EXPECT_FALSE(byteback::simd::isAllZeroBlock(zeros.data(), zeros.size()));
+    zeros[4112] = 0;
+    zeros[177] = 0x80;
+    EXPECT_FALSE(byteback::simd::isAllZeroBlock(zeros.data(), zeros.size()));
+
+    std::vector<uint8_t> dst(1031), src(1031), expected(1031);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        dst[i] = static_cast<uint8_t>(i * 3 + 1);
+        src[i] = static_cast<uint8_t>(i * 7 + 5);
+        expected[i] = static_cast<uint8_t>(dst[i] ^ src[i]);
+    }
+    byteback::simd::xorBuffers(dst.data(), src.data(), dst.size());
+    EXPECT_EQ(dst, expected);
+}
+
+
+TEST(Phase5ZfsRaidz3, ReconstructsThreeSimultaneousMissingDataDisks) {
+    // 6-child RAID-Z3 (3 parity P/Q/R + 3 data columns D0/D1/D2), 512-byte sectors (ashift=9).
+    constexpr uint32_t kAshift = 9;
+    constexpr uint32_t kSec = 1u << kAshift;
+    constexpr uint32_t kCols = 6;
+    constexpr uint32_t kNparity = 3;
+    constexpr uint64_t kDataStart = 4ull << 20;
+
+    std::vector<std::vector<uint8_t>> dcols(3, std::vector<uint8_t>(kSec));
+    for (int d = 0; d < 3; ++d) {
+        for (uint32_t i = 0; i < kSec; ++i) {
+            dcols[d][i] = static_cast<uint8_t>((d + 1) * 37 + (i * (d + 3)));
+        }
+    }
+    // Compute exact OpenZFS RAID-Z3 parity P (1), Q (2^(2-di)), R (4^(2-di)):
+    std::vector<uint8_t> P(kSec, 0), Q(kSec, 0), R(kSec, 0);
+    for (int di = 0; di < 3; ++di) {
+        const uint8_t cq = byteback::zfs::zfsGfPow2(static_cast<unsigned>(2 - di));
+        const uint8_t cr = byteback::zfs::zfsGfMul(cq, cq);
+        for (uint32_t i = 0; i < kSec; ++i) {
+            const uint8_t v = dcols[di][i];
+            P[i] ^= v;
+            Q[i] ^= byteback::zfs::zfsGfMul(cq, v);
+            R[i] ^= byteback::zfs::zfsGfMul(cr, v);
+        }
+    }
+
+    // Offset 0 -> col0 = child 0 (P), child 1 (Q), child 2 (R), child 3 (D0), child 4 (D1), child 5 (D2).
+    std::vector<std::shared_ptr<byteback::DiskReader>> readers(kCols);
+    std::vector<uint64_t> starts(kCols, 0);
+    const std::vector<std::vector<uint8_t>*> payloads = {&P, &Q, &R, &dcols[0], &dcols[1], &dcols[2]};
+    for (uint32_t c = 0; c < kCols; ++c) {
+        std::vector<uint8_t> disk(kDataStart + 64 * 1024, 0);
+        std::memcpy(disk.data() + kDataStart, payloads[c]->data(), kSec);
+        auto r = std::make_shared<byteback::DiskReader>();
+        r->attachMemoryVolume(std::move(disk), kSec);
+        readers[c] = std::move(r);
+    }
+
+    // Fail ALL THREE data disks simultaneously (children 3, 4, 5) — only P, Q, R survive!
+    std::vector<byteback::DiskReader*> ptrs = {
+        readers[0].get(), readers[1].get(), readers[2].get(),
+        nullptr, nullptr, nullptr
+    };
+    std::vector<uint8_t> expected;
+    expected.insert(expected.end(), dcols[0].begin(), dcols[0].end());
+    expected.insert(expected.end(), dcols[1].begin(), dcols[1].end());
+    expected.insert(expected.end(), dcols[2].begin(), dcols[2].end());
+
+    byteback::zfs::ZfsRaidzGeometry geom;
+    geom.nparity = kNparity;
+    geom.ashift = kAshift;
+    geom.dcols = kCols;
+    std::vector<uint8_t> recovered;
+    ASSERT_TRUE(byteback::zfs::raidzReadPhysical(ptrs, starts, geom, 0, expected.size(), recovered));
+    EXPECT_EQ(recovered, expected);
+}
+
+TEST(ZfsPhaseD, ZstdInflateAndRaidz2PartialMultiRowReconstruction) {
+    // 1) ZFS ZSTD block decompression (8-byte BE header + RFC 8878 ZSTD raw-block frame):
+    //    ZSTD magic: 28 B5 2F FD, FHD: 0x20 (Single_Segment_Flag=1, FCS_Field_Size=1B),
+    //    FCS: 16 bytes, Block_Header (LE24): Last=1 | Type=0(Raw) | Size=16 -> (16 << 3) | 1 = 0x81, 0x00, 0x00.
+    const std::string text = "BytebackZfsZstd!"; // 16 bytes
+    std::vector<uint8_t> zstdFrame = {
+        0x28, 0xB5, 0x2F, 0xFD, // ZSTD magic
+        0x20, 0x10,             // Single_Segment=1, Frame_Content_Size=16
+        0x81, 0x00, 0x00        // Last_Block=1, Block_Type=Raw(0), Block_Size=16
+    };
+    zstdFrame.insert(zstdFrame.end(), text.begin(), text.end());
+    std::vector<uint8_t> framed(8 + zstdFrame.size(), 0);
+    const uint32_t cs32 = static_cast<uint32_t>(zstdFrame.size());
+    framed[0] = static_cast<uint8_t>(cs32 >> 24);
+    framed[1] = static_cast<uint8_t>((cs32 >> 16) & 0xFF);
+    framed[2] = static_cast<uint8_t>((cs32 >> 8) & 0xFF);
+    framed[3] = static_cast<uint8_t>(cs32 & 0xFF);
+    std::memcpy(framed.data() + 8, zstdFrame.data(), zstdFrame.size());
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(zfs::zfsInflateBlock(zfs::kCompZstd, framed.data(), framed.size(), out, text.size()));
+    ASSERT_EQ(out.size(), text.size());
+    EXPECT_EQ(std::string(out.begin(), out.end()), text);
+
+    // 2) RAID-Z2 partial multi-row stripe (dcols=4, nparity=2, ashift=9, psize=1536 -> s=3, q=1, r=1):
+    //    Row 0 (full, bytes 0..511): D0 (2^1) + D1 (2^0)
+    //    Row 1 (partial, bytes 512..1023): ONLY D0 (2^0 = 1!)
+    //    Fail BOTH D0 and P (wait: test D0+D1 missing on Row 0, D0 missing on Row 1 from Q alone!)
+    constexpr uint32_t kSec = 512;
+    std::vector<uint8_t> d0(1024), d1(512);
+    for (size_t i = 0; i < 1024; ++i) d0[i] = static_cast<uint8_t>(0xA1 + i * 3);
+    for (size_t i = 0; i < 512; ++i)  d1[i] = static_cast<uint8_t>(0x37 + i * 5);
+
+    std::vector<uint8_t> P(1024, 0), Q(1024, 0);
+    for (size_t i = 0; i < 512; ++i) {
+        P[i] = static_cast<uint8_t>(d0[i] ^ d1[i]);
+        Q[i] = static_cast<uint8_t>(zfs::zfsGfMul(zfs::zfsGfPow2(1), d0[i]) ^
+                                    zfs::zfsGfMul(zfs::zfsGfPow2(0), d1[i]));
+    }
+    for (size_t i = 512; i < 1024; ++i) {
+        // Partial tail row has r=1 data column -> P = D0, Q = 2^(1-1-0)*D0 = 1*D0!
+        P[i] = d0[i];
+        Q[i] = d0[i];
+    }
+
+    auto makeDisk = [&](const std::vector<uint8_t>& col) {
+        std::vector<uint8_t> img(zfs::kDataStart + 65536, 0);
+        std::memcpy(img.data() + zfs::kDataStart, col.data(), col.size());
+        auto r = std::make_shared<DiskReader>();
+        r->attachMemoryVolume(std::move(img), kSec);
+        return r;
+    };
+    auto rP = makeDisk(P), rQ = makeDisk(Q), rD0 = makeDisk(d0), rD1 = makeDisk(d1);
+    zfs::ZfsRaidzGeometry g;
+    g.nparity = 2; g.dcols = 4; g.ashift = 9;
+    std::vector<uint64_t> starts = {0, 0, 0, 0};
+
+    // Fail BOTH data disks (D0, D1): P+Q rebuilds row 0 (2 cols) AND row 1 (1 col with exp 0)!
+    std::vector<DiskReader*> kids = {rP.get(), rQ.get(), nullptr, nullptr};
+    std::vector<uint8_t> rec;
+    ASSERT_TRUE(zfs::raidzReadPhysical(kids, starts, g, 0, 1536, rec));
+    std::vector<uint8_t> expect;
+    expect.insert(expect.end(), d0.begin(), d0.end());
+    expect.insert(expect.end(), d1.begin(), d1.end());
+    EXPECT_EQ(rec, expect);
+
+    // Also fail P and D0: Q alone rebuilds D0 across BOTH full row (exp=1) and partial row (exp=0)!
+    std::vector<DiskReader*> kidsQOnly = {nullptr, rQ.get(), nullptr, rD1.get()};
+    rec.clear();
+    ASSERT_TRUE(zfs::raidzReadPhysical(kidsQOnly, starts, g, 0, 1536, rec));
+    EXPECT_EQ(rec, expect);
 }

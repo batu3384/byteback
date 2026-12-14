@@ -666,7 +666,7 @@ ZfsWalkResult walkZfsAt(DiskReader& reader, uint64_t partStart, uint64_t partSiz
                     const bool codecKnown =
                         leaf.compress == 0 || leaf.compress == kCompOff ||
                         leaf.compress == kCompLz4 || leaf.compress == kCompLzjb ||
-                        leaf.compress == kCompZle ||
+                        leaf.compress == kCompZle || leaf.compress == kCompZstd ||
                         (leaf.compress >= kCompGzip1 && leaf.compress <= kCompGzip9);
                     if (!codecKnown) {
                         node.unsupportedCodec = true;
@@ -798,6 +798,19 @@ bool zfsInflateBlock(uint8_t codec, const uint8_t* in, size_t inSize,
                 op += static_cast<size_t>(len); // zeros: resize pre-fills
             }
         }
+        return true;
+    }
+    if (codec == kCompZstd) {
+        // OpenZFS ZSTD on-disk header: 8-byte big-endian [u32 csize, u32 level/version] + raw ZSTD frame.
+        if (inSize < 8) return false;
+        const uint32_t csize = (static_cast<uint32_t>(in[0]) << 24) |
+                               (static_cast<uint32_t>(in[1]) << 16) |
+                               (static_cast<uint32_t>(in[2]) << 8) |
+                               static_cast<uint32_t>(in[3]);
+        if (csize == 0 || 8ull + static_cast<uint64_t>(csize) > inSize) return false;
+        const size_t got = ZSTD_decompress(out.data(), outLogical, in + 8, csize);
+        if (ZSTD_isError(got)) return false;
+        if (got < outLogical) out.resize(got);
         return true;
     }
     return false;

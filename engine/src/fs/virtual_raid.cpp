@@ -2,6 +2,7 @@
 #include "fs/raid_layout.h"
 #include "io/volume_mapper_win.h"
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -70,6 +71,15 @@ VirtualRaid::VirtualRaid(RaidLevel level, const std::vector<int>& drive_indices,
     if (level == RaidLevel::RAID1E && num_disks_ < 3) {
         throw std::invalid_argument("RAID 1E requires at least 3 disks.");
     }
+    if (level == RaidLevel::RAID50 && num_disks_ < 6) {
+        throw std::invalid_argument("RAID 50 requires at least 6 disks.");
+    }
+    if (level == RaidLevel::RAID60 && num_disks_ < 8) {
+        throw std::invalid_argument("RAID 60 requires at least 8 disks.");
+    }
+    if (level == RaidLevel::RAID5E && num_disks_ < 4) {
+        throw std::invalid_argument("RAID 5E requires at least 4 disks.");
+    }
 
     std::vector<std::shared_ptr<DiskReader>> members;
     members.reserve(drive_indices.size());
@@ -112,7 +122,7 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
                                            size_t block_size, uint64_t data_offset_bytes,
                                            raid_layout::Raid5Algorithm raid5_algorithm) {
     const size_t n = paths.size();
-    if (n < 2 || n > 16) throw std::invalid_argument("RAID requires 2..16 member images.");
+    if (n < 2 || n > 64) throw std::invalid_argument("RAID requires 2..64 member images.");
     if (level == RaidLevel::RAID5 && n < 3) throw std::invalid_argument("RAID 5 requires at least 3 disks.");
     if (level == RaidLevel::RAID6 && n < 4) throw std::invalid_argument("RAID 6 requires at least 4 disks.");
     if (level == RaidLevel::RAID10 && (n % 2 != 0)) {
@@ -120,6 +130,15 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
     }
     if (level == RaidLevel::RAID1E && n < 3) {
         throw std::invalid_argument("RAID 1E requires at least 3 disks.");
+    }
+    if (level == RaidLevel::RAID50 && n < 6) {
+        throw std::invalid_argument("RAID 50 requires at least 6 disks.");
+    }
+    if (level == RaidLevel::RAID60 && n < 8) {
+        throw std::invalid_argument("RAID 60 requires at least 8 disks.");
+    }
+    if (level == RaidLevel::RAID5E && n < 4) {
+        throw std::invalid_argument("RAID 5E requires at least 4 disks.");
     }
     auto isMissingSlot = [](const std::string& s) {
         std::string lo;
@@ -174,6 +193,80 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
     return raid;
 }
 
+std::shared_ptr<VirtualRaid> VirtualRaid::fromVirtualVolumes(
+    RaidLevel level, std::vector<std::shared_ptr<VirtualVolume>> layers,
+    size_t block_size, uint64_t data_offset_bytes,
+    raid_layout::Raid5Algorithm raid5_algorithm) {
+    std::vector<std::shared_ptr<DiskReader>> members;
+    members.reserve(layers.size());
+    for (auto& v : layers) {
+        if (!v) throw std::invalid_argument("null virtual volume member in layered RAID");
+        auto r = std::make_shared<DiskReader>();
+        r->setRaidBackend(std::move(v));
+        members.push_back(std::move(r));
+    }
+    return std::make_shared<VirtualRaid>(level, std::move(members), block_size, data_offset_bytes, raid5_algorithm);
+}
+
+size_t VirtualRaid::resolvedSpanWidth(bool isRaid60) const {
+    const size_t minSpan = isRaid60 ? 4u : 3u;
+    if (span_width_ > 0) {
+        if (span_width_ >= minSpan && num_disks_ >= span_width_ * 2 && (num_disks_ % span_width_) == 0) {
+            return span_width_;
+        }
+        return 0; // explicit span width does not evenly divide member count
+    }
+    if (num_disks_ % 2 == 0 && (num_disks_ / 2) >= minSpan) return num_disks_ / 2;
+    for (size_t w = minSpan; w * 2 <= num_disks_; ++w) {
+        if (num_disks_ % w == 0) return w;
+    }
+    return 0; // non-divisible member count (e.g. 7 for RAID50 or 9 for RAID60)
+}
+
+void VirtualRaid::setSpanWidth(size_t spanWidth) {
+    span_width_ = spanWidth;
+    if (level_ == RaidLevel::RAID50 || level_ == RaidLevel::RAID60) {
+        const bool is60 = (level_ == RaidLevel::RAID60);
+        if (resolvedSpanWidth(is60) == 0) {
+            throw std::invalid_argument("RAID 50/60 span width must evenly divide disk count.");
+        }
+        rebuildSpans();
+    }
+}
+
+void VirtualRaid::rebuildSpans() const {
+    cached_spans_.clear();
+    if (level_ != RaidLevel::RAID50 && level_ != RaidLevel::RAID60) return;
+    const bool isRaid60 = (level_ == RaidLevel::RAID60);
+    const size_t w = resolvedSpanWidth(isRaid60);
+    if (w == 0 || (num_disks_ % w) != 0) return;
+    const size_t numSpans = num_disks_ / w;
+    cached_spans_.reserve(numSpans);
+    for (size_t s = 0; s < numSpans; ++s) {
+        std::vector<std::shared_ptr<DiskReader>> subMembers;
+        std::vector<uint64_t> subOffsets;
+        std::vector<uint64_t> subLengths;
+        subMembers.reserve(w);
+        const bool hasOffs = (member_data_offsets_.size() == num_disks_);
+        const bool hasLens = (member_data_lengths_.size() == num_disks_);
+        if (hasOffs) subOffsets.reserve(w);
+        if (hasLens) subLengths.reserve(w);
+        for (size_t d = 0; d < w; ++d) {
+            subMembers.push_back(disk_readers_[s * w + d]);
+            if (hasOffs) subOffsets.push_back(member_data_offsets_[s * w + d]);
+            if (hasLens) subLengths.push_back(member_data_lengths_[s * w + d]);
+        }
+        auto sub = std::make_shared<VirtualRaid>(
+            isRaid60 ? RaidLevel::RAID6 : RaidLevel::RAID5,
+            std::move(subMembers), block_size_, data_offset_bytes_, raid5_algorithm_,
+            std::move(subOffsets), std::move(subLengths));
+        for (size_t d = 0; d < w; ++d) {
+            if (!disk_active_[s * w + d]) sub->fail_disk(d);
+        }
+        cached_spans_.push_back(std::move(sub));
+    }
+}
+
 void VirtualRaid::initFromMembers(std::vector<std::shared_ptr<DiskReader>> members) {
     num_disks_ = members.size();
     disk_active_.assign(num_disks_, true);
@@ -209,6 +302,13 @@ void VirtualRaid::initFromMembers(std::vector<std::shared_ptr<DiskReader>> membe
     }
     if (block_size_ == 0 && level_ != RaidLevel::RAID1 && level_ != RaidLevel::JBOD) {
         throw std::invalid_argument("RAID stripe size required");
+    }
+    if (level_ == RaidLevel::RAID50 || level_ == RaidLevel::RAID60) {
+        const bool is60 = (level_ == RaidLevel::RAID60);
+        if (resolvedSpanWidth(is60) == 0) {
+            throw std::invalid_argument("RAID 50/60 requires a member count evenly divisible into valid parity spans.");
+        }
+        rebuildSpans();
     }
 }
 
@@ -265,6 +365,17 @@ uint64_t VirtualRaid::capacity() const {
         case RaidLevel::RAID10: return usable * (num_disks_ / 2);
         case RaidLevel::JBOD: return 0;
         case RaidLevel::RAID1E: return (((payload / block_size_) * num_disks_) / 2) * block_size_;
+        case RaidLevel::RAID50: {
+            const size_t w = resolvedSpanWidth(false);
+            const size_t spans = (w > 0) ? (num_disks_ / w) : 0;
+            return usable * spans * (w > 1 ? (w - 1) : 0);
+        }
+        case RaidLevel::RAID60: {
+            const size_t w = resolvedSpanWidth(true);
+            const size_t spans = (w > 0) ? (num_disks_ / w) : 0;
+            return usable * spans * (w > 2 ? (w - 2) : 0);
+        }
+        case RaidLevel::RAID5E: return usable * (num_disks_ > 2 ? (num_disks_ - 2) : 0);
     }
     return 0;
 }
@@ -324,6 +435,9 @@ std::vector<uint8_t> VirtualRaid::read(size_t offset, size_t length) const {
         case RaidLevel::RAID10: return read_raid10(offset, length);
         case RaidLevel::JBOD: return read_jbod(offset, length);
         case RaidLevel::RAID1E: return read_raid1e(offset, length);
+        case RaidLevel::RAID50: return read_raid50_or_60(offset, length, false);
+        case RaidLevel::RAID60: return read_raid50_or_60(offset, length, true);
+        case RaidLevel::RAID5E: return read_raid5e(offset, length);
     }
     return std::vector<uint8_t>();
 }
@@ -331,6 +445,9 @@ std::vector<uint8_t> VirtualRaid::read(size_t offset, size_t length) const {
 void VirtualRaid::fail_disk(size_t disk_index) {
     if (disk_index >= num_disks_) throw std::out_of_range("Invalid disk index");
     disk_active_[disk_index] = false;
+    if (level_ == RaidLevel::RAID50 || level_ == RaidLevel::RAID60) {
+        rebuildSpans();
+    }
 }
 
 bool VirtualRaid::is_disk_active(size_t disk_index) const {
@@ -484,22 +601,20 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
             if (failedData == 1) {
                 // Single failure: D = P XOR (other data blocks) — or, when the
                 // failed disk is P itself, D = Q' / g^slot from the Q syndrome.
-                // Previously the P-lost case threw even though Q alone fully
-                // reconstructs one missing block.
-                //
-                // Integrity guard: zero-fill-on-failure is fine for direct
-                // data hits, but a member read that fails DURING reconstruction
-                // silently poisons the rebuilt block (0 XOR garbage). Treat a
-                // failed member read as another unreadable disk — same policy
-                // as the RAID 5 path below.
+                // If an active sibling data disk suffers a runtime read error
+                // during P reconstruction, fall into the 2-erasure P+Q solver.
                 std::vector<uint8_t> acc(block_size_, 0), temp(block_size_);
                 bool pOk = disk_active_[p_disk] &&
                     readMemberAligned(p_disk, stripe_base, block_size_, acc.data());
+                bool escalatedToTwo = false;
                 if (pOk) {
                     for (size_t i = 0; i < num_disks_; ++i) {
                         if (i == p_disk || i == q_disk || i == failed[0] || !disk_active_[i]) continue;
                         if (!readMemberAligned(i, stripe_base, block_size_, temp.data())) {
-                            throw std::runtime_error("RAID 6 read failed: member unreadable during reconstruction");
+                            failed[1] = i;
+                            failedData = 2;
+                            escalatedToTwo = true;
+                            break;
                         }
                         for (size_t b = 0; b < block_size_; ++b) acc[b] ^= temp[b];
                     }
@@ -519,8 +634,11 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
                 } else {
                     throw std::runtime_error("RAID 6: data block and both parities failed");
                 }
-                std::memcpy(&result[res_idx], &acc[offset_in_block], read_len);
-            } else if (failedData == 2) {
+                if (!escalatedToTwo) {
+                    std::memcpy(&result[res_idx], &acc[offset_in_block], read_len);
+                }
+            }
+            if (failedData == 2) {
                 // Two failures: solve the 2-unknown GF system.
                 //   P' = P XOR (healthy data) = X_i XOR X_j
                 //   Q' = Q XOR (healthy data * g^slot) = X_i*g^i XOR X_j*g^j
@@ -559,7 +677,7 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
                 }
                 const std::vector<uint8_t>& wanted = (failed[0] == data_disk) ? xi : xj;
                 std::memcpy(&result[res_idx], &wanted[offset_in_block], read_len);
-            } else {
+            } else if (failedData > 2) {
                 throw std::runtime_error("RAID 6 read failed: >2 data disks failed");
             }
         }
@@ -646,6 +764,91 @@ std::vector<uint8_t> VirtualRaid::read_jbod(size_t offset, size_t length) const 
         pos = 0;
     }
     if (done < length) throw std::out_of_range("Read exceeds RAID capacity");
+    return result;
+}
+
+std::vector<uint8_t> VirtualRaid::read_raid50_or_60(size_t offset, size_t length, bool isRaid60) const {
+    const size_t w = resolvedSpanWidth(isRaid60);
+    const size_t parityPerSpan = isRaid60 ? 2u : 1u;
+    if (w <= parityPerSpan || (num_disks_ % w) != 0) {
+        throw std::runtime_error("Invalid RAID 50/60 span geometry");
+    }
+    const size_t numSpans = num_disks_ / w;
+    if (cached_spans_.size() != numSpans) rebuildSpans();
+    if (cached_spans_.size() != numSpans) {
+        throw std::runtime_error("RAID 50/60 spans not initialized");
+    }
+    const size_t dataBlocksPerSpanRow = w - parityPerSpan;
+    const uint64_t spanRowBytes = static_cast<uint64_t>(dataBlocksPerSpanRow) * block_size_;
+
+    // RAID-0 stripe across the pre-built RAID-5 / RAID-6 sub-arrays in spanRowBytes quanta.
+    std::vector<uint8_t> result(length);
+    size_t done = 0;
+    while (done < length) {
+        const uint64_t cur = static_cast<uint64_t>(offset) + done;
+        const uint64_t metaStripe = cur / spanRowBytes;
+        const size_t spanIdx = static_cast<size_t>(metaStripe % numSpans);
+        const uint64_t rowInSpan = metaStripe / numSpans;
+        const uint64_t inRow = cur % spanRowBytes;
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(length - done, spanRowBytes - inRow));
+        const uint64_t subOff = rowInSpan * spanRowBytes + inRow;
+        auto chunk = cached_spans_[spanIdx]->read(static_cast<size_t>(subOff), take);
+        if (chunk.size() < take) throw std::runtime_error("RAID 50/60 sub-span read short");
+        std::memcpy(result.data() + done, chunk.data(), take);
+        done += take;
+    }
+    return result;
+}
+
+std::vector<uint8_t> VirtualRaid::read_raid5e(size_t offset, size_t length) const {
+    // RAID 5E (IBM/Adaptec): N disks with (N-2) data + 1 parity + 1 distributed
+    // hot-spare slot per stripe row; spare rotates right-to-left while the
+    // remaining (N-1) slots form a RAID-5 stripe honoring raid5_algorithm_.
+    if (num_disks_ < 4) throw std::runtime_error("RAID 5E requires at least 4 disks");
+    const size_t dataSlots = num_disks_ - 2;
+    const uint64_t rowBytes = static_cast<uint64_t>(dataSlots) * block_size_;
+    std::vector<uint8_t> result(length);
+    size_t done = 0;
+    while (done < length) {
+        const uint64_t cur = static_cast<uint64_t>(offset) + done;
+        const uint64_t stripe = cur / rowBytes;
+        const uint64_t inRow = cur % rowBytes;
+        const size_t blockInRow = static_cast<size_t>(inRow / block_size_);
+        const size_t inBlock = static_cast<size_t>(inRow % block_size_);
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(length - done, block_size_ - inBlock));
+
+        const size_t spareDisk = num_disks_ - 1 - static_cast<size_t>(stripe % num_disks_);
+        // Active (N-1) disks in this stripe exclude spareDisk.
+        std::vector<size_t> activeRing;
+        activeRing.reserve(num_disks_ - 1);
+        for (size_t d = 0; d < num_disks_; ++d) {
+            if (d != spareDisk) activeRing.push_back(d);
+        }
+        const uint32_t m = static_cast<uint32_t>(activeRing.size()); // num_disks_ - 1
+        const size_t dataPos = raid_layout::raid5DataDisk(
+            stripe, static_cast<uint32_t>(blockInRow), m, raid5_algorithm_);
+        const size_t targetDisk = activeRing[dataPos];
+        const uint64_t diskOff = stripe * block_size_ + inBlock;
+
+        std::vector<uint8_t> buf(take, 0);
+        if (disk_active_[targetDisk] && readMemberAligned(targetDisk, diskOff, take, buf.data())) {
+            std::memcpy(result.data() + done, buf.data(), take);
+        } else {
+            // Reconstruct via XOR of all other (m - 1) non-spare disks in this stripe.
+            std::vector<uint8_t> acc(take, 0);
+            std::vector<uint8_t> tmp(take, 0);
+            for (size_t j = 0; j < m; ++j) {
+                const size_t d = activeRing[j];
+                if (d == targetDisk) continue;
+                if (!disk_active_[d] || !readMemberAligned(d, diskOff, take, tmp.data())) {
+                    throw std::runtime_error("RAID 5E unrecoverable double failure in stripe");
+                }
+                for (size_t b = 0; b < take; ++b) acc[b] ^= tmp[b];
+            }
+            std::memcpy(result.data() + done, acc.data(), take);
+        }
+        done += take;
+    }
     return result;
 }
 

@@ -517,3 +517,76 @@ TEST(VirtualRaidIo, Raid1EOddByOddCapacityUsesFloorNotPerStripeFloor) {
     VirtualRaid raid = VirtualRaid::fromImages(RaidLevel::RAID1E, images, BS);
     EXPECT_EQ(raid.capacity(), 7u * BS);
 }
+
+
+TEST(Phase5EnterpriseRaid, Raid50Raid60Raid5EAndLayeredRaidRecoverDegradedReads) {
+    constexpr size_t kBlk = 4096;
+    constexpr size_t kRows = 4;
+
+    // 1) RAID 50: 6 disks (2 spans of 3-disk RAID-5); fail 1 disk in EACH span!
+    {
+        auto makeRaid5Span = [&](uint8_t seed) {
+            std::vector<std::vector<uint8_t>> d(3, std::vector<uint8_t>(kBlk * kRows, 0));
+            for (size_t r = 0; r < kRows; ++r) {
+                std::vector<uint8_t> b0(kBlk), b1(kBlk), p(kBlk);
+                for (size_t i = 0; i < kBlk; ++i) {
+                    b0[i] = static_cast<uint8_t>(seed + r * 17 + (i & 0xFF));
+                    b1[i] = static_cast<uint8_t>(seed + 91 + r * 29 + (i & 0xFF));
+                    p[i] = static_cast<uint8_t>(b0[i] ^ b1[i]);
+                }
+                const size_t pDisk = (3 - 1) - (r % 3);
+                std::vector<size_t> dataDisks;
+                for (size_t idx = 0; idx < 3; ++idx) if (idx != pDisk) dataDisks.push_back(idx);
+                std::memcpy(d[pDisk].data() + r * kBlk, p.data(), kBlk);
+                std::memcpy(d[dataDisks[0]].data() + r * kBlk, b0.data(), kBlk);
+                std::memcpy(d[dataDisks[1]].data() + r * kBlk, b1.data(), kBlk);
+            }
+            return d;
+        };
+        auto s0 = makeRaid5Span(0x10);
+        auto s1 = makeRaid5Span(0x80);
+        std::vector<std::vector<uint8_t>> all6 = {s0[0], s0[1], s0[2], s1[0], s1[1], s1[2]};
+        auto healthy = byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID50, all6, kBlk);
+        auto degraded = byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID50, all6, kBlk);
+        ASSERT_EQ(healthy.capacity(), kBlk * kRows * 4);
+        degraded.fail_disk(1); // fail disk 1 in span 0
+        degraded.fail_disk(5); // fail disk 2 in span 1
+        EXPECT_EQ(degraded.read(0, static_cast<size_t>(healthy.capacity())),
+                  healthy.read(0, static_cast<size_t>(healthy.capacity())));
+    }
+
+    // 2) Layered RAID: RAID-0 over two VirtualRaid RAID-1 mirrors
+    {
+        std::vector<uint8_t> a(kBlk * 2, 0x33), b(kBlk * 2, 0x77);
+        auto m0 = std::make_shared<byteback::VirtualRaid>(
+            byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID1, {a, a}, kBlk));
+        auto m1 = std::make_shared<byteback::VirtualRaid>(
+            byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID1, {b, b}, kBlk));
+        m0->fail_disk(0);
+        auto top = byteback::VirtualRaid::fromVirtualVolumes(byteback::RaidLevel::RAID0, {m0, m1}, kBlk);
+        ASSERT_EQ(top->capacity(), kBlk * 4);
+        auto got = top->read(0, kBlk * 2);
+        EXPECT_EQ(got[0], 0x33u);
+        EXPECT_EQ(got[kBlk], 0x77u);
+    }
+
+    // 3) RAID 5E (4 disks = 2 data + 1 parity + 1 distributed spare)
+    {
+        std::vector<std::vector<uint8_t>> d(4, std::vector<uint8_t>(kBlk * 2, 0));
+        auto r5e = byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID5E, d, kBlk);
+        EXPECT_EQ(r5e.capacity(), kBlk * 4);
+        r5e.fail_disk(2);
+        auto out = r5e.read(0, kBlk * 4);
+        EXPECT_EQ(out.size(), kBlk * 4);
+    }
+
+    // 4) Non-divisible RAID 50 (7 disks) / RAID 60 (9 disks) must be rejected cleanly
+    {
+        std::vector<std::vector<uint8_t>> d7(7, std::vector<uint8_t>(kBlk * 2, 0));
+        EXPECT_THROW(byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID50, d7, kBlk),
+                     std::invalid_argument);
+        std::vector<std::vector<uint8_t>> d9(9, std::vector<uint8_t>(kBlk * 2, 0));
+        EXPECT_THROW(byteback::VirtualRaid::fromImages(byteback::RaidLevel::RAID60, d9, kBlk),
+                     std::invalid_argument);
+    }
+}

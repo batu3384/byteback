@@ -13,32 +13,53 @@
 namespace byteback {
 namespace zfs {
 
-// ---- GF(2^8) ----------------------------------------------------------------
+// ---- GF(2^8) O(1) log/exp/inv tables (x^8 + x^4 + x^3 + x^2 + 1, poly 0x1d) ---
+
+namespace {
+
+struct ZfsGfTables {
+    uint8_t exp[512]{};
+    uint8_t log[256]{};
+    uint8_t inv[256]{};
+
+    ZfsGfTables() {
+        uint8_t v = 1;
+        for (int i = 0; i < 255; ++i) {
+            exp[i] = v;
+            exp[i + 255] = v;
+            log[v] = static_cast<uint8_t>(i);
+            v = static_cast<uint8_t>((v << 1) ^ ((v & 0x80) ? 0x1d : 0));
+        }
+        exp[510] = exp[0];
+        exp[511] = exp[1];
+        inv[0] = 0;
+        for (int a = 1; a < 256; ++a) {
+            inv[a] = exp[255 - log[a]];
+        }
+    }
+};
+
+const ZfsGfTables& gfTables() {
+    static const ZfsGfTables kTbl;
+    return kTbl;
+}
+
+} // namespace
 
 uint8_t zfsGfMul(uint8_t a, uint8_t b) {
-    // Russian-peasant over the x^8+x^4+x^3+x^2+1 field (reduction 0x1d).
-    uint8_t r = 0;
-    while (b) {
-        if (b & 1) r ^= a;
-        a = static_cast<uint8_t>((a << 1) ^ ((a & 0x80) ? 0x1d : 0));
-        b >>= 1;
-    }
-    return r;
+    if (a == 0 || b == 0) return 0;
+    const auto& t = gfTables();
+    return t.exp[static_cast<unsigned>(t.log[a]) + static_cast<unsigned>(t.log[b])];
 }
 
 uint8_t zfsGfPow2(unsigned exp) {
-    uint8_t v = 1;
-    for (unsigned i = 0; i < exp; ++i)
-        v = static_cast<uint8_t>((v << 1) ^ ((v & 0x80) ? 0x1d : 0));
-    return v;
+    return gfTables().exp[exp % 255u];
 }
 
 static uint8_t gfDiv(uint8_t a, uint8_t b) {
-    // a / b = a * b^254 (fermat inverse over the 255-element group)
     if (a == 0 || b == 0) return 0;
-    uint8_t inv = 1;
-    for (int i = 0; i < 254; ++i) inv = zfsGfMul(inv, b);
-    return zfsGfMul(a, inv);
+    const auto& t = gfTables();
+    return t.exp[static_cast<unsigned>(t.log[a]) + 255u - static_cast<unsigned>(t.log[b])];
 }
 
 // ---- nvlist vdev_tree parse -------------------------------------------------
@@ -189,7 +210,10 @@ bool raidzReadPhysical(const std::vector<DiskReader*>& children,
         cols[c].bytes = (c < bc ? (q + 1) : q) << g.ashift;
         cols[c].parity = c < nparity;
     }
-    if (swap01 && acols >= 2) std::swap(cols[0], cols[1]);
+    if (swap01 && acols >= 2) {
+        std::swap(cols[0].child, cols[1].child);
+        std::swap(cols[0].byteOff, cols[1].byteOff);
+    }
 
     // read every column; a null/unreadable child yields an empty image
     struct ColData {
@@ -206,7 +230,7 @@ bool raidzReadPhysical(const std::vector<DiskReader*>& children,
     }
     for (uint64_t c = 0; c < acols; ++c) {
         const uint32_t child = cols[c].child;
-        if (child >= children.size() || !children[child]) {
+        if (child >= children.size() || child >= childPartStart.size() || !children[child]) {
             ++missing;
             continue;
         }
@@ -222,8 +246,13 @@ bool raidzReadPhysical(const std::vector<DiskReader*>& children,
         }
     }
     if (missing > nparity) return false;
-    if (missing == 0) {
-        // fast path: concatenate data columns in row order
+    // Count missing DATA columns strictly (c >= nparity). Missing parity columns
+    // alone never require reconstruction when all data columns are intact.
+    std::vector<unsigned> missingData;
+    for (uint64_t c = nparity; c < acols; ++c) {
+        if (!data[c].ok) missingData.push_back(static_cast<unsigned>(c));
+    }
+    if (missingData.empty()) {
         std::vector<uint8_t> blob;
         for (uint64_t c = nparity; c < acols; ++c)
             blob.insert(blob.end(), data[c].bytes.begin(), data[c].bytes.end());
@@ -232,67 +261,172 @@ bool raidzReadPhysical(const std::vector<DiskReader*>& children,
         out = std::move(blob);
         return true;
     }
+    if (missingData.size() > nparity || missingData.size() > 3) return false;
 
-    // reconstruction: parity columns are XOR (P) and GF-scaled (Q) rows of
-    // zero-padded column content. One missing column rebuilds from P alone;
-    // two missing columns need the P+Q syndrome pair.
-    std::vector<unsigned> missingIdx;
-    for (uint64_t c = 0; c < acols; ++c)
-        if (!data[c].ok) missingIdx.push_back(static_cast<unsigned>(c));
-    if (missingIdx.size() > 2) return false;
-
+    // Reconstruction per OpenZFS vdev_raidz.c:
+    // Full rows [0, fullBytes) span all `ndata = acols - nparity` data columns
+    // with Q Horner exponent `ndata - 1 - di`. When q > 0 && r > 0, the final
+    // partial row [fullBytes, maxCol) spans ONLY the first `r` data columns
+    // (c = nparity .. nparity + r - 1), so its Horner exponent is `r - 1 - di`!
     const uint64_t ndata = acols - nparity;
-    for (uint64_t c = 0; c < acols; ++c)
+    for (uint64_t c = 0; c < acols; ++c) {
         if (!data[c].ok) data[c].bytes.assign(maxCol, 0);
         else if (data[c].bytes.size() < maxCol)
             data[c].bytes.resize(maxCol, 0);
+    }
 
-    if (missingIdx.size() == 1) {
-        const unsigned x = missingIdx[0];
-        if (!data[0].ok || !data[0].parity) return false; // need P
-        std::vector<uint8_t> rec = data[0].bytes; // P
-        for (uint64_t c = nparity; c < acols; ++c) {
-            if (c == x) continue;
-            for (size_t i = 0; i < maxCol; ++i) rec[i] ^= data[c].bytes[i];
-        }
-        data[x].bytes = std::move(rec);
-        data[x].ok = true;
+    struct RowSegment {
+        size_t start;
+        size_t end;
+        uint64_t segDataCols;
+    };
+    std::vector<RowSegment> segments;
+    const size_t fullBytes = static_cast<size_t>(q * secSize);
+    if (q > 0 && r > 0 && fullBytes < maxCol) {
+        segments.push_back({0, fullBytes, ndata});
+        segments.push_back({fullBytes, maxCol, r});
     } else {
-        // two missing columns: P+Q syndrome solve per byte position.
-        // data coefficient for row data-index i is 2^(ndata-1-i).
-        const unsigned x = missingIdx[0], y = missingIdx[1];
-        if (!data[0].ok || nparity < 2 || !data[1].ok) return false;
+        segments.push_back({0, maxCol, ndata});
+    }
+
+    for (const RowSegment& seg : segments) {
+        const uint64_t segAcols = nparity + seg.segDataCols;
+        std::vector<unsigned> segMissing;
+        for (unsigned x : missingData) {
+            if (x < segAcols) segMissing.push_back(x);
+        }
+        if (segMissing.empty()) continue;
+
         auto coeffOf = [&](uint64_t c) -> uint8_t {
-            const uint64_t di = c - nparity; // data index among row data cols
-            return zfsGfPow2(static_cast<unsigned>(ndata - 1 - di));
+            const uint64_t di = c - nparity;
+            return zfsGfPow2(static_cast<unsigned>(seg.segDataCols - 1 - di));
         };
-        std::vector<uint8_t> px = data[0].bytes, qx = data[1].bytes;
-        for (uint64_t c = nparity; c < acols; ++c) {
-            if (c == x || c == y) continue;
-            const uint8_t coef = coeffOf(c);
-            for (size_t i = 0; i < maxCol; ++i) {
-                px[i] ^= data[c].bytes[i];
-                qx[i] ^= zfsGfMul(coef, data[c].bytes[i]);
+
+        if (segMissing.size() == 1) {
+            const unsigned x = segMissing[0];
+            if (data[0].ok && data[0].parity) {
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t acc = data[0].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c != x) acc ^= data[c].bytes[i];
+                    }
+                    data[x].bytes[i] = acc;
+                }
+            } else if (nparity >= 2 && data[1].ok && data[1].parity) {
+                const uint8_t cx = coeffOf(x);
+                if (cx == 0) return false;
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t qx = data[1].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c != x) qx ^= zfsGfMul(coeffOf(c), data[c].bytes[i]);
+                    }
+                    data[x].bytes[i] = gfDiv(qx, cx);
+                }
+            } else if (nparity >= 3 && data[2].ok && data[2].parity) {
+                const uint8_t cx = coeffOf(x);
+                const uint8_t crx = zfsGfMul(cx, cx);
+                if (crx == 0) return false;
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t rx = data[2].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c == x) continue;
+                        const uint8_t cq = coeffOf(c);
+                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
+                    }
+                    data[x].bytes[i] = gfDiv(rx, crx);
+                }
+            } else {
+                return false;
+            }
+        } else if (segMissing.size() == 2) {
+            const unsigned x = segMissing[0], y = segMissing[1];
+            const uint8_t cx = coeffOf(x), cy = coeffOf(y);
+            const uint8_t rxCoefX = zfsGfMul(cx, cx), rxCoefY = zfsGfMul(cy, cy);
+            if (data[0].ok && nparity >= 2 && data[1].ok) {
+                const uint8_t denom = cx ^ cy;
+                if (denom == 0) return false;
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t px = data[0].bytes[i], qx = data[1].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c == x || c == y) continue;
+                        px ^= data[c].bytes[i];
+                        qx ^= zfsGfMul(coeffOf(c), data[c].bytes[i]);
+                    }
+                    const uint8_t ox = gfDiv(static_cast<uint8_t>(qx ^ zfsGfMul(cy, px)), denom);
+                    data[x].bytes[i] = ox;
+                    data[y].bytes[i] = static_cast<uint8_t>(px ^ ox);
+                }
+            } else if (data[0].ok && nparity >= 3 && data[2].ok) {
+                const uint8_t denom = rxCoefX ^ rxCoefY;
+                if (denom == 0) return false;
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t px = data[0].bytes[i], rx = data[2].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c == x || c == y) continue;
+                        const uint8_t cq = coeffOf(c);
+                        px ^= data[c].bytes[i];
+                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
+                    }
+                    const uint8_t ox = gfDiv(static_cast<uint8_t>(rx ^ zfsGfMul(rxCoefY, px)), denom);
+                    data[x].bytes[i] = ox;
+                    data[y].bytes[i] = static_cast<uint8_t>(px ^ ox);
+                }
+            } else if (nparity >= 3 && data[1].ok && data[2].ok) {
+                const uint8_t denom = zfsGfMul(cx, static_cast<uint8_t>(cx ^ cy));
+                if (denom == 0 || cy == 0) return false;
+                for (size_t i = seg.start; i < seg.end; ++i) {
+                    uint8_t qx = data[1].bytes[i], rx = data[2].bytes[i];
+                    for (uint64_t c = nparity; c < segAcols; ++c) {
+                        if (c == x || c == y) continue;
+                        const uint8_t cq = coeffOf(c);
+                        qx ^= zfsGfMul(cq, data[c].bytes[i]);
+                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
+                    }
+                    const uint8_t ox = gfDiv(static_cast<uint8_t>(rx ^ zfsGfMul(cy, qx)), denom);
+                    data[x].bytes[i] = ox;
+                    data[y].bytes[i] = gfDiv(static_cast<uint8_t>(qx ^ zfsGfMul(cx, ox)), cy);
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if (nparity < 3 || !data[0].ok || !data[1].ok || !data[2].ok) return false;
+            const unsigned x = segMissing[0], y = segMissing[1], z = segMissing[2];
+            const uint8_t a = coeffOf(x), b = coeffOf(y), c3 = coeffOf(z);
+            const uint8_t denomX = zfsGfMul(static_cast<uint8_t>(a ^ b), static_cast<uint8_t>(a ^ c3));
+            const uint8_t denomY = zfsGfMul(static_cast<uint8_t>(b ^ a), static_cast<uint8_t>(b ^ c3));
+            if (denomX == 0 || denomY == 0) return false;
+            const uint8_t bc = zfsGfMul(b, c3);
+            const uint8_t bXorC = static_cast<uint8_t>(b ^ c3);
+            const uint8_t ac = zfsGfMul(a, c3);
+            const uint8_t aXorC = static_cast<uint8_t>(a ^ c3);
+            for (size_t i = seg.start; i < seg.end; ++i) {
+                uint8_t px = data[0].bytes[i], qx = data[1].bytes[i], rx = data[2].bytes[i];
+                for (uint64_t col = nparity; col < segAcols; ++col) {
+                    if (col == x || col == y || col == z) continue;
+                    const uint8_t d = data[col].bytes[i];
+                    const uint8_t cq = coeffOf(col);
+                    px ^= d;
+                    qx ^= zfsGfMul(cq, d);
+                    rx ^= zfsGfMul(zfsGfMul(cq, cq), d);
+                }
+                const uint8_t numX = static_cast<uint8_t>(rx ^ zfsGfMul(bXorC, qx) ^ zfsGfMul(bc, px));
+                const uint8_t numY = static_cast<uint8_t>(rx ^ zfsGfMul(aXorC, qx) ^ zfsGfMul(ac, px));
+                const uint8_t ox = gfDiv(numX, denomX);
+                const uint8_t oy = gfDiv(numY, denomY);
+                data[x].bytes[i] = ox;
+                data[y].bytes[i] = oy;
+                data[z].bytes[i] = static_cast<uint8_t>(px ^ ox ^ oy);
             }
         }
-        // px = X+Y, qx = cx*X + cy*Y  ->  X = (qx + cy*px) / (cx + cy)
-        const uint8_t cx = coeffOf(x), cy = coeffOf(y);
-        const uint8_t denom = cx ^ cy;
-        if (denom == 0) return false;
-        std::vector<uint8_t> rx(maxCol), ry(maxCol);
-        for (size_t i = 0; i < maxCol; ++i) {
-            rx[i] = gfDiv(static_cast<uint8_t>(qx[i] ^ zfsGfMul(cy, px[i])), denom);
-            ry[i] = static_cast<uint8_t>(px[i] ^ rx[i]);
-        }
-        data[x].bytes = std::move(rx);
-        data[y].bytes = std::move(ry);
-        data[x].ok = data[y].ok = true;
     }
+    for (unsigned x : missingData) data[x].ok = true;
 
     std::vector<uint8_t> blob;
     for (uint64_t c = nparity; c < acols; ++c) {
         const size_t take = static_cast<size_t>(cols[c].bytes);
-        blob.insert(blob.end(), data[c].bytes.begin(), data[c].bytes.begin() + take);
+        blob.insert(blob.end(), data[c].bytes.begin(),
+                    data[c].bytes.begin() + std::min<size_t>(take, data[c].bytes.size()));
     }
     if (blob.size() < psizeBytes) return false;
     blob.resize(static_cast<size_t>(psizeBytes));
@@ -346,9 +480,12 @@ ZfsRaidzVolume::ZfsRaidzVolume(std::vector<std::shared_ptr<DiskReader>> children
     : children_(std::move(children)), partStarts_(std::move(partStarts)), geom_(geom) {
     for (const auto& c : children_) rawChildren_.push_back(c.get());
     uint64_t minChild = 0;
-    for (const auto& c : children_) {
+    for (size_t i = 0; i < children_.size(); ++i) {
+        const auto& c = children_[i];
         if (!c) continue;
-        const uint64_t sz = c->getDiskSize();
+        const uint64_t rawSz = c->getDiskSize();
+        const uint64_t pStart = i < partStarts_.size() ? partStarts_[i] : 0;
+        const uint64_t sz = rawSz > pStart ? rawSz - pStart : 0;
         if (!minChild || (sz && sz < minChild)) minChild = sz;
     }
     const uint64_t dataCols = geom_.dcols > geom_.nparity
@@ -364,10 +501,12 @@ std::vector<uint8_t> ZfsRaidzVolume::read(size_t offset, size_t length) const {
         // Label/uberblock window: child 0 holds the authoritative copy and
         // every healthy child mirrors it. Reads never cross into the data
         // area in practice (labels end at 256 KiB).
-        for (auto* c : rawChildren_) {
+        for (size_t i = 0; i < rawChildren_.size(); ++i) {
+            auto* c = rawChildren_[i];
             if (!c) continue;
+            const uint64_t pStart = i < partStarts_.size() ? partStarts_[i] : 0;
             std::vector<uint8_t> buf(length);
-            auto res = c->readBytes(offset, static_cast<uint32_t>(length), buf.data());
+            auto res = c->readBytes(pStart + offset, static_cast<uint32_t>(length), buf.data());
             if (res.success && res.bytesRead == length) return buf;
         }
         return {};

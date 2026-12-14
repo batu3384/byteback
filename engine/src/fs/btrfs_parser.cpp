@@ -21,6 +21,7 @@
 // and yield an honesty record rather than wrong physical addresses.
 
 #include "byteback_fs.h"
+#include "fs/virtual_raid.h"
 #include "io/volume_mapper_win.h"
 #include "zlib.h"
 #include "zstd.h"
@@ -279,6 +280,104 @@ bool readLogical(WalkCtx& ctx, uint64_t logical, std::vector<uint8_t>& node) {
             if (std::memcmp(node.data() + 0x20, ctx.fsid, 16) != 0) continue;
             return true;
         }
+        // Degraded Btrfs RAID5 (XOR) & RAID6 (GF(2^8) P+Q) reconstruction:
+        // when the target data stripe's device is missing or fails I/O, rebuild
+        // the node from the remaining stripes in the same RAID5/6 stripe row.
+        size_t lo = 0, hi = ctx.map.entries.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if (ctx.map.entries[mid].logical <= logical) lo = mid + 1; else hi = mid;
+        }
+        if (lo > 0) {
+            const ChunkEntry& e = ctx.map.entries[lo - 1];
+            const bool isR5 = (e.type & ChunkMap::kTypeRaid5) != 0;
+            const bool isR6 = (e.type & ChunkMap::kTypeRaid6) != 0;
+            if ((isR5 || isR6) && logical < e.logical + e.length && e.stripes.size() >= (isR6 ? 4u : 3u)) {
+                const size_t n = e.stripes.size();
+                const size_t nparity = isR6 ? 2u : 1u;
+                const size_t ndata = n - nparity;
+                const uint64_t sl = e.stripeLen ? e.stripeLen : 65536ull;
+                const uint64_t within = logical - e.logical;
+                const uint64_t stripeNr = within / sl;
+                const uint64_t withinStripe = within % sl;
+                if (withinStripe + ctx.nodesize <= sl) {
+                    const uint64_t row = stripeNr / ndata;
+                    const size_t targetDi = static_cast<size_t>(stripeNr % ndata);
+                    std::vector<std::vector<uint8_t>> cols(n);
+                    std::vector<bool> ok(n, false);
+                    std::vector<size_t> missingData;
+                    for (size_t j = 0; j < n; ++j) {
+                        const size_t physSlot = static_cast<size_t>((row + j) % n);
+                        const uint64_t did = e.stripes[physSlot].devid;
+                        auto it = ctx.devices->find(did);
+                        if (it != ctx.devices->end() && it->second) {
+                            const uint64_t partOff = ctx.devicePartOff && ctx.devicePartOff->count(did)
+                                                         ? ctx.devicePartOff->at(did) : 0;
+                            const uint64_t off = partOff + e.stripes[physSlot].offset + row * sl + withinStripe;
+                            cols[j].assign(ctx.nodesize, 0);
+                            auto rr = it->second->readSectors(off, ctx.nodesize, cols[j].data());
+                            if (rr.success && rr.bytesRead >= ctx.nodesize) ok[j] = true;
+                        }
+                        if (!ok[j] && j < ndata) missingData.push_back(j);
+                    }
+                    bool rebuilt = false;
+                    if (missingData.size() == 1 && ok[ndata]) {
+                        const size_t x = missingData[0];
+                        cols[x].assign(ctx.nodesize, 0);
+                        for (size_t b = 0; b < ctx.nodesize; ++b) {
+                            uint8_t acc = cols[ndata][b];
+                            for (size_t j = 0; j < ndata; ++j) if (j != x) acc ^= cols[j][b];
+                            cols[x][b] = acc;
+                        }
+                        ok[x] = true;
+                        rebuilt = true;
+                    } else if (isR6 && missingData.size() == 1 && !ok[ndata] && ok[ndata + 1]) {
+                        const size_t x = missingData[0];
+                        cols[x].assign(ctx.nodesize, 0);
+                        const uint8_t gx = raid6_math::gfPow(static_cast<int>(x));
+                        for (size_t b = 0; b < ctx.nodesize; ++b) {
+                            uint8_t qAcc = cols[ndata + 1][b];
+                            for (size_t j = 0; j < ndata; ++j) {
+                                if (j != x) qAcc ^= raid6_math::gfMul(cols[j][b], raid6_math::gfPow(static_cast<int>(j)));
+                            }
+                            cols[x][b] = raid6_math::gfDiv(qAcc, gx);
+                        }
+                        ok[x] = true;
+                        rebuilt = true;
+                    } else if (isR6 && missingData.size() == 2 && ok[ndata] && ok[ndata + 1]) {
+                        const size_t x = missingData[0], y = missingData[1];
+                        const uint8_t gx = raid6_math::gfPow(static_cast<int>(x));
+                        const uint8_t gy = raid6_math::gfPow(static_cast<int>(y));
+                        const uint8_t denom = static_cast<uint8_t>(gx ^ gy);
+                        if (denom != 0) {
+                            cols[x].assign(ctx.nodesize, 0);
+                            cols[y].assign(ctx.nodesize, 0);
+                            for (size_t b = 0; b < ctx.nodesize; ++b) {
+                                uint8_t pAcc = cols[ndata][b];
+                                uint8_t qAcc = cols[ndata + 1][b];
+                                for (size_t j = 0; j < ndata; ++j) {
+                                    if (j == x || j == y) continue;
+                                    pAcc ^= cols[j][b];
+                                    qAcc ^= raid6_math::gfMul(cols[j][b], raid6_math::gfPow(static_cast<int>(j)));
+                                }
+                                const uint8_t ox = raid6_math::gfDiv(
+                                    static_cast<uint8_t>(raid6_math::gfMul(gy, pAcc) ^ qAcc), denom);
+                                cols[x][b] = ox;
+                                cols[y][b] = static_cast<uint8_t>(pAcc ^ ox);
+                            }
+                            ok[x] = ok[y] = true;
+                            rebuilt = true;
+                        }
+                    }
+                    if (rebuilt && ok[targetDi] &&
+                        le64(cols[targetDi].data() + 0x30) == logical &&
+                        std::memcmp(cols[targetDi].data() + 0x20, ctx.fsid, 16) == 0) {
+                        node = std::move(cols[targetDi]);
+                        return true;
+                    }
+                }
+            }
+        }
         ctx.unread = true;
         return false;
     }
@@ -455,7 +554,12 @@ void collectFsTree(WalkCtx& ctx, uint64_t fsRoot,
                 pieces[0].btrfsCompression = compr;
                 pieces[0].byteCount = numBytes; // logical bytes; span stays compressed
             }
-            for (const auto& piece : pieces) a.runs.push_back({koff, piece});
+            uint64_t pieceKoff = koff;
+            for (const auto& piece : pieces) {
+                a.runs.push_back({pieceKoff, piece});
+                const uint64_t pBytes = piece.byteCount > 0 ? piece.byteCount : piece.sectorCount * static_cast<uint64_t>(ctx.sectorSize);
+                pieceKoff += pBytes;
+            }
             break;
         }
         default: break;
@@ -506,18 +610,19 @@ bool btrfsInflateExtent(uint8_t codec, const uint8_t* in, size_t inSize,
         return got == outLogical;
     }
     if (codec == kCompressLzo) {
-        // u32be total length, then per-page u32be len + LZO1X stream.
+        // Linux fs/btrfs/lzo.c: u32le totalLen (includes this 4B header), then per-page u32le len + LZO1X.
         if (inSize < 4) return false;
-        auto be32 = [](const uint8_t* p) -> uint32_t {
-            return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        auto le32 = [](const uint8_t* p) -> uint32_t {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
         };
-        const uint32_t totalLen = be32(in);
+        const uint32_t totalLen = le32(in);
+        if (totalLen < 4 || totalLen > inSize) return false;
         size_t ip = 4;
-        const size_t payloadEnd = std::min<size_t>(inSize, 4 + static_cast<size_t>(totalLen));
+        const size_t payloadEnd = static_cast<size_t>(totalLen);
         size_t op = 0;
         while (ip + 4 <= payloadEnd && op < outLogical) {
-            const uint32_t pageLen = be32(in + ip);
+            const uint32_t pageLen = le32(in + ip);
             ip += 4;
             if (pageLen == 0 || ip + pageLen > payloadEnd) return false;
             const size_t pageOut = std::min<size_t>(4096, outLogical - op);
@@ -527,6 +632,9 @@ bool btrfsInflateExtent(uint8_t codec, const uint8_t* in, size_t inSize,
             if (r < lzokay::EResult::Success) return false;
             ip += pageLen;
             op += produced;
+            // Real btrfs aligns next segment length past a 4K boundary when <4B remain in the page.
+            const size_t remInPage = 4096 - (ip % 4096);
+            if (remInPage < 4 && ip + remInPage <= payloadEnd) ip += remInPage;
         }
         out.resize(op);
         return op == outLogical;
@@ -702,13 +810,31 @@ bool scanImpl(DiskReader& reader, FileSystemParser::FileRecordCallback& callback
             fr.sizeBytes = isDir ? 0 : a.size;
             if (!a.runs.empty()) {
                 auto sorted = a.runs;
-                std::sort(sorted.begin(), sorted.end(),
-                          [](const auto& x, const auto& y) { return x.first < y.first; });
-                fr.startSector = (sorted.front().second.startSector == UINT64_MAX) ? 0 : sorted.front().second.startSector;
-                fr.endSector = (sorted.back().second.startSector == UINT64_MAX)
+                std::stable_sort(sorted.begin(), sorted.end(),
+                                 [](const auto& x, const auto& y) { return x.first < y.first; });
+                uint64_t nextLog = 0;
+                for (const auto& p : sorted) {
+                    if (p.first > nextLog) {
+                        const uint64_t holeBytes = p.first - nextLog;
+                        const uint64_t holeSecs = (holeBytes + sectorSize - 1) / sectorSize;
+                        if (holeSecs > 0) {
+                            FileRecord::DataRun hole;
+                            hole.startSector = UINT64_MAX;
+                            hole.sectorCount = holeSecs;
+                            hole.byteCount = holeBytes;
+                            fr.runs.push_back(hole);
+                        }
+                    }
+                    fr.runs.push_back(p.second);
+                    const uint64_t pBytes = p.second.byteCount > 0
+                        ? p.second.byteCount
+                        : p.second.sectorCount * static_cast<uint64_t>(sectorSize);
+                    nextLog = p.first + pBytes;
+                }
+                fr.startSector = (fr.runs.front().startSector == UINT64_MAX) ? 0 : fr.runs.front().startSector;
+                fr.endSector = (fr.runs.back().startSector == UINT64_MAX)
                     ? fr.startSector
-                    : sorted.back().second.startSector + sorted.back().second.sectorCount;
-                for (const auto& p : sorted) fr.runs.push_back(p.second);
+                    : fr.runs.back().startSector + fr.runs.back().sectorCount;
             } else if (!a.inlineData.empty() && !isDir) {
                 fr.residentData = a.inlineData;
                 if (fr.sizeBytes == 0) fr.sizeBytes = fr.residentData.size();
@@ -758,13 +884,31 @@ bool scanImpl(DiskReader& reader, FileSystemParser::FileRecordCallback& callback
             fr.sizeBytes = (a.mode & 0xF000u) == 0x4000 ? 0 : a.size;
             if (!a.runs.empty()) {
                 auto sorted = a.runs;
-                std::sort(sorted.begin(), sorted.end(),
-                          [](const auto& x, const auto& y) { return x.first < y.first; });
-                fr.startSector = (sorted.front().second.startSector == UINT64_MAX) ? 0 : sorted.front().second.startSector;
-                fr.endSector = (sorted.back().second.startSector == UINT64_MAX)
+                std::stable_sort(sorted.begin(), sorted.end(),
+                                 [](const auto& x, const auto& y) { return x.first < y.first; });
+                uint64_t nextLog = 0;
+                for (const auto& p : sorted) {
+                    if (p.first > nextLog) {
+                        const uint64_t holeBytes = p.first - nextLog;
+                        const uint64_t holeSecs = (holeBytes + sectorSize - 1) / sectorSize;
+                        if (holeSecs > 0) {
+                            FileRecord::DataRun hole;
+                            hole.startSector = UINT64_MAX;
+                            hole.sectorCount = holeSecs;
+                            hole.byteCount = holeBytes;
+                            fr.runs.push_back(hole);
+                        }
+                    }
+                    fr.runs.push_back(p.second);
+                    const uint64_t pBytes = p.second.byteCount > 0
+                        ? p.second.byteCount
+                        : p.second.sectorCount * static_cast<uint64_t>(sectorSize);
+                    nextLog = p.first + pBytes;
+                }
+                fr.startSector = (fr.runs.front().startSector == UINT64_MAX) ? 0 : fr.runs.front().startSector;
+                fr.endSector = (fr.runs.back().startSector == UINT64_MAX)
                     ? fr.startSector
-                    : sorted.back().second.startSector + sorted.back().second.sectorCount;
-                for (const auto& p : sorted) fr.runs.push_back(p.second);
+                    : fr.runs.back().startSector + fr.runs.back().sectorCount;
             } else if (!a.inlineData.empty() && (a.mode & 0xF000u) != 0x4000) {
                 fr.residentData = a.inlineData;
                 if (fr.sizeBytes == 0) fr.sizeBytes = fr.residentData.size();
@@ -875,6 +1019,7 @@ public:
             if (!child) return out;
             const uint64_t partOff = partOffs_.count(bestDev) ? partOffs_.at(bestDev) : 0;
             const uint64_t withinFlat = pos - bestBase;
+            if (withinFlat >= child->getDiskSize()) return out;
             const size_t chunk = static_cast<size_t>(
                 (std::min<uint64_t>)(length - done, child->getDiskSize() - withinFlat));
             auto res = child->readSectors(partOff + withinFlat, static_cast<uint32_t>(chunk),
