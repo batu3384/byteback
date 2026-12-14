@@ -1,6 +1,8 @@
 // DiskImager over a memory volume: RAW byte-for-byte output + MD5, EWF
 // with digest section, bad-read zero-fill accounting, and stop semantics.
 #include "byteback_imager.h"
+#include "byteback_api.h"
+#include "fs/partition_scanner.h"
 #include "byteback_io.h"
 #include "crypto/byteback_md5.h"
 #include "imager/ewf_reader.h"
@@ -1084,4 +1086,195 @@ TEST(DiskImager, ImagesAssembledRaid0FromReader) {
     EXPECT_EQ(out[0], static_cast<uint8_t>('A'));
     EXPECT_EQ(out[65536], static_cast<uint8_t>('B'));
     std::filesystem::remove(dest);
+}
+
+
+TEST(DiskImagerPhase6, SplitRawSegmentsAndTimeoutSetting) {
+    std::vector<uint8_t> disk(64 * 1024);
+    for (size_t i = 0; i < disk.size(); ++i) disk[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(disk, 512);
+    reader.setReadTimeoutMs(250);
+    EXPECT_EQ(reader.readTimeoutMs(), 250u);
+
+    const auto base = std::filesystem::temp_directory_path() / "byteback_phase6_split";
+    byteback::DiskImager imager;
+    imager.setReadTimeoutMs(250);
+    imager.setSplitSizeBytes(24 * 1024); // splits 64 KiB into 24K + 24K + 16K = .001, .002, .003
+    std::atomic<bool> done{false};
+    imager.startImagingFromReader(
+        reader, base.u8string(),
+        [&](uint64_t cur, uint64_t tot) { if (tot > 0 && cur == tot) done.store(true); },
+        byteback::ImageFormat::Raw);
+    while (!done.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    imager.stopImaging();
+
+    EXPECT_FALSE(imager.lastRunStopped());
+    EXPECT_FALSE(imager.lastImageMd5().empty());
+    EXPECT_EQ(std::filesystem::file_size(base.u8string() + ".001"), 24u * 1024u);
+    EXPECT_EQ(std::filesystem::file_size(base.u8string() + ".002"), 24u * 1024u);
+    EXPECT_EQ(std::filesystem::file_size(base.u8string() + ".003"), 16u * 1024u);
+
+    std::error_code ec;
+    std::filesystem::remove(base.u8string() + ".001", ec);
+    std::filesystem::remove(base.u8string() + ".002", ec);
+    std::filesystem::remove(base.u8string() + ".003", ec);
+}
+
+TEST(DiskImagerPhaseE, SplitRawBisectsSingleBadSector) {
+    constexpr size_t kSectors = 128; // 64 KiB
+    auto vol = makeVolume(kSectors, 0x55);
+    std::vector<uint8_t> copy = vol;
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(copy), 512);
+    reader.setMemoryFaultRange(42, 1); // single bad sector in middle of chunk
+
+    const auto base = bytebackTestTemp("bb_split_bisect", ".raw").u8string();
+    DiskImager imager;
+    imager.setChunkSectorsForTest(64);
+    imager.setSplitSizeBytes(32 * 1024);
+    std::atomic<bool> done{false};
+    imager.startImagingFromReader(
+        reader, base,
+        [&](uint64_t cur, uint64_t tot) { if (tot > 0 && cur == tot) done.store(true); },
+        ImageFormat::Raw);
+    for (int i = 0; i < 400 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    imager.stopImaging();
+    ASSERT_TRUE(done.load());
+
+    // Only sector 42 failed; bisecting preserved the other 127 sectors.
+    EXPECT_EQ(imager.badSectorReads(), 1u);
+    auto p1 = readFile(base + ".001");
+    auto p2 = readFile(base + ".002");
+    ASSERT_EQ(p1.size(), 32u * 1024u);
+    ASSERT_EQ(p2.size(), 32u * 1024u);
+    EXPECT_EQ(std::memcmp(p1.data(), vol.data(), 42 * 512), 0);
+    for (size_t i = 0; i < 512; ++i) EXPECT_EQ(p1[42 * 512 + i], 0u);
+    EXPECT_EQ(std::memcmp(p1.data() + 43 * 512, vol.data() + 43 * 512, (64 - 43) * 512), 0);
+    EXPECT_EQ(std::memcmp(p2.data(), vol.data() + 64 * 512, 64 * 512), 0);
+
+    std::error_code ec;
+    std::filesystem::remove(base + ".001", ec);
+    std::filesystem::remove(base + ".002", ec);
+}
+
+TEST(DiskImagerPhaseE, CloneGuardsAndV3SplitRawApi) {
+    // Garbage physical drive suffix must be rejected strictly (no std::atoi("0abc") == 0 bug).
+    EXPECT_EQ(bb_clone_disk_raw("\\\\.\\PhysicalDrive1", "\\\\.\\PhysicalDrive0abc", 0, nullptr, nullptr), nullptr);
+    EXPECT_EQ(bb_clone_disk_raw("\\\\.\\PhysicalDrive1", "\\\\.\\PhysicalDrive1", 0, nullptr, nullptr), nullptr);
+
+    // Create a 64 KiB raw source image and image via bb_image_start_v3 with 32 KiB split segments.
+    const auto srcPath = bytebackTestTemp("bb_v3_src", ".dd").u8string();
+    const auto dstBase = bytebackTestTemp("bb_v3_dst", ".raw").u8string();
+    std::error_code ec;
+    std::filesystem::remove(srcPath, ec);
+    std::filesystem::remove(dstBase + ".001", ec);
+    std::filesystem::remove(dstBase + ".002", ec);
+    auto vol = makeVolume(128, 0x33);
+    {
+        std::ofstream f(srcPath, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(vol.data()), static_cast<std::streamsize>(vol.size()));
+    }
+
+    bb_image_options_v3 opts{};
+    opts.format = BB_IMAGE_RAW;
+    opts.allow_resume = 0;
+    opts.use_rescue = 0;
+    opts.split_size_bytes = 32 * 1024;
+    bb_image_job* job = bb_image_start_v3(srcPath.c_str(), dstBase.c_str(), &opts, nullptr, nullptr);
+    ASSERT_NE(job, nullptr) << bb_last_error();
+    for (int i = 0; i < 400 && bb_image_state(job) == BB_IMAGE_RUNNING; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(bb_image_state(job), BB_IMAGE_COMPLETE);
+    char md5[64]{};
+    EXPECT_GT(bb_image_md5(job, md5, sizeof(md5)), 0);
+    bb_image_destroy(job);
+
+    EXPECT_EQ(std::filesystem::file_size(dstBase + ".001"), 32u * 1024u);
+    EXPECT_EQ(std::filesystem::file_size(dstBase + ".002"), 32u * 1024u);
+    std::filesystem::remove(srcPath, ec);
+    std::filesystem::remove(dstBase + ".001", ec);
+    std::filesystem::remove(dstBase + ".002", ec);
+}
+
+TEST(DiskImagerPhaseE, PartitionTableRepairApplyAndUndoRoundTrip) {
+    // 4 MiB raw disk image (8192 sectors) with a wiped MBR and a valid NTFS VBR at sector 2048.
+    const auto imgPath = bytebackTestTemp("bb_pt_repair", ".img").u8string();
+    const auto undoPath = bytebackTestTemp("bb_pt_repair", ".undo").u8string();
+    std::error_code ec;
+    std::filesystem::remove(imgPath, ec);
+    std::filesystem::remove(undoPath, ec);
+
+    std::vector<uint8_t> disk(8192 * 512, 0);
+    // Marker bytes inside MBR boot code [0..445] must be preserved by repair.
+    disk[0] = 0xEB; disk[1] = 0x63; disk[2] = 0x90;
+    // Plant a realistic NTFS boot sector at LBA 2048 (size 4096 sectors).
+    uint8_t* vbr = disk.data() + 2048 * 512;
+    vbr[0] = 0xEB; vbr[1] = 0x52; vbr[2] = 0x90;
+    std::memcpy(vbr + 3, "NTFS    ", 8);
+    vbr[11] = 0x00; vbr[12] = 0x02; // 512 B/sector
+    vbr[13] = 8;                    // 8 sectors/cluster
+    uint64_t totalSecs = 4096;
+    std::memcpy(vbr + 40, &totalSecs, sizeof(totalSecs));
+    uint64_t mftCluster = 4;
+    std::memcpy(vbr + 48, &mftCluster, sizeof(mftCluster));
+    vbr[64] = 0xF6; // -10 -> 1024B MFT record
+    vbr[510] = 0x55; vbr[511] = 0xAA;
+
+    {
+        std::ofstream f(imgPath, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(disk.data()), static_cast<std::streamsize>(disk.size()));
+    }
+
+    char planBuf[8192]{};
+    ASSERT_EQ(bb_repair_partition_table_preview(imgPath.c_str(), planBuf, sizeof(planBuf)), 0)
+        << bb_last_error();
+    ASSERT_NE(std::string(planBuf).find("\"startSector\":2048"), std::string::npos) << planBuf;
+
+    // Apply repair + verify undo backup exists and MBR now exposes the NTFS partition.
+    ASSERT_EQ(bb_apply_partition_table_repair(imgPath.c_str(), planBuf, undoPath.c_str()), 0)
+        << bb_last_error();
+    ASSERT_TRUE(std::filesystem::exists(undoPath));
+
+    {
+        DiskReader r;
+        ASSERT_TRUE(r.attachEvidenceImage(imgPath));
+        PartitionScanner ps(&r);
+        const auto live = ps.parseTables();
+        ASSERT_EQ(live.size(), 1u);
+        EXPECT_EQ(live[0].startSector, 2048u);
+        EXPECT_GE(live[0].sizeInSectors, 4096u);
+        // Boot code marker at byte 0..2 was preserved.
+        uint8_t b0[3]{};
+        ASSERT_TRUE(r.readBytes(0, 3, b0).success);
+        EXPECT_EQ(b0[0], 0xEB); EXPECT_EQ(b0[1], 0x63); EXPECT_EQ(b0[2], 0x90);
+    }
+
+    // Tampering with the undo backup must fail CRC-32 check and refuse restore.
+    {
+        auto undoBytes = readFile(undoPath);
+        ASSERT_GT(undoBytes.size(), 40u);
+        undoBytes[35] ^= 0xFF;
+        const auto badUndo = bytebackTestTemp("bb_pt_repair_bad", ".undo").u8string();
+        {
+            std::ofstream bf(badUndo, std::ios::binary | std::ios::trunc);
+            bf.write(reinterpret_cast<const char*>(undoBytes.data()), static_cast<std::streamsize>(undoBytes.size()));
+        }
+        EXPECT_EQ(bb_restore_partition_table_undo(imgPath.c_str(), badUndo.c_str()), -1);
+        std::filesystem::remove(badUndo, ec);
+    }
+
+    // Restore from valid undo backup -> MBR returns to exact original wiped state (0 live partitions).
+    ASSERT_EQ(bb_restore_partition_table_undo(imgPath.c_str(), undoPath.c_str()), 0)
+        << bb_last_error();
+    {
+        auto restored = readFile(imgPath);
+        ASSERT_EQ(restored.size(), disk.size());
+        EXPECT_EQ(std::memcmp(restored.data(), disk.data(), 34 * 512), 0);
+    }
+
+    std::filesystem::remove(imgPath, ec);
+    std::filesystem::remove(undoPath, ec);
 }

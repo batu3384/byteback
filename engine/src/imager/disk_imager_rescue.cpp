@@ -74,6 +74,9 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
     badSectorReads_.store(0);
     lastImageMd5_.clear();
     lastImageSha256_.clear();
+    if (const uint32_t tms = readTimeoutMs_.load(); tms > 0) {
+        reader.setReadTimeoutMs(tms);
+    }
     auto fail = [&](const char* why) {
         (void)why;
         {
@@ -120,6 +123,7 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
             // clamped constructor domain is NonTried, and setRange only
             // overwrites what the loaded map actually knew.
             map = clamped;
+            badSectorReads_.store(map.bytesWith(S::BadSector) / sectorSize);
             resume = true;
         }
     }
@@ -182,7 +186,7 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
 
     auto readChunk = [&](uint64_t pos, uint32_t len) -> bool {
         const auto res = reader.readSectors(pos, len, buf);
-        return res.success && res.bytesRead == len;
+        return readComplete(res, len);
     };
 
     auto lastSave = std::chrono::steady_clock::now();
@@ -236,10 +240,17 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
                 if (!isRunning_) break;
                 RescueMap::Range r{};
                 bool found = false;
-                for (const auto& cand : map.ranges()) {
-                    if (cand.status != S::NonTried) continue;
-                    if (!rescueReverse_ && cand.pos + cand.size > pos) { r = cand; found = true; break; }
-                    if (rescueReverse_ && cand.pos < pos) { r = cand; found = true; break; }
+                if (!rescueReverse_) {
+                    for (const auto& cand : map.ranges()) {
+                        if (cand.status != S::NonTried) continue;
+                        if (cand.pos + cand.size > pos) { r = cand; found = true; break; }
+                    }
+                } else {
+                    const auto& ranges = map.ranges();
+                    for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+                        if (it->status != S::NonTried) continue;
+                        if (it->pos < pos) { r = *it; found = true; break; }
+                    }
                 }
                 if (!found) break;
                 anyUntried = true;
@@ -265,7 +276,10 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
                         const uint64_t room = cpos - r.pos;
                         len = static_cast<uint32_t>(std::min<uint64_t>(clusterBytes, room));
                         len -= len % sectorSize;
-                        if (len == 0) len = sectorSize;
+                        if (len == 0) {
+                            if (cpos < sectorSize) break;
+                            len = sectorSize;
+                        }
                         readPos = cpos - len;
                     }
 
@@ -419,6 +433,7 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
             }
         }
     }
+    badSectorReads_.store(map.bytesWith(S::BadSector) / sectorSize);
     housekeeping(true);
 
     out.flush();
@@ -459,6 +474,10 @@ void DiskImager::imagingRunRescue(DiskReader& reader, const std::string& destPat
                 std::filesystem::remove(utf8Path(destPath), ec);
                 ec.clear();
                 std::filesystem::rename(utf8Path(partPath), utf8Path(destPath), ec);
+            }
+            if (ec) {
+                fail("rename");
+                return;
             }
         }
     }

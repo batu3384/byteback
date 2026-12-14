@@ -107,10 +107,20 @@ static_assert(BB_PREVIEW_IMAGE == 1, "BB_PREVIEW_IMAGE value changed");
 static_assert(BB_PREVIEW_TEXT == 2, "BB_PREVIEW_TEXT value changed");
 static_assert(BB_PREVIEW_OTHER == 3, "BB_PREVIEW_OTHER value changed");
 
+static_assert(std::is_trivially_copyable<bb_vss_snapshot_info>::value &&
+                  std::is_standard_layout<bb_vss_snapshot_info>::value,
+              "bb_vss_snapshot_info ABI safety");
+static_assert(sizeof(bb_vss_snapshot_info) == 408, "bb_vss_snapshot_info size changed");
+static_assert(offsetof(bb_vss_snapshot_info, created_at) == 8, "bb_vss_snapshot_info.created_at offset");
+static_assert(offsetof(bb_vss_snapshot_info, size_bytes) == 16, "bb_vss_snapshot_info.size_bytes offset");
+static_assert(offsetof(bb_vss_snapshot_info, id) == 24, "bb_vss_snapshot_info.id offset");
+static_assert(offsetof(bb_vss_snapshot_info, device_path) == 152, "bb_vss_snapshot_info.device_path offset");
+
 static_assert(BB_UNLOCK_NONE == 0 && BB_UNLOCK_BITLOCKER_PASSWORD == 1 &&
               BB_UNLOCK_BITLOCKER_RECOVERY == 2 && BB_UNLOCK_LUKS1 == 3 &&
               BB_UNLOCK_FILEVAULT2_PASSWORD == 4 && BB_UNLOCK_LUKS2 == 5 &&
-              BB_UNLOCK_VERACRYPT == 6,
+              BB_UNLOCK_VERACRYPT == 6 && BB_UNLOCK_BITLOCKER_BEK == 7 &&
+              BB_UNLOCK_BITLOCKER_CLEARKEY == 8,
               "bb_unlock_kind values changed");
 static_assert(BB_ENCRYPTION_NONE == 0 && BB_ENCRYPTION_BITLOCKER == 1 && BB_ENCRYPTION_LUKS1 == 2 &&
               BB_ENCRYPTION_FILEVAULT2 == 3 && BB_ENCRYPTION_LUKS2 == 4 &&
@@ -178,7 +188,26 @@ static_assert(sizeof(bb_partition_info) == 224, "bb_partition_info size changed"
 static_assert(offsetof(bb_drive_health_info, model) == 4, "bb_drive_health_info.model offset changed");
 static_assert(offsetof(bb_drive_health_info, health) == 132, "bb_drive_health_info.health offset changed");
 static_assert(offsetof(bb_drive_health_info, percentage_used) == 172, "bb_drive_health_info.percentage_used offset changed");
-static_assert(sizeof(bb_drive_health_info) == 176, "bb_drive_health_info size changed");
+static_assert(offsetof(bb_drive_health_info, verdict) == 176, "bb_drive_health_info.verdict offset changed");
+static_assert(offsetof(bb_drive_health_info, unsafe_shutdowns) == 192, "bb_drive_health_info.unsafe_shutdowns offset changed");
+static_assert(offsetof(bb_drive_health_info, attribute_count) == 216, "bb_drive_health_info.attribute_count offset changed");
+static_assert(offsetof(bb_drive_health_info, attributes) == 224, "bb_drive_health_info.attributes offset changed");
+static_assert(sizeof(bb_drive_health_info) == 2624, "bb_drive_health_info size changed");
+static_assert(BB_SMART_MAX_ATTRIBUTES == 30, "BB_SMART_MAX_ATTRIBUTES value changed");
+static_assert(sizeof(bb_drive_health_verdict) == sizeof(int), "bb_drive_health_verdict representation changed");
+static_assert(BB_DRIVE_HEALTH_UNKNOWN == 0 && BB_DRIVE_HEALTH_OK == 1 &&
+              BB_DRIVE_HEALTH_WARNING == 2 && BB_DRIVE_HEALTH_FAILING == 3,
+              "bb_drive_health_verdict values changed");
+static_assert(offsetof(bb_smart_attribute_info, flags) == 4, "bb_smart_attribute_info.flags offset changed");
+static_assert(offsetof(bb_smart_attribute_info, raw_value) == 8, "bb_smart_attribute_info.raw_value offset changed");
+static_assert(offsetof(bb_smart_attribute_info, name) == 16, "bb_smart_attribute_info.name offset changed");
+static_assert(sizeof(bb_smart_attribute_info) == 80, "bb_smart_attribute_info size changed");
+static_assert(std::is_trivially_copyable<bb_smart_attribute_info>::value &&
+              std::is_standard_layout<bb_smart_attribute_info>::value,
+              "bb_smart_attribute_info ABI safety");
+static_assert(std::is_trivially_copyable<bb_drive_health_info>::value &&
+              std::is_standard_layout<bb_drive_health_info>::value,
+              "bb_drive_health_info ABI safety");
 
 static_assert(sizeof(bb_file_entry) > 0, "bb_content_match_cb entry type missing");
 static_assert(sizeof(bb_continue_cb) == sizeof(void*), "bb_continue_cb must be a plain function pointer");
@@ -196,3 +225,12 @@ static_assert(std::is_trivially_copyable<bb_image_options_v2>::value &&
               "bb_image_options_v2 ABI safety");
 static_assert(offsetof(bb_image_options_v2, mapfile_path) == 20, "bb_image_options_v2.mapfile_path offset changed");
 static_assert(sizeof(bb_image_options_v2) == 1044, "bb_image_options_v2 size changed");
+
+static_assert(std::is_trivially_copyable<bb_image_options_v3>::value &&
+              std::is_standard_layout<bb_image_options_v3>::value,
+              "bb_image_options_v3 ABI safety");
+static_assert(offsetof(bb_image_options_v3, split_size_bytes) == 32, "bb_image_options_v3.split_size_bytes offset changed");
+static_assert(offsetof(bb_image_options_v3, mapfile_path) == 40, "bb_image_options_v3.mapfile_path offset changed");
+static_assert(offsetof(bb_image_options_v3, case_number) == 1064, "bb_image_options_v3.case_number offset changed");
+static_assert(offsetof(bb_image_options_v3, notes) == 1448, "bb_image_options_v3.notes offset changed");
+static_assert(sizeof(bb_image_options_v3) == 1960, "bb_image_options_v3 size changed");

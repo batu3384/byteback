@@ -608,3 +608,103 @@ TEST(SignatureCarve, OffsetMagicNearDiskStartDoesNotUnderflow) {
     }, &running));
     EXPECT_EQ(hits, 0);
 }
+
+
+TEST(SignatureCatalog, ActiveSignaturesAreStructurallyBoundedAndClean) {
+    const auto resources = std::filesystem::path(__FILE__).parent_path()
+                               .parent_path().parent_path() / "resources";
+    struct ResourceReset {
+        ~ResourceReset() {
+            CarvingEngine::setResourceSignatureDir("");
+            CarvingEngine::setSignatureOverlay("");
+        }
+    } reset;
+
+    const int loaded = CarvingEngine::setResourceSignatureDir(pathToUtf8(resources));
+    ASSERT_GT(loaded, 500);
+
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+    EXPECT_GE(carver.activeUniqueExtensionCount(), 200u);
+    EXPECT_GE(carver.activeSignatureCount(), 600u);
+
+    uint32_t total = 0, active = 0, uniqueExt = 0;
+    EXPECT_EQ(bb_signature_stats(&total, &active, &uniqueExt), 0);
+    EXPECT_GE(total, 900u);
+    EXPECT_GE(active, 600u);
+    EXPECT_GE(uniqueExt, 200u);
+
+    // No plain-text XML magic may exist in the loaded catalog.
+    const std::vector<uint8_t> xmlMagic = {'<', '?', 'x', 'm', 'l', ' '};
+    for (const auto& sig : carver.getSignatures()) {
+        EXPECT_NE(sig.header, xmlMagic) << "forbidden <?xml text magic in " << sig.format;
+    }
+
+    // Bogus/unimplemented extensions must fail closed (never return r.size = size).
+    const std::vector<uint8_t> fakePayload(4096, 0xAB);
+    EXPECT_FALSE(byteback::carver::hasExtendedStructuralParser("bmp2"));
+    EXPECT_FALSE(byteback::carver::parseExtendedFormat("bmp2", fakePayload.data(), fakePayload.size()).valid);
+}
+
+TEST(ExtendedParsers, ExactSizeBoundingForNewProFormats) {
+    // WebAssembly (.wasm): magic + version + Type section (id=1, size=4) + payload
+    {
+        std::vector<uint8_t> wasm = {
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0xAA, 0xBB, 0xCC, 0xDD
+        };
+        auto res = carver::parseExtendedFormat("wasm", wasm.data(), wasm.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 14u);
+    }
+
+    // QOI image (.qoi): 14-byte header + 2 bytes payload + 8-byte end marker
+    {
+        std::vector<uint8_t> qoi(32, 0x55);
+        qoi[0] = 'q'; qoi[1] = 'o'; qoi[2] = 'i'; qoi[3] = 'f';
+        qoi[4] = 0; qoi[5] = 0; qoi[6] = 0; qoi[7] = 1; // width=1
+        qoi[8] = 0; qoi[9] = 0; qoi[10] = 0; qoi[11] = 1; // height=1
+        qoi[12] = 4; // RGBA
+        qoi[13] = 0; // sRGB
+        qoi[14] = 0xFE; qoi[15] = 0x11;
+        for (int i = 0; i < 7; ++i) qoi[16 + i] = 0x00;
+        qoi[23] = 0x01;
+        auto res = carver::parseExtendedFormat("qoi", qoi.data(), qoi.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 24u);
+    }
+
+    // ESRI Shapefile (.shp): magic 0x0000270A + big-endian length in 16-bit words at offset 24
+    {
+        std::vector<uint8_t> shp(256, 0);
+        shp[0] = 0x00; shp[1] = 0x00; shp[2] = 0x27; shp[3] = 0x0A;
+        shp[24] = 0x00; shp[25] = 0x00; shp[26] = 0x00; shp[27] = 60; // 60 words = 120 bytes
+        shp[28] = 0xE8; shp[29] = 0x03; // version 1000 LE
+        auto res = carver::parseExtendedFormat("shp", shp.data(), shp.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 120u);
+    }
+
+    // Garmin FIT (.fit): 14-byte header + 32-byte data + 2-byte CRC = 48 bytes
+    {
+        std::vector<uint8_t> fit(64, 0);
+        fit[0] = 14;
+        fit[4] = 32; // dataSize = 32 LE
+        fit[8] = '.'; fit[9] = 'F'; fit[10] = 'I'; fit[11] = 'T';
+        auto res = carver::parseExtendedFormat("fit", fit.data(), fit.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 48u);
+    }
+
+    // Doom WAD (.wad): "PWAD" + 2 lumps + directory at offset 64 -> 64 + 32 = 96 bytes
+    {
+        std::vector<uint8_t> wad(128, 0);
+        wad[0] = 'P'; wad[1] = 'W'; wad[2] = 'A'; wad[3] = 'D';
+        wad[4] = 2; // numlumps = 2
+        wad[8] = 64; // infotableofs = 64
+        auto res = carver::parseExtendedFormat("wad", wad.data(), wad.size());
+        EXPECT_TRUE(res.valid);
+        EXPECT_EQ(res.size, 96u);
+    }
+}

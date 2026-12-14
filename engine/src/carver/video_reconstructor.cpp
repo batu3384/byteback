@@ -62,7 +62,7 @@ void fullBoxHeader(std::vector<uint8_t>& v, uint8_t version, uint32_t flags) {
     v.push_back(flags & 0xFF);
 }
 
-void writeMvhd(std::vector<uint8_t>& v, uint32_t timescale, uint32_t duration) {
+void writeMvhd(std::vector<uint8_t>& v, uint32_t timescale, uint32_t duration, uint32_t nextTrackId = 2) {
     fullBoxHeader(v, 0, 0);
     be32(v, 0); be32(v, 0); // creation/modification time
     be32(v, timescale);
@@ -74,7 +74,7 @@ void writeMvhd(std::vector<uint8_t>& v, uint32_t timescale, uint32_t duration) {
     static const uint32_t matrix[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
     for (uint32_t m : matrix) be32(v, m);
     for (int i = 0; i < 6; ++i) be32(v, 0);
-    be32(v, 2); // next track id
+    be32(v, nextTrackId);
 }
 
 void writeTkhd(std::vector<uint8_t>& v, uint32_t trackId, uint32_t width, uint32_t height, uint32_t duration) {
@@ -372,10 +372,11 @@ bool VideoReconstructor::assembleMovieStreaming(
     BoxWriter w(out);
     const uint32_t videoFrames = static_cast<uint32_t>(videoIdx.size());
     const uint32_t duration = videoFrames * profile.frameDuration;
+    const uint32_t nextTrackId = 2u + (audioIdx.empty() ? 0u : 1u) + (lpcmIdx.empty() ? 0u : 1u);
     const size_t moov = w.begin("moov");
     {
         const size_t mvhd = w.begin("mvhd");
-        writeMvhd(out, profile.timescale, duration);
+        writeMvhd(out, profile.timescale, duration, nextTrackId);
         w.end(mvhd);
 
         const size_t trak = w.begin("trak");
@@ -1872,6 +1873,41 @@ ReconstructionOutcome analyzeVideoMdatStreaming(
     const size_t firstGot = readAt(0, win.data(), firstWant);
     if (firstGot < 32) return out;
     win.resize(firstGot);
+
+    // ProRes streaming fast-path (MOV icpf atoms across >64 MiB recordings up to 4 GiB).
+    if (!hevc && win.size() >= 28 && std::memcmp(win.data() + 4, "icpf", 4) == 0) {
+        CodecProfile p;
+        p.codec = CodecProfile::ProRes;
+        p.timescale = (ref && ref->timescale > 0) ? ref->timescale : 90000u;
+        p.frameDuration = (ref && ref->frameDuration > 0) ? ref->frameDuration : 3000u;
+        if (ref && ref->codec == CodecProfile::ProRes && ref->proresFourcc.size() == 4) {
+            p.proresFourcc = ref->proresFourcc;
+        }
+        std::vector<VideoFrame> frames;
+        uint64_t pos = 0;
+        uint8_t hdr[28]{};
+        while (pos + 28 <= limit) {
+            if (readAt(pos, hdr, sizeof(hdr)) < sizeof(hdr)) break;
+            const uint32_t fsz = rdBe32(hdr);
+            if (fsz < 48 || fsz > (64u << 20) || pos + fsz > limit) break;
+            if (std::memcmp(hdr + 4, "icpf", 4) != 0) break;
+            const uint16_t wPx = static_cast<uint16_t>((hdr[16] << 8) | hdr[17]);
+            const uint16_t hPx = static_cast<uint16_t>((hdr[18] << 8) | hdr[19]);
+            if (wPx < 16 || hPx < 16 || wPx > 16384 || hPx > 16384) break;
+            if (p.width == 0) { p.width = wPx; p.height = hPx; }
+            frames.push_back({pos, fsz, true, 0});
+            pos += fsz;
+        }
+        if (frames.size() >= 2 && p.width > 0 && p.height > 0) {
+            return makeReconstructionOutcome(p, frames);
+        }
+    }
+
+    // MJPEG streaming fast-path (back-to-back SOI..EOI frames across up to 4 GiB).
+    if (!hevc && win.size() >= 64 && win[0] == 0xFF && win[1] == 0xD8) {
+        auto mjpegRes = analyzeMjpegMdatPayload(win.data(), win.size(), ref);
+        if (mjpegRes.ok) return mjpegRes;
+    }
 
     CodecProfile profile;
     profile.codec = hevc ? CodecProfile::Hevc : CodecProfile::Avc;

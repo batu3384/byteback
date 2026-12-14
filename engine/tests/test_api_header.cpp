@@ -118,6 +118,9 @@ using bb_set_nsrl_db_fn = int (*)(const char*, uint64_t*);
 using bb_nsrl_check_md5_fn = int (*)(const char*);
 using bb_scan_set_hide_known_os_fn = int (*)(bb_scan_session*, int);
 using bb_repair_partition_table_preview_fn = int (*)(const char*, char*, size_t);
+using bb_apply_partition_table_repair_fn = int (*)(const char*, const char*, const char*);
+using bb_restore_partition_table_undo_fn = int (*)(const char*, const char*);
+using bb_image_start_v3_fn = bb_image_job* (*)(const char*, const char*, const bb_image_options_v3*, bb_image_progress_cb, void*);
 using bb_clone_disk_raw_fn = bb_image_job* (*)(const char*, const char*, int, bb_image_progress_cb, void*);
 BB_ASSERT_EXACT_SIGNATURE(bb_set_signature_overlay, bb_set_signature_overlay_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_signature_stats, bb_signature_stats_fn);
@@ -128,6 +131,9 @@ BB_ASSERT_EXACT_SIGNATURE(bb_set_nsrl_db, bb_set_nsrl_db_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_nsrl_check_md5, bb_nsrl_check_md5_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_set_hide_known_os, bb_scan_set_hide_known_os_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_repair_partition_table_preview, bb_repair_partition_table_preview_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_apply_partition_table_repair, bb_apply_partition_table_repair_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_restore_partition_table_undo, bb_restore_partition_table_undo_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_image_start_v3, bb_image_start_v3_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_clone_disk_raw, bb_clone_disk_raw_fn);
 
 #undef BB_ASSERT_EXACT_SIGNATURE
@@ -224,6 +230,9 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_BEK), 7);
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_CLEARKEY), 8);
     EXPECT_EQ(sizeof(bb_vss_snapshot_info), 408u);
+    EXPECT_EQ(sizeof(bb_image_options_v3), 1960u);
+    EXPECT_EQ(offsetof(bb_image_options_v3, split_size_bytes), 32u);
+    EXPECT_EQ(offsetof(bb_image_options_v3, mapfile_path), 40u);
 
     // The enums cross the ABI inside bb_recover_result and the event
     // callback; their representation must stay int-sized.

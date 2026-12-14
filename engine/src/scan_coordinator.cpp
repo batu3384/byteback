@@ -1101,8 +1101,10 @@ void runVideoReconstructionPass(DiskReader& reader,
 
         FileRecord fr;
         fr.id = 0;
-        fr.name = "reconstructed_video_" + std::to_string(cand.startSector) + ".mp4";
-        fr.extension = "mp4";
+        const bool isProRes = (json.find("\"codec\":\"prores\"") != std::string::npos);
+        const std::string ext = isProRes ? "mov" : "mp4";
+        fr.name = "reconstructed_video_" + std::to_string(cand.startSector) + "." + ext;
+        fr.extension = ext;
         fr.path = "/recovered_raw/" + fr.name;
         fr.category = "Video";
         fr.source = "video_reconstructed";

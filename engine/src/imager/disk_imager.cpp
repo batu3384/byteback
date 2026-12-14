@@ -7,6 +7,7 @@
 #include "recovery/path_util.h"
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,17 @@
 #include <memory>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
 
 namespace byteback {
 
@@ -437,6 +449,72 @@ bool statesMatch(const crypto::Md5& live, const crypto::Md5State& sidecarState) 
     serializeMd5State(sidecarState, blobB);
     return std::memcmp(blobA, blobB, sizeof(blobA)) == 0;
 }
+
+bool parsePhysicalDriveTarget(const std::string& path, int& outDiskNum) {
+    const char* p = nullptr;
+    if (path.rfind("\\\\.\\PhysicalDrive", 0) == 0 || path.rfind("\\\\?\\PhysicalDrive", 0) == 0) {
+        p = path.c_str() + 17;
+    } else {
+        return false;
+    }
+    if (*p == '\0') return false;
+    int val = -1;
+    const char* end = path.c_str() + path.size();
+    auto [ptr, ec] = std::from_chars(p, end, val);
+    if (ec != std::errc{} || ptr != end || val < 0 || val >= 64) return false;
+    outDiskNum = val;
+    return true;
+}
+
+#ifdef _WIN32
+struct LockedVolumeGuard {
+    std::vector<HANDLE> handles;
+    ~LockedVolumeGuard() {
+        for (HANDLE h : handles) {
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD br = 0;
+                DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+                CloseHandle(h);
+            }
+        }
+    }
+    void lockAndDismountForDisk(DWORD diskNumber) {
+        wchar_t volName[MAX_PATH]{};
+        HANDLE findH = FindFirstVolumeW(volName, MAX_PATH);
+        if (findH == INVALID_HANDLE_VALUE) return;
+        do {
+            size_t len = wcslen(volName);
+            if (len > 0 && volName[len - 1] == L'\\') volName[len - 1] = L'\0';
+            HANDLE vh = CreateFileW(volName, GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+            if (vh == INVALID_HANDLE_VALUE) continue;
+            uint8_t extBuf[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]{};
+            DWORD br = 0;
+            bool onTarget = false;
+            if (DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
+                                extBuf, sizeof(extBuf), &br, nullptr)) {
+                const auto* vde = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(extBuf);
+                for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
+                    if (vde->Extents[i].DiskNumber == diskNumber) {
+                        onTarget = true;
+                        break;
+                    }
+                }
+            }
+            if (onTarget) {
+                DWORD dummy = 0;
+                DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
+                DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
+                handles.push_back(vh);
+            } else {
+                CloseHandle(vh);
+            }
+        } while (FindNextVolumeW(findH, volName, MAX_PATH));
+        FindVolumeClose(findH);
+    }
+};
+#endif
 } // namespace
 
 void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, ProgressCallback onProgress,
@@ -456,10 +534,196 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
         isRunning_ = false;
     };
 
+    if (const uint32_t tms = readTimeoutMs_.load(); tms > 0) {
+        reader.setReadTimeoutMs(tms);
+    }
     uint64_t diskSize = reader.getDiskSize();
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
     uint64_t totalSectors = diskSize / sectorSize;
+
+    // Split-RAW mode (e.g. 4 GiB - 1 MiB segments for FAT32 target drives):
+    // writes <destPath>.001, <destPath>.002, ... with CA-037 bad-sector bisection
+    // and continuous MD5/SHA-256.
+    const uint64_t splitBytes = (format == ImageFormat::Raw) ? splitSizeBytes_.load() : 0ull;
+    if (splitBytes > 0) {
+        uint32_t cs = (16 * 1024 * 1024) / sectorSize;
+        if (chunkSectorsOverride_ != 0) cs = chunkSectorsOverride_;
+        if (cs == 0) cs = 1;
+        auto buf = MemoryPool::getInstance().acquireBuffer(cs * sectorSize);
+        crypto::Md5 md5;
+        crypto::Sha256 sha256;
+        uint32_t partIdx = 1;
+        uint64_t partWritten = 0;
+        std::ofstream seg;
+        auto openNextSeg = [&]() -> bool {
+            if (seg.is_open()) { seg.flush(); seg.close(); }
+            char suffix[16];
+            std::snprintf(suffix, sizeof(suffix), ".%03u", partIdx++);
+            seg.open(utf8Path(destPath + suffix), std::ios::binary | std::ios::out | std::ios::trunc);
+            partWritten = 0;
+            return seg.is_open();
+        };
+        if (!openNextSeg()) { fail(); return; }
+        uint64_t sector = 0;
+        bool writeOk = true;
+        while (sector < totalSectors && isRunning_) {
+            const uint32_t nSec = static_cast<uint32_t>(std::min<uint64_t>(cs, totalSectors - sector));
+            const uint32_t nBytes = nSec * sectorSize;
+            // CA-037 bisection: isolate individual bad sectors instead of wiping the whole chunk.
+            struct SubRead { uint64_t sector; uint32_t sectors; };
+            std::vector<SubRead> subReads{{sector, nSec}};
+            while (!subReads.empty()) {
+                if (!isRunning_) break;
+                const auto sub = subReads.back();
+                subReads.pop_back();
+                const uint32_t want = sub.sectors * sectorSize;
+                uint8_t* dst = buf->data() + (sub.sector - sector) * sectorSize;
+                auto rr = reader.readSectors(sub.sector * sectorSize, want, dst);
+                if ((!rr.success || rr.bytesRead < want) && sub.sectors > 1) {
+                    const uint32_t half = sub.sectors / 2;
+                    subReads.push_back({sub.sector + half, sub.sectors - half});
+                    subReads.push_back({sub.sector, half});
+                    continue;
+                }
+                if (!rr.success || rr.bytesRead == 0) {
+                    std::memset(dst, 0, want);
+                    badSectorReads_.fetch_add(sub.sectors);
+                    continue;
+                }
+                if (rr.paddedZeros && rr.bytesRead == want) {
+                    badSectorReads_.fetch_add(sub.sectors);
+                }
+                if (rr.bytesRead < want) {
+                    const size_t missing = want - rr.bytesRead;
+                    std::memset(dst + rr.bytesRead, 0, missing);
+                    badSectorReads_.fetch_add((missing + sectorSize - 1) / sectorSize);
+                }
+            }
+            if (!isRunning_) break;
+            size_t off = 0;
+            while (off < nBytes) {
+                if (partWritten >= splitBytes) {
+                    if (!openNextSeg()) { writeOk = false; break; }
+                }
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(nBytes - off, splitBytes - partWritten));
+                seg.write(reinterpret_cast<const char*>(buf->data() + off), static_cast<std::streamsize>(take));
+                if (!seg.good()) { writeOk = false; break; }
+                partWritten += take;
+                off += take;
+            }
+            if (!writeOk) break;
+            md5.update(buf->data(), nBytes);
+            sha256.update(buf->data(), nBytes);
+            sector += nSec;
+            if (onProgress && sector < totalSectors) onProgress(sector, totalSectors);
+        }
+        if (seg.is_open()) { seg.flush(); seg.close(); }
+        if (!writeOk) { fail(); return; }
+        const bool stopped = sector < totalSectors;
+        lastRunStopped_.store(stopped);
+        if (!stopped) {
+            lastImageMd5_ = md5.finalHex();
+            lastImageSha256_ = sha256.finalHex();
+        }
+        isRunning_ = false;
+        if (onProgress) onProgress(totalSectors, totalSectors);
+        return;
+    }
+
+    // Direct raw physical-drive cloning path (e.g. \\.\PhysicalDrive2).
+    // Never creates .part files or renames device paths; locks/dismounts
+    // target volumes and writes sector-aligned buffers with NO_BUFFERING.
+    int rawTargetDiskNum = -1;
+    if (format == ImageFormat::Raw && parsePhysicalDriveTarget(destPath, rawTargetDiskNum)) {
+#ifdef _WIN32
+        LockedVolumeGuard volGuard;
+        volGuard.lockAndDismountForDisk(static_cast<DWORD>(rawTargetDiskNum));
+        const std::wstring wideDest = utf8Path(destPath).wstring();
+        HANDLE dstH = CreateFileW(
+            wideDest.c_str(), GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (dstH == INVALID_HANDLE_VALUE) {
+            fail();
+            return;
+        }
+        uint32_t cs = (4u * 1024u * 1024u) / sectorSize;
+        if (chunkSectorsOverride_ != 0) cs = chunkSectorsOverride_;
+        if (cs == 0) cs = 1;
+        const size_t allocBytes = static_cast<size_t>(cs) * sectorSize;
+        auto* alignedBuf = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, allocBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!alignedBuf) {
+            CloseHandle(dstH);
+            fail();
+            return;
+        }
+        crypto::Md5 md5;
+        crypto::Sha256 sha256;
+        uint64_t sector = 0;
+        bool writeOk = true;
+        while (sector < totalSectors && isRunning_) {
+            const uint32_t nSec = static_cast<uint32_t>(std::min<uint64_t>(cs, totalSectors - sector));
+            const uint32_t nBytes = nSec * sectorSize;
+            struct SubRead { uint64_t sector; uint32_t sectors; };
+            std::vector<SubRead> subReads{{sector, nSec}};
+            while (!subReads.empty()) {
+                if (!isRunning_) break;
+                const auto sub = subReads.back();
+                subReads.pop_back();
+                const uint32_t want = sub.sectors * sectorSize;
+                uint8_t* dst = alignedBuf + (sub.sector - sector) * sectorSize;
+                auto rr = reader.readSectors(sub.sector * sectorSize, want, dst);
+                if ((!rr.success || rr.bytesRead < want) && sub.sectors > 1) {
+                    const uint32_t half = sub.sectors / 2;
+                    subReads.push_back({sub.sector + half, sub.sectors - half});
+                    subReads.push_back({sub.sector, half});
+                    continue;
+                }
+                if (!rr.success || rr.bytesRead == 0) {
+                    std::memset(dst, 0, want);
+                    badSectorReads_.fetch_add(sub.sectors);
+                    continue;
+                }
+                if (rr.paddedZeros && rr.bytesRead == want) {
+                    badSectorReads_.fetch_add(sub.sectors);
+                }
+                if (rr.bytesRead < want) {
+                    const size_t missing = want - rr.bytesRead;
+                    std::memset(dst + rr.bytesRead, 0, missing);
+                    badSectorReads_.fetch_add((missing + sectorSize - 1) / sectorSize);
+                }
+            }
+            if (!isRunning_) break;
+            DWORD written = 0;
+            if (!WriteFile(dstH, alignedBuf, nBytes, &written, nullptr) || written != nBytes) {
+                writeOk = false;
+                break;
+            }
+            md5.update(alignedBuf, nBytes);
+            sha256.update(alignedBuf, nBytes);
+            sector += nSec;
+            if (onProgress && sector < totalSectors) onProgress(sector, totalSectors);
+        }
+        FlushFileBuffers(dstH);
+        VirtualFree(alignedBuf, 0, MEM_RELEASE);
+        CloseHandle(dstH);
+        if (!writeOk) { fail(); return; }
+        const bool stopped = sector < totalSectors;
+        lastRunStopped_.store(stopped);
+        if (!stopped) {
+            lastImageMd5_ = md5.finalHex();
+            lastImageSha256_ = sha256.finalHex();
+        }
+        isRunning_ = false;
+        if (onProgress) onProgress(totalSectors, totalSectors);
+        return;
+#else
+        fail();
+        return;
+#endif
+    }
 
     uint32_t chunkSectors = (16 * 1024 * 1024) / sectorSize;
     if (chunkSectorsOverride_ != 0) chunkSectors = chunkSectorsOverride_;

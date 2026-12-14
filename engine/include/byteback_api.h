@@ -575,6 +575,32 @@ bb_image_job* bb_image_start_v2(const char* source_id, const char* dest_path,
                                 const bb_image_options_v2* opts,
                                 bb_image_progress_cb cb, void* user);
 
+/*
+ * Extended imaging options exposing Split-RAW (e.g. 4 GiB FAT32 segments),
+ * E01 deflate compression (0..9), E01 case/evidence metadata, and optional
+ * ddrescue-class multipass rescue.
+ */
+typedef struct {
+  int      format;                // bb_image_format
+  int      allow_resume;          // 1 = resume from .map + .part when they agree
+  int      use_rescue;            // 1 = ddrescue 4-phase rescue (RAW monolithic only)
+  int      reverse_pass;          // 1 = backward sweep (RAW rescue)
+  int      max_retries;           // 0..3 (RAW rescue)
+  int      read_timeout_ms;       // per-read hardware timeout in ms; 0 = default
+  int      ewf_compression;       // 0 = uncompressed, 1..9 = deflate
+  int      reserved;              // must be 0
+  uint64_t split_size_bytes;      // RAW split segment size in bytes (0 = monolithic)
+  char     mapfile_path[1024];    // empty = "<dest>.map"
+  char     case_number[128];      // E01 case number
+  char     evidence_number[128];  // E01 evidence number
+  char     examiner[128];         // E01 examiner name
+  char     notes[512];            // E01 acquisition notes
+} bb_image_options_v3;
+
+bb_image_job* bb_image_start_v3(const char* source_id, const char* dest_path,
+                                const bb_image_options_v3* opts,
+                                bb_image_progress_cb cb, void* user);
+
 /* Canonical bucket count for the UI heatmap. */
 #define BB_IMAGE_HEAT_BUCKETS 256
 
@@ -894,6 +920,23 @@ int bb_scan_set_hide_known_os(bb_scan_session* session, int hide);
  */
 int bb_repair_partition_table_preview(const char* source_id,
                                       char* plan_json_out, size_t plan_cap);
+
+/*
+ * Apply a partition table repair plan (JSON from bb_repair_partition_table_preview
+ * or a user-selected candidate subset) to a raw disk image or non-system physical
+ * drive. Writes a CRC-32-verified 34-sector undo backup ("BBPTUNDO") to
+ * `undo_backup_path` BEFORE modifying any sector. Refuses the active Windows
+ * system disk (fail-closed). Returns 0 on success, -1 on error.
+ */
+int bb_apply_partition_table_repair(const char* source_id, const char* plan_json,
+                                    const char* undo_backup_path);
+
+/*
+ * Restore original MBR/GPT sectors from a backup created by
+ * bb_apply_partition_table_repair after verifying its magic header and CRC-32.
+ * Refuses the active Windows system disk (fail-closed). Returns 0 on success, -1 on error.
+ */
+int bb_restore_partition_table_undo(const char* source_id, const char* undo_backup_path);
 
 /*
  * Sector-for-sector disk-to-disk clone from `source_id` to a different

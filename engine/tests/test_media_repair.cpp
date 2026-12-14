@@ -174,3 +174,49 @@ TEST(MediaRepair, GarbageInputRejected) {
     EXPECT_FALSE(repairJpeg(junk.data(), junk.size()).repaired);
     EXPECT_FALSE(repairPng(junk.data(), junk.size()).repaired);
 }
+
+TEST(MediaRepair, TiffBigEndianShortAndCycleSafe) {
+    // Build a truncated Big-Endian TIFF ("MM") with an IFD containing:
+    //  - tag 0x0100 (ImageWidth), type SHORT (3), count 1, value 640 (stored in top 16 bits = 0x0280 0x0000)
+    //  - tag 0x0111 (StripOffsets), type SHORT (3), count 1, value 64
+    //  - tag 0x0117 (StripByteCounts), type SHORT (3), count 1, value 200 (exceeds actual file size 120)
+    //  - nextIFD points back to 8 (cycle!)
+    std::vector<uint8_t> tiff(120, 0);
+    tiff[0] = 'M'; tiff[1] = 'M';
+    tiff[2] = 0x00; tiff[3] = 0x2A;
+    tiff[4] = 0; tiff[5] = 0; tiff[6] = 0; tiff[7] = 8; // IFD at offset 8
+    tiff[8] = 0; tiff[9] = 3; // 3 entries
+    auto putBeEntry = [&](size_t off, uint16_t tag, uint16_t type, uint32_t count, uint16_t shortVal) {
+        tiff[off] = static_cast<uint8_t>(tag >> 8);
+        tiff[off + 1] = static_cast<uint8_t>(tag & 0xFF);
+        tiff[off + 2] = static_cast<uint8_t>(type >> 8);
+        tiff[off + 3] = static_cast<uint8_t>(type & 0xFF);
+        tiff[off + 4] = static_cast<uint8_t>((count >> 24) & 0xFF);
+        tiff[off + 5] = static_cast<uint8_t>((count >> 16) & 0xFF);
+        tiff[off + 6] = static_cast<uint8_t>((count >> 8) & 0xFF);
+        tiff[off + 7] = static_cast<uint8_t>(count & 0xFF);
+        // Big-Endian SHORT inline value lives in bytes [8..9], NOT [10..11]
+        tiff[off + 8] = static_cast<uint8_t>(shortVal >> 8);
+        tiff[off + 9] = static_cast<uint8_t>(shortVal & 0xFF);
+    };
+    putBeEntry(10, 0x0100, 3, 1, 640);
+    putBeEntry(22, 0x0111, 3, 1, 64);
+    putBeEntry(34, 0x0117, 3, 1, 200); // out-of-bounds: 64 + 200 > 120
+    // nextIFD = 8 (self-cycle)
+    tiff[46] = 0; tiff[47] = 0; tiff[48] = 0; tiff[49] = 8;
+
+    const auto out = repairTiffRaw(tiff.data(), tiff.size());
+    ASSERT_TRUE(out.repaired);
+    // Clamped StripByteCounts (type SHORT in BE) must be 120 - 64 = 56 in bytes [42..43], and nextIFD cleared to 0.
+    const uint16_t clampedCount = (static_cast<uint16_t>(out.data[42]) << 8) | out.data[43];
+    EXPECT_EQ(clampedCount, 56u);
+    EXPECT_EQ(out.data[49], 0u);
+}
+
+TEST(MediaRepair, JpegReferenceRejectsBogusSosLength) {
+    // Malformed JPEG where SOS marker declares length 1 (< 2) — must not underflow.
+    std::vector<uint8_t> bad = {0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x01, 0x11, 0x22, 0xFF, 0xD9};
+    auto ref = buildStrippedJpeg(std::vector<uint8_t>(16, 0x22), true);
+    const auto out = repairJpegWithReference(bad.data(), bad.size(), ref.data(), ref.size());
+    EXPECT_FALSE(out.repaired);
+}
