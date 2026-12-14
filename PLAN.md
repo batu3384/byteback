@@ -181,18 +181,36 @@ Bilinen sınırlar (tag anı): macOS arm64-only (Universal2 backlog); VeraCrypt 
 
 ---
 
-## Devir Notu (2026-12-13, oturum kapanışı)
+## Devir & Kurtarma Kaydı (2026-12-13, v2.1 hazırlık)
 
-**Biten:** v2.0.0 yayında (tag `84b97c3`, 5 artefakt + `SHA256SUMS-merged.txt`); SHR/mdadm auto-assembly + multi-segment LVM main'de.
+**Tamamlananlar (`wip/marathon-incomplete` (`5123c14`) ayıklama + denetim + VeraCrypt UI):**
+1. **520/528-byte SAS/SAN sektör mutasyonu** — `engine/include/io/sector_mutation.h`, `disk_reader_win.cpp`, `disk_reader_posix.cpp`, `test_disk_reader_mem.cpp` (`9/9` `SectorMutation`/`DiskReaderMem` geçti).
+2. **Tam ATA/NVMe SMART öznitelik tablosu + verdict + UI** — `smart_data.cpp`, `smart_monitor.cpp`, `smart_monitor_posix.cpp` (SAT PASS-THROUGH(16) `0xB0`/`0x4F`/`0xC2` düzeltmesi dahil), `byteback_api.h` (`bb_drive_health_verdict`, `bb_smart_attribute_info`, `bb_drive_health_info` ABI pinleri), `ExpertDrivePage.qml` tablo + NVMe metrikleri (`availableSpare < 0` korumalı), `ScanTypePage.qml` verdict uyarısı (`39/39` `AtaHealth`/`ApiLayoutPins`/`ApiScan` geçti).
+3. **GoPro/DJI moov-guided video de-interleaving & onarımı** — `parseMoovSampleIndex`, `MoovClusterWalker`, `analyzeMoovSampleIndex`, `scanStandaloneMoovs`, `tryMoovGuidedDeinterleave` (sırasız `stss` sıralaması, `candidates.empty()` erken çıkışı, tam küme okumalı eviction koruması ve 1:1 interleave slack artışı dahil) + 4 yeni birim/E2E testi (`25/25` `VideoReconstructor` geçti).
+4. **VMFS-5 kurumsal ESXi parser + silinmiş FD taraması + SHR public scan testi** — `vmfs_parser.cpp/h`, `partition_scanner`, `unallocated_map`, `discovery_sources`, `scan_coordinator`, `test_vmfs_parser.cpp` (`volBuf[512]` -> `volBuf[1024]` kritik stack over-read ve iki test sabiti düzeltildi) + `test_raid_detect.cpp` public `bb_scan_*` SHR testi (`103/103` `Vmfs`/`RaidDetect`/`UnallocatedMap`/`PartitionProbe`/`DiscoverySources` geçti).
+5. **VeraCrypt tüketici UI kilit açma seçeneği** — `ScanTypePage.qml` opt-in `veraCryptToggle`, `ScanController::startScan(..., explicitEncryption)` + `meta.json` `encryptionKind` kaydı (`openSession` devam/açma destekli), `ssd_gate.cpp` testi + %100 Türkçe çeviri (`506/506`, `0` unfinished).
 
-**Yarım kalan iş — `wip/marathon-incomplete` branch'inde tek toplu commit (`5123c14`):**
-Dört ajan orta-uçuşta donduruldu; derlenmez/kesişen halde, DOĞRULANMADI. Kurtarma önceliği:
-1. **VMFS-5 parser** — `vmfs_parser.cpp/h` + test mevcut; spec `docs/superpowers/specs/vmfs-recovery-spec.md` eksiksiz. En değerli parça.
-2. **SMART tam tablo** — `smart_data.cpp`, verdict mantığı.
-3. **GoPro/DJI video repair** — `video_reconstructor` genişlemesi.
-4. **520/528 sector mutation** — `io/sector_mutation.h` + disk_reader hook'ları.
-Dikkat: `byteback_api.h`, `CMakeLists.txt`, `api_layout_pins.cpp` dört feature'ı karışık içerir — feature bazında ayıklanmalı.
+**Doğrulama kanıtı (çalışma ağacı, commit atılmadı):**
+- Engine tam paket: `1350/1354` geçti, `4` opsiyonel/admin atlandı, `0` hata (`70.76 s`).
+- Qt shell tam paket: `24/24` geçti (`shell_smoke`, `shell_plain_language`, `shell_ssd_gate`, `shell_i18n` dahil, `11.76 s`).
+- POSIX statik denetim: tüm yeni dosyalarda açık `std::min<T>`/`std::max<T>` ve sıfır `unix`/`linux` tanımlayıcısı.
 
-**Hiç başlanmamış backlog:** Recovery Vault, AFF4, Drobo BeyondRAID (GPL lisans sorunu çözülmeden başlama), macOS Universal2, VeraCrypt consumer UI affordance, VMFS-6 diyalekti.
+**Kalan backlog:** Recovery Vault, AFF4, Drobo BeyondRAID (GPL lisans sorunu çözülmeden başlama), macOS Universal2, VMFS-6 diyalekti.
 
-**Devir alan agent için:** main temiz (`b974cc4`). Yeni iş main'den branch'lenmeli; wip branch'i yalnız salvage kaynağı.
+---
+
+## Adversarial Denetim İyileştirme & Windows Rakip Paritesi Kaydı (2026-12-14, Faz A–I)
+
+`adversarial_review_v2.md` raporundaki **20 CRITICAL + 16 WARNING + 8 NOTE + Bölüm 4 Windows rakip açıklarının tamamı** (macOS/Linux kapsam dışı) faz faz uygulanıp yerelde commitlendi ve doğrulandı:
+
+| Faz | Commit | Kapsam & Kanıt |
+|---|---|---|
+| Faz A | `9181008` | Bellek güvenliği, `bb_raid_detect_ex` >16 sınır düzeltmesi, `bb_repair_media_file` kanıt koruması, `bb_repair_partition_table_preview` JSON escape + `-2` + iptal, `bitlocker_unlock`/`ntfs_efs_dedup`/`video_reconstructor` taşma düzeltmeleri. |
+| Faz B | `cc7a0b5` | BitLocker `.BEK`/`Clear-Key` `bb_scan_create_ex` izni, gerçek `0x0007` 16-sektör başlık overlay'i, Elephant Diffuser tam-sektör XOR + AES-128 tweak anahtarı, RAID içi şifreleme tespiti/kilidi, VeraCrypt Serpent/Twofish/8 kaskad/Whirlpool-512/sektör-62. |
+| Faz C | `abab253` | NTFS WOF LZX-32K, gerçek `$EFS` `.PFX` RSA+AES/3DES/DESX çözme, Server Dedup TLV/BCHP/STMP, canlı+ham VSS tarama köprüsü, SQLite kalıcı NSRL önbelleği + `bb_scan_set_hide_known_os`. |
+| Faz D | `7e7dd51` | ZFS ZSTD kurtarma + RAID-Z2/Z3 kısmi son satır Horner düzeltmesi, gerçek 64-bit VMFS-6 (4 KiB FD / 512 MiB LFB / multi-extent), heterojen katmanlı Storage Spaces + 4Kn GPT, bozulmuş Btrfs RAID5/6, ReFS ADS, RAID 50/60/5E + 64 üye `uint64_t` maske + katmanlı/fiziksel RAID. |
+| Faz E | `894e7b7` | `signatures-pro.json` tekilleştirme (`569->352`, sıfır `<?xml `) + sahte `parseValidatedBinary` kaldırıldı (**639 dürüst aktif imza / 216 format**), ProRes/MJPEG akışlı hızlı yol + `nextTrackId`, TIFF Big-Endian `SHORT` + IFD döngü koruması, gerçek Win32 ham disk klonlama (kilit/dismount/`NO_BUFFERING`/bisect/fail-closed sistem diski koruması), Split-RAW bisect + `bb_image_start_v3`, gerçek MBR/GPT `bb_apply_partition_table_repair` + CRC-32 `"BBPTUNDO"` geri alma. |
+| Faz F | `f511795` | SQLite `parent_dir` + küçük harf `extension` + bileşik indeksler (`user_version=4`, `synchronous=FULL` korundu), indeksli `GROUP BY parent_dir` klasör sorgusu, `files_fts` FTS5 arama, `bb_query_selected_bytes` tekilleştirme, AVX2 `_mm256_zeroupper()` + GCC/Clang target dispatch. |
+| Faz G | `d7a023c` | Sıfır-kopya sanal ISO-9660/Joliet hacmi, iOS yedek (`Manifest.db` / `iosbackup:`), Windows WPD COM MTP + bloklamayan ADB Android (`android:`), Windows iSCSI LUN / eşlenmiş SMB + `smb://`, `bb_list_mobile_sources` API + `DrivePage` entegrasyonu. |
+| Faz H | `071ab9c` | WinFsp 2.x ABI pinleme + `&impl_->iface` stack UAF + `Flags=0x0206` + dizin sayfalama + dinamik sürücü harfi, değişmez sürümlü SHA-256 Recovery Vault + geri yükleme + `HWND_MESSAGE` bildirim, 32 MiB/EXIF WIC + gerçek OLE2 CFBF (Türkçe CP1254/UTF-16LE) + ZIP/TAR/7z önizleme + %100 bellek içi MF/WinMM ses + video oynatma, UAC WinPE ISO/USB + paketleme, tüm Expert/RAID/Consumer QML sayfaları ve `645/645` (%100, 0 unfinished) Türkçe çeviri. |
+| Faz I | *(bu commit)* | `ApiRaid` güncel şifreleme tespiti beklentisi + tam motor (`1386/1390` geçti, `0` hata, `4` opsiyonel/admin atlandı, `64.18 s`) ve tam Qt shell (`25/25` geçti, `0` hata, `12.49 s`) regresyon doğrulaması + doküman/denetim kaydı senkronizasyonu. |

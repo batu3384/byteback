@@ -2721,7 +2721,7 @@ TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
                             m[0] + "|" + m[1] + "|" + m[2];
     PartitionsSeen seen;
     EXPECT_GE(bb_list_partitions(set.c_str(), collectPartition, &seen), 0) << bb_last_error();
-    EXPECT_EQ(bb_detect_encryption(set.c_str()), -1);
+    EXPECT_EQ(bb_detect_encryption(set.c_str()), BB_ENCRYPTION_NONE) << bb_last_error();
 
     ApiScanTemp tmp("byteback_api_raid_refuse_db");
     bb_scan_options opts{};
