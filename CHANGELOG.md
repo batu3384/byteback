@@ -5,6 +5,42 @@ pre-1.0 during the consumer/Qt transition.
 
 ## [Unreleased]
 
+### Added (Competitor Benchmark Parity — Phases J–N)
+
+- **Phase J (`7b22489`) — 400+ Active Structurally-Bounded Signature Formats:**
+  - Added 190+ real, overflow-safe, fail-closed structural size parsers in
+    `engine/src/carver/parsers/pro_format_parsers.cpp` (container delegates, Netpbm/ASTC/RAS/FITS/BPG/DDS/KTX,
+    cinema/RAW including Nikon `.nraw`/`.nev`, 3D/CAD `3ds`/`e57`/`las`/`usdc`/`abc`, ML/DB `safetensors`/`npy`/`mmdb`/`pod5`,
+    archives/game packs, fonts/certs) with zero unbounded fallbacks, crossing **400+ active unique formats**
+    and **800+ active signatures** (`test_signature_carve.cpp` verified).
+- **Phase K (`e5e407e`) — Enterprise Storage & Crypto Parity:**
+  - **VeraCrypt Camellia-256 & Camellia-Serpent:** Added `VeraCryptCipher::Camellia` and `CamelliaSerpent`
+    backed by vendored mbedTLS (`mbedtls/camellia.h`), verified against RFC 3713 Appendix A 256-bit vector.
+  - **ZFS Multi-Vdev & Native AES-GCM/CCM:** Resolved `dvaVdev > 0` across multi-vdev pools (`walkZfsMultiVdev`)
+    and added native OpenZFS `BP_IS_ENCRYPTED` PBKDF2-SHA1 + AES-128/192/256-GCM/CCM block decryption.
+  - **Storage Spaces Dirty Parity Journal:** Added `"SJRN"` CRC-32-verified journal overlay parsing & sequence
+    precedence in `StorageSpacesVolume::read()`.
+  - **BSD UFS1/UFS2:** Added read-only `<ufs/ffs/fs.h>` / `<ufs/ufs/dinode.h>` LE/BE filesystem parser
+    (live tree, directory slack, deleted inode sweep) plus `ufs_superblock` hex inspector template.
+- **Phase L (`a76ca83`) — Encrypted iOS 10.2+ Backup Keybag Decryption:**
+  - Added self-contained XML + binary `bplist00` `Manifest.plist` parser, Apple `BackupKeyBag` TLV parser,
+    double PBKDF2-HMAC (SHA-256 -> SHA-1), RFC 3394 AES-KeyWrap unwrap, 100% in-memory `sqlite3_deserialize`
+    `Manifest.db` unlock, and streaming AES-256-CBC per-file recovery (`BB_ENCRYPTION_IOS_BACKUP = 6`,
+    `BB_UNLOCK_IOS_BACKUP = 9`).
+- **Phase M (`317476e`, `3a6acd0`) — Undo-Backed Hex Sector Patcher, Persistent Vault Daemon & Explorer Menu:**
+  - Added `bb_apply_sector_patch` / `bb_restore_sector_patch_undo` (1..65,536 bytes, mandatory CRC-32-verified
+    `"BBHXUNDO"` undo backup written before mutation, fail-closed active Windows system-disk & container guard).
+  - Added headless `--vault-daemon` (separate per-user lock, `HKCU\...\Run\BytebackVault` autostart toggle) and
+    `--add-vault-folder <dir>` CLI entrypoints plus Explorer directory context menu (`HKCU` toggle + machine-wide
+    registration/cleanup in `installer/byteback.nsi`).
+  - Wired encrypted iOS backup unlock (`ScanTypePage.qml`, `unlock_policy.cpp`), Hex Sector Patcher UI with
+    double-confirm popup & undo + `ufs_superblock` template (`ExpertPage.qml`), autostart & Explorer context menu
+    toggles (`ExpertDrivePage.qml`), and `665/665` (100%, `0` unfinished) Turkish translations.
+- **Phase N — Full Regression & Qt-Free Portable Package Verification:**
+  - Verified full engine suite (`1,393/1,397` passed, `4` optional/admin skipped, `0` failed), full Qt shell
+    suite (`25/25` passed, `0` failed), and `scripts/package-windows.ps1` portable bundle with Qt-free `PATH`
+    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=202`, `SMOKE_OK`, exit `0`).
+
 ### Added & Hardened (Adversarial Audit Remediation — Phases A–I)
 
 - **Phase A (`9181008`) — Memory Safety, Security & C ABI Hardening:**
@@ -306,6 +342,42 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
 - macOS is not supported yet.
 
 ## [Unreleased]
+
+### Added (Competitor Benchmark Parity — Phases J–N)
+
+- **Phase J (`7b22489`) — 400+ Active Structurally-Bounded Signature Formats:**
+  - Added 190+ real, overflow-safe, fail-closed structural size parsers in
+    `engine/src/carver/parsers/pro_format_parsers.cpp` (container delegates, Netpbm/ASTC/RAS/FITS/BPG/DDS/KTX,
+    cinema/RAW including Nikon `.nraw`/`.nev`, 3D/CAD `3ds`/`e57`/`las`/`usdc`/`abc`, ML/DB `safetensors`/`npy`/`mmdb`/`pod5`,
+    archives/game packs, fonts/certs) with zero unbounded fallbacks, crossing **400+ active unique formats**
+    and **800+ active signatures** (`test_signature_carve.cpp` verified).
+- **Phase K (`e5e407e`) — Enterprise Storage & Crypto Parity:**
+  - **VeraCrypt Camellia-256 & Camellia-Serpent:** Added `VeraCryptCipher::Camellia` and `CamelliaSerpent`
+    backed by vendored mbedTLS (`mbedtls/camellia.h`), verified against RFC 3713 Appendix A 256-bit vector.
+  - **ZFS Multi-Vdev & Native AES-GCM/CCM:** Resolved `dvaVdev > 0` across multi-vdev pools (`walkZfsMultiVdev`)
+    and added native OpenZFS `BP_IS_ENCRYPTED` PBKDF2-SHA1 + AES-128/192/256-GCM/CCM block decryption.
+  - **Storage Spaces Dirty Parity Journal:** Added `"SJRN"` CRC-32-verified journal overlay parsing & sequence
+    precedence in `StorageSpacesVolume::read()`.
+  - **BSD UFS1/UFS2:** Added read-only `<ufs/ffs/fs.h>` / `<ufs/ufs/dinode.h>` LE/BE filesystem parser
+    (live tree, directory slack, deleted inode sweep) plus `ufs_superblock` hex inspector template.
+- **Phase L (`a76ca83`) — Encrypted iOS 10.2+ Backup Keybag Decryption:**
+  - Added self-contained XML + binary `bplist00` `Manifest.plist` parser, Apple `BackupKeyBag` TLV parser,
+    double PBKDF2-HMAC (SHA-256 -> SHA-1), RFC 3394 AES-KeyWrap unwrap, 100% in-memory `sqlite3_deserialize`
+    `Manifest.db` unlock, and streaming AES-256-CBC per-file recovery (`BB_ENCRYPTION_IOS_BACKUP = 6`,
+    `BB_UNLOCK_IOS_BACKUP = 9`).
+- **Phase M (`317476e`, `3a6acd0`) — Undo-Backed Hex Sector Patcher, Persistent Vault Daemon & Explorer Menu:**
+  - Added `bb_apply_sector_patch` / `bb_restore_sector_patch_undo` (1..65,536 bytes, mandatory CRC-32-verified
+    `"BBHXUNDO"` undo backup written before mutation, fail-closed active Windows system-disk & container guard).
+  - Added headless `--vault-daemon` (separate per-user lock, `HKCU\...\Run\BytebackVault` autostart toggle) and
+    `--add-vault-folder <dir>` CLI entrypoints plus Explorer directory context menu (`HKCU` toggle + machine-wide
+    registration/cleanup in `installer/byteback.nsi`).
+  - Wired encrypted iOS backup unlock (`ScanTypePage.qml`, `unlock_policy.cpp`), Hex Sector Patcher UI with
+    double-confirm popup & undo + `ufs_superblock` template (`ExpertPage.qml`), autostart & Explorer context menu
+    toggles (`ExpertDrivePage.qml`), and `665/665` (100%, `0` unfinished) Turkish translations.
+- **Phase N — Full Regression & Qt-Free Portable Package Verification:**
+  - Verified full engine suite (`1,393/1,397` passed, `4` optional/admin skipped, `0` failed), full Qt shell
+    suite (`25/25` passed, `0` failed), and `scripts/package-windows.ps1` portable bundle with Qt-free `PATH`
+    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=202`, `SMOKE_OK`, exit `0`).
 
 ### Added & Hardened (Adversarial Audit Remediation — Phases A–I)
 

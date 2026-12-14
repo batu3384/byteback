@@ -213,4 +213,18 @@ Bilinen sınırlar (tag anı): macOS arm64-only (Universal2 backlog); VeraCrypt 
 | Faz F | `f511795` | SQLite `parent_dir` + küçük harf `extension` + bileşik indeksler (`user_version=4`, `synchronous=FULL` korundu), indeksli `GROUP BY parent_dir` klasör sorgusu, `files_fts` FTS5 arama, `bb_query_selected_bytes` tekilleştirme, AVX2 `_mm256_zeroupper()` + GCC/Clang target dispatch. |
 | Faz G | `d7a023c` | Sıfır-kopya sanal ISO-9660/Joliet hacmi, iOS yedek (`Manifest.db` / `iosbackup:`), Windows WPD COM MTP + bloklamayan ADB Android (`android:`), Windows iSCSI LUN / eşlenmiş SMB + `smb://`, `bb_list_mobile_sources` API + `DrivePage` entegrasyonu. |
 | Faz H | `071ab9c` | WinFsp 2.x ABI pinleme + `&impl_->iface` stack UAF + `Flags=0x0206` + dizin sayfalama + dinamik sürücü harfi, değişmez sürümlü SHA-256 Recovery Vault + geri yükleme + `HWND_MESSAGE` bildirim, 32 MiB/EXIF WIC + gerçek OLE2 CFBF (Türkçe CP1254/UTF-16LE) + ZIP/TAR/7z önizleme + %100 bellek içi MF/WinMM ses + video oynatma, UAC WinPE ISO/USB + paketleme, tüm Expert/RAID/Consumer QML sayfaları ve `645/645` (%100, 0 unfinished) Türkçe çeviri. |
-| Faz I | *(bu commit)* | `ApiRaid` güncel şifreleme tespiti beklentisi + tam motor (`1386/1390` geçti, `0` hata, `4` opsiyonel/admin atlandı, `64.18 s`) ve tam Qt shell (`25/25` geçti, `0` hata, `12.49 s`) regresyon doğrulaması + doküman/denetim kaydı senkronizasyonu. |
+| Faz I | `b69721f` | `ApiRaid` güncel şifreleme tespiti beklentisi + tam motor (`1386/1390` geçti, `0` hata, `4` opsiyonel/admin atlandı, `64.18 s`) ve tam Qt shell (`25/25` geçti, `0` hata, `12.49 s`) regresyon doğrulaması + doküman/denetim kaydı senkronizasyonu. |
+
+---
+
+## Windows Rakip Kıyaslama Kapanış Kaydı (2026-12-14, Faz J–N)
+
+`competitor_benchmark_v3.md` raporunda saptanan yazılımla üretilebilir tüm Windows farkları faz faz kapatılıp doğrulandı:
+
+| Faz | Commit | Kapsam & Kanıt |
+|---|---|---|
+| Faz J | `7b22489` | `pro_format_parsers.cpp` içine 190+ gerçek, taşma-korumalı, fail-closed yapısal boyut ayrıştırıcısı + Nikon `.nraw`/`.nev`; **400+ aktif benzersiz format / 800+ aktif imza** (Disk Drill 6 ~400 eşiğini geçti). |
+| Faz K | `e5e407e` | VeraCrypt Camellia-256 & Camellia-Serpent (RFC 3713 vektörü), ZFS çoklu-vdev (`dvaVdev > 0`) + native AES-128/192/256-GCM/CCM, Storage Spaces `"SJRN"` CRC-32 Dirty Parity Journal, BSD UFS1/2 salt-okunur FS parser + `ufs_superblock` şablonu (`PhaseKEnterprise` 4/4). |
+| Faz L | `a76ca83` | Şifreli iOS 10.2+ Yedek `BackupKeyBag` TLV + çift PBKDF2 (SHA-256→SHA-1) + RFC 3394 AES-KW + bellek içi `sqlite3_deserialize` `Manifest.db` + akışlı AES-256-CBC dosya kurtarma (`BB_ENCRYPTION_IOS_BACKUP=6`, `BB_UNLOCK_IOS_BACKUP=9`, bayt-birebir E2E testi). |
+| Faz M | `317476e`, `3a6acd0` | CRC-32 `"BBHXUNDO"` yedekli ham hex sektör yamalama (`bb_apply_sector_patch` / `bb_restore_sector_patch_undo`, fail-closed sistem diski koruması), kalıcı `--vault-daemon` + `HKCU\...\Run` açılış kaydı, `--add-vault-folder` + Explorer sağ-tık menüsü (`HKCU` + NSIS `HKLM`), Qt UI bağlama (`ScanTypePage`, `ExpertPage`, `ExpertDrivePage`) ve `665/665` (%100, `0` unfinished) Türkçe çeviri. |
+| Faz N | *(bu commit)* | Tam motor paketi (`1393/1397` geçti, `4` opsiyonel/admin atlandı, `0` hata, `71.40 s`), tam Qt shell paketi (`25/25` geçti, `0` hata, `12.00 s`) ve `scripts/package-windows.ps1` taşınabilir paket + Qt-bağımsız `PATH` `--smoke` (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=202`, `SMOKE_OK`, exit `0`). |
