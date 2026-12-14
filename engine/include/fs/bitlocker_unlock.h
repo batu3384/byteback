@@ -10,7 +10,11 @@ namespace byteback {
 struct BitLockerUnlockResult {
     bool success = false;
     std::string error;
-    std::vector<uint8_t> fvek; // 32 or 64 bytes when success
+    std::vector<uint8_t> fvek; // 16, 32, or 64 bytes when success
+    uint32_t encryptionMethod = 0; // FVE method (0x8000..0x8007)
+    // Decrypted original NTFS boot sectors (typically 16 sectors = 8 KiB) recovered
+    // from FVE_ENTRY_VOLUME_HEADER_BLOCK (0x0007), overlaid at volumeOffsetBytes.
+    std::vector<uint8_t> volumeHeaderOverlay;
 };
 
 // Password protector (0x2000 stretch key + AES-CCM VMK).
@@ -22,6 +26,20 @@ BitLockerUnlockResult unlockBitLockerWithPassword(DiskReader& reader,
 BitLockerUnlockResult unlockBitLockerWithRecoveryPassword(DiskReader& reader,
                                                           const std::string& passwordUtf8,
                                                           uint64_t volumeOffsetBytes = 0);
+
+// External startup key (.BEK file, 0x0200 protector) → VMK → FVEK.
+BitLockerUnlockResult unlockBitLockerWithBekFile(DiskReader& reader,
+                                                 const std::string& bekFilePath,
+                                                 uint64_t volumeOffsetBytes = 0);
+
+// Suspended / clear-key BitLocker (0x0000 unencrypted VMK) → FVEK.
+BitLockerUnlockResult unlockBitLockerWithClearKey(DiskReader& reader,
+                                                  uint64_t volumeOffsetBytes = 0);
+
+// Configure reader with the exact BitLocker cipher mode (CBC, CBC+Elephant, or XTS)
+// and volume offset from a successful BitLockerUnlockResult.
+bool applyBitLockerFvek(DiskReader& reader, const BitLockerUnlockResult& unlocked,
+                        uint64_t volumeOffsetBytes = 0);
 
 // libbde-compatible password stretch (SHA256×2 + 0x100000 struct iterations).
 void deriveBitLockerPasswordKey(const std::string& passwordUtf8, const uint8_t salt[16],

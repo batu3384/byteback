@@ -253,23 +253,35 @@ public:
         } else {
             return nullptr;
         }
+        c->setReadTimeoutMs(readTimeoutMs());
         c->copyXtsFvekFrom(*this);
         return c;
     }
 
-    // A2: parallel-carve policy. True only for backends that tolerate several
-    // concurrent readers with real random access: memory volumes, local raw
-    // files, local EWF images (each clone gets an independent handle; EWF
-    // re-inflates per instance). Physical drives and volume devices stay
-    // SEQUENTIAL by policy — they are seek-bound, so overlapping workers
-    // thrash the head and lose to one well-ordered stream. RAIDs serialize on
-    // their member readers, HTTP sources would multiply range traffic; both
-    // are rejected here (and clone() itself returns nullptr for them).
+    // Per-read hardware timeout in milliseconds (clamped 50..60000 ms; default 5000 ms).
+    // Honored by overlapped physical drive reads on Windows for failing-disk rescue.
+    void setReadTimeoutMs(uint32_t timeoutMs) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (timeoutMs == 0) readTimeoutMs_ = 5000u;
+        else if (timeoutMs < 50u) readTimeoutMs_ = 50u;
+        else if (timeoutMs > 60000u) readTimeoutMs_ = 60000u;
+        else readTimeoutMs_ = timeoutMs;
+    }
+    uint32_t readTimeoutMs() const {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        return readTimeoutMs_;
+    }
+
+    // A2: parallel-carve policy. True for backends that tolerate concurrent
+    // random-access readers: memory volumes, local raw/EWF images, AND
+    // non-rotational NVMe/SSD physical drives (independent handles saturate NVMe
+    // queues without head-seek penalty; spinning HDDs stay sequential).
     bool supportsParallelScan() const {
         std::lock_guard<std::mutex> lock(ioMutex_);
         if (memoryMode_) return true;
         if (rawBackend_ && !rawBackendIsHttp_) return true;
         if (ewfBackend_ && !ewfPathIsHttp_) return true;
+        if (currentDriveIndex_ >= 0 && isSolidState_) return true;
         return false;
     }
 
@@ -358,10 +370,28 @@ public:
         return {};
     }
 
-    // AES-XTS FVEK: 32 bytes (AES-128-XTS) or 64 bytes (AES-256-XTS).
+    // Volume cipher mode for transparent sector decryption.
+    enum class DiskCipherMode : uint8_t {
+        Xts = 0,
+        BitLockerAes128Cbc = 1,
+        BitLockerAes256Cbc = 2,
+        BitLockerAes128CbcElephant = 3,
+        BitLockerAes256CbcElephant = 4,
+        VeraCryptSerpent = 5,
+        VeraCryptTwofish = 6,
+        VeraCryptAesTwofish = 7,
+        VeraCryptSerpentAes = 8,
+        VeraCryptTwofishSerpent = 9,
+        VeraCryptAesTwofishSerpent = 10,
+        VeraCryptSerpentTwofishAes = 11,
+    };
+
+    // AES-XTS FVEK: 32 bytes (AES-128-XTS) or 64 bytes (AES-256-XTS), or
+    // 64/128/192 bytes for VeraCrypt single/cascaded XTS ciphers.
     // Decrypts each sector after read. Not a password cracker — caller supplies FVEK.
     bool setXtsFvek(const uint8_t* key, size_t keyBytes);
     bool setXtsFvek128(const uint8_t* key32, size_t n);
+    bool setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCipherMode mode);
     void setXtsDecryptFrom(uint64_t byteOffset);
     void setXtsUnitBytes(uint32_t unitBytes);
     void setXtsTweakUnitBytes(uint32_t unitBytes);
@@ -370,6 +400,17 @@ public:
     bool hasXtsFvek() const;
     size_t xtsFvekBytes() const;
     void copyXtsFvekFrom(const DiskReader& src);
+    // BitLocker FVE_ENTRY_VOLUME_HEADER_BLOCK (0x0007) decrypted boot-sector overlay.
+    void setVolumeOverlay(uint64_t startBytes, std::vector<uint8_t> data) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        volumeOverlayStart_ = startBytes;
+        volumeOverlayData_ = std::move(data);
+    }
+    void clearVolumeOverlay() {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        volumeOverlayStart_ = 0;
+        volumeOverlayData_.clear();
+    }
 
     // APFS FileVault2 VEK (32-byte AES-XTS-128 key). Unlike the BitLocker
     // FVEK this is NOT applied transparently on read: APFS encrypts btree
@@ -397,7 +438,10 @@ private:
     void* readEvent_ = nullptr; // persistent OVERLAPPED event HANDLE on Windows
     uint64_t diskSize_;
     uint32_t sectorSize_;
+    uint32_t physicalSectorSize_ = 0; // physical drives only; 520/524/528 trigger mutation
     int currentDriveIndex_ = -1;
+    bool isSolidState_ = false;
+    uint32_t readTimeoutMs_ = 5000u;
     bool shareWrite_ = false;
     std::shared_ptr<VirtualVolume> raidBackend_;
     // A2: the source spec each backend was opened from — clone() re-opens it.
@@ -413,11 +457,14 @@ private:
     bool rawBackendIsVhd_ = false;
     uint8_t apfsVek_[32]{};
     bool apfsVekSet_ = false;
-    uint8_t xtsKey_[64]{};
-    uint8_t xtsKeyLen_ = 0; // 0=off, 32=AES-128-XTS, 64=AES-256-XTS
+    uint8_t xtsKey_[192]{};
+    uint8_t xtsKeyLen_ = 0; // 0=off, 16/32/64/128/192 depending on cipherMode_
+    DiskCipherMode cipherMode_ = DiskCipherMode::Xts;
     uint64_t xtsFromBytes_ = 0; // ciphertext starts here (LUKS payload); tweak 0
     uint32_t xtsUnitBytes_ = 0; // 0 = use sectorSize_; LUKS1 sets 512 for 4Kn drives
     uint32_t xtsTweakUnitBytes_ = 0; // 0 = same as data unit; LUKS2 plain64 uses 512
+    uint64_t volumeOverlayStart_ = 0;
+    std::vector<uint8_t> volumeOverlayData_;
 
     void maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer);
 };

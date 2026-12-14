@@ -8,6 +8,8 @@
 #include <mbedtls/pkcs5.h>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,19 @@ TEST(VeraCryptKdf, Pbkdf2Sha512Vector) {
     EXPECT_EQ(toHex(out, sizeof(out)), "1364aef8");
 }
 
+TEST(VeraCryptKdf, WhirlpoolIso10118Vector) {
+    uint8_t h[64]{};
+    crypto::whirlpool512(nullptr, 0, h);
+    EXPECT_EQ(toHex(h, 64),
+              "19fa61d75522a4669b44e39c1d2e1726c530232130d407f89afee0964997f7a7"
+              "3e83be698b288febcf88e3e03c4f0757ea8964e59b63d93708b138cc42a66eb3");
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    crypto::whirlpool512(abc, 3, h);
+    EXPECT_EQ(toHex(h, 64),
+              "4e2448a4c6f486bb16b6562c73b4020bf3043e3a731bce721ae1b303d97e6d4c"
+              "7181eebdb6c57e277d0e34957114cbd6c797fc9d95d8b582d225292076d4eef5");
+}
+
 TEST(VeraCrypt, WrongPasswordDoesNotUnlock) {
     const auto& img = normalSha512Image();
     ASSERT_FALSE(img.empty());
@@ -139,4 +154,104 @@ TEST(VeraCrypt, HiddenVolumeHeaderAt64KiBListsFat16TestTxt) {
     ASSERT_TRUE(applyVeraCryptMasterKey(reader, unlocked));
     EXPECT_TRUE(scanFatForTestTxt(reader, unlocked.payloadOffsetBytes))
         << "hidden VeraCrypt payload must expose FAT16 TEST.TXT";
+}
+
+
+TEST(VeraCryptPhase4, UnlocksWithCustomPimAndKeyfilePoolMixing) {
+    const auto keyfilePath = std::filesystem::temp_directory_path() / "byteback_vc_test.key";
+    {
+        std::ofstream f(keyfilePath, std::ios::binary);
+        const std::string data = "Byteback-VeraCrypt-Keyfile-Entropy-2026-0123456789";
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    const std::vector<std::string> kf = {keyfilePath.u8string()};
+    std::vector<uint8_t> payload(4096, 0x42);
+    // Custom PIM = 10 -> 15000 + 10*1000 = 25000 iterations (fast & distinct from 500k default!)
+    auto img = byteback::wrapVeraCrypt(payload, "s3cret!", byteback::VeraCryptPrf::Sha256, false, 10, kf);
+    ASSERT_FALSE(img.empty());
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(img, 512);
+
+    // Wrong PIM / missing keyfile fails; structured inline string unlocks!
+    const std::string structured = std::string("s3cret!|pim=10|keyfile=") + keyfilePath.u8string();
+    auto unlocked = byteback::unlockVeraCryptWithPassword(reader, structured, 0);
+    std::error_code ec;
+    std::filesystem::remove(keyfilePath, ec);
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_EQ(unlocked.pimUsed, 10u);
+    ASSERT_TRUE(byteback::applyVeraCryptMasterKey(reader, unlocked));
+    std::vector<uint8_t> out(4096, 0);
+    ASSERT_TRUE(reader.readBytes(unlocked.payloadOffsetBytes, 4096, out.data()).success);
+    EXPECT_EQ(out, payload);
+}
+
+TEST(VeraCryptPhaseB, UnlocksSerpentTwofishCascadesAndWhirlpool) {
+    std::vector<uint8_t> payload(4096);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+
+    struct Case {
+        VeraCryptPrf prf;
+        crypto::VeraCryptCipher cipher;
+        size_t expectedKeyLen;
+    };
+    const Case cases[] = {
+        {VeraCryptPrf::Sha256,    crypto::VeraCryptCipher::Serpent,    64},
+        {VeraCryptPrf::Sha256,    crypto::VeraCryptCipher::Twofish,    64},
+        {VeraCryptPrf::Sha256,    crypto::VeraCryptCipher::AesTwofish, 128},
+        {VeraCryptPrf::Whirlpool, crypto::VeraCryptCipher::Aes,        64},
+    };
+    for (const auto& tc : cases) {
+        // PIM=2 -> 17000 iterations (fast deterministic test).
+        auto img = wrapVeraCrypt(payload, "cascade-pass", tc.prf, false, 2, {}, tc.cipher, false);
+        ASSERT_FALSE(img.empty());
+        DiskReader reader;
+        reader.attachMemoryVolume(img, 512);
+        VeraCryptUnlockOptions opts;
+        opts.pim = 2;
+        opts.tryCascades = true;
+        auto unlocked = unlockVeraCryptWithOptions(reader, "cascade-pass", opts, 0);
+        ASSERT_TRUE(unlocked.success) << unlocked.error;
+        EXPECT_EQ(unlocked.cipher, tc.cipher);
+        EXPECT_EQ(unlocked.masterKey.size(), tc.expectedKeyLen);
+        ASSERT_TRUE(applyVeraCryptMasterKey(reader, unlocked));
+        std::vector<uint8_t> out(payload.size(), 0);
+        ASSERT_TRUE(reader.readBytes(unlocked.payloadOffsetBytes, static_cast<uint32_t>(out.size()), out.data()).success);
+        EXPECT_EQ(out, payload);
+    }
+}
+
+TEST(VeraCryptPhaseB, UnlocksSystemMbrSector62AndPipeInPassword) {
+    std::vector<uint8_t> payload(4096, 0x5C);
+    // Test 1: MBR sector-62 system encryption header (31744 byte offset).
+    {
+        auto img = wrapVeraCrypt(payload, "sys-pass", VeraCryptPrf::Sha256, false, 2, {},
+                                 crypto::VeraCryptCipher::Aes, true);
+        ASSERT_FALSE(img.empty());
+        DiskReader reader;
+        reader.attachMemoryVolume(img, 512);
+        VeraCryptUnlockOptions opts;
+        opts.pim = 2;
+        opts.trySystemPartition = true;
+        auto unlocked = unlockVeraCryptWithOptions(reader, "sys-pass", opts, 0);
+        ASSERT_TRUE(unlocked.success) << unlocked.error;
+        EXPECT_TRUE(unlocked.systemEncryption);
+        ASSERT_TRUE(applyVeraCryptMasterKey(reader, unlocked));
+        std::vector<uint8_t> out(payload.size(), 0);
+        ASSERT_TRUE(reader.readBytes(unlocked.payloadOffsetBytes, static_cast<uint32_t>(out.size()), out.data()).success);
+        EXPECT_EQ(out, payload);
+    }
+    // Test 2: Password containing literal '|' unlocks via raw-password fallback AND \x1F structured options.
+    {
+        const std::string pipePass = "alpha|pim=99|omega";
+        auto img = wrapVeraCrypt(payload, pipePass, VeraCryptPrf::Sha256, false, 2, {},
+                                 crypto::VeraCryptCipher::Aes, false);
+        ASSERT_FALSE(img.empty());
+        DiskReader reader;
+        reader.attachMemoryVolume(img, 512);
+        const std::string structured = pipePass + std::string("\x1F") + "pim=2";
+        auto unlocked = unlockVeraCryptWithPassword(reader, structured, 0);
+        ASSERT_TRUE(unlocked.success) << unlocked.error;
+        EXPECT_EQ(unlocked.pimUsed, 2u);
+    }
 }

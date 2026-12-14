@@ -21,5 +21,19 @@ bool xtsAes128CryptAtBlock(const uint8_t key32[32], const uint8_t tweak[16], uin
 bool xtsAes256CryptAtBlock(const uint8_t key64[64], const uint8_t tweak[16], uint32_t startCipherBlock,
                            const uint8_t* in, uint8_t* out, size_t len, bool encrypt);
 
+// AES-128/256 CBC (NIST SP 800-38A); AES-NI accelerated when available.
+bool aesCbcCrypt(const uint8_t* key, size_t keyBytes, const uint8_t iv[16],
+                 const uint8_t* in, uint8_t* out, size_t len, bool encrypt);
+
+// BitLocker legacy Elephant Diffuser (Ferguson 2006 / Vista-Win7 0x8000 & 0x8001).
+void bitlockerElephantDiffuse(uint8_t* sector, size_t sectorBytes, bool encrypt);
+
+// Full BitLocker AES-CBC / AES-CBC-Elephant sector transform.
+// aesKeyBytes must be 16 or 32; when withElephant is true, fvekBytes must hold
+// the 32-byte tweak key at fvek+32 (64-byte FVEK) or 16-byte key at fvek+16 (32-byte compact).
+bool bitlockerCbcSectorCrypt(const uint8_t* fvek, size_t fvekBytes, size_t aesKeyBytes,
+                             bool withElephant, uint64_t volumeSectorByteOffset,
+                             const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt);
+
 } // namespace crypto
 } // namespace byteback

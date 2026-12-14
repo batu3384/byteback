@@ -1,6 +1,7 @@
 #include "crypto/byteback_aes.h"
 #include <atomic>
 #include <cstring>
+#include <vector>
 
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
@@ -147,6 +148,11 @@ void expandKey256(const uint8_t key[32], uint8_t rk[240]) {
     }
 }
 
+inline void scrubBytes(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
 void aesBlockCrypt(const uint8_t* rk, int rounds, const uint8_t in[16], uint8_t out[16], bool decrypt) {
     uint8_t s[16];
     std::memcpy(s, in, 16);
@@ -174,11 +180,7 @@ void aesBlockCrypt(const uint8_t* rk, int rounds, const uint8_t in[16], uint8_t 
         addRoundKey(s, rk);
     }
     std::memcpy(out, s, 16);
-}
-
-inline void scrubBytes(void* p, size_t n) {
-    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+    scrubBytes(s, sizeof(s));
 }
 
 inline void xtsGfMul(uint8_t t[16]) {
@@ -368,6 +370,207 @@ bool xtsAes256CryptAtBlock(const uint8_t key64[64], const uint8_t tweak[16], uin
                            const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
     if (!key64) return false;
     return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt, startCipherBlock);
+}
+
+bool aesCbcCrypt(const uint8_t* key, size_t keyBytes, const uint8_t iv[16],
+                 const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
+    if (!key || !iv || !in || !out) return false;
+    if (keyBytes != 16 && keyBytes != 32) return false;
+    if (len == 0) return true;
+    if (len % 16 != 0) return false;
+
+    const int rounds = (keyBytes == 16) ? 10 : 14;
+    uint8_t rk[240];
+    if (rounds == 10) expandKey(key, rk);
+    else expandKey256(key, rk);
+
+#if BB_HAVE_AESNI
+    if (cpuHasAesNi()) {
+        __m128i encRk[15];
+        __m128i decRk[15];
+        buildAesNiSchedule(rk, rounds, encRk, encrypt ? nullptr : decRk);
+        __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
+        if (encrypt) {
+            for (size_t off = 0; off < len; off += 16) {
+                __m128i blk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+                prev = aesNiEncryptBlock(encRk, rounds, _mm_xor_si128(blk, prev));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), prev);
+            }
+        } else {
+            for (size_t off = 0; off < len; off += 16) {
+                __m128i ct = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+                __m128i dec = aesNiDecryptBlock(decRk, rounds, ct);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), _mm_xor_si128(dec, prev));
+                prev = ct;
+            }
+        }
+        scrubBytes(encRk, sizeof(encRk));
+        scrubBytes(decRk, sizeof(decRk));
+        scrubBytes(rk, sizeof(rk));
+        return true;
+    }
+#endif
+
+    uint8_t prev[16];
+    std::memcpy(prev, iv, 16);
+    if (encrypt) {
+        for (size_t off = 0; off < len; off += 16) {
+            uint8_t x[16];
+            for (int i = 0; i < 16; ++i) x[i] = static_cast<uint8_t>(in[off + i] ^ prev[i]);
+            aesBlockCrypt(rk, rounds, x, out + off, false);
+            std::memcpy(prev, out + off, 16);
+            scrubBytes(x, sizeof(x));
+        }
+    } else {
+        for (size_t off = 0; off < len; off += 16) {
+            uint8_t ct[16];
+            std::memcpy(ct, in + off, 16);
+            uint8_t dec[16];
+            aesBlockCrypt(rk, rounds, ct, dec, true);
+            for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
+            std::memcpy(prev, ct, 16);
+            scrubBytes(dec, sizeof(dec));
+            scrubBytes(ct, sizeof(ct));
+        }
+    }
+    scrubBytes(prev, sizeof(prev));
+    scrubBytes(rk, sizeof(rk));
+    return true;
+}
+
+void bitlockerElephantDiffuse(uint8_t* sector, size_t sectorBytes, bool encrypt) {
+    if (!sector || sectorBytes < 32 || (sectorBytes % 16) != 0) return;
+    const size_t n = sectorBytes / 4;
+    if (n < 8) return;
+
+    auto rotl32 = [](uint32_t v, unsigned r) -> uint32_t {
+        return r == 0 ? v : ((v << r) | (v >> (32u - r)));
+    };
+
+    uint32_t stackWords[1024];
+    std::vector<uint32_t> heapWords;
+    uint32_t* d = stackWords;
+    if (n > 1024) {
+        heapWords.resize(n);
+        d = heapWords.data();
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* p = sector + i * 4;
+        d[i] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    }
+
+    static constexpr unsigned kRa[4] = {9u, 0u, 13u, 0u};
+    static constexpr unsigned kRb[4] = {0u, 10u, 0u, 25u};
+
+    if (encrypt) {
+        // Diffuser A encrypt: 5 cycles, backwards n-1 down to 0
+        for (int c = 0; c < 5; ++c) {
+            for (size_t i = n; i-- > 0;) {
+                const size_t i2 = (i + n - 2) % n;
+                const size_t i5 = (i + n - 5) % n;
+                d[i] -= d[i2] ^ rotl32(d[i5], kRa[i & 3u]);
+            }
+        }
+        // Diffuser B encrypt: 3 cycles, backwards n-1 down to 0
+        for (int c = 0; c < 3; ++c) {
+            for (size_t i = n; i-- > 0;) {
+                const size_t i2 = (i + 2) % n;
+                const size_t i5 = (i + 5) % n;
+                d[i] -= d[i2] ^ rotl32(d[i5], kRb[i & 3u]);
+            }
+        }
+    } else {
+        // Diffuser B decrypt: 3 cycles, forwards 0 to n-1
+        for (int c = 0; c < 3; ++c) {
+            for (size_t i = 0; i < n; ++i) {
+                const size_t i2 = (i + 2) % n;
+                const size_t i5 = (i + 5) % n;
+                d[i] += d[i2] ^ rotl32(d[i5], kRb[i & 3u]);
+            }
+        }
+        // Diffuser A decrypt: 5 cycles, forwards 0 to n-1
+        for (int c = 0; c < 5; ++c) {
+            for (size_t i = 0; i < n; ++i) {
+                const size_t i2 = (i + n - 2) % n;
+                const size_t i5 = (i + n - 5) % n;
+                d[i] += d[i2] ^ rotl32(d[i5], kRa[i & 3u]);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t* p = sector + i * 4;
+        p[0] = static_cast<uint8_t>(d[i] & 0xFFu);
+        p[1] = static_cast<uint8_t>((d[i] >> 8) & 0xFFu);
+        p[2] = static_cast<uint8_t>((d[i] >> 16) & 0xFFu);
+        p[3] = static_cast<uint8_t>((d[i] >> 24) & 0xFFu);
+    }
+    scrubBytes(d, n * sizeof(uint32_t));
+}
+
+bool bitlockerCbcSectorCrypt(const uint8_t* fvek, size_t fvekBytes, size_t aesKeyBytes,
+                             bool withElephant, uint64_t volumeSectorByteOffset,
+                             const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) {
+    if (!fvek || !in || !out) return false;
+    if (aesKeyBytes != 16 && aesKeyBytes != 32) return false;
+    if (fvekBytes < aesKeyBytes || sectorBytes < 32 || (sectorBytes % 16) != 0) return false;
+
+    uint8_t offsetBlock[16]{};
+    for (int i = 0; i < 8; ++i) {
+        offsetBlock[i] = static_cast<uint8_t>(volumeSectorByteOffset >> (8 * i));
+    }
+
+    // BitLocker CBC IV = AES_Encrypt(K_enc, LE64(volumeSectorByteOffset) || 0^64)
+    uint8_t iv[16]{};
+    if (aesKeyBytes == 16) aes128EncryptBlock(fvek, offsetBlock, iv);
+    else aes256EncryptBlock(fvek, offsetBlock, iv);
+
+    uint8_t sectorKey[32]{};
+    if (withElephant) {
+        const uint8_t* tweakKey = nullptr;
+        const size_t tweakKeyLen = aesKeyBytes;
+        if (fvekBytes >= 64) {
+            // Windows BitLocker 64-byte FVEK datum layout: [32B K_enc (first 16B used for AES-128)] [32B K_tweak (first 16B used for AES-128)].
+            tweakKey = fvek + 32;
+        } else if (fvekBytes >= 32 && aesKeyBytes == 16) {
+            tweakKey = fvek + 16;
+        } else {
+            scrubBytes(iv, sizeof(iv));
+            return false;
+        }
+        uint8_t e1[16]{};
+        std::memcpy(e1, offsetBlock, 16);
+        e1[15] = 0x1Fu;
+        if (tweakKeyLen == 32) {
+            aes256EncryptBlock(tweakKey, offsetBlock, sectorKey);
+            aes256EncryptBlock(tweakKey, e1, sectorKey + 16);
+        } else {
+            aes128EncryptBlock(tweakKey, offsetBlock, sectorKey);
+            aes128EncryptBlock(tweakKey, e1, sectorKey + 16);
+        }
+    }
+
+    bool ok = false;
+    if (encrypt) {
+        if (in != out) std::memcpy(out, in, sectorBytes);
+        if (withElephant) {
+            // Ferguson 2006 / libbde / dm-crypt: repeat 32-byte sectorKey across the full sector.
+            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
+            bitlockerElephantDiffuse(out, sectorBytes, true);
+        }
+        ok = aesCbcCrypt(fvek, aesKeyBytes, iv, out, out, sectorBytes, true);
+    } else {
+        ok = aesCbcCrypt(fvek, aesKeyBytes, iv, in, out, sectorBytes, false);
+        if (ok && withElephant) {
+            bitlockerElephantDiffuse(out, sectorBytes, false);
+            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
+        }
+    }
+
+    scrubBytes(iv, sizeof(iv));
+    scrubBytes(sectorKey, sizeof(sectorKey));
+    return ok;
 }
 
 } // namespace crypto

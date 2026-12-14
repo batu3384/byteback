@@ -369,6 +369,8 @@ void DiskReader::closeDriveUnlocked() {
     xtsTweakUnitBytes_ = 0;
     SecureZeroMemory(apfsVek_, sizeof(apfsVek_));
     apfsVekSet_ = false;
+    volumeOverlayStart_ = 0;
+    volumeOverlayData_.clear();
 }
 
 void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
@@ -567,7 +569,11 @@ bool DiskReader::setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCiphe
         (mode == DiskCipherMode::BitLockerAes128Cbc && (keyBytes == 16 || keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes256Cbc && (keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes128CbcElephant && (keyBytes == 32 || keyBytes == 64)) ||
-        (mode == DiskCipherMode::BitLockerAes256CbcElephant && keyBytes == 64);
+        (mode == DiskCipherMode::BitLockerAes256CbcElephant && keyBytes == 64) ||
+        ((mode == DiskCipherMode::VeraCryptSerpent || mode == DiskCipherMode::VeraCryptTwofish) && keyBytes == 64) ||
+        ((mode == DiskCipherMode::VeraCryptAesTwofish || mode == DiskCipherMode::VeraCryptSerpentAes ||
+          mode == DiskCipherMode::VeraCryptTwofishSerpent) && keyBytes == 128) ||
+        ((mode == DiskCipherMode::VeraCryptAesTwofishSerpent || mode == DiskCipherMode::VeraCryptSerpentTwofishAes) && keyBytes == 192);
     if (!key || !validLen) {
         xtsKeyLen_ = 0;
         cipherMode_ = DiskCipherMode::Xts;
@@ -612,11 +618,14 @@ void DiskReader::clearXtsFvek() {
     xtsFromBytes_ = 0;
     xtsUnitBytes_ = 0;
     xtsTweakUnitBytes_ = 0;
+    volumeOverlayStart_ = 0;
+    volumeOverlayData_.clear();
 }
 
 bool DiskReader::hasXtsFvek() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
-    return xtsKeyLen_ == 16 || xtsKeyLen_ == 32 || xtsKeyLen_ == 64;
+    return xtsKeyLen_ == 16 || xtsKeyLen_ == 32 || xtsKeyLen_ == 64 ||
+           xtsKeyLen_ == 128 || xtsKeyLen_ == 192;
 }
 
 size_t DiskReader::xtsFvekBytes() const {
@@ -640,7 +649,7 @@ void DiskReader::clearApfsVek() {
 
 void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     if (this == &src) return;
-    uint8_t key[64]{};
+    uint8_t key[192]{};
     uint8_t len = 0;
     DiskCipherMode mode = DiskCipherMode::Xts;
     uint64_t from = 0;
@@ -648,6 +657,8 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     uint32_t tweakUnit = 0;
     uint8_t vek[32]{};
     bool vekSet = false;
+    uint64_t ovStart = 0;
+    std::vector<uint8_t> ovData;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
@@ -655,11 +666,15 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
         from = src.xtsFromBytes_;
         unit = src.xtsUnitBytes_;
         tweakUnit = src.xtsTweakUnitBytes_;
-        if (len == 16 || len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
+        if (len == 16 || len == 32 || len == 64 || len == 128 || len == 192) {
+            std::memcpy(key, src.xtsKey_, len);
+        }
         vekSet = src.apfsVekSet_;
         if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
+        ovStart = src.volumeOverlayStart_;
+        ovData = src.volumeOverlayData_;
     }
-    if (len == 16 || len == 32 || len == 64) {
+    if (len == 16 || len == 32 || len == 64 || len == 128 || len == 192) {
         setBitLockerFvek(key, len, mode);
         setXtsDecryptFrom(from);
         setXtsUnitBytes(unit);
@@ -667,6 +682,8 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     } else {
         clearXtsFvek();
     }
+    if (!ovData.empty()) setVolumeOverlay(ovStart, std::move(ovData));
+    else clearVolumeOverlay();
     // The FileVault2 VEK rides along: recovery, preview and content-search
     // readers are fresh objects that must decrypt with the scan session's key.
     if (vekSet) setApfsVek(vek); else clearApfsVek();
@@ -764,6 +781,8 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                     std::min<uint64_t>(sizeBytes, mv.data.size() - offsetBytes));
                 std::memcpy(buffer, mv.data.data() + offsetBytes, avail);
                 result.bytesRead = static_cast<uint64_t>(avail);
+                const uint32_t decBytes = static_cast<uint32_t>((avail / sectorSize_) * sectorSize_);
+                if (decBytes > 0) maybeDecryptXts(offsetBytes, decBytes, buffer);
             }
             noteBadRead(offsetBytes, sizeBytes);
             result.success = true;
@@ -827,6 +846,8 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                 std::memset(buffer, 0, sizeBytes);
                 if (!data.empty()) {
                     std::memcpy(buffer, data.data(), data.size());
+                    const uint32_t decBytes = static_cast<uint32_t>((data.size() / sectorSize_) * sectorSize_);
+                    if (decBytes > 0) maybeDecryptXts(offsetBytes, decBytes, buffer);
                 }
                 noteBadRead(offsetBytes, sizeBytes);
                 result.success = true;
@@ -850,6 +871,10 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
 
     if (handle_ == INVALID_HANDLE_VALUE) {
         result.error = "No drive opened";
+        return result;
+    }
+    if (sizeBytes == 0) {
+        result.success = true;
         return result;
     }
 

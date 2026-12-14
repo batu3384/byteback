@@ -1,5 +1,6 @@
 #include "fs/bitlocker_unlock.h"
 #include "fs/bitlocker_fve.h"
+#include "crypto/byteback_aes.h"
 #include "crypto/byteback_sha256.h"
 #include "crypto/byteback_aes_ccm.h"
 #include "recovery/path_util.h"
@@ -24,6 +25,7 @@ constexpr uint16_t kProtectTpm = 0x0100;
 constexpr uint16_t kProtectStartup = 0x0200;
 constexpr uint16_t kProtectTpmPin = 0x0500;
 constexpr uint16_t kEntryFvek = 0x0003;
+constexpr uint16_t kEntryVolumeHeaderBlock = 0x0007;
 constexpr uint16_t kValueKey = 0x0001;
 constexpr uint16_t kValueVmk = 0x0008;
 constexpr uint16_t kValueExternalKey = 0x0009;
@@ -40,6 +42,32 @@ uint32_t le32(const uint8_t* p) {
 
 uint16_t le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+uint64_t le64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+DiskReader::DiskCipherMode mapBitLockerCipherMode(uint32_t method, size_t fvekSize) {
+    switch (method) {
+        case 1:
+        case 0x8000:
+            return DiskReader::DiskCipherMode::BitLockerAes128CbcElephant;
+        case 2:
+        case 0x8001:
+            return DiskReader::DiskCipherMode::BitLockerAes256CbcElephant;
+        case 3:
+        case 0x8002:
+            return DiskReader::DiskCipherMode::BitLockerAes128Cbc;
+        case 4:
+        case 0x8003:
+            return DiskReader::DiskCipherMode::BitLockerAes256Cbc;
+        default:
+            return (fvekSize == 16) ? DiskReader::DiskCipherMode::BitLockerAes128Cbc
+                                    : DiskReader::DiskCipherMode::Xts;
+    }
 }
 
 void scrubMemory(void* p, size_t n) {
@@ -384,10 +412,13 @@ bool decryptProtectorBlob(const uint8_t key[32], const ProtectorMaterial& materi
     return decryptKeyBlob(key, material.aesBlob, material.aesBlobLen, plain);
 }
 
-bool finishUnwrapFvek(const std::vector<uint8_t>& meta, std::vector<uint8_t>& vmk,
+bool finishUnwrapFvek(DiskReader& reader, uint64_t volumeOffsetBytes,
+                      const std::vector<uint8_t>& meta, std::vector<uint8_t>& vmk,
                       BitLockerUnlockResult& result) {
     const uint8_t* fvekValue = nullptr;
     size_t fvekLen = 0;
+    uint64_t hdrBlockOffset = 0;
+    uint64_t hdrBlockSize = 0;
     uint32_t headerMethod = 0;
     if (meta.size() >= 64 + 0x28) {
         headerMethod = le32(meta.data() + 64 + 0x24);
@@ -399,10 +430,14 @@ bool finishUnwrapFvek(const std::vector<uint8_t>& meta, std::vector<uint8_t>& vm
             uint16_t esize = le16(meta.data() + pos);
             if (esize < 8 || pos + esize > meta.size()) break;
             uint16_t etype = le16(meta.data() + pos + 2);
-            if (etype == kEntryFvek) {
-                fvekValue = meta.data() + pos + 8;
-                fvekLen = esize - 8;
-                break;
+            const size_t vlen = static_cast<size_t>(esize - 8);
+            const uint8_t* vdata = meta.data() + pos + 8;
+            if (etype == kEntryFvek && !fvekValue) {
+                fvekValue = vdata;
+                fvekLen = vlen;
+            } else if (etype == kEntryVolumeHeaderBlock && vlen >= 16 && hdrBlockSize == 0) {
+                hdrBlockOffset = le64(vdata);
+                hdrBlockSize = le64(vdata + 8);
             }
             pos += esize;
         }
@@ -439,6 +474,55 @@ bool finishUnwrapFvek(const std::vector<uint8_t>& meta, std::vector<uint8_t>& vm
 
     result.fvek = std::move(fvek);
     result.encryptionMethod = datumMethod != 0 ? datumMethod : headerMethod;
+
+    // Extract and decrypt relocated NTFS/volume boot sectors (FVE entry 0x0007)
+    // so DiskReader serves the real boot sector at volume offset 0 instead of -FVE-FS-.
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    if (hdrBlockOffset > 0 && hdrBlockSize >= ss && hdrBlockSize <= 65536u &&
+        (hdrBlockOffset % ss) == 0 && (hdrBlockSize % ss) == 0 &&
+        hdrBlockOffset <= UINT64_MAX - volumeOffsetBytes) {
+        std::vector<uint8_t> raw(static_cast<size_t>(hdrBlockSize), 0);
+        if (reader.readSectors(volumeOffsetBytes + hdrBlockOffset,
+                               static_cast<uint32_t>(raw.size()), raw.data()).success) {
+            const DiskReader::DiskCipherMode mode =
+                mapBitLockerCipherMode(result.encryptionMethod, result.fvek.size());
+            const bool isCbc = (mode == DiskReader::DiskCipherMode::BitLockerAes128Cbc ||
+                                mode == DiskReader::DiskCipherMode::BitLockerAes256Cbc ||
+                                mode == DiskReader::DiskCipherMode::BitLockerAes128CbcElephant ||
+                                mode == DiskReader::DiskCipherMode::BitLockerAes256CbcElephant);
+            const bool withElephant = (mode == DiskReader::DiskCipherMode::BitLockerAes128CbcElephant ||
+                                       mode == DiskReader::DiskCipherMode::BitLockerAes256CbcElephant);
+            const size_t cbcAesKeyBytes = (mode == DiskReader::DiskCipherMode::BitLockerAes128Cbc ||
+                                           mode == DiskReader::DiskCipherMode::BitLockerAes128CbcElephant)
+                                              ? 16u : 32u;
+            bool ok = true;
+            for (uint64_t off = 0; off < hdrBlockSize; off += ss) {
+                uint8_t* sec = raw.data() + static_cast<size_t>(off);
+                const uint64_t relByteOff = hdrBlockOffset + off;
+                if (isCbc) {
+                    ok = crypto::bitlockerCbcSectorCrypt(result.fvek.data(), result.fvek.size(),
+                                                         cbcAesKeyBytes, withElephant,
+                                                         relByteOff, sec, sec, ss, false);
+                } else {
+                    const uint64_t tweakNum = relByteOff / ss;
+                    uint8_t tweak[16] = {};
+                    for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(tweakNum >> (8 * i));
+                    if (result.fvek.size() == 32) {
+                        ok = crypto::xtsAes128Crypt(result.fvek.data(), tweak, sec, sec, ss, false);
+                    } else if (result.fvek.size() == 64) {
+                        ok = crypto::xtsAes256Crypt(result.fvek.data(), tweak, sec, sec, ss, false);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (ok) {
+                result.volumeHeaderOverlay = std::move(raw);
+            }
+        }
+    }
+
     result.success = true;
     return true;
 }
@@ -573,7 +657,7 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
         return result;
     }
 
-    finishUnwrapFvek(meta, vmk, result);
+    finishUnwrapFvek(reader, volumeOffsetBytes, meta, vmk, result);
     return result;
 }
 
@@ -707,7 +791,7 @@ BitLockerUnlockResult unlockBitLockerWithBekFile(DiskReader& reader, const std::
         result.error = ".BEK startup key rejected or no matching protector";
         return result;
     }
-    finishUnwrapFvek(meta, vmk, result);
+    finishUnwrapFvek(reader, volumeOffsetBytes, meta, vmk, result);
     return result;
 }
 
@@ -760,40 +844,27 @@ BitLockerUnlockResult unlockBitLockerWithClearKey(DiskReader& reader, uint64_t v
         result.error = "BitLocker clear-key protector not found";
         return result;
     }
-    finishUnwrapFvek(meta, vmk, result);
+    finishUnwrapFvek(reader, volumeOffsetBytes, meta, vmk, result);
     return result;
 }
 
 bool applyBitLockerFvek(DiskReader& reader, const BitLockerUnlockResult& unlocked,
                         uint64_t volumeOffsetBytes) {
     if (!unlocked.success || unlocked.fvek.empty()) return false;
-    DiskReader::DiskCipherMode mode = DiskReader::DiskCipherMode::Xts;
-    switch (unlocked.encryptionMethod) {
-        case 1:
-        case 0x8000:
-            mode = DiskReader::DiskCipherMode::BitLockerAes128CbcElephant;
-            break;
-        case 2:
-        case 0x8001:
-            mode = DiskReader::DiskCipherMode::BitLockerAes256CbcElephant;
-            break;
-        case 3:
-        case 0x8002:
-            mode = DiskReader::DiskCipherMode::BitLockerAes128Cbc;
-            break;
-        case 4:
-        case 0x8003:
-            mode = DiskReader::DiskCipherMode::BitLockerAes256Cbc;
-            break;
-        default:
-            mode = (unlocked.fvek.size() == 16) ? DiskReader::DiskCipherMode::BitLockerAes128Cbc
-                                                : DiskReader::DiskCipherMode::Xts;
-            break;
-    }
+    const DiskReader::DiskCipherMode mode =
+        mapBitLockerCipherMode(unlocked.encryptionMethod, unlocked.fvek.size());
     if (!reader.setBitLockerFvek(unlocked.fvek.data(), unlocked.fvek.size(), mode)) {
         return false;
     }
-    if (volumeOffsetBytes > 0) reader.setXtsDecryptFrom(volumeOffsetBytes);
+    reader.setXtsDecryptFrom(volumeOffsetBytes);
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    reader.setXtsUnitBytes(ss);
+    reader.setXtsTweakUnitBytes(ss);
+    if (!unlocked.volumeHeaderOverlay.empty()) {
+        reader.setVolumeOverlay(volumeOffsetBytes, unlocked.volumeHeaderOverlay);
+    } else {
+        reader.clearVolumeOverlay();
+    }
     return true;
 }
 

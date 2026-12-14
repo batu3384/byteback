@@ -2608,19 +2608,29 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
         setError("bb_detect_encryption: source_id is empty");
         return -1;
     }
-    byteback::ScanTarget target;
-    std::string drivePath;
-    int driveIndex = 0;
-    if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
-        setError(std::string("bb_detect_encryption: invalid source id: ") + source_id);
-        return -1;
-    }
     byteback::DiskReader reader;
-    const bool opened = !target.imagePath.empty() ? reader.attachEvidenceImage(target.imagePath)
-                                                   : reader.openDrive(driveIndex);
-    if (!opened) {
-        setError("bb_detect_encryption: cannot open the source");
-        return -1;
+    if (byteback::api::isRaidSourceId(source_id)) {
+        std::string err;
+        auto raid = byteback::api::assembleRaidSet(source_id, err);
+        if (!raid) {
+            setError("bb_detect_encryption: " + err);
+            return -1;
+        }
+        reader.setRaidBackend(std::move(raid));
+    } else {
+        byteback::ScanTarget target;
+        std::string drivePath;
+        int driveIndex = 0;
+        if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
+            setError(std::string("bb_detect_encryption: invalid source id: ") + source_id);
+            return -1;
+        }
+        const bool opened = !target.imagePath.empty() ? reader.attachEvidenceImage(target.imagePath)
+                                                       : reader.openDrive(driveIndex);
+        if (!opened) {
+            setError("bb_detect_encryption: cannot open the source");
+            return -1;
+        }
     }
     if (offset_sectors > UINT64_MAX / 512) {
         setError("bb_detect_encryption: sector offset overflow");

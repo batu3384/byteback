@@ -4,9 +4,12 @@
 #include "crypto/byteback_sha256.h"
 #include "fs/bitlocker_fve.h"
 #include "fs/bitlocker_unlock.h"
+#include "byteback_api.h"
 #include "byteback_io.h"
 #include <gtest/gtest.h>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 using namespace byteback;
@@ -371,4 +374,314 @@ TEST(BitLockerRecovery, DerivesSaltedBase11KeyAndRejectsBadChecksum) {
     // Bad checksum group (000001 % 11 != 0) must be rejected.
     const std::string badChecksum = "000001-000011-000022-000033-000044-000055-000066-000077";
     EXPECT_FALSE(deriveBitLockerRecoveryKey(badChecksum, salt, keyA));
+}
+
+
+TEST(BitLockerCbcElephant, SectorRoundTripAndDiskReaderTransparentDecrypt) {
+    // 64-byte FVEK: 32-byte AES-256 key + 32-byte Elephant tweak key.
+    uint8_t fvek[64];
+    for (size_t i = 0; i < 64; ++i) fvek[i] = static_cast<uint8_t>(0x31u + i * 7u);
+
+    std::vector<uint8_t> plain(2048);
+    for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+
+    for (bool elephant : {false, true}) {
+        for (size_t aesKeyLen : {size_t{16}, size_t{32}}) {
+            std::vector<uint8_t> cipher(plain.size());
+            for (uint64_t off = 0; off < plain.size(); off += 512) {
+                ASSERT_TRUE(crypto::bitlockerCbcSectorCrypt(
+                    fvek, sizeof(fvek), aesKeyLen, elephant, off,
+                    plain.data() + off, cipher.data() + off, 512, true));
+            }
+            // Ciphertext must differ from plaintext and adjacent identical blocks must differ by IV.
+            EXPECT_NE(cipher, plain);
+
+            // Verify DiskReader transparent decryption matches plaintext byte-for-byte.
+            DiskReader reader;
+            reader.attachMemoryVolume(cipher, 512);
+            BitLockerUnlockResult unlocked;
+            unlocked.success = true;
+            unlocked.fvek.assign(fvek, fvek + sizeof(fvek));
+            if (elephant) unlocked.encryptionMethod = (aesKeyLen == 16) ? 0x8000u : 0x8001u;
+            else          unlocked.encryptionMethod = (aesKeyLen == 16) ? 0x8002u : 0x8003u;
+            ASSERT_TRUE(applyBitLockerFvek(reader, unlocked, 0));
+
+            std::vector<uint8_t> dec(plain.size(), 0);
+            auto res = reader.readSectors(0, static_cast<uint32_t>(dec.size()), dec.data());
+            ASSERT_TRUE(res.success);
+            EXPECT_EQ(dec, plain);
+
+            // Verify clone() preserves CBC / Elephant cipher mode.
+            auto cloned = reader.clone();
+            ASSERT_NE(cloned, nullptr);
+            std::vector<uint8_t> decClone(plain.size(), 0);
+            ASSERT_TRUE(cloned->readSectors(0, static_cast<uint32_t>(decClone.size()), decClone.data()).success);
+            EXPECT_EQ(decClone, plain);
+        }
+    }
+}
+
+TEST(BitLockerBekAndClearKey, UnlocksCbcElephantVolumeViaBekAndClearKey) {
+    // Build a synthetic FVE metadata block (AES-256-CBC-Elephant 0x8001) with:
+    //  1) Startup key protector (0x0200) wrapped by a 32-byte external .BEK key
+    //  2) Clear-key protector (0x0000) holding the same VMK unencrypted
+    //  3) FVEK entry (0x0003) wrapped by VMK via AES-CCM
+    uint8_t bekKey[32], vmk[32], fvek[64], nonce1[12], nonce2[12];
+    for (int i = 0; i < 32; ++i) { bekKey[i] = static_cast<uint8_t>(0x10 + i); vmk[i] = static_cast<uint8_t>(0x50 + i); }
+    for (int i = 0; i < 64; ++i) fvek[i] = static_cast<uint8_t>(0xA0 + i);
+    for (int i = 0; i < 12; ++i) { nonce1[i] = static_cast<uint8_t>(0x01 + i); nonce2[i] = static_cast<uint8_t>(0x21 + i); }
+
+    auto putLe16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto putLe32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+
+    // Build FVE_DATUM_KEY payloads
+    auto makeKeyDatum = [&](const uint8_t* k, size_t klen, uint32_t method) {
+        std::vector<uint8_t> d;
+        putLe16(d, static_cast<uint16_t>(12 + klen));
+        putLe16(d, 0); // entry type
+        putLe16(d, 0x0001); // kValueKey
+        putLe16(d, 0);
+        putLe32(d, method);
+        d.insert(d.end(), k, k + klen);
+        return d;
+    };
+
+    auto vmkDatum = makeKeyDatum(vmk, 32, 0x0000);
+    auto fvekDatum = makeKeyDatum(fvek, 64, 0x8001);
+
+    auto makeCcmEntry = [&](const uint8_t key[32], const uint8_t nonce[12], const std::vector<uint8_t>& pt,
+                            uint16_t etype, uint16_t vtype) {
+        std::vector<uint8_t> ctAndTag(pt.size() + 16);
+        EXPECT_TRUE(crypto::aesCcmEncrypt(key, nonce, pt.data(), pt.size(), ctAndTag.data(), ctAndTag.size()));
+        // Detached BitLocker layout: [nonce:12][tag:16][ct:pt.size()]
+        std::vector<uint8_t> entry;
+        const uint16_t total = static_cast<uint16_t>(8 + 12 + 16 + pt.size());
+        putLe16(entry, total);
+        putLe16(entry, etype);
+        putLe16(entry, vtype);
+        putLe16(entry, 0);
+        entry.insert(entry.end(), nonce, nonce + 12);
+        entry.insert(entry.end(), ctAndTag.begin() + static_cast<ptrdiff_t>(pt.size()), ctAndTag.end());
+        entry.insert(entry.end(), ctAndTag.begin(), ctAndTag.begin() + static_cast<ptrdiff_t>(pt.size()));
+        return entry;
+    };
+
+    // Build Startup VMK entry (vtype=0x0008, protectType=0x0200)
+    auto vmkCcmNested = makeCcmEntry(bekKey, nonce1, vmkDatum, 0, 0x0005);
+    std::vector<uint8_t> startupEntry;
+    putLe16(startupEntry, static_cast<uint16_t>(8 + 28 + vmkCcmNested.size()));
+    putLe16(startupEntry, 0x0002); // VMK entry
+    putLe16(startupEntry, 0x0008); // kValueVmk
+    putLe16(startupEntry, 0);
+    startupEntry.insert(startupEntry.end(), 26, 0);
+    putLe16(startupEntry, 0x0200); // kProtectStartup
+    startupEntry.insert(startupEntry.end(), vmkCcmNested.begin(), vmkCcmNested.end());
+
+    // Build Clear-Key VMK entry (vtype=0x0008, protectType=0x0000, nested kValueKey 0x0001)
+    std::vector<uint8_t> clearEntry;
+    putLe16(clearEntry, static_cast<uint16_t>(8 + 28 + vmkDatum.size()));
+    putLe16(clearEntry, 0x0002);
+    putLe16(clearEntry, 0x0008);
+    putLe16(clearEntry, 0);
+    clearEntry.insert(clearEntry.end(), 26, 0);
+    putLe16(clearEntry, 0x0000); // kProtectClearKey
+    clearEntry.insert(clearEntry.end(), vmkDatum.begin(), vmkDatum.end());
+
+    // Build FVEK entry (etype=0x0003, vtype=0x0005)
+    auto fvekEntry = makeCcmEntry(vmk, nonce2, fvekDatum, 0x0003, 0x0005);
+
+    // Assemble 128 KiB disk with BitLocker boot sector at 0 and FVE metadata at 64 KiB
+    std::vector<uint8_t> disk(128 * 1024, 0);
+    std::memcpy(disk.data() + 3, "-FVE-FS-", 8);
+    const uint64_t metaOff = 65536;
+    for (int i = 0; i < 8; ++i) disk[0xB0 + i] = static_cast<uint8_t>((metaOff >> (8 * i)) & 0xFF);
+    uint8_t* m = disk.data() + metaOff;
+    std::memcpy(m, "-FVE-FS-", 8);
+    // FVE metadata header at +64 (headerSize = 48 at +64+8, method = 0x8001 at +64+0x24)
+    m[64 + 8] = 48;
+    m[64 + 0x24] = 0x01; m[64 + 0x25] = 0x80;
+    size_t pos = 64 + 48;
+    std::memcpy(m + pos, startupEntry.data(), startupEntry.size()); pos += startupEntry.size();
+    std::memcpy(m + pos, clearEntry.data(), clearEntry.size()); pos += clearEntry.size();
+    std::memcpy(m + pos, fvekEntry.data(), fvekEntry.size());
+
+    // Write a real 48-byte-header .BEK file to temp dir
+    std::vector<uint8_t> bekBuf;
+    const uint32_t bekTotal = static_cast<uint32_t>(48 + vmkDatum.size());
+    putLe32(bekBuf, bekTotal);
+    putLe32(bekBuf, 1);  // version 1
+    putLe32(bekBuf, 48); // header size
+    putLe32(bekBuf, bekTotal);
+    bekBuf.insert(bekBuf.end(), 32, 0x22); // GUID + metadata
+    auto extKeyDatum = makeKeyDatum(bekKey, 32, 0);
+    bekBuf.insert(bekBuf.end(), extKeyDatum.begin(), extKeyDatum.end());
+
+    const auto bekPath = std::filesystem::temp_directory_path() / "byteback_test_startup.bek";
+    {
+        std::ofstream out(bekPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bekBuf.data()), static_cast<std::streamsize>(bekBuf.size()));
+    }
+
+    DiskReader reader;
+    reader.attachMemoryVolume(disk, 512);
+
+    auto bekRes = unlockBitLockerWithBekFile(reader, bekPath.u8string(), 0);
+    std::error_code ec;
+    std::filesystem::remove(bekPath, ec);
+    ASSERT_TRUE(bekRes.success) << bekRes.error;
+    EXPECT_EQ(bekRes.encryptionMethod, 0x8001u);
+    ASSERT_EQ(bekRes.fvek.size(), 64u);
+    EXPECT_EQ(std::memcmp(bekRes.fvek.data(), fvek, 64), 0);
+
+    auto clearRes = unlockBitLockerWithClearKey(reader, 0);
+    ASSERT_TRUE(clearRes.success) << clearRes.error;
+    EXPECT_EQ(clearRes.encryptionMethod, 0x8001u);
+    ASSERT_EQ(clearRes.fvek.size(), 64u);
+    EXPECT_EQ(std::memcmp(clearRes.fvek.data(), fvek, 64), 0);
+}
+
+TEST(BitLockerVolumeHeaderOverlay, DecryptsEntry0x0007AndServesNtfsBootSector) {
+    uint8_t vmk[32], fvek[64], nonce[12];
+    for (int i = 0; i < 32; ++i) vmk[i] = static_cast<uint8_t>(0x30 + i);
+    for (int i = 0; i < 64; ++i) fvek[i] = static_cast<uint8_t>(0x70 + i);
+    for (int i = 0; i < 12; ++i) nonce[i] = static_cast<uint8_t>(0x11 + i);
+
+    auto putLe16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto putLe32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto putLe64 = [](std::vector<uint8_t>& b, uint64_t v) {
+        for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto makeKeyDatum = [&](const uint8_t* k, size_t klen, uint32_t method) {
+        std::vector<uint8_t> d;
+        putLe16(d, static_cast<uint16_t>(12 + klen));
+        putLe16(d, 0);
+        putLe16(d, 0x0001);
+        putLe16(d, 0);
+        putLe32(d, method);
+        d.insert(d.end(), k, k + klen);
+        return d;
+    };
+
+    auto vmkDatum = makeKeyDatum(vmk, 32, 0x0000);
+    auto fvekDatum = makeKeyDatum(fvek, 64, 0x8000); // AES-128-CBC + Elephant
+
+    std::vector<uint8_t> clearEntry;
+    putLe16(clearEntry, static_cast<uint16_t>(8 + 28 + vmkDatum.size()));
+    putLe16(clearEntry, 0x0002);
+    putLe16(clearEntry, 0x0008);
+    putLe16(clearEntry, 0);
+    clearEntry.insert(clearEntry.end(), 26, 0);
+    putLe16(clearEntry, 0x0000);
+    clearEntry.insert(clearEntry.end(), vmkDatum.begin(), vmkDatum.end());
+
+    std::vector<uint8_t> ctAndTag(fvekDatum.size() + 16);
+    ASSERT_TRUE(crypto::aesCcmEncrypt(vmk, nonce, fvekDatum.data(), fvekDatum.size(),
+                                      ctAndTag.data(), ctAndTag.size()));
+    std::vector<uint8_t> fvekEntry;
+    putLe16(fvekEntry, static_cast<uint16_t>(8 + 12 + 16 + fvekDatum.size()));
+    putLe16(fvekEntry, 0x0003);
+    putLe16(fvekEntry, 0x0005);
+    putLe16(fvekEntry, 0);
+    fvekEntry.insert(fvekEntry.end(), nonce, nonce + 12);
+    fvekEntry.insert(fvekEntry.end(), ctAndTag.begin() + static_cast<ptrdiff_t>(fvekDatum.size()), ctAndTag.end());
+    fvekEntry.insert(fvekEntry.end(), ctAndTag.begin(), ctAndTag.begin() + static_cast<ptrdiff_t>(fvekDatum.size()));
+
+    // FVE_ENTRY_VOLUME_HEADER_BLOCK (0x0007) pointing to 96 KiB, size 4096 bytes.
+    const uint64_t hdrOff = 96 * 1024;
+    const uint64_t hdrSize = 4096;
+    std::vector<uint8_t> hdrEntry;
+    putLe16(hdrEntry, static_cast<uint16_t>(8 + 16));
+    putLe16(hdrEntry, 0x0007);
+    putLe16(hdrEntry, 0x0006);
+    putLe16(hdrEntry, 0);
+    putLe64(hdrEntry, hdrOff);
+    putLe64(hdrEntry, hdrSize);
+
+    std::vector<uint8_t> disk(128 * 1024, 0);
+    std::memcpy(disk.data() + 3, "-FVE-FS-", 8);
+    const uint64_t metaOff = 65536;
+    for (int i = 0; i < 8; ++i) disk[0xB0 + i] = static_cast<uint8_t>((metaOff >> (8 * i)) & 0xFF);
+    uint8_t* m = disk.data() + metaOff;
+    std::memcpy(m, "-FVE-FS-", 8);
+    m[64 + 8] = 48;
+    m[64 + 0x24] = 0x00; m[64 + 0x25] = 0x80; // 0x8000
+    size_t pos = 64 + 48;
+    std::memcpy(m + pos, clearEntry.data(), clearEntry.size()); pos += clearEntry.size();
+    std::memcpy(m + pos, fvekEntry.data(), fvekEntry.size()); pos += fvekEntry.size();
+    std::memcpy(m + pos, hdrEntry.data(), hdrEntry.size());
+
+    // Original NTFS boot sectors encrypted at hdrOff using 0x8000 AES-128-CBC+Elephant.
+    std::vector<uint8_t> origNtfsBoot(static_cast<size_t>(hdrSize), 0x2A);
+    origNtfsBoot[0] = 0xEB; origNtfsBoot[1] = 0x52; origNtfsBoot[2] = 0x90;
+    std::memcpy(origNtfsBoot.data() + 3, "NTFS    ", 8);
+    origNtfsBoot[510] = 0x55; origNtfsBoot[511] = 0xAA;
+    for (uint64_t off = 0; off < hdrSize; off += 512) {
+        ASSERT_TRUE(crypto::bitlockerCbcSectorCrypt(
+            fvek, sizeof(fvek), 16, true, hdrOff + off,
+            origNtfsBoot.data() + off, disk.data() + hdrOff + off, 512, true));
+    }
+
+    DiskReader reader;
+    reader.attachMemoryVolume(disk, 512);
+    auto unlocked = unlockBitLockerWithClearKey(reader, 0);
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    ASSERT_EQ(unlocked.volumeHeaderOverlay.size(), hdrSize);
+    EXPECT_EQ(unlocked.volumeHeaderOverlay, origNtfsBoot);
+
+    ASSERT_TRUE(applyBitLockerFvek(reader, unlocked, 0));
+    std::vector<uint8_t> bootOut(512, 0);
+    ASSERT_TRUE(reader.readSectors(0, 512, bootOut.data()).success);
+    EXPECT_EQ(std::memcmp(bootOut.data() + 3, "NTFS    ", 8), 0);
+
+    // Cloned reader must also preserve the decrypted volume header overlay.
+    auto cloned = reader.clone();
+    ASSERT_NE(cloned, nullptr);
+    std::vector<uint8_t> clonedBoot(512, 0);
+    ASSERT_TRUE(cloned->readSectors(0, 512, clonedBoot.data()).success);
+    EXPECT_EQ(std::memcmp(clonedBoot.data() + 3, "NTFS    ", 8), 0);
+}
+
+TEST(BitLockerRaidDetect, DetectsBitLockerInsideRaid0Source) {
+    // Stripe a 128 KiB BitLocker volume across two 64 KiB RAID-0 member files (4 KiB stripe).
+    std::vector<uint8_t> logical(128 * 1024, 0);
+    std::memcpy(logical.data() + 3, "-FVE-FS-", 8);
+    const uint64_t metaOff = 65536;
+    for (int i = 0; i < 8; ++i) logical[0xB0 + i] = static_cast<uint8_t>((metaOff >> (8 * i)) & 0xFF);
+    std::memcpy(logical.data() + metaOff, "-FVE-FS-", 8);
+    logical[metaOff + 64 + 0x24] = 6; // AES-256-XTS
+
+    constexpr size_t kStripe = 4096;
+    std::vector<uint8_t> m0, m1;
+    for (size_t off = 0; off < logical.size(); off += kStripe) {
+        auto& dst = ((off / kStripe) % 2 == 0) ? m0 : m1;
+        dst.insert(dst.end(), logical.begin() + static_cast<ptrdiff_t>(off),
+                   logical.begin() + static_cast<ptrdiff_t>(off + kStripe));
+    }
+
+    const auto p0 = std::filesystem::temp_directory_path() / "byteback_raid_bl_m0.img";
+    const auto p1 = std::filesystem::temp_directory_path() / "byteback_raid_bl_m1.img";
+    {
+        std::ofstream f0(p0, std::ios::binary);
+        f0.write(reinterpret_cast<const char*>(m0.data()), static_cast<std::streamsize>(m0.size()));
+        std::ofstream f1(p1, std::ios::binary);
+        f1.write(reinterpret_cast<const char*>(m1.data()), static_cast<std::streamsize>(m1.size()));
+    }
+
+    const std::string raidSrc =
+        "raid:level=0;stripe=4096;offset=0;algorithm=0;order=0,1|" + p0.u8string() + "|" + p1.u8string();
+    const int kind = bb_detect_encryption(raidSrc.c_str());
+    std::error_code ec;
+    std::filesystem::remove(p0, ec);
+    std::filesystem::remove(p1, ec);
+    EXPECT_EQ(kind, BB_ENCRYPTION_BITLOCKER);
 }

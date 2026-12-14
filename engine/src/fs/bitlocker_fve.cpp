@@ -16,8 +16,10 @@ std::string bitLockerMethodName(uint32_t method) {
         case 4:
         case 0x8003: return "AES-256-CBC";
         case 5:
+        case 0x8004:
         case 0x8006: return "AES-128-XTS";
         case 6:
+        case 0x8005:
         case 0x8007: return "AES-256-XTS";
         default: return "method_" + std::to_string(method);
     }
@@ -30,8 +32,21 @@ bool parseBitLockerFve(const uint8_t* boot, size_t bootLen,
     if (!boot || bootLen < 0xA8) return false;
     if (std::memcmp(boot + 3, "-FVE-FS-", 8) != 0) return false;
     out.detected = true;
+    auto rdLe64 = [&](size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(boot[off + i]) << (8 * i);
+        return v;
+    };
     uint64_t metaOff = 0;
-    for (int i = 0; i < 8; ++i) metaOff |= static_cast<uint64_t>(boot[0xA0 + i]) << (8 * i);
+    if (bootLen >= 0xC8) {
+        // Real Windows NTFS BitLocker boot sector stores 3 redundant FVE metadata
+        // offsets at 0xB0, 0xB8, 0xC0 (0xA0..0xAF is the 16-byte BitLocker GUID).
+        for (size_t off : {size_t{0xB0}, size_t{0xB8}, size_t{0xC0}}) {
+            const uint64_t cand = rdLe64(off);
+            if (cand != 0) { metaOff = cand; break; }
+        }
+    }
+    if (metaOff == 0) metaOff = rdLe64(0xA0); // legacy synthetic fixture fallback
     out.metadataOffset = metaOff;
 
     if (!metadata || metaLen < 64 + 40) return true;
