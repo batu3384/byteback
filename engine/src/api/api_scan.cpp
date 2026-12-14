@@ -381,6 +381,62 @@ std::vector<std::string> splitExtensionTokens(const char* csv) {
     return out;
 }
 
+// Extract FTS5 prefix tokens (>=2 alphanumeric/UTF-8 chars) and report whether
+// the raw query also contains punctuation that needs a secondary LIKE check.
+struct QueryPlan {
+    std::string ftsMatch;
+    bool needLikeCheck = false;
+};
+
+QueryPlan buildQueryPlan(const char* query) {
+    QueryPlan plan;
+    if (!query || query[0] == '\0') return plan;
+    std::vector<std::string> tokens;
+    std::string cur;
+    auto flush = [&]() {
+        if (cur.size() >= 2) tokens.push_back(cur);
+        else if (!cur.empty()) plan.needLikeCheck = true;
+        cur.clear();
+    };
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(query); *p != 0; ++p) {
+        const unsigned char c = *p;
+        if (std::isalnum(c) || c >= 0x80) {
+            cur.push_back(static_cast<char>(c));
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '_' || c == '-') {
+            flush();
+            if (c == '_' || c == '-') plan.needLikeCheck = true;
+        } else {
+            flush();
+            plan.needLikeCheck = true;
+        }
+    }
+    flush();
+    if (tokens.empty()) {
+        plan.needLikeCheck = true;
+        return plan;
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) plan.ftsMatch += " AND ";
+        plan.ftsMatch += "\"";
+        for (char c : tokens[i]) {
+            if (c == '"') plan.ftsMatch += "\"\"";
+            else plan.ftsMatch.push_back(c);
+        }
+        plan.ftsMatch += "\"*";
+    }
+    return plan;
+}
+
+std::string normalizeFolderFilter(const char* raw) {
+    if (!raw || raw[0] == '\0') return "";
+    std::string pfx = raw;
+    for (char& c : pfx) if (c == '\\') c = '/';
+    while (!pfx.empty() && pfx.front() == '/') pfx.erase(pfx.begin());
+    while (!pfx.empty() && pfx.back() == '/') pfx.pop_back();
+    if (pfx.empty()) return "/";
+    return "/" + pfx;
+}
+
 void appendExFilterSql(std::string& sql, const bb_file_filter* f) {
     if (!f || f->include_duplicates == 0) {
         sql += " AND source != 'carver_duplicate'";
@@ -404,19 +460,30 @@ void appendExFilterSql(std::string& sql, const bb_file_filter* f) {
         }
     }
     if (f->query && f->query[0] != '\0') {
-        sql += " AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(path) LIKE ? ESCAPE '\\')";
+        const QueryPlan qp = buildQueryPlan(f->query);
+        if (!qp.ftsMatch.empty()) {
+            sql += " AND id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH ?)";
+        }
+        if (qp.needLikeCheck) {
+            sql += " AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(path) LIKE ? ESCAPE '\\')";
+        }
     }
     if (f->size_min > 0) sql += " AND size_bytes >= ?";
     if (f->size_max > 0) sql += " AND size_bytes <= ?";
     if (f->date_from > 0) sql += " AND CASE WHEN modified_at > 0 THEN modified_at ELSE created_at END >= ?";
     if (f->date_to > 0) sql += " AND CASE WHEN modified_at > 0 THEN modified_at ELSE created_at END <= ?";
     if (f->folder_prefix && f->folder_prefix[0] != '\0') {
-        sql += " AND (LTRIM(REPLACE(LOWER(path), '\\', '/'), '/') = ? "
-               "OR LTRIM(REPLACE(LOWER(path), '\\', '/'), '/') LIKE ? ESCAPE '\\')";
+        const std::string norm = normalizeFolderFilter(f->folder_prefix);
+        if (norm != "/") {
+            // B-tree range scan on idx_files_scan_parent_dir(scan_id, parent_dir COLLATE NOCASE).
+            sql += " AND (parent_dir = ? COLLATE NOCASE "
+                   "OR (parent_dir >= ? COLLATE NOCASE AND parent_dir < ? COLLATE NOCASE))";
+        }
     }
     const auto extTokens = splitExtensionTokens(f->extensions);
     if (!extTokens.empty()) {
-        sql += " AND LOWER(extension) IN (";
+        // Uses idx_files_scan_ext(scan_id, extension COLLATE NOCASE) directly without LOWER().
+        sql += " AND extension COLLATE NOCASE IN (";
         for (size_t i = 0; i < extTokens.size(); ++i) {
             sql += (i == 0) ? "?" : ",?";
         }
@@ -430,25 +497,29 @@ void bindExFilter(sqlite3_stmt* stmt, int& bind, const bb_file_filter* f) {
         sqlite3_bind_text(stmt, bind++, f->category, -1, SQLITE_TRANSIENT);
     }
     if (f->query && f->query[0] != '\0') {
-        const std::string pat = "%" + escapeLikeLiteral(f->query) + "%";
-        sqlite3_bind_text(stmt, bind++, pat.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, bind++, pat.c_str(), -1, SQLITE_TRANSIENT);
+        const QueryPlan qp = buildQueryPlan(f->query);
+        if (!qp.ftsMatch.empty()) {
+            sqlite3_bind_text(stmt, bind++, qp.ftsMatch.c_str(), -1, SQLITE_TRANSIENT);
+        }
+        if (qp.needLikeCheck) {
+            const std::string pat = "%" + escapeLikeLiteral(f->query) + "%";
+            sqlite3_bind_text(stmt, bind++, pat.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, bind++, pat.c_str(), -1, SQLITE_TRANSIENT);
+        }
     }
     if (f->size_min > 0) sqlite3_bind_int64(stmt, bind++, static_cast<sqlite3_int64>(f->size_min));
     if (f->size_max > 0) sqlite3_bind_int64(stmt, bind++, static_cast<sqlite3_int64>(f->size_max));
     if (f->date_from > 0) sqlite3_bind_int64(stmt, bind++, static_cast<sqlite3_int64>(f->date_from));
     if (f->date_to > 0) sqlite3_bind_int64(stmt, bind++, static_cast<sqlite3_int64>(f->date_to));
     if (f->folder_prefix && f->folder_prefix[0] != '\0') {
-        std::string pfx = f->folder_prefix;
-        for (char& c : pfx) if (c == '\\') c = '/';
-        while (!pfx.empty() && pfx.front() == '/') pfx.erase(pfx.begin());
-        while (!pfx.empty() && pfx.back() == '/') pfx.pop_back();
-        std::string low;
-        low.reserve(pfx.size());
-        for (unsigned char c : pfx) low.push_back(static_cast<char>(std::tolower(c)));
-        const std::string likePat = low.empty() ? std::string("%") : (escapeLikeLiteral(low) + "/%");
-        sqlite3_bind_text(stmt, bind++, low.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, bind++, likePat.c_str(), -1, SQLITE_TRANSIENT);
+        const std::string norm = normalizeFolderFilter(f->folder_prefix);
+        if (norm != "/") {
+            const std::string lo = norm + "/";
+            const std::string hi = norm + "0"; // ASCII '0' == '/' + 1
+            sqlite3_bind_text(stmt, bind++, norm.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, bind++, lo.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, bind++, hi.c_str(), -1, SQLITE_TRANSIENT);
+        }
     }
     for (const auto& token : splitExtensionTokens(f->extensions)) {
         sqlite3_bind_text(stmt, bind++, token.c_str(), -1, SQLITE_TRANSIENT);
@@ -2623,67 +2694,63 @@ int bb_query_selected_bytes(bb_scan_session* s, const uint64_t* ids, uint32_t co
     }
     *total_bytes_out = 0;
     if (count == 0) return 0;
+    // Deduplicate input IDs so repeated IDs are never double-counted.
+    std::vector<uint64_t> uniq(ids, ids + count);
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
     return runReadOnlyQuery(s, "bb_query_selected_bytes", generation, [&](sqlite3* db, int64_t scanId) {
-        // Batched IN (...) queries (500 IDs per chunk) avoid N+1 per-row round-trips on 10 TB+ scans.
-        constexpr uint32_t kBatch = 500u;
+        // Prepare the full 500-ID batch statement ONCE and reuse it across chunks.
+        constexpr size_t kBatch = 500u;
         uint64_t total = 0;
-        for (uint32_t off = 0; off < count; off += kBatch) {
-            const uint32_t n = std::min<uint32_t>(kBatch, count - off);
+        auto runBatch = [&](sqlite3_stmt* stmt, size_t off, size_t n) -> bool {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            sqlite3_bind_int64(stmt, 1, scanId);
+            for (size_t i = 0; i < n; ++i) {
+                sqlite3_bind_int64(stmt, static_cast<int>(i + 2), static_cast<sqlite3_int64>(uniq[off + i]));
+            }
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                total += static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+            }
+            return true;
+        };
+        auto prepareBatchStmt = [&](size_t n) -> sqlite3_stmt* {
             std::string sql = "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE scan_id = ? AND id IN (";
-            for (uint32_t i = 0; i < n; ++i) sql += (i == 0) ? "?" : ",?";
+            sql.reserve(sql.size() + n * 2 + 4);
+            for (size_t i = 0; i < n; ++i) sql += (i == 0) ? "?" : ",?";
             sql += ");";
             sqlite3_stmt* stmt = nullptr;
             if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
                 setError(std::string("bb_query_selected_bytes: ") + sqlite3_errmsg(db));
                 sqlite3_finalize(stmt);
-                return false;
+                return nullptr;
             }
-            sqlite3_bind_int64(stmt, 1, scanId);
-            for (uint32_t i = 0; i < n; ++i) {
-                sqlite3_bind_int64(stmt, static_cast<int>(i + 2), static_cast<sqlite3_int64>(ids[off + i]));
+            return stmt;
+        };
+
+        size_t off = 0;
+        if (uniq.size() >= kBatch) {
+            sqlite3_stmt* fullStmt = prepareBatchStmt(kBatch);
+            if (!fullStmt) return false;
+            while (off + kBatch <= uniq.size()) {
+                runBatch(fullStmt, off, kBatch);
+                off += kBatch;
             }
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                total += static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
-            }
-            sqlite3_finalize(stmt);
+            sqlite3_finalize(fullStmt);
+        }
+        if (off < uniq.size()) {
+            const size_t rem = uniq.size() - off;
+            sqlite3_stmt* tailStmt = prepareBatchStmt(rem);
+            if (!tailStmt) return false;
+            runBatch(tailStmt, off, rem);
+            sqlite3_finalize(tailStmt);
         }
         *total_bytes_out = total;
         return true;
     });
 }
 
-namespace {
-void sqliteParentDirFn(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    if (argc != 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
-        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
-        return;
-    }
-    const char* raw = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
-    const int rawLen = sqlite3_value_bytes(argv[0]);
-    if (!raw || rawLen <= 0) {
-        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
-        return;
-    }
-    int slash = -1;
-    for (int i = rawLen - 1; i >= 0; --i) {
-        if (raw[i] == '/' || raw[i] == '\\') { slash = i; break; }
-    }
-    if (slash <= 0) {
-        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
-        return;
-    }
-    std::string dir;
-    dir.reserve(static_cast<size_t>(slash) + 1);
-    if (raw[0] != '/' && raw[0] != '\\') dir.push_back('/');
-    for (int i = 0; i < slash; ++i) {
-        dir.push_back(raw[i] == '\\' ? '/' : raw[i]);
-    }
-    sqlite3_result_text(ctx, dir.c_str(), static_cast<int>(dir.size()), SQLITE_TRANSIENT);
-}
-} // namespace
-
 int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_count,
-
                      uint32_t* count, uint32_t* generation) {
     if (!out || !count || max_count == 0) {
         setError("bb_query_folders: invalid argument");
@@ -2691,14 +2758,14 @@ int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_coun
     }
     *count = 0;
     return runReadOnlyQuery(s, "bb_query_folders", generation, [&](sqlite3* db, int64_t scanId) {
-        sqlite3_create_function(db, "bb_parent_dir", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
-                                nullptr, sqliteParentDirFn, nullptr, nullptr);
+        // Indexed GROUP BY on precomputed parent_dir (idx_files_scan_parent_dir) —
+        // zero per-row C++ UDF calls on multi-million-row 10 TB+ scans.
         std::string sql =
-            "SELECT bb_parent_dir(path) AS dir, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total "
+            "SELECT parent_dir AS dir, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total "
             "FROM files WHERE scan_id = ? "
             "AND source != 'carver_duplicate' AND source NOT IN (";
         sql += byteback::discoverySourcesSqlInList();
-        sql += ") GROUP BY dir ORDER BY cnt DESC, dir ASC LIMIT ?;";
+        sql += ") GROUP BY parent_dir ORDER BY cnt DESC, parent_dir ASC LIMIT ?;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             setError(std::string("bb_query_folders: ") + sqlite3_errmsg(db));
@@ -2711,7 +2778,8 @@ int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_coun
         int rc = SQLITE_DONE;
         while (n < max_count && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             out[n] = bb_folder_entry{};
-            copyTruncated(out[n].path, sizeof(out[n].path), columnText(stmt, 0));
+            const std::string dir = columnText(stmt, 0);
+            copyTruncated(out[n].path, sizeof(out[n].path), dir.empty() ? std::string("/") : dir);
             out[n].file_count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
             out[n].total_bytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
             ++n;

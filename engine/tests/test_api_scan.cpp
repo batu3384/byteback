@@ -3,6 +3,7 @@
 // programmatic volume fixtures are written to a temp image file because the
 // facade addresses sources by path/id, never by in-memory reader.
 #include "byteback_api.h"
+#include "io/simd_scan.h"
 #include "fixtures/volume_fixtures.h"
 #include "apfs_fv2_fixture.h"
 #include "test_temp_path.h"
@@ -3321,4 +3322,88 @@ TEST(ApiSecurityHardening, PhaseARegressions) {
     int driveIdx = -1;
     EXPECT_TRUE(byteback::api::resolveSource("\\\\.\\CdRom0", drivePath, target, driveIdx));
     EXPECT_EQ(driveIdx, 1000);
+}
+
+TEST(ApiScanPhaseF, IndexedFoldersFtsSearchSelectedBytesDedupAndSimd) {
+    ApiScanTemp tmp("phase_f_perf");
+    const std::string img = writeImage(byteback::testfix::buildFat16Volume(), "phase_f_fat");
+    bb_scan_options opts{};
+    opts.source_id = img.c_str();
+    opts.db_path = tmp.dbPath.c_str();
+    bb_scan_session* s = bb_scan_create(&opts);
+    ASSERT_NE(s, nullptr) << bb_last_error();
+
+    std::atomic<bool> done{false};
+    auto onEv = [](bb_scan_event_kind, const char*, void* u) { static_cast<std::atomic<bool>*>(u)->store(true); };
+    ASSERT_EQ(bb_scan_start(s, nullptr, nullptr, onEv, &done), 0);
+    for (int i = 0; i < 400 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Seed synthetic rows across nested folders and sibling prefixes (/Users/a vs /Users/ab).
+    {
+        byteback::MetadataStore st;
+        ASSERT_TRUE(st.open(tmp.dbPath));
+        const int64_t scanId = st.getLatestScanId();
+        ASSERT_GT(scanId, 0);
+        std::vector<byteback::FileRecord> batch;
+        auto mk = [](const char* name, const char* ext, const char* path, uint64_t sz) {
+            byteback::FileRecord r;
+            r.name = name; r.extension = ext; r.path = path;
+            r.sizeBytes = sz; r.status = 0; r.confidence = 90;
+            r.category = "Document"; r.source = "ntfs";
+            return r;
+        };
+        batch.push_back(mk("report_alpha.PDF", "PDF", "/Users/a/report_alpha.PDF", 1000));
+        batch.push_back(mk("nested.pdf", "pdf", "/Users/a/sub/nested.pdf", 2000));
+        batch.push_back(mk("sibling.pdf", "pdf", "/Users/ab/sibling.pdf", 4000));
+        ASSERT_TRUE(st.insertFilesBatch(scanId, batch));
+    }
+
+    uint32_t gen = 0;
+    // 1. bb_query_folders uses precomputed parent_dir and returns /Users/a, /Users/a/sub, /Users/ab.
+    bb_folder_entry folders[16]{};
+    uint32_t fCount = 0;
+    ASSERT_EQ(bb_query_folders(s, folders, 16, &fCount, &gen), 0) << bb_last_error();
+    bool sawA = false, sawASub = false, sawAb = false;
+    for (uint32_t i = 0; i < fCount; ++i) {
+        if (std::string(folders[i].path) == "/Users/a") sawA = true;
+        if (std::string(folders[i].path) == "/Users/a/sub") sawASub = true;
+        if (std::string(folders[i].path) == "/Users/ab") sawAb = true;
+    }
+    EXPECT_TRUE(sawA && sawASub && sawAb);
+
+    // 2. folder_prefix "/users/a" (case-insensitive) matches /Users/a and /Users/a/sub, NEVER /Users/ab!
+    bb_file_filter flt{};
+    flt.status = BB_STATUS_ALL;
+    flt.folder_prefix = "/users/a";
+    bb_file_entry_ex page[16]{};
+    uint32_t n = 0;
+    ASSERT_EQ(bb_query_files_ex(s, &flt, 0, 16, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 2u);
+
+    // 3. FTS5 query + case-insensitive extension filter (inserted as "PDF", queried as "pdf").
+    flt = bb_file_filter{};
+    flt.status = BB_STATUS_ALL;
+    flt.query = "alpha";
+    flt.extensions = "pdf";
+    ASSERT_EQ(bb_query_files_ex(s, &flt, 0, 16, page, &n, &gen), 0) << bb_last_error();
+    ASSERT_EQ(n, 1u);
+    EXPECT_STREQ(page[0].base.name, "report_alpha.PDF");
+    EXPECT_STREQ(page[0].extension, "pdf");
+
+    // 4. bb_query_selected_bytes deduplicates repeated IDs (must return 1000, not 3000).
+    const uint64_t dupIds[3] = {page[0].base.file_id, page[0].base.file_id, page[0].base.file_id};
+    uint64_t sumBytes = 0;
+    ASSERT_EQ(bb_query_selected_bytes(s, dupIds, 3, &sumBytes, &gen), 0) << bb_last_error();
+    EXPECT_EQ(sumBytes, 1000u);
+
+    bb_scan_destroy(s);
+
+    // 5. SIMD helpers (AVX2 + _mm256_zeroupper + scalar tail).
+    std::vector<uint8_t> z(519, 0);
+    EXPECT_TRUE(byteback::simd::isAllZeroBlock(z.data(), z.size()));
+    z[518] = 1;
+    EXPECT_FALSE(byteback::simd::isAllZeroBlock(z.data(), z.size()));
+    std::vector<uint8_t> a(263, 0xAA), b(263, 0x55);
+    byteback::simd::xorBuffers(a.data(), b.data(), a.size());
+    for (uint8_t byte : a) EXPECT_EQ(byte, 0xFFu);
 }

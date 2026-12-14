@@ -194,11 +194,49 @@ std::string csvDateCell(int64_t ts, const std::string& source,
     return source.rfind("carver", 0) == 0 ? noFsDateLabel : noDateLabel;
 }
 
+std::string computeParentDir(const std::string& path) {
+    if (path.empty()) return "/";
+    size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos || slash == 0) return "/";
+    std::string dir;
+    dir.reserve(slash + 1);
+    if (path[0] != '/' && path[0] != '\\') dir.push_back('/');
+    for (size_t i = 0; i < slash; ++i) {
+        dir.push_back(path[i] == '\\' ? '/' : path[i]);
+    }
+    return dir;
+}
+
+std::string normalizeExtLower(const std::string& ext) {
+    std::string out = ext;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+void sqliteComputeParentDirFn(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    if (argc != 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
+        return;
+    }
+    const char* raw = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+    const int rawLen = sqlite3_value_bytes(argv[0]);
+    if (!raw || rawLen <= 0) {
+        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
+        return;
+    }
+    const std::string dir = computeParentDir(std::string(raw, static_cast<size_t>(rawLen)));
+    sqlite3_result_text(ctx, dir.c_str(), static_cast<int>(dir.size()), SQLITE_TRANSIENT);
+}
+
 void bindFileRecord(sqlite3_stmt* stmt, int64_t scanId, const FileRecord& r) {
+    const std::string extLower = normalizeExtLower(r.extension);
+    const std::string parentDir = computeParentDir(r.path);
     sqlite3_bind_int64(stmt, 1, scanId);
     sqlite3_bind_int64(stmt, 2, r.parentId);
     sqlite3_bind_text(stmt, 3, r.name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, r.extension.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, extLower.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, r.path.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 6, static_cast<int64_t>(r.sizeBytes));
     sqlite3_bind_int64(stmt, 7, static_cast<int64_t>(r.startSector));
@@ -224,6 +262,7 @@ void bindFileRecord(sqlite3_stmt* stmt, int64_t scanId, const FileRecord& r) {
     sqlite3_bind_int64(stmt, 21, r.mftRef);
     sqlite3_bind_int(stmt, 22, r.reconstructed ? 1 : 0);
     sqlite3_bind_text(stmt, 23, r.reconstructJson.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 24, parentDir.c_str(), -1, SQLITE_TRANSIENT);
 }
 
 constexpr const char* kFileSelect =
@@ -333,6 +372,9 @@ bool MetadataStore::open(const std::string& dbPath) {
     sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     // ponytail: audit 2026-10-28 chose FULL over NORMAL for case DB durability; WalSyncFullVsNormalBulkInsertEvaluation records insert cost ratio
     sqlite3_exec(db_, "PRAGMA synchronous=FULL;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "PRAGMA cache_size=-65536;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db_, "PRAGMA mmap_size=268435456;", nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr);
     // CA-040: surface structural corruption at open (quick_check: fast, skips
     // index cross-checks — full integrity_check would stall big scan DBs).
@@ -405,6 +447,27 @@ bool MetadataStore::open(const std::string& dbPath) {
         if (err) sqlite3_free(err);
         sqlite3_exec(db_, "ALTER TABLE files ADD COLUMN reconstruct_json TEXT DEFAULT '';", nullptr, nullptr, &err);
         if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "ALTER TABLE files ADD COLUMN parent_dir TEXT DEFAULT '';", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_parent_dir ON files(scan_id, parent_dir COLLATE NOCASE);", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_ext ON files(scan_id, extension COLLATE NOCASE);", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        // Backfill precomputed parent_dir only if legacy empty rows exist (O(1) no-op on fresh DBs).
+        {
+            sqlite3_stmt* chk = nullptr;
+            bool needBackfill = false;
+            if (sqlite3_prepare_v2(db_, "SELECT 1 FROM files WHERE parent_dir = '' LIMIT 1;", -1, &chk, nullptr) == SQLITE_OK) {
+                needBackfill = (sqlite3_step(chk) == SQLITE_ROW);
+                sqlite3_finalize(chk);
+            }
+            if (needBackfill) {
+                sqlite3_create_function(db_, "bb_parent_dir", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                        nullptr, sqliteComputeParentDirFn, nullptr, nullptr);
+                sqlite3_exec(db_, "UPDATE files SET parent_dir = bb_parent_dir(path) WHERE parent_dir = '';", nullptr, nullptr, &err);
+                if (err) sqlite3_free(err);
+            }
+        }
         ensureFtsIndex(db_);
         ensureContentFtsIndex(db_);
         // CA-040/W7: stamp the schema version only AFTER migrations ran, and
@@ -487,6 +550,7 @@ bool MetadataStore::createTables() {
             start_byte_offset INTEGER DEFAULT 0,
             content_hash TEXT DEFAULT '',
             mft_ref INTEGER DEFAULT -1,
+            parent_dir TEXT DEFAULT '/',
             FOREIGN KEY (scan_id) REFERENCES scans(id)
         );
 
@@ -509,9 +573,9 @@ bool MetadataStore::createTables() {
         CREATE INDEX IF NOT EXISTS idx_files_scan_size ON files(scan_id, size_bytes DESC);
         CREATE INDEX IF NOT EXISTS idx_files_scan_conf ON files(scan_id, confidence DESC);
         CREATE INDEX IF NOT EXISTS idx_files_scan_mod ON files(scan_id, modified_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
-        CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
-        CREATE INDEX IF NOT EXISTS idx_files_confidence ON files(confidence);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_ext ON files(scan_id, extension COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_parent_dir ON files(scan_id, parent_dir COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_hash_size ON files(scan_id, content_hash, size_bytes);
 
         CREATE TABLE IF NOT EXISTS case_info (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -536,8 +600,8 @@ int64_t MetadataStore::insertFile(int64_t scanId, const FileRecord& r) {
     const char* sql = R"(
         INSERT INTO files (scan_id, parent_id, name, extension, path, size_bytes,
             start_sector, end_sector, status, compressed, confidence, category, source,
-            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json, parent_dir)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )";
 
     sqlite3_stmt* stmt = nullptr;
@@ -566,8 +630,8 @@ bool MetadataStore::insertFilesBatch(int64_t scanId, const std::vector<FileRecor
     const char* sql = R"(
         INSERT INTO files (scan_id, parent_id, name, extension, path, size_bytes,
             start_sector, end_sector, status, compressed, confidence, category, source,
-            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, modified_at, runs_json, resident_blob, integrity_checksum, start_byte_offset, content_hash, mft_ref, reconstructed, reconstruct_json, parent_dir)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )";
 
     sqlite3_stmt* stmt = nullptr;
@@ -1044,25 +1108,33 @@ std::vector<FileRecord> MetadataStore::getFiles(int64_t scanId, int offset, int 
 
     sqlite3_finalize(stmt);
     if (anyContentHash) {
+        // Indexed per-key lookup for only the unique (content_hash, size_bytes) pairs
+        // present on this page — avoids an O(N) full-table GROUP BY on every page call.
         const char* grp =
-            "SELECT content_hash, size_bytes, COUNT(*) FROM files "
-            "WHERE scan_id = ? AND content_hash IS NOT NULL AND content_hash != '' "
-            "GROUP BY content_hash, size_bytes";
+            "SELECT COUNT(*) FROM files "
+            "WHERE scan_id = ? AND content_hash = ? AND size_bytes = ?";
         sqlite3_stmt* gstmt = nullptr;
         if (sqlite3_prepare_v2(db_, grp, -1, &gstmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(gstmt, 1, scanId);
             std::unordered_map<std::string, int> counts;
-            while (sqlite3_step(gstmt) == SQLITE_ROW) {
-                const std::string h = safe_column_text(gstmt, 0);
-                const uint64_t sz = static_cast<uint64_t>(sqlite3_column_int64(gstmt, 1));
-                counts[h + "\n" + std::to_string(sz)] = sqlite3_column_int(gstmt, 2);
-            }
-            sqlite3_finalize(gstmt);
             for (auto& r : records) {
                 if (r.contentHash.empty()) continue;
-                auto it = counts.find(r.contentHash + "\n" + std::to_string(r.sizeBytes));
-                if (it != counts.end()) r.contentGroupSize = it->second;
+                const std::string key = r.contentHash + "\n" + std::to_string(r.sizeBytes);
+                auto it = counts.find(key);
+                if (it != counts.end()) {
+                    r.contentGroupSize = it->second;
+                    continue;
+                }
+                sqlite3_reset(gstmt);
+                sqlite3_clear_bindings(gstmt);
+                sqlite3_bind_int64(gstmt, 1, scanId);
+                sqlite3_bind_text(gstmt, 2, r.contentHash.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(gstmt, 3, static_cast<sqlite3_int64>(r.sizeBytes));
+                int cnt = 1;
+                if (sqlite3_step(gstmt) == SQLITE_ROW) cnt = sqlite3_column_int(gstmt, 0);
+                counts[key] = cnt;
+                r.contentGroupSize = cnt;
             }
+            sqlite3_finalize(gstmt);
         }
     }
     return records;
@@ -1568,13 +1640,13 @@ MetadataStore::ScanSummary MetadataStore::getScanSummary(int64_t scanId) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     std::string sql = R"(
         SELECT COUNT(*),
-               SUM(CASE WHEN status = 0 AND source NOT LIKE 'carver%' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN status = 0 AND source NOT LIKE 'carver%' AND source != 'video_reconstructed' THEN 1 ELSE 0 END),
                SUM(CASE WHEN category = 'Image' THEN 1 ELSE 0 END),
                SUM(CASE WHEN category = 'Document' THEN 1 ELSE 0 END),
                SUM(CASE WHEN category = 'Video' THEN 1 ELSE 0 END),
                SUM(CASE WHEN category = 'Audio' THEN 1 ELSE 0 END),
                SUM(CASE WHEN category = 'Archive' THEN 1 ELSE 0 END),
-               SUM(CASE WHEN source IN ('carver','carver_bgc') THEN 1 ELSE 0 END)
+               SUM(CASE WHEN source IN ('carver','carver_bgc','video_reconstructed') THEN 1 ELSE 0 END)
         FROM files WHERE scan_id = ? AND source NOT IN ()";
     sql += discoverySourcesSqlInList();
     sql += ")";
