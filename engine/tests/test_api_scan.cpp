@@ -2736,11 +2736,16 @@ TEST(ApiRaid, RaidSourcesAreScanOnlyAndMembersAreChecked) {
     EXPECT_EQ(bb_scan_create(&opts), nullptr);
     EXPECT_NE(std::string(bb_last_error()).find("must be image files"), std::string::npos) << bb_last_error();
 
+    // RAID sources now support unlock (BitLocker/LUKS/VeraCrypt inside RAID):
+    // bb_scan_create accepts the session, while bb_scan_start rejects a wrong secret.
     opts.source_id = set.c_str();
     opts.unlock_kind = BB_UNLOCK_LUKS1;
     opts.unlock_secret = "passphrase";
-    EXPECT_EQ(bb_scan_create(&opts), nullptr);
-    EXPECT_NE(std::string(bb_last_error()).find("cannot be unlocked"), std::string::npos) << bb_last_error();
+    bb_scan_session* raidUnlock = bb_scan_create(&opts);
+    ASSERT_NE(raidUnlock, nullptr) << bb_last_error();
+    EXPECT_EQ(bb_scan_start(raidUnlock, nullptr, nullptr, nullptr, nullptr), -1);
+    EXPECT_NE(std::string(bb_last_error()).find("could not unlock"), std::string::npos) << bb_last_error();
+    bb_scan_destroy(raidUnlock);
 }
 
 TEST(ApiExpert, RaidDetectRejectsBadMemberSets) {
@@ -3269,4 +3274,50 @@ TEST(ApiExpert, PhaseDEFExtendedFacadeEndToEnd) {
     EXPECT_EQ(resumable, 0);
     EXPECT_DOUBLE_EQ(prog, 1.0);
     bb_scan_destroy(s2);
+}
+
+TEST(ApiSecurityHardening, PhaseARegressions) {
+    // 1. bb_raid_detect_ex must reject > 16 members (no member_order[16] overflow).
+    std::vector<const char*> members(20, "dummy.img");
+    bb_raid_layout_report rep{};
+    EXPECT_EQ(bb_raid_detect_ex(members.data(), 20, &rep), -1);
+
+    // 2. bb_scan_create accepts BB_UNLOCK_BITLOCKER_BEK (7) and BB_UNLOCK_BITLOCKER_CLEARKEY (8).
+    ApiScanTemp tmp("phase_a_sec");
+    const std::string img = writeImage(byteback::testfix::buildFat16Volume(), "phase_a_sec_fat");
+    bb_scan_options bekOpts{};
+    bekOpts.source_id = img.c_str();
+    bekOpts.db_path = tmp.dbPath.c_str();
+    bekOpts.unlock_kind = BB_UNLOCK_BITLOCKER_BEK;
+    bekOpts.unlock_secret = "dummy.bek";
+    bb_scan_session* sBek = bb_scan_create(&bekOpts);
+    ASSERT_NE(sBek, nullptr) << bb_last_error();
+    bb_scan_destroy(sBek);
+
+    bb_scan_options ckOpts{};
+    ckOpts.source_id = img.c_str();
+    ckOpts.db_path = tmp.dbPath.c_str();
+    ckOpts.unlock_kind = BB_UNLOCK_BITLOCKER_CLEARKEY;
+    ckOpts.unlock_secret = nullptr;
+    bb_scan_session* sCk = bb_scan_create(&ckOpts);
+    ASSERT_NE(sCk, nullptr) << bb_last_error();
+    bb_scan_destroy(sCk);
+
+    // 3. bb_repair_media_file must refuse in-place overwrite of corrupt_path.
+    char summary[128]{};
+    EXPECT_EQ(bb_repair_media_file(img.c_str(), nullptr, img.c_str(), summary, sizeof(summary)), -1);
+
+    // 4. bb_repair_partition_table_preview returns -2 when output buffer is too small, and valid JSON otherwise.
+    char tiny[8]{};
+    EXPECT_EQ(bb_repair_partition_table_preview(img.c_str(), tiny, sizeof(tiny)), -2);
+    char plan[4096]{};
+    EXPECT_EQ(bb_repair_partition_table_preview(img.c_str(), plan, sizeof(plan)), 0) << bb_last_error();
+    EXPECT_NE(std::string(plan).find("\"destructive\":false"), std::string::npos);
+
+    // 5. Optical drive \\.\CdRom0 resolves cleanly to index 1000.
+    std::string drivePath;
+    byteback::ScanTarget target;
+    int driveIdx = -1;
+    EXPECT_TRUE(byteback::api::resolveSource("\\\\.\\CdRom0", drivePath, target, driveIdx));
+    EXPECT_EQ(driveIdx, 1000);
 }

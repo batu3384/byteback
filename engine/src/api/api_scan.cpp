@@ -388,11 +388,11 @@ void appendExFilterSql(std::string& sql, const bb_file_filter* f) {
     sql += ")";
     if (!f) return;
     if (f->status == BB_STATUS_DELETED) {
-        sql += " AND status = 0 AND source NOT LIKE 'carver%'";
+        sql += " AND status = 0 AND source NOT LIKE 'carver%' AND source != 'video_reconstructed'";
     } else if (f->status == BB_STATUS_EXISTING) {
         sql += " AND status = 1";
     } else if (f->status == BB_STATUS_RECONSTRUCTED) {
-        sql += " AND source LIKE 'carver%'";
+        sql += " AND (source LIKE 'carver%' OR source = 'video_reconstructed')";
     }
     if (f->category && f->category[0] != '\0') {
         if (std::strcmp(f->category, "Other") == 0) {
@@ -830,17 +830,23 @@ void scanFinished(bb_scan_session* s, int status) {
 // stays on the session for the legs, recovery and previews. Returns false, with
 // the facade error set, when the secret is wrong or the source does not match.
 bool unlockSession(bb_scan_session* s) {
-    byteback::ScanTarget target;
-    std::string drivePath;
-    int driveIndex = 0;
-    if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
-        setError("bb_scan_start: invalid source id: " + s->sourceId);
-        return false;
-    }
     auto reader = std::make_shared<byteback::DiskReader>();
     std::string err;
-    const bool opened = !target.imagePath.empty() ? reader->attachEvidenceImage(target.imagePath, &err)
-                                                   : reader->openDrive(driveIndex);
+    bool opened = false;
+    if (s->raid) {
+        reader->setRaidBackend(s->raid);
+        opened = true;
+    } else {
+        byteback::ScanTarget target;
+        std::string drivePath;
+        int driveIndex = 0;
+        if (!byteback::api::resolveSource(s->sourceId, drivePath, target, driveIndex)) {
+            setError("bb_scan_start: invalid source id: " + s->sourceId);
+            return false;
+        }
+        opened = !target.imagePath.empty() ? reader->attachEvidenceImage(target.imagePath, &err)
+                                           : reader->openDrive(driveIndex);
+    }
     if (!opened) {
         setError("bb_scan_start: cannot open the source to unlock it");
         return false;
@@ -868,28 +874,41 @@ bool unlockSession(bb_scan_session* s) {
         s->unlockSizeSectors =
             endBytes > payloadOffsetBytes ? (endBytes - payloadOffsetBytes) / ss : 0;
     };
+    auto scrubVec = [](std::vector<uint8_t>& v) {
+        if (!v.empty()) {
+            volatile uint8_t* p = v.data();
+            for (size_t i = 0; i < v.size(); ++i) p[i] = 0;
+            v.clear();
+        }
+    };
     if (s->unlockKind == BB_UNLOCK_LUKS1) {
-        const byteback::LuksUnlockResult unlocked =
+        byteback::LuksUnlockResult unlocked =
             byteback::unlockLuks1WithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
-        if (!unlocked.success || !byteback::applyLuksMasterKey(*reader, unlocked)) {
+        const bool applied = unlocked.success && byteback::applyLuksMasterKey(*reader, unlocked);
+        scrubVec(unlocked.masterKey);
+        if (!applied) {
             scrubSecret();
             setError("bb_scan_start: could not unlock the volume: check the passphrase");
             return false;
         }
         configurePayloadScan(unlocked.payloadOffsetBytes, 0);
     } else if (s->unlockKind == BB_UNLOCK_LUKS2) {
-        const byteback::LuksUnlockResult unlocked =
+        byteback::LuksUnlockResult unlocked =
             byteback::unlockLuks2WithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
-        if (!unlocked.success || !byteback::applyLuksMasterKey(*reader, unlocked)) {
+        const bool applied = unlocked.success && byteback::applyLuksMasterKey(*reader, unlocked);
+        scrubVec(unlocked.masterKey);
+        if (!applied) {
             scrubSecret();
             setError("bb_scan_start: could not unlock the volume: check the passphrase");
             return false;
         }
         configurePayloadScan(unlocked.payloadOffsetBytes, 0);
     } else if (s->unlockKind == BB_UNLOCK_VERACRYPT) {
-        const byteback::VeraCryptUnlockResult unlocked =
+        byteback::VeraCryptUnlockResult unlocked =
             byteback::unlockVeraCryptWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
-        if (!unlocked.success || !byteback::applyVeraCryptMasterKey(*reader, unlocked)) {
+        const bool applied = unlocked.success && byteback::applyVeraCryptMasterKey(*reader, unlocked);
+        scrubVec(unlocked.masterKey);
+        if (!applied) {
             scrubSecret();
             setError("bb_scan_start: could not unlock the volume: check the password");
             return false;
@@ -908,16 +927,23 @@ bool unlockSession(bb_scan_session* s) {
             return false;
         }
     } else {
-        const byteback::BitLockerUnlockResult unlocked =
-            s->unlockKind == BB_UNLOCK_BITLOCKER_RECOVERY
-                ? byteback::unlockBitLockerWithRecoveryPassword(*reader, s->unlockSecret, volumeOffsetBytes)
-                : byteback::unlockBitLockerWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
-        if (!unlocked.success || !reader->setXtsFvek(unlocked.fvek.data(), unlocked.fvek.size())) {
+        byteback::BitLockerUnlockResult unlocked;
+        if (s->unlockKind == BB_UNLOCK_BITLOCKER_RECOVERY) {
+            unlocked = byteback::unlockBitLockerWithRecoveryPassword(*reader, s->unlockSecret, volumeOffsetBytes);
+        } else if (s->unlockKind == BB_UNLOCK_BITLOCKER_BEK) {
+            unlocked = byteback::unlockBitLockerWithBekFile(*reader, s->unlockSecret, volumeOffsetBytes);
+        } else if (s->unlockKind == BB_UNLOCK_BITLOCKER_CLEARKEY) {
+            unlocked = byteback::unlockBitLockerWithClearKey(*reader, volumeOffsetBytes);
+        } else {
+            unlocked = byteback::unlockBitLockerWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
+        }
+        const bool applied = unlocked.success && byteback::applyBitLockerFvek(*reader, unlocked, volumeOffsetBytes);
+        scrubVec(unlocked.fvek);
+        if (!applied) {
             scrubSecret();
-            setError("bb_scan_start: could not unlock the volume: check the password or recovery key");
+            setError("bb_scan_start: could not unlock the volume: check the password, recovery key, or .BEK file");
             return false;
         }
-        if (volumeOffsetBytes > 0) reader->setXtsDecryptFrom(volumeOffsetBytes);
     }
     s->fvek = std::move(reader);
     scrubSecret();
@@ -1055,6 +1081,20 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
         if (c == '/') c = '\\';
     }
 #endif
+    static const char kCdDosPrefix[] = "\\\\.\\CdRom";
+    static const char kCdExtPrefix[] = "\\\\?\\CdRom";
+    for (const char* prefix : {kCdDosPrefix, kCdExtPrefix}) {
+        const size_t n = std::strlen(prefix);
+        if (norm.size() > n && startsWithNoCase(norm, prefix)) {
+            const auto cdIdx = byteback::parseDriveIndex(norm.substr(n));
+            if (cdIdx && *cdIdx >= 0 && *cdIdx < 8) {
+                driveIndex = 1000 + *cdIdx;
+                drivePath = std::to_string(driveIndex);
+                return true;
+            }
+            return false;
+        }
+    }
     static const char kDosPrefix[] = "\\\\.\\PhysicalDrive";
     static const char kExtPrefix[] = "\\\\?\\PhysicalDrive";
     std::string digits;
@@ -1176,19 +1216,20 @@ static bool parseRaidLayout(std::string_view fields, size_t memberCount, bytebac
         return true;
     };
     uint64_t level, stripe, offset, algorithm;
-    if (!take("level=", ';', level) || level > 6 ||
+    if (!take("level=", ';', level) || level > 9 ||
         !take("stripe=", ';', stripe) || stripe < 512 || stripe > 1024 * 1024 ||
         (stripe & (stripe - 1)) != 0 ||
         !take("offset=", ';', offset) || offset > UINT64_MAX / 512 ||
         !take("algorithm=", ';', algorithm) || algorithm > 3 ||
         fields.substr(0, 6) != "order=") return false;
     fields.remove_prefix(6);
-    unsigned used = 0;
+    if (memberCount > 64) return false;
+    uint64_t used = 0;
     for (size_t i = 0; i < memberCount; ++i) {
         uint64_t slot;
         if (!take("", i + 1 < memberCount ? ',' : '\0', slot) ||
-            slot >= memberCount || (used & (1u << slot))) return false;
-        used |= 1u << slot;
+            slot >= memberCount || (used & (1ull << slot))) return false;
+        used |= 1ull << slot;
         geometry.memberOrder.push_back(static_cast<size_t>(slot));
     }
     geometry.level = static_cast<byteback::RaidLevel>(level);
@@ -1249,7 +1290,7 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             err = isLvm ? "LVM set requires 1 to 16 member images"
                   : isLdm ? "LDM set requires 1 to 16 member images"
                   : isZfs ? "a raidz set requires 2 to 32 member images"
-                  : isBtrfs ? "a btrfs set requires 2 to 16 member images"
+                  : isBtrfs ? "a btrfs set requires 2 to 64 member images"
                           : "a Storage Spaces set requires 1 to 64 member images";
             return nullptr;
         }
@@ -1304,8 +1345,8 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         if (bar == std::string::npos) break;
         start = bar + 1;
     }
-    if (paths.size() < 2 || paths.size() > 16) {
-        err = "a RAID set needs 2 to 16 members";
+    if (paths.size() < 2 || paths.size() > 64) {
+        err = "a RAID set needs 2 to 64 members";
         return nullptr;
     }
     byteback::RaidGeometry geometry;
@@ -1465,24 +1506,20 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_VERACRYPT) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_BITLOCKER_CLEARKEY) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
     }
     s->unlockKind = opts->unlock_kind;
     if (opts->unlock_secret) s->unlockSecret = opts->unlock_secret;
-    if (s->unlockKind != BB_UNLOCK_NONE && s->unlockSecret.empty()) {
+    if (s->unlockKind != BB_UNLOCK_NONE && s->unlockKind != BB_UNLOCK_BITLOCKER_CLEARKEY &&
+        s->unlockSecret.empty()) {
         setError("bb_scan_create: an unlock kind needs a secret");
         delete s;
         return nullptr;
     }
     if (byteback::api::isRaidSourceId(s->sourceId)) {
-        if (s->unlockKind != BB_UNLOCK_NONE) {
-            setError("bb_scan_create: a RAID set cannot be unlocked in this release");
-            delete s;
-            return nullptr;
-        }
         std::string err;
         s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
         if (!s->raid) {
@@ -1543,16 +1580,16 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
             unlock_kind != BB_UNLOCK_BITLOCKER_RECOVERY &&
             unlock_kind != BB_UNLOCK_LUKS1 &&
             unlock_kind != BB_UNLOCK_LUKS2 &&
-            unlock_kind != BB_UNLOCK_VERACRYPT) {
+            unlock_kind != BB_UNLOCK_FILEVAULT2_PASSWORD &&
+            unlock_kind != BB_UNLOCK_VERACRYPT &&
+            unlock_kind != BB_UNLOCK_BITLOCKER_BEK &&
+            unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY) {
             setError("bb_scan_open: unsupported unlock kind");
             return nullptr;
         }
-        if (!unlock_secret || unlock_secret[0] == '\0') {
+        if (unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY &&
+            (!unlock_secret || unlock_secret[0] == '\0')) {
             setError("bb_scan_open: unlock secret is empty");
-            return nullptr;
-        }
-        if (byteback::api::isRaidSourceId(source_id)) {
-            setError("bb_scan_open: unlock not supported on RAID sources");
             return nullptr;
         }
     }
@@ -2274,9 +2311,9 @@ int bb_query_category_counts(bb_scan_session* s, bb_category_counts* out, uint32
             "COALESCE(SUM(CASE WHEN category = 'Audio' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN category = 'Archive' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN COALESCE(category, '') NOT IN ('Image','Document','Video','Audio','Archive') THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN status = 0 AND source NOT LIKE 'carver%' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN status = 0 AND source NOT LIKE 'carver%' AND source != 'video_reconstructed' THEN 1 ELSE 0 END), 0), "
             "COALESCE(SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN source LIKE 'carver%' THEN 1 ELSE 0 END), 0) "
+            "COALESCE(SUM(CASE WHEN source LIKE 'carver%' OR source = 'video_reconstructed' THEN 1 ELSE 0 END), 0) "
             "FROM files WHERE scan_id = ?";
         appendExFilterSql(sql, nullptr);
         sql += ";";
@@ -2357,27 +2394,63 @@ int bb_query_selected_bytes(bb_scan_session* s, const uint64_t* ids, uint32_t co
     *total_bytes_out = 0;
     if (count == 0) return 0;
     return runReadOnlyQuery(s, "bb_query_selected_bytes", generation, [&](sqlite3* db, int64_t scanId) {
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, "SELECT size_bytes FROM files WHERE scan_id = ? AND id = ?;",
-                               -1, &stmt, nullptr) != SQLITE_OK) {
-            setError(std::string("bb_query_selected_bytes: ") + sqlite3_errmsg(db));
-            sqlite3_finalize(stmt);
-            return false;
-        }
+        // Batched IN (...) queries (500 IDs per chunk) avoid N+1 per-row round-trips on 10 TB+ scans.
+        constexpr uint32_t kBatch = 500u;
         uint64_t total = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            sqlite3_reset(stmt);
+        for (uint32_t off = 0; off < count; off += kBatch) {
+            const uint32_t n = std::min<uint32_t>(kBatch, count - off);
+            std::string sql = "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE scan_id = ? AND id IN (";
+            for (uint32_t i = 0; i < n; ++i) sql += (i == 0) ? "?" : ",?";
+            sql += ");";
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+                setError(std::string("bb_query_selected_bytes: ") + sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                return false;
+            }
             sqlite3_bind_int64(stmt, 1, scanId);
-            sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(ids[i]));
+            for (uint32_t i = 0; i < n; ++i) {
+                sqlite3_bind_int64(stmt, static_cast<int>(i + 2), static_cast<sqlite3_int64>(ids[off + i]));
+            }
             if (sqlite3_step(stmt) == SQLITE_ROW) {
                 total += static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
             }
+            sqlite3_finalize(stmt);
         }
-        sqlite3_finalize(stmt);
         *total_bytes_out = total;
         return true;
     });
 }
+
+namespace {
+void sqliteParentDirFn(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    if (argc != 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
+        return;
+    }
+    const char* raw = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+    const int rawLen = sqlite3_value_bytes(argv[0]);
+    if (!raw || rawLen <= 0) {
+        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
+        return;
+    }
+    int slash = -1;
+    for (int i = rawLen - 1; i >= 0; --i) {
+        if (raw[i] == '/' || raw[i] == '\\') { slash = i; break; }
+    }
+    if (slash <= 0) {
+        sqlite3_result_text(ctx, "/", 1, SQLITE_STATIC);
+        return;
+    }
+    std::string dir;
+    dir.reserve(static_cast<size_t>(slash) + 1);
+    if (raw[0] != '/' && raw[0] != '\\') dir.push_back('/');
+    for (int i = 0; i < slash; ++i) {
+        dir.push_back(raw[i] == '\\' ? '/' : raw[i]);
+    }
+    sqlite3_result_text(ctx, dir.c_str(), static_cast<int>(dir.size()), SQLITE_TRANSIENT);
+}
+} // namespace
 
 int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_count,
 
@@ -2388,11 +2461,14 @@ int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_coun
     }
     *count = 0;
     return runReadOnlyQuery(s, "bb_query_folders", generation, [&](sqlite3* db, int64_t scanId) {
+        sqlite3_create_function(db, "bb_parent_dir", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                nullptr, sqliteParentDirFn, nullptr, nullptr);
         std::string sql =
-            "SELECT path, size_bytes FROM files WHERE scan_id = ? "
+            "SELECT bb_parent_dir(path) AS dir, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total "
+            "FROM files WHERE scan_id = ? "
             "AND source != 'carver_duplicate' AND source NOT IN (";
         sql += byteback::discoverySourcesSqlInList();
-        sql += ");";
+        sql += ") GROUP BY dir ORDER BY cnt DESC, dir ASC LIMIT ?;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             setError(std::string("bb_query_folders: ") + sqlite3_errmsg(db));
@@ -2400,39 +2476,20 @@ int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_coun
             return false;
         }
         sqlite3_bind_int64(stmt, 1, scanId);
-        struct FolderAcc { uint64_t files = 0; uint64_t bytes = 0; };
-        std::unordered_map<std::string, FolderAcc> agg;
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(max_count));
+        uint32_t n = 0;
         int rc = SQLITE_DONE;
-        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            const std::string p = columnText(stmt, 0);
-            const uint64_t sz = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
-            std::string dir = "/";
-            const size_t slash = p.find_last_of("/\\");
-            if (slash != std::string::npos && slash > 0) {
-                dir = p.substr(0, slash);
-                for (char& c : dir) if (c == '\\') c = '/';
-            }
-            if (dir.empty() || dir[0] != '/') dir = "/" + dir;
-            auto& acc = agg[dir];
-            acc.files += 1;
-            acc.bytes += sz;
+        while (n < max_count && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            out[n] = bb_folder_entry{};
+            copyTruncated(out[n].path, sizeof(out[n].path), columnText(stmt, 0));
+            out[n].file_count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
+            out[n].total_bytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
+            ++n;
         }
         sqlite3_finalize(stmt);
-        if (rc != SQLITE_DONE) {
+        if (rc != SQLITE_DONE && n < max_count) {
             setError(std::string("bb_query_folders: ") + sqlite3_errmsg(db));
             return false;
-        }
-        std::vector<std::pair<std::string, FolderAcc>> sorted(agg.begin(), agg.end());
-        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-            if (a.second.files != b.second.files) return a.second.files > b.second.files;
-            return a.first < b.first;
-        });
-        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(sorted.size(), max_count));
-        for (uint32_t i = 0; i < n; ++i) {
-            out[i] = bb_folder_entry{};
-            copyTruncated(out[i].path, sizeof(out[i].path), sorted[i].first);
-            out[i].file_count = sorted[i].second.files;
-            out[i].total_bytes = sorted[i].second.bytes;
         }
         *count = n;
         return true;
@@ -2506,11 +2563,36 @@ int bb_set_resource_dir(const char* directory) {
             const int count = byteback::CarvingEngine::setResourceSignatureDir(directory);
             if (count > 0) return count;
         }
-        byteback::api::setError("bb_set_resource_dir: expected an absolute directory with both signature files");
+        byteback::api::setError("bb_set_resource_dir: expected an absolute directory with signature files");
     } catch (...) {
         byteback::api::setError("bb_set_resource_dir: cannot load signature files");
     }
     return -1;
+}
+
+int bb_set_signature_overlay(const char* json_path) {
+    try {
+        const std::string path = (json_path && *json_path) ? std::string(json_path) : std::string();
+        if (byteback::CarvingEngine::setSignatureOverlay(path)) return 0;
+        byteback::api::setError("bb_set_signature_overlay: file missing or contains no valid signatures");
+    } catch (...) {
+        byteback::api::setError("bb_set_signature_overlay: cannot load custom signature file");
+    }
+    return -1;
+}
+
+int bb_signature_stats(uint32_t* total_out, uint32_t* active_out, uint32_t* unique_ext_out) {
+    try {
+        size_t total = 0, active = 0, uniqueExt = 0;
+        byteback::CarvingEngine::globalSignatureStats(total, active, uniqueExt);
+        if (total_out) *total_out = static_cast<uint32_t>(total);
+        if (active_out) *active_out = static_cast<uint32_t>(active);
+        if (unique_ext_out) *unique_ext_out = static_cast<uint32_t>(uniqueExt);
+        return 0;
+    } catch (...) {
+        byteback::api::setError("bb_signature_stats: failed to inspect signature catalog");
+        return -1;
+    }
 }
 
 const char* bb_last_error(void) {

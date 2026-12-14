@@ -125,16 +125,19 @@ int bb_list_drives(bb_drive_cb cb, void* user) {
                 const auto drives = reader.enumerateDrives();
                 for (const auto& d : drives) {
                     bb_drive_info info{};
+                    const bool isOptical = (d.type == "Optical" || d.index >= 1000);
                     // The id doubles as the bb_scan_options.source_id form:
-                    // api_scan maps \\.\PhysicalDriveN back to drive index N.
-                    const std::string id = "\\\\.\\PhysicalDrive" + std::to_string(d.index);
+                    // api_scan maps \\.\PhysicalDriveN -> N and \\.\CdRomC -> 1000 + C.
+                    const std::string id = isOptical
+                        ? ("\\\\.\\CdRom" + std::to_string(d.index >= 1000 ? d.index - 1000 : d.index))
+                        : ("\\\\.\\PhysicalDrive" + std::to_string(d.index));
                     byteback::api::copyTruncated(info.id, sizeof(info.id), id);
                     byteback::api::copyTruncated(info.label, sizeof(info.label),
                                                  d.model.empty() ? id : d.model);
                     info.size_bytes = d.sizeBytes;
-                    info.is_removable = d.type == "USB" ? 1 : 0;
-                    info.is_system = d.index == sysIndex ? 1 : 0;
-                    info.is_ssd = queryIsSsd(d.index, info.is_removable != 0);
+                    info.is_removable = (d.type == "USB" || isOptical) ? 1 : 0;
+                    info.is_system = (!isOptical && d.index == sysIndex) ? 1 : 0;
+                    info.is_ssd = isOptical ? 0 : queryIsSsd(d.index, info.is_removable != 0);
                     if (info.is_ssd < 0 && d.type == "SSD") info.is_ssd = 1;
                     cb(&info, user);
                     ++count;

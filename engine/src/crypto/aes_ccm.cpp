@@ -24,20 +24,28 @@ void xorBlock(uint8_t out[kBlock], const uint8_t a[kBlock], const uint8_t b[kBlo
     for (int i = 0; i < kBlock; ++i) out[i] = static_cast<uint8_t>(a[i] ^ b[i]);
 }
 
+static void scrubCcm(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
 // CBC-MAC over `data` (no AAD support — BitLocker blobs carry none).
 void ccmMac(const uint8_t key[32], const uint8_t nonce[12], size_t tagLen,
             const uint8_t* data, size_t dataLen, uint8_t tagOut[16]) {
-    uint8_t b0[kBlock], mac[kBlock];
+    uint8_t b0[kBlock], mac[kBlock], block[kBlock];
     ccmFormatB0(b0, nonce, 12, tagLen, dataLen);
     aes256EncryptBlock(key, b0, mac);
     for (size_t off = 0; off < dataLen; off += kBlock) {
-        uint8_t block[kBlock] = {};
+        std::memset(block, 0, sizeof(block));
         const size_t take = std::min<size_t>(kBlock, dataLen - off);
         std::memcpy(block, data + off, take);
         xorBlock(mac, mac, block);
         aes256EncryptBlock(key, mac, mac);
     }
     std::memcpy(tagOut, mac, kBlock);
+    scrubCcm(b0, sizeof(b0));
+    scrubCcm(mac, sizeof(mac));
+    scrubCcm(block, sizeof(block));
 }
 
 } // namespace
@@ -91,12 +99,11 @@ bool aesCcmEncrypt(const uint8_t key[32], const uint8_t nonce[12],
         }
     }
     for (int i = 0; i < 16; ++i) ct[ptLen + i] = static_cast<uint8_t>(tag[i] ^ s0[i]);
+    scrubCcm(s0, sizeof(s0));
+    scrubCcm(tag, sizeof(tag));
+    scrubCcm(ctr, sizeof(ctr));
+    scrubCcm(ks, sizeof(ks));
     return true;
-}
-
-static void scrubCcm(void* p, size_t n) {
-    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) vp[i] = 0;
 }
 
 bool aesCcmDecryptDetached(const uint8_t key[32], const uint8_t nonce[12],

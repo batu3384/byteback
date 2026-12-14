@@ -7,6 +7,7 @@
 #include "crypto/byteback_sha256.h"
 #include "lz4.h"
 #include "zlib.h"
+#include "zstd.h"
 
 #include <algorithm>
 #include <cstring>
@@ -134,7 +135,7 @@ public:
                                       (static_cast<uint32_t>(raw[1]) << 16) |
                                       (static_cast<uint32_t>(raw[2]) << 8) |
                                       static_cast<uint32_t>(raw[3]);
-                if (clen == 0 || clen + 4 > raw.size()) continue;
+                if (clen == 0 || 4ull + static_cast<uint64_t>(clen) > raw.size()) continue;
                 const int got = LZ4_decompress_safe(
                     reinterpret_cast<const char*>(raw.data() + 4),
                     reinterpret_cast<char*>(out.data()),
@@ -176,8 +177,29 @@ public:
                     }
                 }
                 if (!zleOk) continue;
+            } else if (bp.compress == 16 /* ZIO_COMPRESS_ZSTD */) {
+                // OpenZFS zfs_zstd_header_t: u32 BE compressed_len @0, u32 BE version/level @4,
+                // followed by standard ZSTD frame (0xFD2FB528) of length compressed_len.
+                if (raw.size() < 12) continue;
+                const uint32_t csize = (static_cast<uint32_t>(raw[0]) << 24) |
+                                       (static_cast<uint32_t>(raw[1]) << 16) |
+                                       (static_cast<uint32_t>(raw[2]) << 8) |
+                                       static_cast<uint32_t>(raw[3]);
+                const uint8_t* framePtr = raw.data() + 8;
+                size_t frameLen = (csize > 0 && 8ull + static_cast<uint64_t>(csize) <= raw.size())
+                                      ? static_cast<size_t>(csize)
+                                      : (raw.size() - 8u);
+                // Also tolerate raw ZSTD frame without 8-byte ZFS header if magic is at offset 0.
+                if (raw.size() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD) {
+                    framePtr = raw.data();
+                    frameLen = raw.size();
+                }
+                out.resize(static_cast<size_t>(bp.lsize));
+                const size_t got = ZSTD_decompress(out.data(), out.size(), framePtr, frameLen);
+                if (ZSTD_isError(got)) continue;
+                out.resize(got);
             } else {
-                return false; // zstd — unsupported scope
+                return false;
             }
             if (checksumOk) *checksumOk = sumOk;
             return true;

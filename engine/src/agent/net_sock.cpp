@@ -10,11 +10,14 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 
 namespace byteback {
@@ -59,7 +62,29 @@ bool fillAddr(const std::string& host, uint16_t port, sockaddr_storage& ss, Sock
         slen = static_cast<SockLen>(sizeof(sockaddr_in6));
         return true;
     }
-    err = "address must be numeric IPv4/IPv6: " + host;
+    // DNS / mDNS hostname resolution fallback (NAS / LAN hostnames like truenas.local)
+    if (!host.empty() && host.size() <= 253) {
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        const std::string portStr = std::to_string(port);
+        if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) == 0 && res) {
+            bool resolved = false;
+            for (addrinfo* cur = res; cur; cur = cur->ai_next) {
+                if ((cur->ai_family == AF_INET || cur->ai_family == AF_INET6) &&
+                    cur->ai_addrlen <= sizeof(ss)) {
+                    std::memcpy(&ss, cur->ai_addr, cur->ai_addrlen);
+                    slen = static_cast<SockLen>(cur->ai_addrlen);
+                    resolved = true;
+                    break;
+                }
+            }
+            freeaddrinfo(res);
+            if (resolved) return true;
+        }
+    }
+    err = "cannot resolve host address: " + host;
     return false;
 }
 
@@ -194,13 +219,19 @@ SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, 
             closeFd(s);
             return kInvalidSock;
         }
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(s, &wfds);
-        timeval tv{};
-        tv.tv_sec = timeoutMs / 1000;
-        tv.tv_usec = (timeoutMs % 1000) * 1000;
-        rc = select(static_cast<int>(s) + 1, nullptr, &wfds, nullptr, &tv);
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = s;
+        pfd.events = POLLWRNORM;
+        rc = WSAPoll(&pfd, 1, timeoutMs);
+#else
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = POLLOUT;
+        do {
+            rc = poll(&pfd, 1, timeoutMs);
+        } while (rc < 0 && errno == EINTR);
+#endif
         if (rc <= 0) {
             err = rc == 0 ? "connect() to " + host + " timed out"
                           : "connect() to " + host + " failed";
@@ -229,8 +260,12 @@ SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, 
 bool readExact(SockHandle s, uint8_t* buf, size_t len) {
     size_t got = 0;
     while (got < len) {
+        const size_t chunk = std::min<size_t>(len - got, static_cast<size_t>(INT_MAX));
         const int rc = recv(toNative(s), reinterpret_cast<char*>(buf + got),
-                            static_cast<int>(len - got), 0);
+                            static_cast<int>(chunk), 0);
+#ifndef _WIN32
+        if (rc < 0 && errno == EINTR) continue;
+#endif
         if (rc <= 0) return false;
         got += static_cast<size_t>(rc);
     }
@@ -249,8 +284,12 @@ constexpr int kSendFlags = 0;
 bool writeExact(SockHandle s, const uint8_t* buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
+        const size_t chunk = std::min<size_t>(len - sent, static_cast<size_t>(INT_MAX));
         const int rc = send(toNative(s), reinterpret_cast<const char*>(buf + sent),
-                            static_cast<int>(len - sent), kSendFlags);
+                            static_cast<int>(chunk), kSendFlags);
+#ifndef _WIN32
+        if (rc < 0 && errno == EINTR) continue;
+#endif
         if (rc <= 0) return false;
         sent += static_cast<size_t>(rc);
     }

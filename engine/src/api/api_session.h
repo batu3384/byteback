@@ -208,6 +208,14 @@ struct bb_scan_session {
     // path takes no lifecycle lock.
     std::mutex queryMu;
     sqlite3* queryDb = nullptr;
+
+    ~bb_scan_session() {
+        if (!unlockSecret.empty()) {
+            volatile char* p = &unlockSecret[0];
+            for (size_t i = 0; i < unlockSecret.size(); ++i) p[i] = 0;
+            unlockSecret.clear();
+        }
+    }
 };
 
 namespace byteback::api {

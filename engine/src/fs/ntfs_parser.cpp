@@ -698,7 +698,9 @@ void parseMftRecord(uint8_t* rec, uint32_t recordSize, uint32_t sectorSize,
                         }
                     }
 
-                    if (nonResAttr->compressionUnit != 0) {
+                    // Only ATTRIBUTE_FLAG_COMPRESSED (0x0001) indicates LZNT1 compression;
+                    // uncompressed sparse files also carry compressionUnit != 0.
+                    if (!isAds && (attr->flags & 0x0001u) != 0 && nonResAttr->compressionUnit != 0) {
                         dataCompressed = true;
                         const uint16_t cuShift = std::min<uint16_t>(nonResAttr->compressionUnit, 8);
                         out.compressionUnitBytes = static_cast<uint32_t>(
@@ -817,7 +819,11 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     bool primaryUnread = false;
     if (ntfs::loadNtfsBoot(reader, partitionOffsetBytes, partitionSizeBytes, sectorSize, bootSector,
                            bootBps, spc, lcn, bootRecBytes, &primaryUnread)) {
-        sectorsPerCluster = spc;
+        // Convert NTFS cluster size (bootBps * spc) into reader sector units.
+        const uint64_t clusterBytes = static_cast<uint64_t>(bootBps) * spc;
+        sectorsPerCluster = (clusterBytes >= sectorSize && (clusterBytes % sectorSize) == 0)
+            ? static_cast<uint32_t>(clusterBytes / sectorSize)
+            : spc;
         mftStartCluster = lcn;
         mftRecordBytes = bootRecBytes;
     } else if (primaryUnread) {
@@ -826,6 +832,7 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         sectorsPerCluster = bootSector[0x0D];
         if (sectorsPerCluster == 0) sectorsPerCluster = 8;
     }
+    const uint64_t clusterBytes = static_cast<uint64_t>(bootBps) * spc;
 
     uint64_t scanEndSector = diskSize / sectorSize;
     if (partitionSizeBytes > 0) {
@@ -840,12 +847,16 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         auto loadRunsFromRec0 = [&](uint64_t startCluster, bool* unread) {
             std::vector<uint8_t> rec0(mftRecordBytes, 0);
             uint64_t rec0Off = partitionOffsetBytes +
-                               startCluster * static_cast<uint64_t>(sectorsPerCluster) * sectorSize;
-            if (!readComplete(reader.readSectors(rec0Off, mftRecordBytes, rec0.data()), mftRecordBytes)) {
+                               startCluster * clusterBytes;
+            if (!readComplete(reader.readBytes(rec0Off, mftRecordBytes, rec0.data()), mftRecordBytes)) {
                 if (unread) *unread = true;
                 return false;
             }
             if (std::strncmp(reinterpret_cast<char*>(rec0.data()), "FILE", 4) != 0) return false;
+            if (mftRecordBytes >= 8) {
+                ntfs::applyUsaFixup(rec0.data(), mftRecordBytes, sectorSize,
+                                    ntfs::u16le(rec0.data() + 4), ntfs::u16le(rec0.data() + 6));
+            }
             auto runs = unnamedDataRunsFromRecord(rec0.data(), mftRecordBytes, volumeStartSector,
                                                   sectorsPerCluster);
             for (const auto& r : runs) {
@@ -1175,18 +1186,48 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         }
     };
 
+    // Buffered 4 MiB sequential read-ahead cache for Pass-2 MFT record reads:
+    // avoids 1M+ per-record ReadFile syscalls on large Windows NTFS volumes while
+    // falling back to exact readBytes on bad/unaligned edge reads (and keeping
+    // per-record reads on tiny volumes < 64 records).
+    constexpr uint32_t kPass2WinBytes = 4u << 20;
+    const bool usePass2Win = emitOrder.size() >= 64;
+    std::vector<uint8_t> pass2Win;
+    uint64_t pass2WinStart = UINT64_MAX;
+    uint32_t pass2WinLen = 0;
+
     for (size_t visitIdx = 0; visitIdx < emitOrder.size(); ++visitIdx) {
         if (isRunning && !(*isRunning)) break; // C5: cancel at every block boundary
         const MftEntry& entry = mftEntries[emitOrder[visitIdx]];
 
         recBuf.resize(entry.byteLen);
-        // readBytes: record offsets can sit inside a sector (1024-byte records
-        // on 4096-byte-sector media); the aligned backend read + slice keeps
-        // every backend contract intact.
-        const auto res = reader.readBytes(entry.byteOffset, entry.byteLen, recBuf.data());
-        if (!res.success || res.bytesRead < entry.byteLen || res.paddedZeros) {
-            mftUnread = true;
-            continue; // K1 sweep covers it
+        bool gotRecord = false;
+        if (usePass2Win && pass2WinStart != UINT64_MAX && entry.byteOffset >= pass2WinStart &&
+            entry.byteOffset - pass2WinStart + entry.byteLen <= pass2WinLen) {
+            std::memcpy(recBuf.data(), pass2Win.data() + (entry.byteOffset - pass2WinStart), entry.byteLen);
+            gotRecord = true;
+        } else if (usePass2Win && entry.byteLen <= kPass2WinBytes && entry.byteOffset < diskSize) {
+            const uint64_t alignedStart = (entry.byteOffset / sectorSize) * sectorSize;
+            const uint32_t want = static_cast<uint32_t>(
+                std::min<uint64_t>(kPass2WinBytes, diskSize - alignedStart));
+            if (want >= entry.byteLen + (entry.byteOffset - alignedStart)) {
+                pass2Win.resize(want);
+                const auto wres = reader.readBytes(alignedStart, want, pass2Win.data());
+                if (wres.success && wres.bytesRead >= (entry.byteOffset - alignedStart) + entry.byteLen &&
+                    !wres.paddedZeros) {
+                    pass2WinStart = alignedStart;
+                    pass2WinLen = static_cast<uint32_t>(wres.bytesRead);
+                    std::memcpy(recBuf.data(), pass2Win.data() + (entry.byteOffset - pass2WinStart), entry.byteLen);
+                    gotRecord = true;
+                }
+            }
+        }
+        if (!gotRecord) {
+            const auto res = reader.readBytes(entry.byteOffset, entry.byteLen, recBuf.data());
+            if (!res.success || res.bytesRead < entry.byteLen || res.paddedZeros) {
+                mftUnread = true;
+                continue; // K1 sweep covers it
+            }
         }
 
         ParsedMftRecord parsed;
@@ -1201,10 +1242,12 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             constexpr uint32_t kMaxList = 64 * 1024;
             std::vector<uint8_t> blob;
             for (const auto& run : parsed.attrListRuns) {
-                if (run.startSector == UINT64_MAX || run.sectorCount == 0) continue;
+                if (run.startSector == UINT64_MAX || run.sectorCount == 0 ||
+                    run.sectorCount > UINT64_MAX / sectorSize ||
+                    run.startSector > UINT64_MAX / sectorSize) continue;
                 uint64_t want = static_cast<uint64_t>(run.sectorCount) * sectorSize;
                 if (blob.size() >= kMaxList) break;
-                if (blob.size() + want > kMaxList) want = kMaxList - blob.size();
+                if (want > kMaxList - blob.size()) want = kMaxList - blob.size();
                 const size_t old = blob.size();
                 blob.resize(old + static_cast<size_t>(want));
                 const auto listRes = reader.readSectors(run.startSector * sectorSize,
@@ -1221,10 +1264,12 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             constexpr uint32_t kMaxEa = 64 * 1024;
             std::vector<uint8_t> blob;
             for (const auto& run : parsed.eaRuns) {
-                if (run.startSector == UINT64_MAX || run.sectorCount == 0) continue;
+                if (run.startSector == UINT64_MAX || run.sectorCount == 0 ||
+                    run.sectorCount > UINT64_MAX / sectorSize ||
+                    run.startSector > UINT64_MAX / sectorSize) continue;
                 uint64_t want = static_cast<uint64_t>(run.sectorCount) * sectorSize;
                 if (blob.size() >= kMaxEa) break;
-                if (blob.size() + want > kMaxEa) want = kMaxEa - blob.size();
+                if (want > kMaxEa - blob.size()) want = kMaxEa - blob.size();
                 const size_t old = blob.size();
                 blob.resize(old + static_cast<size_t>(want));
                 const auto eaRes = reader.readSectors(run.startSector * sectorSize,
@@ -1241,10 +1286,12 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             constexpr uint32_t kMaxRp = 64 * 1024;
             std::vector<uint8_t> blob;
             for (const auto& run : parsed.reparseRuns) {
-                if (run.startSector == UINT64_MAX || run.sectorCount == 0) continue;
+                if (run.startSector == UINT64_MAX || run.sectorCount == 0 ||
+                    run.sectorCount > UINT64_MAX / sectorSize ||
+                    run.startSector > UINT64_MAX / sectorSize) continue;
                 uint64_t want = static_cast<uint64_t>(run.sectorCount) * sectorSize;
                 if (blob.size() >= kMaxRp) break;
-                if (blob.size() + want > kMaxRp) want = kMaxRp - blob.size();
+                if (want > kMaxRp - blob.size()) want = kMaxRp - blob.size();
                 const size_t old = blob.size();
                 blob.resize(old + static_cast<size_t>(want));
                 const auto rpRes = reader.readSectors(run.startSector * sectorSize,
@@ -1549,7 +1596,16 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
     std::vector<ntfs::IndexNameHint> unallocI30Hints;
     std::vector<SectorRange> unallocWalk;
-    uint32_t recBytes = static_cast<uint32_t>(sectorsPerCluster) * sectorSize;
+    uint32_t recBytes = 4096;
+    if (bootSector.size() >= 0x45) {
+        const int8_t rawIdx = static_cast<int8_t>(bootSector[0x44]);
+        if (rawIdx < 0 && -rawIdx <= 16) {
+            recBytes = 1u << static_cast<uint32_t>(-rawIdx);
+        } else if (rawIdx > 0) {
+            const uint64_t prod = static_cast<uint64_t>(rawIdx) * static_cast<uint64_t>(clusterBytes);
+            recBytes = prod <= 65536ull ? static_cast<uint32_t>(prod) : 4096u;
+        }
+    }
     if (recBytes < 512 || recBytes > 65536) recBytes = 4096;
     const uint32_t recSectors = (sectorSize != 0 && recBytes % sectorSize == 0)
         ? recBytes / sectorSize : 0;
@@ -1809,7 +1865,7 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                                   (static_cast<uint32_t>(buf[off + 1]) << 8) |
                                   (static_cast<uint32_t>(buf[off + 2]) << 16) |
                                   (static_cast<uint32_t>(buf[off + 3]) << 24);
-                if (recLen < 64) break; // paranoia: parser guarantees >= 60
+                if (recLen < 64 || recLen > walk - off) break; // paranoia: parser guarantees >= 60
 
                 FileRecord fr;
                 fr.id = -1;                       // not a scannable file

@@ -1,4 +1,5 @@
 #include "byteback_io.h"
+#include "io/sector_mutation.h"
 #include "fs/virtual_raid.h"
 #include "crypto/byteback_aes.h"
 #include "imager/ewf_reader.h"
@@ -56,8 +57,9 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
         DWORD bytesReturned = 0;
         if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                 NULL, 0, &geo, sizeof(geo), &bytesReturned, NULL)) {
-            info.sizeBytes = geo.DiskSize.QuadPart;
-            info.sectorSize = geo.Geometry.BytesPerSector;
+            const uint32_t physicalSectorSize = geo.Geometry.BytesPerSector;
+            info.sizeBytes = mutatedLogicalSize(static_cast<uint64_t>(geo.DiskSize.QuadPart), physicalSectorSize);
+            info.sectorSize = isMutatedSectorSize(physicalSectorSize) ? 512 : physicalSectorSize;
         } else {
             info.sizeBytes = 0;
             info.sectorSize = 512;
@@ -130,22 +132,49 @@ std::vector<DriveInfo> DiskReader::enumerateDrives() {
         CloseHandle(h);
     }
 
+    // Enumerate live optical drives (\\.\CdRom0..7) with index base 1000 so
+    // CD/DVD/Blu-ray ISO9660/UDF media can be imaged and scanned directly.
+    for (int c = 0; c < 8; ++c) {
+        wchar_t cdPath[64];
+        swprintf_s(cdPath, L"\\\\.\\CdRom%d", c);
+        HANDLE h = CreateFileW(cdPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        DISK_GEOMETRY_EX geo{};
+        DWORD br = 0;
+        if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL, 0,
+                            &geo, sizeof(geo), &br, NULL) && geo.DiskSize.QuadPart > 0) {
+            DriveInfo info;
+            info.index = 1000 + c;
+            info.type = "Optical";
+            info.model = "Optical Drive CdRom" + std::to_string(c);
+            info.sizeBytes = static_cast<uint64_t>(geo.DiskSize.QuadPart);
+            info.sectorSize = geo.Geometry.BytesPerSector ? geo.Geometry.BytesPerSector : 2048u;
+            drives.push_back(info);
+        }
+        CloseHandle(h);
+    }
+
     return drives;
 }
 
 namespace {
-bool ioctlSyncOverlapped(HANDLE h, DWORD code, void* outBuf, DWORD outSize, DWORD* bytesOut) {
+bool ioctlSyncOverlappedEx(HANDLE h, DWORD code, void* inBuf, DWORD inSize,
+                           void* outBuf, DWORD outSize, DWORD* bytesOut) {
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ov.hEvent) return false;
     DWORD br = 0;
-    BOOL ok = DeviceIoControl(h, code, nullptr, 0, outBuf, outSize, &br, &ov);
+    BOOL ok = DeviceIoControl(h, code, inBuf, inSize, outBuf, outSize, &br, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
         ok = GetOverlappedResult(h, &ov, &br, TRUE);
     }
     CloseHandle(ov.hEvent);
     if (bytesOut) *bytesOut = br;
     return ok != FALSE;
+}
+bool ioctlSyncOverlapped(HANDLE h, DWORD code, void* outBuf, DWORD outSize, DWORD* bytesOut) {
+    return ioctlSyncOverlappedEx(h, code, nullptr, 0, outBuf, outSize, bytesOut);
 }
 } // namespace
 
@@ -162,7 +191,11 @@ bool DiskReader::openDrive(int driveIndex) {
     }
 
     wchar_t path[64];
-    swprintf_s(path, L"\\\\.\\PhysicalDrive%d", driveIndex);
+    if (driveIndex >= 1000 && driveIndex < 1008) {
+        swprintf_s(path, L"\\\\.\\CdRom%d", driveIndex - 1000);
+    } else {
+        swprintf_s(path, L"\\\\.\\PhysicalDrive%d", driveIndex);
+    }
 
     shareWrite_ = false;
     handle_ = CreateFileW(path, GENERIC_READ,
@@ -188,17 +221,41 @@ bool DiskReader::openDrive(int driveIndex) {
     ewfPathIsHttp_ = false;
 
     // Get geometry via OVERLAPPED-safe IOCTL (handle_ is FILE_FLAG_OVERLAPPED).
+    sectorSize_ = 512;
+    physicalSectorSize_ = 0;
     DISK_GEOMETRY_EX geo{};
     DWORD bytesReturned = 0;
     if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                             &geo, sizeof(geo), &bytesReturned)) {
         diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
-        if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
+        if (geo.Geometry.BytesPerSector) {
+            physicalSectorSize_ = geo.Geometry.BytesPerSector;
+            sectorSize_ = isMutatedSectorSize(physicalSectorSize_) ? 512 : physicalSectorSize_;
+            diskSize_ = mutatedLogicalSize(diskSize_, physicalSectorSize_);
+        }
     } else {
         GET_LENGTH_INFORMATION len{};
         if (ioctlSyncOverlapped(static_cast<HANDLE>(handle_), IOCTL_DISK_GET_LENGTH_INFO,
                                 &len, sizeof(len), &bytesReturned)) {
             diskSize_ = static_cast<uint64_t>(len.Length.QuadPart);
+        }
+    }
+
+    // Detect non-rotational NVMe/SSD drives via StorageDeviceSeekPenaltyProperty
+    // so supportsParallelScan() unlocks multi-queue parallel reads on SSDs while
+    // keeping spinning HDDs and optical drives strictly sequential.
+    isSolidState_ = false;
+    if (driveIndex < 1000) {
+        STORAGE_PROPERTY_QUERY spq{};
+        spq.PropertyId = StorageDeviceSeekPenaltyProperty;
+        spq.QueryType = PropertyStandardQuery;
+        DEVICE_SEEK_PENALTY_DESCRIPTOR dspd{};
+        DWORD spBytes = 0;
+        if (ioctlSyncOverlappedEx(static_cast<HANDLE>(handle_), IOCTL_STORAGE_QUERY_PROPERTY,
+                                  &spq, sizeof(spq), &dspd, sizeof(dspd), &spBytes)) {
+            if (spBytes >= sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR) && !dspd.IncursSeekPenalty) {
+                isSolidState_ = true;
+            }
         }
     }
 
@@ -243,25 +300,32 @@ bool DiskReader::openVolumePath(const std::string& path) {
     handle_ = h;
     currentDriveIndex_ = -1;
     sectorSize_ = 512;
+    physicalSectorSize_ = 0;
     diskSize_ = 0;
     volumePath_ = path;
     rawFilePath_.clear();
     ewfPath_.clear();
     ewfPathIsHttp_ = false;
 
-    DISK_GEOMETRY_EX geo{};
+    // On Windows volume handles (\\.\D:, \\.\Volume{...}), IOCTL_DISK_GET_LENGTH_INFO
+    // returns the exact partition/volume length, whereas IOCTL_DISK_GET_DRIVE_GEOMETRY_EX
+    // returns the underlying physical disk's size. Query length first, geometry for sector size.
     DWORD bytesReturned = 0;
-    if (ioctlSyncOverlapped(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                            &geo, sizeof(geo), &bytesReturned)) {
-        diskSize_ = static_cast<uint64_t>(geo.DiskSize.QuadPart);
-        if (geo.Geometry.BytesPerSector) sectorSize_ = geo.Geometry.BytesPerSector;
-        return true;
-    }
-
     GET_LENGTH_INFORMATION len{};
-    if (ioctlSyncOverlapped(h, IOCTL_DISK_GET_LENGTH_INFO,
-                            &len, sizeof(len), &bytesReturned)) {
-        diskSize_ = static_cast<uint64_t>(len.Length.QuadPart);
+    const bool haveLen = ioctlSyncOverlapped(h, IOCTL_DISK_GET_LENGTH_INFO,
+                                             &len, sizeof(len), &bytesReturned);
+    DISK_GEOMETRY_EX geo{};
+    const bool haveGeo = ioctlSyncOverlapped(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                                             &geo, sizeof(geo), &bytesReturned);
+    if (haveLen || haveGeo) {
+        uint64_t rawSize = haveLen ? static_cast<uint64_t>(len.Length.QuadPart)
+                                   : static_cast<uint64_t>(geo.DiskSize.QuadPart);
+        if (haveGeo && geo.Geometry.BytesPerSector) {
+            physicalSectorSize_ = geo.Geometry.BytesPerSector;
+            sectorSize_ = isMutatedSectorSize(physicalSectorSize_) ? 512 : physicalSectorSize_;
+            rawSize = mutatedLogicalSize(rawSize, physicalSectorSize_);
+        }
+        diskSize_ = rawSize;
         return true;
     }
 
@@ -282,7 +346,9 @@ void DiskReader::closeDriveUnlocked() {
         handle_ = INVALID_HANDLE_VALUE;
     }
     diskSize_ = 0;
+    physicalSectorSize_ = 0;
     currentDriveIndex_ = -1;
+    isSolidState_ = false;
     shareWrite_ = false;
     volumePath_.clear();
     rawFilePath_.clear();
@@ -296,23 +362,24 @@ void DiskReader::closeDriveUnlocked() {
     rawBackendIsHttp_ = false;
     rawBackendIsVhd_ = false;
     xtsKeyLen_ = 0;
+    cipherMode_ = DiskCipherMode::Xts;
     SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
     xtsFromBytes_ = 0;
     xtsUnitBytes_ = 0;
     xtsTweakUnitBytes_ = 0;
+    SecureZeroMemory(apfsVek_, sizeof(apfsVek_));
+    apfsVekSet_ = false;
 }
 
 void DiskReader::setRaidBackend(std::shared_ptr<VirtualVolume> raid) {
     std::lock_guard<std::mutex> lock(ioMutex_);
+    closeDriveUnlocked();
     raidBackend_ = std::move(raid);
     if (raidBackend_) {
         diskSize_ = raidBackend_->capacity();
         sectorSize_ = 512;
+        physicalSectorSize_ = 0;
         currentDriveIndex_ = -1;
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(static_cast<HANDLE>(handle_));
-            handle_ = INVALID_HANDLE_VALUE;
-        }
     }
 }
 
@@ -483,10 +550,33 @@ bool DiskReader::setXtsFvek(const uint8_t* key, size_t keyBytes) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     if (!key || (keyBytes != 32 && keyBytes != 64)) {
         xtsKeyLen_ = 0;
+        cipherMode_ = DiskCipherMode::Xts;
+        SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
         return false;
     }
     std::memcpy(xtsKey_, key, keyBytes);
     xtsKeyLen_ = static_cast<uint8_t>(keyBytes);
+    cipherMode_ = DiskCipherMode::Xts;
+    return true;
+}
+
+bool DiskReader::setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCipherMode mode) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    const bool validLen =
+        (mode == DiskCipherMode::Xts && (keyBytes == 32 || keyBytes == 64)) ||
+        (mode == DiskCipherMode::BitLockerAes128Cbc && (keyBytes == 16 || keyBytes == 32 || keyBytes == 64)) ||
+        (mode == DiskCipherMode::BitLockerAes256Cbc && (keyBytes == 32 || keyBytes == 64)) ||
+        (mode == DiskCipherMode::BitLockerAes128CbcElephant && (keyBytes == 32 || keyBytes == 64)) ||
+        (mode == DiskCipherMode::BitLockerAes256CbcElephant && keyBytes == 64);
+    if (!key || !validLen) {
+        xtsKeyLen_ = 0;
+        cipherMode_ = DiskCipherMode::Xts;
+        SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
+        return false;
+    }
+    std::memcpy(xtsKey_, key, keyBytes);
+    xtsKeyLen_ = static_cast<uint8_t>(keyBytes);
+    cipherMode_ = mode;
     return true;
 }
 
@@ -517,6 +607,7 @@ uint64_t DiskReader::xtsDecryptFromBytes() const {
 void DiskReader::clearXtsFvek() {
     std::lock_guard<std::mutex> lock(ioMutex_);
     xtsKeyLen_ = 0;
+    cipherMode_ = DiskCipherMode::Xts;
     SecureZeroMemory(xtsKey_, sizeof(xtsKey_));
     xtsFromBytes_ = 0;
     xtsUnitBytes_ = 0;
@@ -525,7 +616,7 @@ void DiskReader::clearXtsFvek() {
 
 bool DiskReader::hasXtsFvek() const {
     std::lock_guard<std::mutex> lock(ioMutex_);
-    return xtsKeyLen_ == 32 || xtsKeyLen_ == 64;
+    return xtsKeyLen_ == 16 || xtsKeyLen_ == 32 || xtsKeyLen_ == 64;
 }
 
 size_t DiskReader::xtsFvekBytes() const {
@@ -551,6 +642,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     if (this == &src) return;
     uint8_t key[64]{};
     uint8_t len = 0;
+    DiskCipherMode mode = DiskCipherMode::Xts;
     uint64_t from = 0;
     uint32_t unit = 0;
     uint32_t tweakUnit = 0;
@@ -559,15 +651,16 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
+        mode = src.cipherMode_;
         from = src.xtsFromBytes_;
         unit = src.xtsUnitBytes_;
         tweakUnit = src.xtsTweakUnitBytes_;
-        if (len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
+        if (len == 16 || len == 32 || len == 64) std::memcpy(key, src.xtsKey_, len);
         vekSet = src.apfsVekSet_;
         if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
     }
-    if (len == 32 || len == 64) {
-        setXtsFvek(key, len);
+    if (len == 16 || len == 32 || len == 64) {
+        setBitLockerFvek(key, len, mode);
         setXtsDecryptFrom(from);
         setXtsUnitBytes(unit);
         setXtsTweakUnitBytes(tweakUnit);
@@ -765,6 +858,28 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         return result;
     }
 
+    const bool mutateSectors = sectorSize_ == 512 && isMutatedSectorSize(physicalSectorSize_);
+    uint64_t deviceOffset = offsetBytes;
+    uint64_t deviceReadSize = sizeBytes;
+    std::vector<uint8_t> mutationScratch;
+    uint8_t* deviceBuffer = buffer;
+    if (mutateSectors) {
+        MutatedSectorReadPlan plan;
+        if (!planMutatedSectorRead(offsetBytes, sizeBytes, physicalSectorSize_, plan) ||
+            plan.physicalSize > UINT32_MAX) {
+            result.error = "sector mutation read out of range";
+            return result;
+        }
+        if (plan.physicalSize == 0) {
+            result.success = true;
+            return result;
+        }
+        mutationScratch.resize(static_cast<size_t>(plan.physicalSize));
+        deviceOffset = plan.physicalOffset;
+        deviceReadSize = plan.physicalSize;
+        deviceBuffer = mutationScratch.data();
+    }
+
     if (readEvent_ == nullptr) {
         readEvent_ = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!readEvent_) {
@@ -777,16 +892,18 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
     HANDLE hEvent = static_cast<HANDLE>(readEvent_);
 
     OVERLAPPED ol = {0};
-    ol.Offset = static_cast<DWORD>(offsetBytes & 0xFFFFFFFF);
-    ol.OffsetHigh = static_cast<DWORD>(offsetBytes >> 32);
+    ol.Offset = static_cast<DWORD>(deviceOffset & 0xFFFFFFFF);
+    ol.OffsetHigh = static_cast<DWORD>(deviceOffset >> 32);
     ol.hEvent = hEvent;
 
-    BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), buffer, sizeBytes, NULL, &ol);
+    BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), deviceBuffer,
+                          static_cast<DWORD>(deviceReadSize), NULL, &ol);
     DWORD err = bRead ? ERROR_SUCCESS : GetLastError();
     DWORD bytesRead = 0;
 
     if (!bRead && err == ERROR_IO_PENDING) {
-        DWORD waitRes = WaitForSingleObject(hEvent, 5000);
+        const DWORD waitMs = readTimeoutMs_ ? readTimeoutMs_ : 5000u;
+        DWORD waitRes = WaitForSingleObject(hEvent, waitMs);
         if (waitRes == WAIT_TIMEOUT) {
             CancelIoEx(static_cast<HANDLE>(handle_), &ol);
             GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, TRUE);
@@ -811,8 +928,17 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
 
     if (bRead) {
         result.success = true;
-        result.bytesRead = bytesRead;
-        maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+        if (mutateSectors) {
+            result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), bytesRead,
+                                                       offsetBytes, sizeBytes,
+                                                       physicalSectorSize_, buffer);
+            if (result.bytesRead > 0) {
+                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+            }
+        } else {
+            result.bytesRead = bytesRead;
+            maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+        }
     } else {
         result.error = "ReadFile failed: error " + std::to_string(err);
         if (err == ERROR_CRC || err == ERROR_IO_DEVICE) {

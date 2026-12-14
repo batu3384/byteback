@@ -2,6 +2,8 @@
 #include "fs/bitlocker_fve.h"
 #include "crypto/byteback_sha256.h"
 #include "crypto/byteback_aes_ccm.h"
+#include "recovery/path_util.h"
+#include <fstream>
 #include <functional>
 #include <cstring>
 #ifdef _WIN32
@@ -15,13 +17,16 @@ namespace byteback {
 
 namespace {
 
+constexpr uint16_t kProtectClearKey = 0x0000;
 constexpr uint16_t kProtectRecovery = 0x0800;
 constexpr uint16_t kProtectPassword = 0x2000;
 constexpr uint16_t kProtectTpm = 0x0100;
 constexpr uint16_t kProtectStartup = 0x0200;
 constexpr uint16_t kProtectTpmPin = 0x0500;
 constexpr uint16_t kEntryFvek = 0x0003;
+constexpr uint16_t kValueKey = 0x0001;
 constexpr uint16_t kValueVmk = 0x0008;
+constexpr uint16_t kValueExternalKey = 0x0009;
 constexpr uint16_t kValueStretch = 0x0003;
 constexpr uint16_t kValueAesCcm = 0x0005;
 constexpr uint32_t kKeyTypeVmk = 0x00000001;
@@ -37,6 +42,12 @@ uint16_t le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
+void scrubMemory(void* p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
 void utf8ToUtf16Le(const std::string& passwordUtf8, std::vector<uint8_t>& wide) {
     wide.clear();
     if (passwordUtf8.empty()) return;
@@ -44,13 +55,17 @@ void utf8ToUtf16Le(const std::string& passwordUtf8, std::vector<uint8_t>& wide) 
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, passwordUtf8.c_str(), -1, nullptr, 0);
     if (wlen <= 0) return;
     std::vector<wchar_t> buf(static_cast<size_t>(wlen));
-    if (MultiByteToWideChar(CP_UTF8, 0, passwordUtf8.c_str(), -1, buf.data(), wlen) <= 0) return;
+    if (MultiByteToWideChar(CP_UTF8, 0, passwordUtf8.c_str(), -1, buf.data(), wlen) <= 0) {
+        scrubMemory(buf.data(), buf.size() * sizeof(wchar_t));
+        return;
+    }
     wide.reserve((buf.size() > 0 ? buf.size() - 1 : 0) * 2);
     for (size_t i = 0; i + 1 < buf.size(); ++i) {
         const wchar_t wc = buf[i];
         wide.push_back(static_cast<uint8_t>(wc & 0xFF));
         wide.push_back(static_cast<uint8_t>((wc >> 8) & 0xFF));
     }
+    scrubMemory(buf.data(), buf.size() * sizeof(wchar_t));
 #else
     // ponytail: non-Windows builds use ASCII-only stretch; upgrade path = ICU/iconv.
     wide.reserve(passwordUtf8.size() * 2);
@@ -65,6 +80,7 @@ void stretchRecoveryPassword(const std::string& passwordUtf8, uint8_t out[32]) {
     std::vector<uint8_t> wide;
     utf8ToUtf16Le(passwordUtf8, wide);
     crypto::sha256(wide.data(), wide.size(), out);
+    scrubMemory(wide.data(), wide.size());
     for (size_t i = 1; i < kStretchIterations; ++i) {
         crypto::sha256(out, 32, out);
     }
@@ -75,6 +91,7 @@ void hashPasswordUtf8(const std::string& passwordUtf8, uint8_t out[32]) {
     std::vector<uint8_t> wide;
     utf8ToUtf16Le(passwordUtf8, wide);
     crypto::sha256(wide.data(), wide.size(), out);
+    scrubMemory(wide.data(), wide.size());
     crypto::sha256(out, 32, out);
 }
 
@@ -84,11 +101,14 @@ struct PasswordKeyData {
     uint8_t salt[16];
     uint64_t count;
 };
+static_assert(sizeof(PasswordKeyData) == 88, "BitLocker PasswordKeyData must be 88 bytes");
 
-void scrubMemory(void* p, size_t n) {
-    if (!p || n == 0) return;
-    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+inline bool fveEntriesStart(const std::vector<uint8_t>& meta, size_t& posOut) {
+    if (meta.size() < 112) return false;
+    const uint32_t headerSize = le32(meta.data() + 64 + 8);
+    if (headerSize < 48 || headerSize > meta.size() - 64) return false;
+    posOut = size_t{64} + static_cast<size_t>(headerSize);
+    return true;
 }
 
 void stretchInitialHash(const uint8_t initialSha256[32], const uint8_t salt[16], uint8_t out[32]) {
@@ -144,7 +164,7 @@ bool decryptAesCcmValue(const uint8_t key[32], const uint8_t* val, size_t vlen,
 }
 
 bool parseDecryptedKey(const std::vector<uint8_t>& plain, uint32_t wantType,
-                       std::vector<uint8_t>& keyOut) {
+                       std::vector<uint8_t>& keyOut, uint32_t* methodOut = nullptr) {
     // Real Microsoft BitLocker FVE_DATUM_KEY (12-byte header):
     //   u16 datum_size, u16 entry_type, u16 value_type (0x0001 = KEY),
     //   u16 error_status, u32 encryption_method, raw key bytes at offset 12.
@@ -154,6 +174,7 @@ bool parseDecryptedKey(const std::vector<uint8_t>& plain, uint32_t wantType,
         if (valueType == 0x0001u && datumSize >= 12 + 16 && datumSize <= plain.size()) {
             const size_t klen = datumSize - 12u;
             if (klen == 16 || klen == 32 || klen == 64) {
+                if (methodOut) *methodOut = le32(plain.data() + 8);
                 keyOut.assign(plain.begin() + 12, plain.begin() + 12 + static_cast<ptrdiff_t>(klen));
                 return true;
             }
@@ -175,15 +196,35 @@ bool readMetadata(DiskReader& reader, uint64_t volumeOffsetBytes, std::vector<ui
     std::vector<uint8_t> boot(ss);
     if (!reader.readSectors(volumeOffsetBytes, ss, boot.data()).success) return false;
     if (boot.size() < 0xA8 || std::memcmp(boot.data() + 3, "-FVE-FS-", 8) != 0) return false;
-    uint64_t metaOff = 0;
-    for (int i = 0; i < 8; ++i) metaOff |= static_cast<uint64_t>(boot[0xA0 + i]) << (8 * i);
-    if (metaOff == 0) return false;
-    meta.resize(64 * 1024);
-    if (!reader.readSectors(volumeOffsetBytes + metaOff, static_cast<uint32_t>(meta.size()), meta.data()).success) {
-        return false;
+
+    auto rdLe64 = [&](size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(boot[off + i]) << (8 * i);
+        return v;
+    };
+    std::vector<uint64_t> candidates;
+    if (boot.size() >= 0xC8) {
+        // Real Windows BitLocker boot sector stores 3 redundant metadata offsets at 0xB0, 0xB8, 0xC0.
+        for (size_t off : {size_t{0xB0}, size_t{0xB8}, size_t{0xC0}}) {
+            const uint64_t cand = rdLe64(off);
+            if (cand != 0) candidates.push_back(cand);
+        }
     }
-    if (std::memcmp(meta.data(), "-FVE-FS-", 8) != 0) return false;
-    return true;
+    const uint64_t legacyOff = rdLe64(0xA0);
+    if (legacyOff != 0) candidates.push_back(legacyOff);
+
+    meta.resize(64 * 1024);
+    for (uint64_t metaOff : candidates) {
+        if (metaOff > UINT64_MAX - volumeOffsetBytes) continue;
+        const uint64_t absOff = volumeOffsetBytes + metaOff;
+        if (absOff % ss != 0) continue;
+        if (!reader.readSectors(absOff, static_cast<uint32_t>(meta.size()), meta.data()).success) {
+            continue;
+        }
+        if (std::memcmp(meta.data(), "-FVE-FS-", 8) == 0) return true;
+    }
+    meta.clear();
+    return false;
 }
 
 bool findLegacyEntry(const std::vector<uint8_t>& meta, uint16_t entryType,
@@ -261,10 +302,11 @@ bool parseVmkProperties(const uint8_t* props, size_t propsLen, uint16_t protectT
     return true;
 }
 
-bool collectProtector(const std::vector<uint8_t>& meta, uint16_t protectType, ProtectorMaterial& out) {
-    if (meta.size() < 112) return false;
-    uint32_t headerSize = le32(meta.data() + 64 + 8);
-    size_t pos = 64 + headerSize;
+bool collectProtectors(const std::vector<uint8_t>& meta, uint16_t protectType,
+                       std::vector<ProtectorMaterial>& out) {
+    out.clear();
+    size_t pos = 0;
+    if (!fveEntriesStart(meta, pos)) return false;
     while (pos + 8 <= meta.size()) {
         uint16_t esize = le16(meta.data() + pos);
         if (esize < 8 || pos + esize > meta.size()) break;
@@ -273,28 +315,31 @@ bool collectProtector(const std::vector<uint8_t>& meta, uint16_t protectType, Pr
         size_t vlen = esize - 8;
         if (vtype == kValueVmk && vlen >= 28) {
             uint16_t prot = le16(vdata + 26);
-            if (prot == protectType && parseVmkProperties(vdata + 28, vlen - 28, protectType, out)) {
-                return true;
+            ProtectorMaterial mat;
+            if (prot == protectType && parseVmkProperties(vdata + 28, vlen - 28, protectType, mat)) {
+                out.push_back(mat);
             }
         }
         pos += esize;
     }
+    if (!out.empty()) return true;
 
     const uint8_t* legacy = nullptr;
     size_t legacyLen = 0;
     if (findLegacyEntry(meta, protectType, legacy, legacyLen)) {
-        out.aesBlob = legacy;
-        out.aesBlobLen = legacyLen;
-        out.passwordKdf = (protectType == kProtectPassword);
+        ProtectorMaterial mat;
+        mat.aesBlob = legacy;
+        mat.aesBlobLen = legacyLen;
+        mat.passwordKdf = (protectType == kProtectPassword);
+        out.push_back(mat);
         return true;
     }
     return false;
 }
 
 std::string unsupportedProtectorHint(const std::vector<uint8_t>& meta) {
-    if (meta.size() < 112) return "TPM/startup-key/password unsupported";
-    uint32_t headerSize = le32(meta.data() + 64 + 8);
-    size_t pos = 64 + headerSize;
+    size_t pos = 0;
+    if (!fveEntriesStart(meta, pos)) return "TPM/startup-key/password unsupported";
     bool tpm = false;
     bool startup = false;
     while (pos + 8 <= meta.size()) {
@@ -339,68 +384,17 @@ bool decryptProtectorBlob(const uint8_t key[32], const ProtectorMaterial& materi
     return decryptKeyBlob(key, material.aesBlob, material.aesBlobLen, plain);
 }
 
-BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string& passwordUtf8,
-                                          uint16_t protectType, uint64_t volumeOffsetBytes) {
-    BitLockerUnlockResult result;
-    if (passwordUtf8.empty()) {
-        result.error = "empty password";
-        return result;
-    }
-    // Recovery passwords are 48 digits in 8 groups of 6; the KDF hashes the
-    // digit string only. Users type (and the UI shows) groups joined by
-    // hyphens/spaces — strip those separators, then validate the shape.
-    std::string keyPhrase = passwordUtf8;
-    if (protectType == kProtectRecovery) {
-        keyPhrase = normalizeBitLockerRecoveryPassword(passwordUtf8);
-        if (keyPhrase.size() != 48) {
-            result.error = "recovery password must be 48 digits";
-            return result;
-        }
-    }
-    std::vector<uint8_t> meta;
-    if (!readMetadata(reader, volumeOffsetBytes, meta)) {
-        result.error = "FVE metadata not found";
-        return result;
-    }
-
-    ProtectorMaterial material;
-    if (!collectProtector(meta, protectType, material)) {
-        result.error = unsupportedProtectorHint(meta);
-        return result;
-    }
-
-    uint8_t derived[32];
-    if (!deriveKeyFromPassword(keyPhrase, material, derived)) {
-        scrubMemory(derived, sizeof(derived));
-        result.error = "password key derivation failed";
-        return result;
-    }
-
-    std::vector<uint8_t> vmkPlain;
-    if (!decryptProtectorBlob(derived, material, vmkPlain)) {
-        scrubMemory(derived, sizeof(derived));
-        scrubMemory(vmkPlain.data(), vmkPlain.size());
-        result.error = protectType == kProtectPassword ? "password rejected or corrupt VMK blob"
-                                                       : "recovery password rejected or corrupt clear-key blob";
-        return result;
-    }
-    scrubMemory(derived, sizeof(derived));
-
-    std::vector<uint8_t> vmk;
-    if (!parseDecryptedKey(vmkPlain, kKeyTypeVmk, vmk) || vmk.size() != 32) {
-        scrubMemory(vmkPlain.data(), vmkPlain.size());
-        scrubMemory(vmk.data(), vmk.size());
-        result.error = "VMK unwrap failed";
-        return result;
-    }
-    scrubMemory(vmkPlain.data(), vmkPlain.size());
-
+bool finishUnwrapFvek(const std::vector<uint8_t>& meta, std::vector<uint8_t>& vmk,
+                      BitLockerUnlockResult& result) {
     const uint8_t* fvekValue = nullptr;
     size_t fvekLen = 0;
+    uint32_t headerMethod = 0;
+    if (meta.size() >= 64 + 0x28) {
+        headerMethod = le32(meta.data() + 64 + 0x24);
+    }
     // Standard FVE metadata walk first; fall back to legacy entry layout only if absent.
-    if (meta.size() >= 64 + 12) {
-        uint32_t headerSize = le32(meta.data() + 64 + 8);
-        size_t pos = 64 + headerSize;
+    size_t pos = 0;
+    if (fveEntriesStart(meta, pos)) {
         while (pos + 8 <= meta.size()) {
             uint16_t esize = le16(meta.data() + pos);
             if (esize < 8 || pos + esize > meta.size()) break;
@@ -419,7 +413,7 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
     if (!fvekValue || fvekLen == 0) {
         scrubMemory(vmk.data(), vmk.size());
         result.error = "FVEK entry (0x0003) not found";
-        return result;
+        return false;
     }
 
     std::vector<uint8_t> fvekPlain;
@@ -428,21 +422,158 @@ BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string&
         scrubMemory(vmk.data(), vmk.size());
         scrubMemory(fvekPlain.data(), fvekPlain.size());
         result.error = "FVEK decrypt failed";
-        return result;
+        return false;
     }
     scrubMemory(vmk.data(), vmk.size());
 
     std::vector<uint8_t> fvek;
-    if (!parseDecryptedKey(fvekPlain, kKeyTypeFvek, fvek) || (fvek.size() != 32 && fvek.size() != 64)) {
+    uint32_t datumMethod = 0;
+    if (!parseDecryptedKey(fvekPlain, kKeyTypeFvek, fvek, &datumMethod) ||
+        (fvek.size() != 16 && fvek.size() != 32 && fvek.size() != 64)) {
         scrubMemory(fvekPlain.data(), fvekPlain.size());
         scrubMemory(fvek.data(), fvek.size());
         result.error = "FVEK parse failed";
-        return result;
+        return false;
     }
     scrubMemory(fvekPlain.data(), fvekPlain.size());
 
     result.fvek = std::move(fvek);
+    result.encryptionMethod = datumMethod != 0 ? datumMethod : headerMethod;
     result.success = true;
+    return true;
+}
+
+bool parseBekFile(const std::string& bekFilePath, uint8_t keyOut[32], uint8_t guidOut[16], bool& hasGuid) {
+    hasGuid = false;
+    std::ifstream f(utf8Path(bekFilePath), std::ios::binary);
+    if (!f) return false;
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (buf.size() < 32 || buf.size() > 65536) return false;
+    // Raw 32-byte key file fallback
+    if (buf.size() == 32) {
+        std::memcpy(keyOut, buf.data(), 32);
+        scrubMemory(buf.data(), buf.size());
+        return true;
+    }
+    // Standard Microsoft .BEK file: 48-byte header (size, version==1, headerSize==48, sizeCopy, 16B GUID, 16B meta)
+    // followed by FVE datum entries (kValueExternalKey 0x0009 containing nested kValueKey 0x0001, or direct kValueKey).
+    if (buf.size() >= 48) {
+        const uint32_t ver = le32(buf.data() + 4);
+        const uint32_t hdrSz = le32(buf.data() + 8);
+        if (ver == 1 && hdrSz >= 48 && hdrSz < buf.size()) {
+            std::memcpy(guidOut, buf.data() + 16, 16);
+            hasGuid = true;
+            bool found = false;
+            auto extractKeyDatum = [&](const uint8_t* p, size_t len) -> bool {
+                if (len >= 4 + 32) {
+                    std::memcpy(keyOut, p + 4, 32);
+                    return true;
+                }
+                return false;
+            };
+            walkNestedEntries(buf.data() + hdrSz, buf.size() - hdrSz,
+                              [&](uint16_t vtype, const uint8_t* vdata, size_t vlen) -> bool {
+                if (vtype == kValueKey && extractKeyDatum(vdata, vlen)) {
+                    found = true;
+                    return false;
+                }
+                if (vtype == kValueExternalKey && vlen >= 24) {
+                    walkNestedEntries(vdata + 24, vlen - 24,
+                                      [&](uint16_t nt, const uint8_t* nd, size_t nl) -> bool {
+                        if (nt == kValueKey && extractKeyDatum(nd, nl)) {
+                            found = true;
+                            return false;
+                        }
+                        return true;
+                    });
+                    if (found) return false;
+                }
+                return true;
+            });
+            scrubMemory(buf.data(), buf.size());
+            return found;
+        }
+    }
+    scrubMemory(buf.data(), buf.size());
+    return false;
+}
+
+BitLockerUnlockResult unlockWithProtector(DiskReader& reader, const std::string& passwordUtf8,
+                                          uint16_t protectType, uint64_t volumeOffsetBytes) {
+    BitLockerUnlockResult result;
+    if (passwordUtf8.empty()) {
+        result.error = "empty password";
+        return result;
+    }
+    // Recovery passwords are 48 digits in 8 groups of 6; the KDF hashes the
+    // digit string only. Users type (and the UI shows) groups joined by
+    // hyphens/spaces — strip those separators, then validate the shape.
+    std::string keyPhrase = passwordUtf8;
+    if (protectType == kProtectRecovery) {
+        keyPhrase = normalizeBitLockerRecoveryPassword(passwordUtf8);
+        if (keyPhrase.size() != 48) {
+            scrubMemory(keyPhrase.data(), keyPhrase.size());
+            result.error = "recovery password must be 48 digits";
+            return result;
+        }
+    }
+    std::vector<uint8_t> meta;
+    if (!readMetadata(reader, volumeOffsetBytes, meta)) {
+        scrubMemory(keyPhrase.data(), keyPhrase.size());
+        result.error = "FVE metadata not found";
+        return result;
+    }
+
+    std::vector<ProtectorMaterial> materials;
+    if (!collectProtectors(meta, protectType, materials)) {
+        scrubMemory(keyPhrase.data(), keyPhrase.size());
+        result.error = unsupportedProtectorHint(meta);
+        return result;
+    }
+
+    std::vector<uint8_t> vmk;
+    bool derivedAny = false;
+    bool decryptedAny = false;
+    for (const ProtectorMaterial& material : materials) {
+        uint8_t derived[32];
+        if (!deriveKeyFromPassword(keyPhrase, material, derived)) {
+            scrubMemory(derived, sizeof(derived));
+            continue;
+        }
+        derivedAny = true;
+
+        std::vector<uint8_t> vmkPlain;
+        const bool decOk = decryptProtectorBlob(derived, material, vmkPlain);
+        scrubMemory(derived, sizeof(derived));
+        if (!decOk) {
+            scrubMemory(vmkPlain.data(), vmkPlain.size());
+            continue;
+        }
+        decryptedAny = true;
+
+        std::vector<uint8_t> candVmk;
+        const bool unwrapped = parseDecryptedKey(vmkPlain, kKeyTypeVmk, candVmk) && candVmk.size() == 32;
+        scrubMemory(vmkPlain.data(), vmkPlain.size());
+        if (unwrapped) {
+            vmk = std::move(candVmk);
+            break;
+        }
+        scrubMemory(candVmk.data(), candVmk.size());
+    }
+    scrubMemory(keyPhrase.data(), keyPhrase.size());
+    if (vmk.size() != 32) {
+        if (!derivedAny) {
+            result.error = "password key derivation failed";
+        } else if (!decryptedAny) {
+            result.error = protectType == kProtectPassword ? "password rejected or corrupt VMK blob"
+                                                           : "recovery password rejected or corrupt clear-key blob";
+        } else {
+            result.error = "VMK unwrap failed";
+        }
+        return result;
+    }
+
+    finishUnwrapFvek(meta, vmk, result);
     return result;
 }
 
@@ -459,8 +590,11 @@ void deriveBitLockerPasswordKey(const std::string& passwordUtf8, const uint8_t s
 bool deriveBitLockerRecoveryKey(const std::string& recoveryDigits, const uint8_t salt[16],
                                 uint8_t out[32]) {
     if (!salt || !out) return false;
-    const std::string digits = normalizeBitLockerRecoveryPassword(recoveryDigits);
-    if (digits.size() != 48) return false;
+    std::string digits = normalizeBitLockerRecoveryPassword(recoveryDigits);
+    if (digits.size() != 48) {
+        scrubMemory(digits.data(), digits.size());
+        return false;
+    }
     uint8_t raw16[16];
     for (int g = 0; g < 8; ++g) {
         uint32_t groupVal = 0;
@@ -469,16 +603,19 @@ bool deriveBitLockerRecoveryKey(const std::string& recoveryDigits, const uint8_t
         }
         if ((groupVal % 11u) != 0) {
             scrubMemory(raw16, sizeof(raw16));
+            scrubMemory(digits.data(), digits.size());
             return false;
         }
         const uint32_t word = groupVal / 11u;
         if (word > 0xFFFFu) {
             scrubMemory(raw16, sizeof(raw16));
+            scrubMemory(digits.data(), digits.size());
             return false;
         }
         raw16[g * 2] = static_cast<uint8_t>(word & 0xFFu);
         raw16[g * 2 + 1] = static_cast<uint8_t>((word >> 8) & 0xFFu);
     }
+    scrubMemory(digits.data(), digits.size());
     uint8_t initialHash[32];
     crypto::sha256(raw16, sizeof(raw16), initialHash);
     scrubMemory(raw16, sizeof(raw16));
@@ -509,6 +646,155 @@ BitLockerUnlockResult unlockBitLockerWithRecoveryPassword(DiskReader& reader,
                                                           const std::string& passwordUtf8,
                                                           uint64_t volumeOffsetBytes) {
     return unlockWithProtector(reader, passwordUtf8, kProtectRecovery, volumeOffsetBytes);
+}
+
+BitLockerUnlockResult unlockBitLockerWithBekFile(DiskReader& reader, const std::string& bekFilePath,
+                                                 uint64_t volumeOffsetBytes) {
+    BitLockerUnlockResult result;
+    uint8_t bekKey[32]{};
+    uint8_t bekGuid[16]{};
+    bool hasGuid = false;
+    if (!parseBekFile(bekFilePath, bekKey, bekGuid, hasGuid)) {
+        result.error = "invalid or unreadable .BEK startup key file";
+        return result;
+    }
+    std::vector<uint8_t> meta;
+    if (!readMetadata(reader, volumeOffsetBytes, meta)) {
+        scrubMemory(bekKey, sizeof(bekKey));
+        result.error = "FVE metadata not found";
+        return result;
+    }
+    std::vector<ProtectorMaterial> materials;
+    if (!collectProtectors(meta, kProtectStartup, materials)) {
+        // Some volumes wrap external key protectors under recovery/clear-key types too; check all VMKs.
+        size_t pos = 0;
+        if (fveEntriesStart(meta, pos)) {
+            while (pos + 8 <= meta.size()) {
+                uint16_t esize = le16(meta.data() + pos);
+                if (esize < 8 || pos + esize > meta.size()) break;
+                uint16_t vtype = le16(meta.data() + pos + 4);
+                const uint8_t* vdata = meta.data() + pos + 8;
+                size_t vlen = esize - 8;
+                if (vtype == kValueVmk && vlen >= 28) {
+                    ProtectorMaterial mat;
+                    if (parseVmkProperties(vdata + 28, vlen - 28, kProtectStartup, mat)) {
+                        materials.push_back(mat);
+                    }
+                }
+                pos += esize;
+            }
+        }
+    }
+    std::vector<uint8_t> vmk;
+    for (const ProtectorMaterial& mat : materials) {
+        std::vector<uint8_t> plain;
+        if (!decryptAesCcmValue(bekKey, mat.aesBlob, mat.aesBlobLen, plain) &&
+            !decryptKeyBlob(bekKey, mat.aesBlob, mat.aesBlobLen, plain)) {
+            scrubMemory(plain.data(), plain.size());
+            continue;
+        }
+        std::vector<uint8_t> cand;
+        const bool ok = parseDecryptedKey(plain, kKeyTypeVmk, cand) && cand.size() == 32;
+        scrubMemory(plain.data(), plain.size());
+        if (ok) {
+            vmk = std::move(cand);
+            break;
+        }
+        scrubMemory(cand.data(), cand.size());
+    }
+    scrubMemory(bekKey, sizeof(bekKey));
+    if (vmk.size() != 32) {
+        result.error = ".BEK startup key rejected or no matching protector";
+        return result;
+    }
+    finishUnwrapFvek(meta, vmk, result);
+    return result;
+}
+
+BitLockerUnlockResult unlockBitLockerWithClearKey(DiskReader& reader, uint64_t volumeOffsetBytes) {
+    BitLockerUnlockResult result;
+    std::vector<uint8_t> meta;
+    if (!readMetadata(reader, volumeOffsetBytes, meta)) {
+        result.error = "FVE metadata not found";
+        return result;
+    }
+    std::vector<uint8_t> vmk;
+    size_t pos = 0;
+    if (fveEntriesStart(meta, pos)) {
+        while (pos + 8 <= meta.size()) {
+            uint16_t esize = le16(meta.data() + pos);
+            if (esize < 8 || pos + esize > meta.size()) break;
+            uint16_t vtype = le16(meta.data() + pos + 4);
+            const uint8_t* vdata = meta.data() + pos + 8;
+            size_t vlen = esize - 8;
+            if (vtype == kValueVmk && vlen >= 28) {
+                const uint16_t prot = le16(vdata + 26);
+                if (prot == kProtectClearKey) {
+                    walkNestedEntries(vdata + 28, vlen - 28,
+                                      [&](uint16_t nt, const uint8_t* nd, size_t nl) -> bool {
+                        if (nt == kValueKey && nl >= 4 + 32) {
+                            vmk.assign(nd + 4, nd + 4 + 32);
+                            return false;
+                        }
+                        if (nt == kValueAesCcm && nl >= 32) {
+                            // Clear-key entry storing an unencrypted nested VMK datum directly
+                            std::vector<uint8_t> nested(nd, nd + nl);
+                            std::vector<uint8_t> cand;
+                            const bool ok = parseDecryptedKey(nested, kKeyTypeVmk, cand) && cand.size() == 32;
+                            scrubMemory(nested.data(), nested.size());
+                            if (ok) {
+                                vmk = std::move(cand);
+                                return false;
+                            }
+                            scrubMemory(cand.data(), cand.size());
+                        }
+                        return true;
+                    });
+                    if (vmk.size() == 32) break;
+                }
+            }
+            pos += esize;
+        }
+    }
+    if (vmk.size() != 32) {
+        result.error = "BitLocker clear-key protector not found";
+        return result;
+    }
+    finishUnwrapFvek(meta, vmk, result);
+    return result;
+}
+
+bool applyBitLockerFvek(DiskReader& reader, const BitLockerUnlockResult& unlocked,
+                        uint64_t volumeOffsetBytes) {
+    if (!unlocked.success || unlocked.fvek.empty()) return false;
+    DiskReader::DiskCipherMode mode = DiskReader::DiskCipherMode::Xts;
+    switch (unlocked.encryptionMethod) {
+        case 1:
+        case 0x8000:
+            mode = DiskReader::DiskCipherMode::BitLockerAes128CbcElephant;
+            break;
+        case 2:
+        case 0x8001:
+            mode = DiskReader::DiskCipherMode::BitLockerAes256CbcElephant;
+            break;
+        case 3:
+        case 0x8002:
+            mode = DiskReader::DiskCipherMode::BitLockerAes128Cbc;
+            break;
+        case 4:
+        case 0x8003:
+            mode = DiskReader::DiskCipherMode::BitLockerAes256Cbc;
+            break;
+        default:
+            mode = (unlocked.fvek.size() == 16) ? DiskReader::DiskCipherMode::BitLockerAes128Cbc
+                                                : DiskReader::DiskCipherMode::Xts;
+            break;
+    }
+    if (!reader.setBitLockerFvek(unlocked.fvek.data(), unlocked.fvek.size(), mode)) {
+        return false;
+    }
+    if (volumeOffsetBytes > 0) reader.setXtsDecryptFrom(volumeOffsetBytes);
+    return true;
 }
 
 } // namespace byteback

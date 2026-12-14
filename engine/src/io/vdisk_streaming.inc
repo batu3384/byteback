@@ -15,6 +15,8 @@ constexpr size_t kTableLruCapacity = 64;
 // Fixed-capacity LRU for byte tables (VMDK grain tables, QCOW2 L2 tables).
 class TableLru {
 public:
+    explicit TableLru(size_t cap = kTableLruCapacity) : cap_(cap ? cap : 1) {}
+
     const std::vector<uint8_t>* get(uint64_t key) {
         auto it = map_.find(key);
         if (it == map_.end()) return nullptr;
@@ -110,13 +112,16 @@ private:
         return true;
     }
 
-    const std::vector<uint8_t>* grainTable(uint64_t gtIdx) {
+    const std::vector<uint8_t>* grainTable(uint64_t gtIdx, bool& ioErr) {
+        ioErr = false;
         if (const auto* cached = gtCache_.get(gtIdx)) return cached;
         if (gtIdx >= gd_.size()) return nullptr;
         const uint32_t gtSector = gd_[static_cast<size_t>(gtIdx)];
         if (gtSector == 0) return nullptr;
         std::vector<uint8_t> table(static_cast<size_t>(gtesPerGt_) * 4, 0);
         if (!backing_->read(static_cast<uint64_t>(gtSector) * 512ull, table.data(), table.size())) {
+            lastErr_ = backing_->lastError();
+            ioErr = true;
             return nullptr;
         }
         gtCache_.put(gtIdx, std::move(table));
@@ -127,7 +132,9 @@ private:
         const uint64_t gtIdx = grainIdx / gtesPerGt_;
         const uint32_t gteIdx = static_cast<uint32_t>(grainIdx % gtesPerGt_);
         const uint64_t pos = grainIdx * grainBytes_ + inGrain;
-        const auto* table = grainTable(gtIdx);
+        bool ioErr = false;
+        const auto* table = grainTable(gtIdx, ioErr);
+        if (ioErr) return false;
         if (!table) return readZeroOrParent(pos, buf, len);
         if (static_cast<size_t>(gteIdx) * 4 + 4 > table->size()) return readZeroOrParent(pos, buf, len);
         const uint32_t grainSector = readLe32(table->data() + static_cast<size_t>(gteIdx) * 4);
@@ -144,8 +151,9 @@ private:
             }
             return true;
         }
-        // StreamOptimized compressed grain: 12-byte marker, deflate length @+8.
-        if (grainCacheKey_ != grainIdx) {
+        // StreamOptimized compressed grain: 32-slot LRU cache absorbs random MFT/cluster seeks.
+        const std::vector<uint8_t>* cached = grainCache_.get(grainIdx);
+        if (!cached) {
             uint8_t marker[12]{};
             if (!backing_->read(srcOff, marker, sizeof(marker))) {
                 lastErr_ = "VMDK compressed grain marker unreadable";
@@ -161,16 +169,18 @@ private:
                 lastErr_ = "VMDK compressed grain data unreadable";
                 return false;
             }
-            grainCache_.assign(static_cast<size_t>(grainBytes_), 0);
+            std::vector<uint8_t> grain(static_cast<size_t>(grainBytes_), 0);
             size_t produced = 0;
-            if (!inflateZlibRaw(zbuf.data(), zlen, grainCache_.data(), grainCache_.size(), false,
+            if (!inflateZlibRaw(zbuf.data(), zlen, grain.data(), grain.size(), false,
                                 &produced)) {
                 lastErr_ = "VMDK compressed grain inflate failed";
                 return false;
             }
-            grainCacheKey_ = grainIdx;
+            grainCache_.put(grainIdx, std::move(grain));
+            cached = grainCache_.get(grainIdx);
+            if (!cached) return false;
         }
-        std::memcpy(buf, grainCache_.data() + inGrain, len);
+        std::memcpy(buf, cached->data() + inGrain, len);
         return true;
     }
 
@@ -183,8 +193,7 @@ private:
     bool zeroGrain_ = false;
     std::unique_ptr<ByteSource> parent_;
     TableLru gtCache_;
-    uint64_t grainCacheKey_ = UINT64_MAX;
-    std::vector<uint8_t> grainCache_;
+    TableLru grainCache_{32};
     std::string lastErr_;
 };
 
@@ -439,44 +448,46 @@ public:
 
 private:
     bool readCompressedRun(const DmgStreamRun& run, uint64_t inRun, uint8_t* buf, size_t len) {
-        if (runCacheKey_ != run.virtOff) {
+        const std::vector<uint8_t>* cached = runCache_.get(run.virtOff);
+        if (!cached) {
+            if (run.compLen == 0 || run.compLen > (64ull << 20) || run.lenBytes > (64ull << 20)) {
+                lastErr_ = "UDIF run too large to decompress";
+                return false;
+            }
             std::vector<uint8_t> cbuf(static_cast<size_t>(run.compLen));
             if (!backing_->read(run.srcOff, cbuf.data(), cbuf.size())) {
                 lastErr_ = "UDIF run data unreadable";
                 return false;
             }
-            if (run.lenBytes > (64ull << 20)) {
-                lastErr_ = "UDIF run too large to decompress";
-                return false;
-            }
-            runCache_.assign(static_cast<size_t>(run.lenBytes), 0);
+            std::vector<uint8_t> dec(static_cast<size_t>(run.lenBytes), 0);
             bool ok = false;
             size_t produced = 0;
             if (run.type == kDmgZlib) {
-                ok = dmgZlibInflate(cbuf.data(), cbuf.size(), runCache_.data(), runCache_.size(),
+                ok = dmgZlibInflate(cbuf.data(), cbuf.size(), dec.data(), dec.size(),
                                     &produced);
             } else if (run.type == kDmgBzip2) {
-                ok = dmgBzip2Decompress(cbuf.data(), cbuf.size(), runCache_.data(), runCache_.size(),
+                ok = dmgBzip2Decompress(cbuf.data(), cbuf.size(), dec.data(), dec.size(),
                                         &produced);
             } else if (run.type == kDmgAdc) {
-                ok = adcDecompress(cbuf.data(), cbuf.size(), runCache_.data(), runCache_.size(),
+                ok = adcDecompress(cbuf.data(), cbuf.size(), dec.data(), dec.size(),
                                    &produced);
             }
             if (!ok || produced == 0) {
                 lastErr_ = "UDIF run decompress failed";
                 return false;
             }
-            runCacheKey_ = run.virtOff;
+            runCache_.put(run.virtOff, std::move(dec));
+            cached = runCache_.get(run.virtOff);
+            if (!cached) return false;
         }
-        std::memcpy(buf, runCache_.data() + inRun, len);
+        std::memcpy(buf, cached->data() + inRun, len);
         return true;
     }
 
     std::unique_ptr<ByteSource> backing_;
     uint64_t virtBytes_ = 0;
     std::vector<DmgStreamRun> runs_;
-    uint64_t runCacheKey_ = UINT64_MAX;
-    std::vector<uint8_t> runCache_;
+    TableLru runCache_{16};
     std::string lastErr_;
 };
 

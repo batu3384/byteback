@@ -58,6 +58,30 @@ std::vector<VolumeIdentity> collectVolumeIdentities(DiskReader& reader) {
     };
 
     addAt(0, diskBytes);
+    // Optical discs (ISO9660 / UDF): derive a stable non-zero FNV-1a identity
+    // from the Primary Volume Descriptor at byte offset 32768 (sector 16 * 2048).
+    if (diskBytes >= 34816ull) {
+        std::vector<uint8_t> pvd(2048, 0);
+        if (reader.readBytes(32768ull, 2048u, pvd.data()).success) {
+            const bool isIso = (pvd[0] == 0x01 && std::memcmp(pvd.data() + 1, "CD001", 5) == 0);
+            const bool isUdf = (std::memcmp(pvd.data() + 1, "BEA01", 5) == 0 ||
+                                std::memcmp(pvd.data() + 1, "NSR02", 5) == 0 ||
+                                std::memcmp(pvd.data() + 1, "NSR03", 5) == 0);
+            if (isIso || isUdf) {
+                uint64_t h = 14695981039346656037ULL;
+                for (size_t i = 0; i < pvd.size(); ++i) {
+                    h ^= pvd[i];
+                    h *= 1099511628211ULL;
+                }
+                if (h == 0) h = 1;
+                VolumeIdentity id;
+                id.serial = h;
+                id.sizeBytes = diskBytes;
+                id.offsetBytes = 32768ull;
+                out.push_back(id);
+            }
+        }
+    }
     PartitionScanner parts(&reader);
     auto all = parts.parseMBR();
     auto gpt = parts.parseGPT();

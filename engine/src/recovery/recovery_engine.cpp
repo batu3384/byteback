@@ -226,7 +226,8 @@ struct ReconParams {
     // contiguous carves — then srcByteOff+mdatPayloadOff is the single piece.
     struct Chunk { uint64_t diskOff; uint32_t len; };
     std::vector<Chunk> chunks;
-    bool hevc = false;
+    carver::CodecProfile::Codec codec = carver::CodecProfile::Avc;
+    std::string proresFourcc = "apcn";
 };
 
 bool parseReconJson(const std::string& j, ReconParams& p) {
@@ -245,7 +246,17 @@ bool parseReconJson(const std::string& j, ReconParams& p) {
     p.height = static_cast<uint32_t>(v);
     if (numberAfter("timescale", v)) p.timescale = static_cast<uint32_t>(v);
     if (numberAfter("frameDuration", v)) p.frameDuration = static_cast<uint32_t>(v);
-    p.hevc = j.find("\"codec\":\"hevc\"") != std::string::npos;
+    if (j.find("\"codec\":\"hevc\"") != std::string::npos) p.codec = carver::CodecProfile::Hevc;
+    else if (j.find("\"codec\":\"prores\"") != std::string::npos) p.codec = carver::CodecProfile::ProRes;
+    else if (j.find("\"codec\":\"mjpeg\"") != std::string::npos) p.codec = carver::CodecProfile::Mjpeg;
+    else p.codec = carver::CodecProfile::Avc;
+    {
+        const std::string pfKey = "\"proresFourcc\":\"";
+        const size_t ps = j.find(pfKey);
+        if (ps != std::string::npos && ps + pfKey.size() + 4 <= j.size()) {
+            p.proresFourcc = j.substr(ps + pfKey.size(), 4);
+        }
+    }
     if (!numberAfter("srcByteOff", p.srcByteOff)) return false;
     if (!numberAfter("mdatPayloadOff", p.mdatPayloadOff)) return false;
 
@@ -305,13 +316,14 @@ bool parseReconJson(const std::string& j, ReconParams& p) {
             cc = end + 1;
             const uint64_t l = std::strtoull(cc, &end, 10);
             if (end == cc) break;
-            if (l == 0 || l > (64ull << 20)) return false;
+            if (l == 0 || l > (256ull << 20)) return false;
             p.chunks.push_back({d, static_cast<uint32_t>(l)});
             while (*cc && *cc != (char)0x5d) ++cc;
             if (*cc == (char)0x5d) ++cc;
         }
     }
-    return !p.frames.empty() && !p.spsPps.empty();
+    const bool needsSps = (p.codec == carver::CodecProfile::Avc || p.codec == carver::CodecProfile::Hevc);
+    return !p.frames.empty() && (!needsSps || !p.spsPps.empty());
 }
 
 // Read `len` bytes of the logical stream at `logicalOff`. Fragmented
@@ -357,32 +369,18 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
         return result;
     }
 
-    // Re-read every frame from the source into one packed payload.
-    // shortcut: bounded by the 64 MiB scan-time analysis cap, so memory is
-    // bounded too. upgrade: stream through a small ring buffer.
+    // Stream frames directly from source disk into [ftyp][64-bit mdat][moov]
+    // without allocating the whole video in RAM (supports multi-GiB 4K/60fps clips).
     uint64_t totalLen = 0;
     for (const auto& f : params.frames) totalLen += f.len;
-    if (totalLen == 0 || totalLen > (128ull << 20)) {
+    if (totalLen == 0 || totalLen > (64ull << 30)) {
         result.error = "reconstruction size out of bounds";
         return result;
     }
-    std::vector<uint8_t> payload;
-    payload.reserve(static_cast<size_t>(totalLen));
-    for (const auto& f : params.frames) {
-        if (isRunning && !(*isRunning)) {
-            result.error = "cancelled";
-            return result;
-        }
-        const size_t at = payload.size();
-        payload.resize(at + f.len);
-        if (!readLogicalStream(reader, params, f.off, f.len, payload.data() + at)) {
-            result.error = "source read failed during reconstruction";
-            return result;
-        }
-    }
 
     carver::CodecProfile profile;
-    profile.codec = params.hevc ? carver::CodecProfile::Hevc : carver::CodecProfile::Avc;
+    profile.codec = params.codec;
+    profile.proresFourcc = params.proresFourcc;
     profile.width = params.width;
     profile.height = params.height;
     profile.timescale = params.timescale;
@@ -390,22 +388,14 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
     profile.spsPps = params.spsPps;
 
     std::vector<carver::VideoFrame> frames;
-    uint64_t packedOff = 0;
+    frames.reserve(params.frames.size());
     for (const auto& f : params.frames) {
         carver::VideoFrame vf;
-        vf.offset = packedOff;
+        vf.offset = f.off;
         vf.length = f.len;
         vf.keyframe = f.key;
         vf.track = f.track;
         frames.push_back(vf);
-        packedOff += f.len;
-    }
-
-    carver::VideoReconstructor rec;
-    const auto movie = rec.assembleMovie(profile, frames, payload);
-    if (movie.empty()) {
-        result.error = "movie assembly failed";
-        return result;
     }
 
     std::filesystem::create_directories(utf8Path(destDir));
@@ -415,23 +405,58 @@ RecoveryResult recoverReconstructedVideo(DiskReader& reader, const FileRecord& r
         result.error = "Could not open destination file: " + result.destPath;
         return result;
     }
+
     crypto::Md5 md5ctx;
     crypto::Sha256 sha256ctx;
-    md5ctx.update(movie.data(), movie.size());
-    sha256ctx.update(movie.data(), movie.size());
-    outFile.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+    uint64_t streamedBytes = 0;
+    bool cancelled = false;
+    bool readErr = false;
+    bool writeErr = false;
+
+    carver::VideoReconstructor rec;
+    uint64_t writtenTotal = 0;
+    const bool assembled = rec.assembleMovieStreaming(
+        profile, frames,
+        [&](const carver::VideoFrame& vf, std::vector<uint8_t>& buf) -> bool {
+            if (isRunning && !(*isRunning)) { cancelled = true; return false; }
+            buf.resize(vf.length);
+            if (!readLogicalStream(reader, params, vf.offset, vf.length, buf.data())) {
+                readErr = true;
+                return false;
+            }
+            return true;
+        },
+        [&](const uint8_t* data, size_t len) -> bool {
+            if (isRunning && !(*isRunning)) { cancelled = true; return false; }
+            outFile.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+            if (!outFile.good()) { writeErr = true; return false; }
+            md5ctx.update(data, len);
+            sha256ctx.update(data, len);
+            streamedBytes += len;
+            if (onProgress && (streamedBytes % (1u << 20) < len)) {
+                onProgress(std::min<uint64_t>(streamedBytes, totalLen), totalLen);
+            }
+            return true;
+        },
+        &writtenTotal);
+
     outFile.flush();
-    const bool writeFailed = !outFile.good();
+    const bool writeFailed = writeErr || !outFile.good();
     outFile.close();
-    if (writeFailed || outFile.fail()) {
-        result.error = "destination write failed";
+    if (!assembled || writeFailed || outFile.fail()) {
+        std::error_code ec;
+        std::filesystem::remove(utf8Path(result.destPath), ec);
+        if (cancelled) result.error = "cancelled";
+        else if (readErr) result.error = "source read failed during reconstruction";
+        else if (writeFailed) result.error = "destination write failed";
+        else result.error = "movie assembly failed";
         return result;
     }
     result.success = true;
-    result.bytesRecovered = movie.size();
+    result.bytesRecovered = writtenTotal;
     result.md5Hash = md5ctx.finalHex();
     result.sha256Hash = sha256ctx.finalHex();
-    if (onProgress) onProgress(movie.size(), movie.size());
+    if (onProgress) onProgress(writtenTotal, writtenTotal);
     return result;
 }
 
@@ -800,39 +825,45 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             const uint64_t fullSpan = run.sectorCount * static_cast<uint64_t>(sectorSize);
             const uint64_t physBytes = fullSpan > skip ? fullSpan - skip : 0;
             const uint64_t logicalCap = std::min<uint64_t>(runSizeBytes, totalBytes - bytesWritten);
-            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX) break;
-            std::vector<uint8_t> phys(static_cast<size_t>(physBytes));
-            resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
-                          phys.data(), sectorSize, result.zeroFilled);
             const uint8_t* vek = reader.apfsVek();
-            // runOffsetBytes already carries skip, so the first read byte is
-            // (skip) into the extent: the tweak advances by whole 512-units.
-            // APFS runs are always extent-aligned (byteOffset stays 0), so a
-            // non-aligned skip cannot occur here; an aligned one shifts units.
-            const uint64_t unitShift = skip / 512;
-            if (vek && (skip % 512) == 0) {
-                uint64_t uno = run.apfsCryptoId + unitShift;
-                for (size_t k = 0; k + 512 <= phys.size(); k += 512, ++uno) {
-                    uint8_t tweak[16] = {};
-                    for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(uno >> (8 * i));
-                    crypto::xtsAes128Crypt(vek, tweak, phys.data() + k, phys.data() + k, 512, false);
+            uint64_t uno = run.apfsCryptoId + (skip / 512);
+            constexpr uint32_t kApfsChunkBytes = 1u << 20; // 1 MiB, multiple of 512 and 4096
+            std::vector<uint8_t> chunkBuf;
+            uint64_t donePhys = 0;
+            uint64_t doneLogical = 0;
+            while (doneLogical < logicalCap && donePhys < physBytes) {
+                const uint32_t readLen = static_cast<uint32_t>(
+                    std::min<uint64_t>(kApfsChunkBytes, physBytes - donePhys));
+                chunkBuf.resize(readLen);
+                resilientRead(reader, runOffsetBytes + donePhys, readLen,
+                              chunkBuf.data(), sectorSize, result.zeroFilled);
+                if (vek && (skip % 512) == 0) {
+                    for (size_t k = 0; k + 512 <= chunkBuf.size(); k += 512, ++uno) {
+                        uint8_t tweak[16] = {};
+                        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(uno >> (8 * i));
+                        crypto::xtsAes128Crypt(vek, tweak, chunkBuf.data() + k, chunkBuf.data() + k, 512, false);
+                    }
+                } else {
+                    std::fill(chunkBuf.begin(), chunkBuf.end(), uint8_t{0});
+                    result.zeroFilled = true;
                 }
-            } else {
-                std::fill(phys.begin(), phys.end(), uint8_t{0});
+                const size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap - doneLogical, chunkBuf.size()));
+                const uint8_t* emitBase = chunkBuf.data();
+                if (result.allZeros &&
+                    std::any_of(emitBase, emitBase + emit, [](uint8_t b) { return b != 0; }))
+                    result.allZeros = false;
+                outFile.write(reinterpret_cast<const char*>(emitBase),
+                              static_cast<std::streamsize>(emit));
+                if (!outFile.good()) break;
+                md5ctx.update(emitBase, emit);
+                sha256ctx.update(emitBase, emit);
+                bytesWritten += emit;
+                runBytesRead += emit;
+                doneLogical += emit;
+                donePhys += readLen;
+                if (onProgress) onProgress(bytesWritten, totalBytes);
             }
-            const size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, phys.size()));
-            const uint8_t* emitBase = phys.data();
-            if (result.allZeros &&
-                std::any_of(emitBase, emitBase + emit, [](uint8_t b) { return b != 0; }))
-                result.allZeros = false;
-            outFile.write(reinterpret_cast<const char*>(emitBase),
-                          static_cast<std::streamsize>(emit));
             if (!outFile.good()) break;
-            md5ctx.update(emitBase, emit);
-            sha256ctx.update(emitBase, emit);
-            bytesWritten += emit;
-            runBytesRead += emit;
-            if (onProgress) onProgress(bytesWritten, totalBytes);
             continue;
         }
 
@@ -849,7 +880,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             // logical size comes straight from the run, not payloadBytes.
             const uint64_t logicalSize = run.byteCount > 0 ? run.byteCount : runSizeBytes;
             const uint64_t logicalCap = std::min<uint64_t>(logicalSize, totalBytes - bytesWritten);
-            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX) break;
+            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX || logicalSize > (64ull << 20)) break;
             std::vector<uint8_t> phys(static_cast<size_t>(physBytes));
             resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
                           phys.data(), sectorSize, result.zeroFilled);
@@ -858,6 +889,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 if (!btrfs::btrfsInflateExtent(run.btrfsCompression, phys.data(), phys.size(),
                                                logical, static_cast<size_t>(logicalSize))) {
                     logical.assign(static_cast<size_t>(logicalSize), 0);
+                    result.zeroFilled = true;
                 }
             } else if (run.zfsCodec != zfs::kCompOff && run.zfsCodec != zfs::kCompOn) {
                 if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
@@ -865,6 +897,7 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                     // inflation failed: emit zeros for the logical span rather
                     // than corrupt bytes — a partial file beats a lying one.
                     logical.assign(static_cast<size_t>(logicalSize), 0);
+                    result.zeroFilled = true;
                 }
             } else {
                 // uncompressed zfs block: physical image IS the logical bytes

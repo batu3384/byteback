@@ -109,6 +109,24 @@ BB_ASSERT_EXACT_SIGNATURE(bb_recover_files, bb_recover_files_fn);
 using bb_recover_cancel_fn = void (*)(bb_scan_session*);
 BB_ASSERT_EXACT_SIGNATURE(bb_recover_cancel, bb_recover_cancel_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_last_error, bb_last_error_fn);
+using bb_set_signature_overlay_fn = int (*)(const char*);
+using bb_signature_stats_fn = int (*)(uint32_t*, uint32_t*, uint32_t*);
+using bb_repair_media_file_fn = int (*)(const char*, const char*, const char*, char*, size_t);
+using bb_list_vss_snapshots_fn = int (*)(const char*, bb_vss_snapshot_info*, uint32_t, uint32_t*);
+using bb_set_efs_pfx_fn = int (*)(const char*, const char*);
+using bb_set_nsrl_db_fn = int (*)(const char*, uint64_t*);
+using bb_nsrl_check_md5_fn = int (*)(const char*);
+using bb_repair_partition_table_preview_fn = int (*)(const char*, char*, size_t);
+using bb_clone_disk_raw_fn = bb_image_job* (*)(const char*, const char*, int, bb_image_progress_cb, void*);
+BB_ASSERT_EXACT_SIGNATURE(bb_set_signature_overlay, bb_set_signature_overlay_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_signature_stats, bb_signature_stats_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_repair_media_file, bb_repair_media_file_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_list_vss_snapshots, bb_list_vss_snapshots_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_set_efs_pfx, bb_set_efs_pfx_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_set_nsrl_db, bb_set_nsrl_db_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_nsrl_check_md5, bb_nsrl_check_md5_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_repair_partition_table_preview, bb_repair_partition_table_preview_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_clone_disk_raw, bb_clone_disk_raw_fn);
 
 #undef BB_ASSERT_EXACT_SIGNATURE
 
@@ -173,6 +191,7 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(offsetof(bb_recover_result, status), 8u);
     EXPECT_EQ(offsetof(bb_recover_result, path), 12u);
     EXPECT_EQ(offsetof(bb_recover_result, error), 1036u);
+    EXPECT_EQ(offsetof(bb_recover_result, repaired), 1292u);
 
     EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_COMPLETED), 1);
     EXPECT_EQ(static_cast<int>(BB_SCAN_EVENT_STOPPED), 2);
@@ -189,6 +208,20 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(sizeof(bb_file_filter), 80u);
     EXPECT_EQ(sizeof(bb_folder_entry), 528u);
     EXPECT_EQ(sizeof(bb_timeline_event), 432u);
+    EXPECT_EQ(sizeof(bb_smart_attribute_info), 80u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, flags), 4u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, raw_value), 8u);
+    EXPECT_EQ(offsetof(bb_smart_attribute_info, name), 16u);
+    EXPECT_EQ(sizeof(bb_drive_health_info), 2624u);
+    EXPECT_EQ(offsetof(bb_drive_health_info, verdict), 176u);
+    EXPECT_EQ(offsetof(bb_drive_health_info, attributes), 224u);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_UNKNOWN), 0);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_OK), 1);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_WARNING), 2);
+    EXPECT_EQ(static_cast<int>(BB_DRIVE_HEALTH_FAILING), 3);
+    EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_BEK), 7);
+    EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_CLEARKEY), 8);
+    EXPECT_EQ(sizeof(bb_vss_snapshot_info), 408u);
 
     // The enums cross the ABI inside bb_recover_result and the event
     // callback; their representation must stay int-sized.

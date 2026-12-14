@@ -1,6 +1,6 @@
 // Expert-view reads that take no scan session: the partition table of a source,
 // a signature search for lost partitions, and the SMART health of a physical
-// drive. The health query is Windows-only.
+// drive.
 #include "byteback_api.h"
 #include "api_common.h"
 #include "api_session.h"
@@ -9,13 +9,18 @@
 #include "byteback_io.h"
 #include "byteback_smart.h"
 #include "forensic/hex_templates.h"
+#include "forensic/nsrl_lookup.h"
+#include "fs/ntfs_efs_dedup.h"
 #include "fs/partition_scanner.h"
 #include "fs/raid_detect.h"
 #include "fs/virtual_raid.h"
+#include "fs/vss_raw.h"
+#include "fs/vss_scanner.h"
 #include "math/entropy_calculator.h"
 #include "recovery/path_util.h"
 #include "search/hex_search.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +28,17 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
 
 using byteback::api::setError;
 
@@ -140,7 +156,8 @@ int bb_raid_detect(const char* const* source_ids, int count, bb_raid_info* out) 
 
 int bb_raid_detect_ex(const char* const* source_ids, int count, bb_raid_layout_report* report) {
     bb_raid_info* out = report ? &report->best : nullptr;
-    if (!source_ids || !out || count < 2 || count > 16) {
+    constexpr int kMaxDetectMembers = static_cast<int>(sizeof(out->member_order) / sizeof(out->member_order[0]));
+    if (!source_ids || !out || count < 2 || count > kMaxDetectMembers) {
         setError("bb_raid_detect: needs 2 to 16 members");
         return -1;
     }
@@ -170,7 +187,7 @@ int bb_raid_detect_ex(const char* const* source_ids, int count, bb_raid_layout_r
         }
     }
     byteback::RaidGeometry geometry;
-    for (int i = 0; i < count; ++i) out->member_order[i] = i;
+    for (int i = 0; i < count && i < kMaxDetectMembers; ++i) out->member_order[i] = i;
     if (!byteback::detectRaidGeometry(members, geometry)) {
         return 0;
     }
@@ -187,7 +204,9 @@ int bb_raid_detect_ex(const char* const* source_ids, int count, bb_raid_layout_r
         report->stripe_candidates[report->stripe_candidate_count++] = stripe;
     }
     // An empty memberOrder means the input order is already the assembled order.
-    for (size_t i = 0; i < geometry.memberOrder.size() && i < static_cast<size_t>(count); ++i) {
+    for (size_t i = 0; i < geometry.memberOrder.size() &&
+                       i < static_cast<size_t>(count) &&
+                       i < static_cast<size_t>(kMaxDetectMembers); ++i) {
         out->member_order[i] = static_cast<int>(geometry.memberOrder[i]);
     }
     return 0;
@@ -199,10 +218,10 @@ int bb_raid_preview_candidate(const char* const* source_ids, int count,
                               const int* order, uint64_t read_offset,
                               uint32_t read_len, uint8_t* out_buf,
                               uint32_t* out_len, int* out_fs_confirmed) {
-    if (!source_ids || count < 2 || count > 16 || !out_buf || !out_len ||
+    if (!source_ids || count < 2 || count > 64 || !out_buf || !out_len ||
         stripe_bytes < 512 || stripe_bytes > (1ULL << 20) || (stripe_bytes & (stripe_bytes - 1)) != 0 ||
         offset_sectors > UINT64_MAX / 512ULL ||
-        level < 0 || level > 6 || algorithm < 0 || algorithm > 3) {
+        level < 0 || level > 9 || algorithm < 0 || algorithm > 3) {
         setError("bb_raid_preview_candidate: invalid argument");
         return -1;
     }
@@ -370,9 +389,15 @@ static bb_image_job* imageStartImpl(const char* source_id, const char* dest_path
     bb_image_job* raw = job.get();
     job->imager = std::make_unique<byteback::DiskImager>();
     job->imager->setAllowResume(allow_resume != 0);
-    if (v2 != nullptr && format == BB_IMAGE_RAW) {
-        job->imager->setRescueOptions(v2->reverse_pass != 0, v2->max_retries,
-                                      v2->mapfile_path[0] != '\0' ? v2->mapfile_path : "");
+    if (v2 != nullptr) {
+        if (v2->read_timeout_ms > 0) {
+            job->imager->setReadTimeoutMs(static_cast<uint32_t>(v2->read_timeout_ms));
+            if (sourceReader) sourceReader->setReadTimeoutMs(static_cast<uint32_t>(v2->read_timeout_ms));
+        }
+        if (format == BB_IMAGE_RAW) {
+            job->imager->setRescueOptions(v2->reverse_pass != 0, v2->max_retries,
+                                          v2->mapfile_path[0] != '\0' ? v2->mapfile_path : "");
+        }
     }
     // The completion tick can fire while bb_image_destroy is already inside
     // ~DiskImager's join. libc++ unique_ptr destruction nulls its pointer
@@ -591,7 +616,8 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
     std::memset(out, 0, sizeof(*out));
     out->is_ssd = -1;
     out->percentage_used = -1;
-#ifdef _WIN32
+    out->available_spare = -1;
+    out->available_spare_threshold = -1;
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
@@ -615,9 +641,281 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
     out->is_ssd = st.seekPenaltyKnown ? (st.isSsd ? 1 : 0) : -1;
     out->is_nvme = st.isNvme ? 1 : 0;
     out->percentage_used = st.percentageUsed;
+    out->verdict = static_cast<bb_drive_health_verdict>(st.healthVerdict);
+    out->available_spare = st.availableSpare;
+    out->available_spare_threshold = st.availableSpareThreshold;
+    out->critical_warning = st.criticalWarning;
+    out->unsafe_shutdowns = st.unsafeShutdowns;
+    out->media_errors = st.mediaErrors;
+    out->total_bytes_written = st.totalBytesWritten;
+
+    const size_t attrCount = std::min<size_t>(st.attributes.size(), BB_SMART_MAX_ATTRIBUTES);
+    out->attribute_count = static_cast<uint32_t>(attrCount);
+    for (size_t i = 0; i < attrCount; ++i) {
+        const byteback::SmartAttribute& src = st.attributes[i];
+        bb_smart_attribute_info& dst = out->attributes[i];
+        dst.id = src.id;
+        dst.value = src.value;
+        dst.worst = src.worst;
+        dst.threshold = src.threshold;
+        dst.flags = src.flags;
+        dst.is_prefailure = src.preFailure ? 1 : 0;
+        dst.raw_value = src.rawValue;
+        copyText(dst.name, sizeof(dst.name), src.name);
+    }
     return 0;
-#else
-    setError("bb_drive_health: SMART health is only available on Windows");
-    return -1;
+}
+
+namespace {
+std::mutex g_nsrlMutex;
+forensic::NsrlLookup g_nsrlLookup;
+} // namespace
+
+int bb_list_vss_snapshots(const char* source_id, bb_vss_snapshot_info* out,
+                          uint32_t max_count, uint32_t* count) {
+    if (!out || !count || max_count == 0) {
+        setError("bb_list_vss_snapshots: invalid argument");
+        return -1;
+    }
+    *count = 0;
+    uint32_t n = 0;
+
+    // 1) Live Windows VSS snapshots (when source_id is empty or a physical drive)
+    if (!source_id || source_id[0] == '\0' || std::strncmp(source_id, "\\\\.\\PhysicalDrive", 17) == 0) {
+        const auto live = byteback::enumerateVssSnapshots();
+        for (const auto& s : live) {
+            if (n >= max_count) break;
+            bb_vss_snapshot_info& dst = out[n++];
+            std::memset(&dst, 0, sizeof(dst));
+            dst.index = s.index;
+            dst.is_offline_raw = 0;
+            dst.created_at = s.createdAt > 0 ? s.createdAt : s.discoveredAt;
+            dst.size_bytes = s.sizeBytes;
+            copyText(dst.id, sizeof(dst.id), "VSS#" + std::to_string(s.index));
+            copyText(dst.device_path, sizeof(dst.device_path), s.devicePath);
+        }
+    }
+
+    // 2) Offline raw on-disk VSS snapshots inside NTFS volumes of source_id
+    if (source_id && source_id[0] != '\0' && n < max_count) {
+        byteback::DiskReader reader;
+        if (openSource("bb_list_vss_snapshots", source_id, reader)) {
+            const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+            std::vector<uint64_t> volOffsets = {0};
+            byteback::PartitionScanner ps(&reader);
+            for (const auto& p : ps.parseTables()) {
+                const uint64_t off = p.startSector * static_cast<uint64_t>(ss);
+                if (off != 0) volOffsets.push_back(off);
+            }
+            for (uint64_t voff : volOffsets) {
+                const auto rawSnaps = byteback::discoverRawVssSnapshots(reader, voff);
+                for (const auto& rs : rawSnaps) {
+                    if (n >= max_count) break;
+                    bb_vss_snapshot_info& dst = out[n++];
+                    std::memset(&dst, 0, sizeof(dst));
+                    dst.index = static_cast<int>(rs.sequenceNumber);
+                    dst.is_offline_raw = 1;
+                    dst.created_at = rs.creationTimeUnix;
+                    dst.size_bytes = rs.volumeSizeBytes;
+                    copyText(dst.id, sizeof(dst.id), rs.storeGuidHex);
+                    copyText(dst.device_path, sizeof(dst.device_path),
+                             "rawvss:" + std::to_string(voff) + ":" + rs.storeGuidHex);
+                }
+            }
+        }
+    }
+
+    *count = n;
+    return 0;
+}
+
+int bb_set_efs_pfx(const char* pfx_path, const char* password) {
+    if (!pfx_path || pfx_path[0] == '\0') {
+        byteback::ntfs::clearGlobalEfsPfx();
+        return 0;
+    }
+    if (!byteback::ntfs::setGlobalEfsPfx(pfx_path, password ? password : "")) {
+        setError("bb_set_efs_pfx: invalid or unreadable PFX certificate or wrong password");
+        return -1;
+    }
+    return 0;
+}
+
+int bb_set_nsrl_db(const char* nsrl_path, uint64_t* count_out) {
+    if (count_out) *count_out = 0;
+    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    if (!nsrl_path || nsrl_path[0] == '\0') {
+        g_nsrlLookup.clear();
+        return 0;
+    }
+    if (!g_nsrlLookup.loadFromFile(nsrl_path)) {
+        setError(std::string("bb_set_nsrl_db: could not load NSRL hash set: ") + nsrl_path);
+        return -1;
+    }
+    if (count_out) *count_out = static_cast<uint64_t>(g_nsrlLookup.size());
+    return 0;
+}
+
+int bb_nsrl_check_md5(const char* md5_hex) {
+    if (!md5_hex || md5_hex[0] == '\0') {
+        setError("bb_nsrl_check_md5: empty md5");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    return g_nsrlLookup.contains(md5_hex) ? 1 : 0;
+}
+
+int bb_repair_partition_table_preview(const char* source_id,
+                                      char* plan_json_out, size_t plan_cap) {
+    if (!source_id || source_id[0] == '\0' || !plan_json_out || plan_cap == 0) {
+        setError("bb_repair_partition_table_preview: invalid argument");
+        return -1;
+    }
+    plan_json_out[0] = '\0';
+    byteback::DiskReader reader;
+    if (!openSource("bb_repair_partition_table_preview", source_id, reader)) return -1;
+
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    const uint64_t diskBytes = reader.getDiskSize();
+    const uint64_t totalSectors = diskBytes / ss;
+    // Bound synchronous preview probes to <= 4096 aligned steps (1 MiB aligned on large disks)
+    // so multi-TB drives never stall for hours on a synchronous call.
+    uint32_t stepSectors = 512u;
+    if (totalSectors > 2097152ull) {
+        stepSectors = static_cast<uint32_t>(std::max<uint64_t>(2048ull, (totalSectors / 4096ull) & ~2047ull));
+    }
+
+    byteback::PartitionScanner ps(&reader);
+    const auto live = ps.parseTables();
+    const auto lost = ps.scanForPartitions(stepSectors);
+
+    auto escapeJson = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char hex[8];
+                        std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                        out += hex;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+        return out;
+    };
+
+    std::string json = "{\"sectorSize\":" + std::to_string(ss) +
+                       ",\"diskBytes\":" + std::to_string(diskBytes) +
+                       ",\"liveCount\":" + std::to_string(live.size()) +
+                       ",\"candidates\":[";
+    bool first = true;
+    for (const auto& p : lost) {
+        bool alreadyLive = false;
+        for (const auto& lp : live) {
+            if (lp.startSector == p.startSector) { alreadyLive = true; break; }
+        }
+        if (alreadyLive) continue;
+        if (!first) json += ",";
+        first = false;
+        json += "{\"startSector\":" + std::to_string(p.startSector) +
+                ",\"sizeSectors\":" + std::to_string(p.sizeInSectors) +
+                ",\"fs\":\"" + escapeJson(p.type) + "\"" +
+                ",\"label\":\"" + escapeJson(p.label) + "\"}";
+    }
+    json += "],\"destructive\":false}";
+    if (json.size() + 1 > plan_cap) {
+        setError("bb_repair_partition_table_preview: output buffer too small");
+        return -2;
+    }
+    std::memcpy(plan_json_out, json.data(), json.size() + 1);
+    return 0;
+}
+
+bb_image_job* bb_clone_disk_raw(const char* source_id, const char* target_drive_id,
+                                int read_timeout_ms, bb_image_progress_cb cb, void* user) {
+    if (!source_id || source_id[0] == '\0' || !target_drive_id || target_drive_id[0] == '\0') {
+        setError("bb_clone_disk_raw: source_id and target_drive_id are required");
+        return nullptr;
+    }
+    if (std::strcmp(source_id, target_drive_id) == 0) {
+        setError("bb_clone_disk_raw: source and target drive cannot be the same disk");
+        return nullptr;
+    }
+    if (std::strncmp(target_drive_id, "\\\\.\\PhysicalDrive", 17) != 0) {
+        setError("bb_clone_disk_raw: target must be a physical drive (\\\\.\\PhysicalDriveN)");
+        return nullptr;
+    }
+    const int targetIdx = std::atoi(target_drive_id + 17);
+    if (targetIdx < 0 || targetIdx >= 32) {
+        setError("bb_clone_disk_raw: invalid target physical drive index");
+        return nullptr;
+    }
+#ifdef _WIN32
+    // Refuse cloning onto the active Windows system disk.
+    wchar_t sysDir[32768]{};
+    if (GetSystemDirectoryW(sysDir, 32768) > 0) {
+        wchar_t volPath[8] = L"\\\\.\\A:";
+        volPath[4] = sysDir[0];
+        HANDLE vh = CreateFileW(volPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+        if (vh != INVALID_HANDLE_VALUE) {
+            STORAGE_DEVICE_NUMBER sdn{};
+            DWORD br = 0;
+            if (DeviceIoControl(vh, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                                &sdn, sizeof(sdn), &br, nullptr) &&
+                static_cast<int>(sdn.DeviceNumber) == targetIdx) {
+                CloseHandle(vh);
+                setError("bb_clone_disk_raw: refusing to overwrite the active Windows system disk");
+                return nullptr;
+            }
+            CloseHandle(vh);
+        }
+    }
 #endif
+    auto srcReader = std::make_unique<byteback::DiskReader>();
+    if (!openSource("bb_clone_disk_raw", source_id, *srcReader)) return nullptr;
+    if (read_timeout_ms > 0) srcReader->setReadTimeoutMs(static_cast<uint32_t>(read_timeout_ms));
+
+    byteback::DiskReader dstProbe;
+    if (!dstProbe.openDrive(targetIdx)) {
+        setError("bb_clone_disk_raw: cannot open target physical drive (admin rights required)");
+        return nullptr;
+    }
+    if (dstProbe.getDiskSize() < srcReader->getDiskSize()) {
+        setError("bb_clone_disk_raw: target drive is smaller than source drive");
+        return nullptr;
+    }
+    dstProbe.closeDrive();
+
+    auto job = std::make_unique<bb_image_job>();
+    bb_image_job* raw = job.get();
+    job->imager = std::make_unique<byteback::DiskImager>();
+    job->imager->setAllowResume(false);
+    if (read_timeout_ms > 0) job->imager->setReadTimeoutMs(static_cast<uint32_t>(read_timeout_ms));
+    job->reader = std::move(srcReader);
+    byteback::DiskImager* const imagerRaw = job->imager.get();
+    const auto onProgress = [raw, imagerRaw, cb, user](uint64_t current, uint64_t total) {
+        if (total == 0) raw->state.store(BB_IMAGE_FAILED, std::memory_order_release);
+        else if (current == total) {
+            raw->md5 = imagerRaw->lastImageMd5();
+            raw->sha256 = imagerRaw->lastImageSha256();
+            raw->state.store(imagerRaw->lastRunStopped() ? BB_IMAGE_STOPPED : BB_IMAGE_COMPLETE,
+                             std::memory_order_release);
+        }
+        if (cb) cb(current, total, user);
+    };
+    job->imager->startImagingFromReader(*job->reader, target_drive_id, onProgress,
+                                        byteback::ImageFormat::Raw, byteback::EwfOptions());
+    return job.release();
 }
