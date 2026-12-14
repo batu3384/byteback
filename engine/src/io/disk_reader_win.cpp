@@ -369,6 +369,11 @@ void DiskReader::closeDriveUnlocked() {
     xtsTweakUnitBytes_ = 0;
     SecureZeroMemory(apfsVek_, sizeof(apfsVek_));
     apfsVekSet_ = false;
+    if (!zfsSecret_.empty()) {
+        volatile char* p = &zfsSecret_[0];
+        for (size_t i = 0; i < zfsSecret_.size(); ++i) p[i] = 0;
+        zfsSecret_.clear();
+    }
     volumeOverlayStart_ = 0;
     volumeOverlayData_.clear();
 }
@@ -659,6 +664,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     bool vekSet = false;
     uint64_t ovStart = 0;
     std::vector<uint8_t> ovData;
+    std::string zfsSec;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
@@ -673,6 +679,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
         if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
         ovStart = src.volumeOverlayStart_;
         ovData = src.volumeOverlayData_;
+        zfsSec = src.zfsSecret_;
     }
     if (len == 16 || len == 32 || len == 64 || len == 128 || len == 192) {
         setBitLockerFvek(key, len, mode);
@@ -687,6 +694,13 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     // The FileVault2 VEK rides along: recovery, preview and content-search
     // readers are fresh objects that must decrypt with the scan session's key.
     if (vekSet) setApfsVek(vek); else clearApfsVek();
+    if (!zfsSec.empty()) {
+        setZfsSecret(zfsSec);
+        volatile char* p = &zfsSec[0];
+        for (size_t i = 0; i < zfsSec.size(); ++i) p[i] = 0;
+    } else {
+        clearZfsSecret();
+    }
     SecureZeroMemory(key, sizeof(key));
     SecureZeroMemory(vek, sizeof(vek));
 }

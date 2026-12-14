@@ -32,6 +32,11 @@ std::string VirtualRaid::resumeKey() const {
     k += std::to_string(data_offset_bytes_);
     k += ":a=";
     k += std::to_string(static_cast<int>(raid5_algorithm_));
+    if (parity_delay_ != 1) {
+        k += ":pd=";
+        k += std::to_string(parity_delay_);
+    }
+    if (reverse_layout_) k += ":rev=1";
     k += ":sz=";
     k += std::to_string(capacity());
     k += ":f=";
@@ -61,6 +66,9 @@ VirtualRaid::VirtualRaid(RaidLevel level, const std::vector<int>& drive_indices,
     }
     if (level == RaidLevel::RAID5 && num_disks_ < 3) {
         throw std::invalid_argument("RAID 5 requires at least 3 disks.");
+    }
+    if (level == RaidLevel::RAID4 && num_disks_ < 3) {
+        throw std::invalid_argument("RAID 4 requires at least 3 disks.");
     }
     if (level == RaidLevel::RAID6 && num_disks_ < 4) {
         throw std::invalid_argument("RAID 6 requires at least 4 disks.");
@@ -124,6 +132,7 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
     const size_t n = paths.size();
     if (n < 2 || n > 64) throw std::invalid_argument("RAID requires 2..64 member images.");
     if (level == RaidLevel::RAID5 && n < 3) throw std::invalid_argument("RAID 5 requires at least 3 disks.");
+    if (level == RaidLevel::RAID4 && n < 3) throw std::invalid_argument("RAID 4 requires at least 3 disks.");
     if (level == RaidLevel::RAID6 && n < 4) throw std::invalid_argument("RAID 6 requires at least 4 disks.");
     if (level == RaidLevel::RAID10 && (n % 2 != 0)) {
         throw std::invalid_argument("RAID 10 requires an even number of disks.");
@@ -171,8 +180,8 @@ VirtualRaid VirtualRaid::fromEvidencePaths(RaidLevel level, const std::vector<st
         if (level == RaidLevel::RAID0 || level == RaidLevel::JBOD) {
             throw std::invalid_argument("RAID 0 / JBOD cannot operate with missing disks.");
         }
-        if (level == RaidLevel::RAID5 && missingIndices.size() > 1) {
-            throw std::invalid_argument("RAID 5 tolerates at most 1 missing disk.");
+        if ((level == RaidLevel::RAID5 || level == RaidLevel::RAID4) && missingIndices.size() > 1) {
+            throw std::invalid_argument("RAID 4/5 tolerates at most 1 missing disk.");
         }
         if (level == RaidLevel::RAID6 && missingIndices.size() > 2) {
             throw std::invalid_argument("RAID 6 tolerates at most 2 missing disks.");
@@ -234,6 +243,23 @@ void VirtualRaid::setSpanWidth(size_t spanWidth) {
     }
 }
 
+void VirtualRaid::setParityDelay(size_t delay) {
+    if (delay == 0 || delay > 256) {
+        throw std::invalid_argument("RAID parity delay must be between 1 and 256.");
+    }
+    parity_delay_ = delay;
+    if (level_ == RaidLevel::RAID50 || level_ == RaidLevel::RAID60) {
+        rebuildSpans();
+    }
+}
+
+void VirtualRaid::setReverseLayout(bool reverse) {
+    reverse_layout_ = reverse;
+    if (level_ == RaidLevel::RAID50 || level_ == RaidLevel::RAID60) {
+        rebuildSpans();
+    }
+}
+
 void VirtualRaid::rebuildSpans() const {
     cached_spans_.clear();
     if (level_ != RaidLevel::RAID50 && level_ != RaidLevel::RAID60) return;
@@ -260,6 +286,8 @@ void VirtualRaid::rebuildSpans() const {
             isRaid60 ? RaidLevel::RAID6 : RaidLevel::RAID5,
             std::move(subMembers), block_size_, data_offset_bytes_, raid5_algorithm_,
             std::move(subOffsets), std::move(subLengths));
+        sub->setParityDelay(parity_delay_);
+        sub->setReverseLayout(reverse_layout_);
         for (size_t d = 0; d < w; ++d) {
             if (!disk_active_[s * w + d]) sub->fail_disk(d);
         }
@@ -360,6 +388,7 @@ uint64_t VirtualRaid::capacity() const {
     switch (level_) {
         case RaidLevel::RAID0: return usable * num_disks_;
         case RaidLevel::RAID1: return payload;
+        case RaidLevel::RAID4:
         case RaidLevel::RAID5: return usable * (num_disks_ - 1);
         case RaidLevel::RAID6: return usable * (num_disks_ - 2);
         case RaidLevel::RAID10: return usable * (num_disks_ / 2);
@@ -430,6 +459,7 @@ std::vector<uint8_t> VirtualRaid::read(size_t offset, size_t length) const {
     switch (level_) {
         case RaidLevel::RAID0: return read_raid0(offset, length);
         case RaidLevel::RAID1: return read_raid1(offset, length);
+        case RaidLevel::RAID4: return read_raid4(offset, length);
         case RaidLevel::RAID5: return read_raid5(offset, length);
         case RaidLevel::RAID6: return read_raid6(offset, length);
         case RaidLevel::RAID10: return read_raid10(offset, length);
@@ -469,7 +499,8 @@ std::vector<uint8_t> VirtualRaid::read_raid0(size_t offset, size_t length) const
     while (res_idx < length) {
         size_t block_index = offset / block_size_;
         size_t offset_in_block = offset % block_size_;
-        size_t disk_idx = block_index % num_disks_;
+        size_t raw_slot = block_index % num_disks_;
+        size_t disk_idx = reverse_layout_ ? (num_disks_ - 1 - raw_slot) : raw_slot;
         size_t block_on_disk = block_index / num_disks_;
         uint64_t disk_offset = static_cast<uint64_t>(block_on_disk) * block_size_ + offset_in_block;
 
@@ -508,6 +539,45 @@ std::vector<uint8_t> VirtualRaid::read_raid1(size_t offset, size_t length) const
     throw std::runtime_error("No readable mirror available in RAID 1");
 }
 
+std::vector<uint8_t> VirtualRaid::read_raid4(size_t offset, size_t length) const {
+    if (num_disks_ < 3) throw std::runtime_error("RAID 4 requires at least 3 disks");
+    const size_t data_disks = num_disks_ - 1;
+    // Standard RAID-4 puts dedicated parity on the last disk (N-1); reverse layout places parity on disk 0.
+    const size_t parity_disk = reverse_layout_ ? 0u : (num_disks_ - 1);
+    std::vector<uint8_t> result(length);
+    size_t res_idx = 0;
+    while (res_idx < length) {
+        const size_t logical_block_index = offset / block_size_;
+        const size_t offset_in_block = offset % block_size_;
+        const size_t stripe_index = logical_block_index / data_disks;
+        size_t block_in_stripe = logical_block_index % data_disks;
+        if (reverse_layout_) block_in_stripe = (data_disks - 1) - block_in_stripe;
+        const size_t data_disk = (block_in_stripe < parity_disk) ? block_in_stripe : (block_in_stripe + 1);
+
+        const uint64_t disk_offset = static_cast<uint64_t>(stripe_index) * block_size_ + offset_in_block;
+        const size_t read_len = std::min(length - res_idx, block_size_ - offset_in_block);
+
+        const bool dataOk = disk_active_[data_disk] &&
+            readMemberAligned(data_disk, disk_offset, read_len, &result[res_idx]);
+        if (!dataOk) {
+            std::vector<uint8_t> reconstructed(block_size_, 0);
+            std::vector<uint8_t> temp(block_size_);
+            for (size_t i = 0; i < num_disks_; ++i) {
+                if (i == data_disk) continue;
+                if (!disk_active_[i] ||
+                    !readMemberAligned(i, static_cast<uint64_t>(stripe_index) * block_size_, block_size_, temp.data())) {
+                    throw std::runtime_error("RAID 4 read failed: multiple disks unreadable");
+                }
+                for (size_t b = 0; b < block_size_; ++b) reconstructed[b] ^= temp[b];
+            }
+            std::memcpy(&result[res_idx], &reconstructed[offset_in_block], read_len);
+        }
+        res_idx += read_len;
+        offset += read_len;
+    }
+    return result;
+}
+
 std::vector<uint8_t> VirtualRaid::read_raid5(size_t offset, size_t length) const {
     std::vector<uint8_t> result(length);
     size_t res_idx = 0;
@@ -517,10 +587,12 @@ std::vector<uint8_t> VirtualRaid::read_raid5(size_t offset, size_t length) const
 
         size_t stripe_index = logical_block_index / (num_disks_ - 1);
         size_t block_in_stripe = logical_block_index % (num_disks_ - 1);
+        if (reverse_layout_) block_in_stripe = (num_disks_ - 2) - block_in_stripe;
+        const size_t rot_stripe = stripe_index / parity_delay_;
 
         // Placement lives in raid_layout.cpp (left-asym default, left-sym mdadm).
-        size_t parity_disk = raid_layout::raid5ParityDisk(stripe_index, static_cast<uint32_t>(num_disks_), raid5_algorithm_);
-        size_t data_disk = raid_layout::raid5DataDisk(stripe_index, static_cast<uint32_t>(block_in_stripe),
+        size_t parity_disk = raid_layout::raid5ParityDisk(rot_stripe, static_cast<uint32_t>(num_disks_), raid5_algorithm_);
+        size_t data_disk = raid_layout::raid5DataDisk(rot_stripe, static_cast<uint32_t>(block_in_stripe),
                                                      static_cast<uint32_t>(num_disks_), raid5_algorithm_);
 
         uint64_t disk_offset = static_cast<uint64_t>(stripe_index) * block_size_ + offset_in_block;
@@ -565,14 +637,16 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
 
         size_t stripe_index = logical_block_index / (num_disks_ - 2);
         size_t block_in_stripe = logical_block_index % (num_disks_ - 2);
+        if (reverse_layout_) block_in_stripe = (num_disks_ - 3) - block_in_stripe;
+        const size_t rot_stripe = stripe_index / parity_delay_;
 
-        raid_layout::Raid6Map pq = raid_layout::raid6Disks(stripe_index, static_cast<uint32_t>(num_disks_), raid5_algorithm_);
+        raid_layout::Raid6Map pq = raid_layout::raid6Disks(rot_stripe, static_cast<uint32_t>(num_disks_), raid5_algorithm_);
         size_t p_disk = pq.pDisk;
         size_t q_disk = pq.qDisk;
 
         // Map the logical data block to a physical slot: walk disk order,
         // skipping P and Q positions (raid_layout.cpp owns the placement).
-        size_t data_disk = raid_layout::raid6DataDisk(stripe_index, static_cast<uint32_t>(block_in_stripe), static_cast<uint32_t>(num_disks_), raid5_algorithm_);
+        size_t data_disk = raid_layout::raid6DataDisk(rot_stripe, static_cast<uint32_t>(block_in_stripe), static_cast<uint32_t>(num_disks_), raid5_algorithm_);
 
         uint64_t stripe_base = static_cast<uint64_t>(stripe_index) * block_size_;
         size_t read_len = std::min(length - res_idx, block_size_ - offset_in_block);
@@ -595,7 +669,7 @@ std::vector<uint8_t> VirtualRaid::read_raid6(size_t offset, size_t length) const
 
             auto slotOf = [&](size_t disk) -> int {
                 return static_cast<int>(raid_layout::raid6QSlot(
-                    stripe_index, static_cast<uint32_t>(disk), static_cast<uint32_t>(num_disks_), raid5_algorithm_));
+                    rot_stripe, static_cast<uint32_t>(disk), static_cast<uint32_t>(num_disks_), raid5_algorithm_));
             };
 
             if (failedData == 1) {

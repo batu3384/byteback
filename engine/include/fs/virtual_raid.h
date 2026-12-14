@@ -21,7 +21,8 @@ enum class RaidLevel {
     RAID1E, // 2-copy near; slot=D*2+copy; NAPI 6
     RAID50, // stripe of RAID-5 spans (2+ spans of >=3 disks each)
     RAID60, // stripe of RAID-6 spans (2+ spans of >=4 disks each)
-    RAID5E  // RAID-5 with rotating distributed hot-spare slot
+    RAID5E, // RAID-5 with rotating distributed hot-spare slot
+    RAID4   // dedicated parity disk (disk N-1, or disk 0 when reverseLayout=true)
 };
 
 // Reconstruct IPC trust boundary: power-of-two stripe, 512 B .. 1 MiB.
@@ -83,6 +84,14 @@ public:
     void setSpanWidth(size_t spanWidth);
     size_t spanWidth() const { return span_width_; }
 
+    // Custom parity delay (HP/Areca delayed parity: rotate every `delay` stripes, 1..256).
+    void setParityDelay(size_t delay);
+    size_t parityDelay() const { return parity_delay_; }
+
+    // Reverse RAID: invert logical block ordering within each stripe row (and disk 0 parity on RAID-4).
+    void setReverseLayout(bool reverse);
+    bool reverseLayout() const { return reverse_layout_; }
+
     // Reads are read-only; write() always throws (forensic mode).
     void write(size_t offset, const std::vector<uint8_t>& data);
     std::vector<uint8_t> read(size_t offset, size_t length) const override;
@@ -111,6 +120,8 @@ private:
     uint64_t disk_size_;
     size_t block_size_;
     size_t span_width_ = 0; // 0 = auto (num_disks / 2 for RAID50/60)
+    size_t parity_delay_ = 1; // 1 = standard per-stripe rotation; >1 = delayed parity
+    bool reverse_layout_ = false; // true = reverse stripe/block slot order (Reverse RAID)
     uint64_t data_offset_bytes_ = 0;
     std::vector<uint64_t> member_data_offsets_;
     std::vector<uint64_t> member_data_lengths_;
@@ -135,6 +146,7 @@ private:
 
     std::vector<uint8_t> read_raid0(size_t offset, size_t length) const;
     std::vector<uint8_t> read_raid1(size_t offset, size_t length) const;
+    std::vector<uint8_t> read_raid4(size_t offset, size_t length) const;
     std::vector<uint8_t> read_raid5(size_t offset, size_t length) const;
     std::vector<uint8_t> read_raid6(size_t offset, size_t length) const;
     std::vector<uint8_t> read_raid10(size_t offset, size_t length) const;

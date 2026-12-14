@@ -995,6 +995,16 @@ bool unlockSession(bb_scan_session* s) {
         // Encrypted iOS backups are decrypted inside the virtual ISO volume assembled at session creation.
         scrubSecret();
         return true;
+    } else if (s->unlockKind == BB_UNLOCK_ZFS_NATIVE) {
+        uint8_t dummySalt[8]{};
+        byteback::zfs::ZfsCryptoKey testKey;
+        if (!byteback::zfs::parseZfsSecretToKey(s->unlockSecret, dummySalt, testKey)) {
+            scrubSecret();
+            setError("bb_scan_start: invalid ZFS encryption passphrase or hex key");
+            return false;
+        }
+        reader->setZfsSecret(s->unlockSecret);
+        scrubSecret();
     } else if (s->unlockKind == BB_UNLOCK_VERACRYPT) {
         byteback::VeraCryptUnlockResult unlocked =
             byteback::unlockVeraCryptWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
@@ -1339,7 +1349,9 @@ bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
 namespace byteback::api {
 
 static bool parseRaidLayout(std::string_view fields, size_t memberCount, byteback::RaidGeometry& geometry,
-                            size_t* spanWidthOut = nullptr) {
+                            size_t* spanWidthOut = nullptr,
+                            size_t* parityDelayOut = nullptr,
+                            bool* reverseLayoutOut = nullptr) {
     const auto take = [&fields](std::string_view key, char delimiter, uint64_t& value) {
         if (fields.substr(0, key.size()) != key) return false;
         fields.remove_prefix(key.size());
@@ -1352,15 +1364,27 @@ static bool parseRaidLayout(std::string_view fields, size_t memberCount, bytebac
         return true;
     };
     uint64_t level, stripe, offset, algorithm;
-    if (!take("level=", ';', level) || level > 9 ||
+    if (!take("level=", ';', level) || level > 10 ||
         !take("stripe=", ';', stripe) || stripe < 512 || stripe > 1024 * 1024 ||
         (stripe & (stripe - 1)) != 0 ||
         !take("offset=", ';', offset) || offset > UINT64_MAX / 512 ||
         !take("algorithm=", ';', algorithm) || algorithm > 3) return false;
     uint64_t spanWidth = 0;
-    if (fields.substr(0, 5) == "span=") {
-        if (!take("span=", ';', spanWidth) || spanWidth < 3 || spanWidth > 32) return false;
+    uint64_t parityDelay = 1;
+    uint64_t reverseFlag = 0;
+    for (;;) {
+        if (fields.substr(0, 5) == "span=") {
+            if (!take("span=", ';', spanWidth) || spanWidth < 3 || spanWidth > 32) return false;
+        } else if (fields.substr(0, 6) == "delay=") {
+            if (!take("delay=", ';', parityDelay) || parityDelay < 1 || parityDelay > 256) return false;
+        } else if (fields.substr(0, 8) == "reverse=") {
+            if (!take("reverse=", ';', reverseFlag) || reverseFlag > 1) return false;
+        } else {
+            break;
+        }
     }
+    if (parityDelayOut) *parityDelayOut = static_cast<size_t>(parityDelay);
+    if (reverseLayoutOut) *reverseLayoutOut = (reverseFlag != 0);
     if (fields.substr(0, 6) != "order=") return false;
     fields.remove_prefix(6);
     if (memberCount > 64) return false;
@@ -1497,7 +1521,9 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         }
         byteback::RaidGeometry g;
         size_t spanW = 0;
-        if (!parseRaidLayout(layoutStr, subCount, g, &spanW)) {
+        size_t parityDelay = 1;
+        bool reverseLayout = false;
+        if (!parseRaidLayout(layoutStr, subCount, g, &spanW, &parityDelay, &reverseLayout)) {
             err = "invalid layered RAID layout header";
             return nullptr;
         }
@@ -1517,6 +1543,8 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             auto layered = byteback::VirtualRaid::fromVirtualVolumes(
                 g.level, std::move(subs), g.blockSize, g.dataOffsetSectors * 512, g.raid5Algorithm);
             if (spanW > 0) layered->setSpanWidth(spanW);
+            if (parityDelay > 1) layered->setParityDelay(parityDelay);
+            if (reverseLayout) layered->setReverseLayout(true);
             return layered;
         } catch (const std::exception& e) {
             err = std::string("layered RAID assembly failed: ") + e.what();
@@ -1584,7 +1612,7 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         } else if (isLdm) {
             vol = byteback::assembleLdmFromEvidencePaths(paths);
         } else if (isZfs) {
-            vol = byteback::zfs::assembleZfsRaidzFromEvidencePaths(paths, assembleErr);
+            vol = byteback::zfs::assembleZfsPoolFromEvidencePaths(paths, assembleErr);
         } else if (isBtrfs) {
             vol = byteback::btrfs::assembleBtrfsFromEvidencePaths(paths, assembleErr);
         } else {
@@ -1624,7 +1652,10 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     }
     byteback::RaidGeometry geometry;
     size_t manualSpanWidth = 0;
-    if (!layout.empty() && !parseRaidLayout(layout, paths.size(), geometry, &manualSpanWidth)) {
+    size_t manualParityDelay = 1;
+    bool manualReverse = false;
+    if (!layout.empty() && !parseRaidLayout(layout, paths.size(), geometry,
+                                            &manualSpanWidth, &manualParityDelay, &manualReverse)) {
         err = "invalid manual RAID layout";
         return nullptr;
     }
@@ -1740,6 +1771,8 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             geometry.dataOffsetSectors * 512, geometry.raid5Algorithm);
         for (size_t ms : missingSlots) raid->fail_disk(ms);
         if (manualSpanWidth > 0) raid->setSpanWidth(manualSpanWidth);
+        if (manualParityDelay > 1) raid->setParityDelay(manualParityDelay);
+        if (manualReverse) raid->setReverseLayout(true);
         if (raid->read(0, 512).size() < 512) {
             err = "the RAID volume could not be read from its members";
             return nullptr;
@@ -1800,7 +1833,7 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_IOS_BACKUP) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_ZFS_NATIVE) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
@@ -1886,7 +1919,8 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
             unlock_kind != BB_UNLOCK_VERACRYPT &&
             unlock_kind != BB_UNLOCK_BITLOCKER_BEK &&
             unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY &&
-            unlock_kind != BB_UNLOCK_IOS_BACKUP) {
+            unlock_kind != BB_UNLOCK_IOS_BACKUP &&
+            unlock_kind != BB_UNLOCK_ZFS_NATIVE) {
             setError("bb_scan_open: unsupported unlock kind");
             return nullptr;
         }
@@ -3003,6 +3037,13 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
             for (int i = 0; i < 8; ++i) kbBlocks |= static_cast<uint64_t>(nx[1304 + i]) << (8 * i);
             if (kbBlocks != 0) return BB_ENCRYPTION_FILEVAULT2;
         }
+    }
+    // OpenZFS native encryption: check vdev label / uberblock dataset encryption flag.
+    if (byteback::zfs::isZfsDatasetEncrypted(reader, offset_sectors * 512,
+                                             reader.getDiskSize() > offset_sectors * 512
+                                                 ? reader.getDiskSize() - offset_sectors * 512
+                                                 : 0)) {
+        return BB_ENCRYPTION_ZFS_NATIVE;
     }
     return BB_ENCRYPTION_NONE;
 }

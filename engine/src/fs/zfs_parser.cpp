@@ -275,6 +275,7 @@ public:
                         const ZfsVdevSource* vd = findVdev(leaf.dvaVdev[d]);
                         if (!vd) continue;
                         ZfsNode::Run r;
+                        r.vdevId = vd->vdevId;
                         r.physByte = vd->partStart + kDataStart + (leaf.dvaOffset[d] << 9);
                         r.physBytes = leaf.psize;
                         r.logicalBytes = leaf.lsize;
@@ -770,6 +771,7 @@ ZfsWalkResult walkZfsWithReader(ObjsetReader& osr, const Uberblock& ub) {
                         const ZfsVdevSource* vd = osr.findVdev(leaf.dvaVdev[d]);
                         if (!vd) continue;
                         ZfsNode::Run r;
+                        r.vdevId = vd->vdevId;
                         r.physByte = vd->partStart + kDataStart + (leaf.dvaOffset[d] << 9);
                         r.physBytes = leaf.psize;
                         r.logicalBytes = leaf.lsize;
@@ -999,6 +1001,107 @@ static bool emitZfsRecords(const ZfsWalkResult& walk, uint64_t partitionOffsetBy
     return true;
 }
 
+bool parseZfsSecretToKey(const std::string& secret, const uint8_t salt[8],
+                         ZfsCryptoKey& out) {
+    out = ZfsCryptoKey{};
+    if (secret.empty()) return false;
+    std::string s = secret;
+    if (s.size() > 4 && (s.compare(0, 4, "ccm:") == 0 || s.compare(0, 4, "CCM:") == 0)) {
+        out.useCcm = true;
+        s.erase(0, 4);
+    } else if (s.size() > 4 && (s.compare(0, 4, "gcm:") == 0 || s.compare(0, 4, "GCM:") == 0)) {
+        out.useCcm = false;
+        s.erase(0, 4);
+    }
+    uint32_t iters = 350000u;
+    if (s.compare(0, 6, "iters=") == 0) {
+        const size_t colon = s.find(':');
+        if (colon != std::string::npos && colon > 6) {
+            uint32_t parsed = 0;
+            bool ok = true;
+            for (size_t i = 6; i < colon; ++i) {
+                if (s[i] < '0' || s[i] > '9') { ok = false; break; }
+                parsed = parsed * 10u + static_cast<uint32_t>(s[i] - '0');
+            }
+            if (ok && parsed >= 1000u && parsed <= 10000000u) {
+                iters = parsed;
+                s.erase(0, colon + 1);
+            }
+        }
+    }
+    // Check raw hex key (16, 24, or 32 bytes -> 32, 48, or 64 hex chars).
+    if (s.size() == 32 || s.size() == 48 || s.size() == 64) {
+        bool allHex = true;
+        std::vector<uint8_t> raw;
+        raw.reserve(s.size() / 2);
+        auto hexNibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < s.size(); i += 2) {
+            int hi = hexNibble(s[i]), lo = hexNibble(s[i + 1]);
+            if (hi < 0 || lo < 0) { allHex = false; break; }
+            raw.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        }
+        if (allHex) {
+            out.key = std::move(raw);
+            return true;
+        }
+    }
+    return deriveZfsPassphraseKey(s, salt, iters, 32, out.key);
+}
+
+bool isZfsDatasetEncrypted(DiskReader& reader, uint64_t partStart, uint64_t partSize) {
+    // 1. Check vdev label nvlist for "features_for_read" containing "com.datto:encryption"
+    //    or "org.zfsonlinux:encryption".
+    std::vector<std::pair<std::string, NvValue>> nv;
+    std::string nvErr;
+    if (readVdevLabelNvlist(reader, partStart, nv, nvErr)) {
+        for (const auto& kv : nv) {
+            if (kv.first == "features_for_read" && kv.second.kind == NvValue::kNvlist) {
+                std::vector<std::pair<std::string, NvValue>> feats;
+                if (parseNvlist(kv.second.nvlistBytes.data(), kv.second.nvlistBytes.size(), feats, nvErr)) {
+                    for (const auto& fk : feats) {
+                        if (fk.first.find("encryption") != std::string::npos) return true;
+                    }
+                }
+            }
+        }
+    }
+    // 2. Scan uberblocks and inspect MOS root_dataset -> dsl_dataset ds_bp for BP_IS_ENCRYPTED.
+    UberScan scan = scanUberblocks(reader, partStart, partSize);
+    if (!scan.found) return false;
+    Blkptr rootBp;
+    decodeBlkptr(scan.best.rootbp, rootBp);
+    if (rootBp.encrypted) return true;
+
+    ObjsetReader osr(reader, partStart);
+    std::vector<uint8_t> mosOs;
+    if (!osr.readBlock(rootBp, mosOs, nullptr) || mosOs.size() < 512) return false;
+    Dnode mosMeta;
+    if (!parseDnode(mosOs.data(), mosMeta)) return false;
+    Dnode objDirDn;
+    if (!osr.readObjectDnode(mosMeta, 0, objDirDn)) return false;
+    std::vector<ZapEntry> entries;
+    enumerateZap(osr, objDirDn, entries);
+    uint64_t rootDsObj = 0;
+    for (const auto& e : entries) {
+        if (e.name == "root_dataset") { rootDsObj = e.value; break; }
+    }
+    if (!rootDsObj) return false;
+    Dnode dirDn;
+    if (!osr.readObjectDnode(mosMeta, rootDsObj, dirDn)) return false;
+    const uint64_t headDsObj = rdLe64(dirDn.bonus + 8);
+    if (!headDsObj) return false;
+    Dnode dsDn;
+    if (!osr.readObjectDnode(mosMeta, headDsObj, dsDn)) return false;
+    Blkptr dsBp;
+    decodeBlkptr(dsDn.bonus + 120, dsBp);
+    return dsBp.encrypted;
+}
+
 bool scanZfsAt(DiskReader& reader, std::function<void(const FileRecord&)> callback,
                std::atomic<bool>* isRunning, uint64_t partitionOffsetBytes,
                uint64_t partitionSizeBytes) {
@@ -1008,7 +1111,33 @@ bool scanZfsAt(DiskReader& reader, std::function<void(const FileRecord&)> callba
                                  ? reader.getDiskSize() - partitionOffsetBytes
                                  : 0;
     }
-    ZfsWalkResult walk = walkZfsWithHistory(reader, partitionOffsetBytes, partitionSizeBytes);
+
+    ZfsCryptoKey cryptoKey;
+    const ZfsCryptoKey* keyPtr = nullptr;
+    if (reader.hasZfsSecret()) {
+        uint8_t defaultSalt[8]{};
+        if (parseZfsSecretToKey(reader.zfsSecret(), defaultSalt, cryptoKey)) {
+            keyPtr = &cryptoKey;
+        }
+    }
+
+    ZfsWalkResult walk;
+    auto poolVol = std::dynamic_pointer_cast<ZfsPoolVolume>(reader.raidBackend());
+    if (poolVol && !poolVol->vdevSources().empty()) {
+        walk = walkZfsMultiVdev(poolVol->vdevSources(), poolVol->primaryPartSize(), keyPtr);
+        // Translate per-vdev physical run offsets into linear ZfsPoolVolume offsets
+        // so recovery_engine reads multi-vdev extents byte-for-byte cleanly.
+        for (auto& node : walk.nodes) {
+            for (auto& run : node.runs) {
+                run.physByte += poolVol->vdevLinearBase(run.vdevId);
+            }
+        }
+    } else if (keyPtr) {
+        std::vector<ZfsVdevSource> single = {{0, &reader, partitionOffsetBytes}};
+        walk = walkZfsMultiVdev(single, partitionSizeBytes, keyPtr);
+    } else {
+        walk = walkZfsWithHistory(reader, partitionOffsetBytes, partitionSizeBytes);
+    }
     if (!walk.ok) return false;
     const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
     return emitZfsRecords(walk, partitionOffsetBytes, partitionSizeBytes, sectorSize,

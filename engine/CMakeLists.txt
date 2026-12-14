@@ -412,6 +412,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_veracrypt.cpp
     tests/test_mobile_network.cpp
     tests/test_phase_k_enterprise.cpp
+    tests/test_phase_o_raid_zfs.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE

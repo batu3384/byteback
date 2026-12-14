@@ -427,6 +427,28 @@ public:
     const uint8_t* apfsVek() const { return apfsVekSet_ ? apfsVek_ : nullptr; }
     void clearApfsVek();
 
+    // OpenZFS native encryption secret (passphrase or hex key; scrubbed on clear).
+    void setZfsSecret(const std::string& secret) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        zfsSecret_ = secret;
+    }
+    bool hasZfsSecret() const {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        return !zfsSecret_.empty();
+    }
+    std::string zfsSecret() const {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        return zfsSecret_;
+    }
+    void clearZfsSecret() {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (!zfsSecret_.empty()) {
+            volatile char* p = &zfsSecret_[0];
+            for (size_t i = 0; i < zfsSecret_.size(); ++i) p[i] = 0;
+            zfsSecret_.clear();
+        }
+    }
+
 private:
     void noteBadRead(uint64_t startSectorBytes, uint32_t sizeBytes);
     void closeDriveUnlocked();
@@ -459,6 +481,7 @@ private:
     bool rawBackendIsVhd_ = false;
     uint8_t apfsVek_[32]{};
     bool apfsVekSet_ = false;
+    std::string zfsSecret_;
     uint8_t xtsKey_[192]{};
     uint8_t xtsKeyLen_ = 0; // 0=off, 16/32/64/128/192 depending on cipherMode_
     DiskCipherMode cipherMode_ = DiskCipherMode::Xts;

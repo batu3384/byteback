@@ -588,5 +588,118 @@ std::shared_ptr<VirtualVolume> assembleZfsRaidzFromEvidencePaths(
     return assembleZfsRaidzVolume(readers, partStarts, geom);
 }
 
+ZfsPoolVolume::ZfsPoolVolume(std::vector<std::shared_ptr<DiskReader>> readers,
+                             std::vector<uint64_t> vdevIds,
+                             std::vector<uint64_t> partStarts)
+    : owned_(std::move(readers)) {
+    uint64_t cursor = 0;
+    for (size_t i = 0; i < owned_.size(); ++i) {
+        if (!owned_[i]) continue;
+        const uint64_t sz = owned_[i]->getDiskSize();
+        const uint64_t ps = (i < partStarts.size()) ? partStarts[i] : 0;
+        const uint64_t vid = (i < vdevIds.size()) ? vdevIds[i] : static_cast<uint64_t>(i);
+        if (sources_.empty()) primaryPartSize_ = sz > ps ? (sz - ps) : sz;
+        sources_.push_back({vid, owned_[i].get(), ps});
+        linearBases_.push_back(cursor);
+        vdevSizes_.push_back(sz);
+        cursor += ((sz + 511ull) / 512ull) * 512ull;
+    }
+    totalCapacity_ = cursor;
+}
+
+uint64_t ZfsPoolVolume::vdevLinearBase(uint64_t vdevId) const {
+    for (size_t i = 0; i < sources_.size(); ++i) {
+        if (sources_[i].vdevId == vdevId) return linearBases_[i];
+    }
+    return 0;
+}
+
+std::vector<uint8_t> ZfsPoolVolume::read(size_t offset, size_t length) const {
+    if (length == 0 || offset >= totalCapacity_) return {};
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(length, totalCapacity_ - offset));
+    std::vector<uint8_t> out(want, 0);
+    size_t done = 0;
+    while (done < want) {
+        const uint64_t cur = static_cast<uint64_t>(offset) + done;
+        bool matched = false;
+        for (size_t i = 0; i < sources_.size(); ++i) {
+            if (cur >= linearBases_[i] && cur < linearBases_[i] + vdevSizes_[i]) {
+                const uint64_t localOff = cur - linearBases_[i];
+                const size_t take = static_cast<size_t>(
+                    std::min<uint64_t>(want - done, vdevSizes_[i] - localOff));
+                if (sources_[i].reader) {
+                    auto res = sources_[i].reader->readBytes(localOff, static_cast<uint32_t>(take),
+                                                             out.data() + done);
+                    if (!res.success) return {};
+                }
+                done += take;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) break;
+    }
+    return out;
+}
+
+std::shared_ptr<VirtualVolume> assembleZfsPoolFromEvidencePaths(
+    const std::vector<std::string>& paths, std::string& err) {
+    // 1. Prefer RAID-Z assembly when labels declare a raidz vdev_tree.
+    std::string raidzErr;
+    if (auto rz = assembleZfsRaidzFromEvidencePaths(paths, raidzErr)) {
+        return rz;
+    }
+    // 2. Otherwise assemble a multi-vdev striped/concat ZfsPoolVolume.
+    if (paths.empty() || paths.size() > 32) {
+        err = "a ZFS pool requires 1 to 32 member images";
+        return nullptr;
+    }
+    std::vector<std::shared_ptr<DiskReader>> readers;
+    std::vector<uint64_t> vdevIds;
+    std::vector<uint64_t> partStarts;
+    bool anyValidZfs = false;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const std::string& path = paths[i];
+        if (path.empty() || path == "missing") continue;
+        if (path.size() > 4096 || !isEvidenceImagePath(path)) {
+            err = "ZFS pool members must be local image files: " + path;
+            return nullptr;
+        }
+        auto r = std::make_shared<DiskReader>();
+        std::string openErr;
+        if (!r->attachEvidenceImage(path, &openErr)) {
+            err = "cannot open ZFS member: " + path;
+            return nullptr;
+        }
+        uint64_t vid = static_cast<uint64_t>(i);
+        std::vector<std::pair<std::string, NvValue>> nv;
+        std::string nvErr;
+        if (readVdevLabelNvlist(*r, 0, nv, nvErr)) {
+            anyValidZfs = true;
+            for (const auto& kv : nv) {
+                if (kv.first == "vdev_tree" && kv.second.kind == NvValue::kNvlist) {
+                    std::vector<std::pair<std::string, NvValue>> vt;
+                    if (parseNvlist(kv.second.nvlistBytes.data(), kv.second.nvlistBytes.size(), vt, nvErr)) {
+                        for (const auto& tk : vt) {
+                            if (tk.first == "id" && tk.second.kind == NvValue::kU64) vid = tk.second.u64;
+                        }
+                    }
+                }
+            }
+        } else {
+            UberScan ub = scanUberblocks(*r, 0, r->getDiskSize());
+            if (ub.found) anyValidZfs = true;
+        }
+        readers.push_back(std::move(r));
+        vdevIds.push_back(vid);
+        partStarts.push_back(0);
+    }
+    if (readers.empty() || !anyValidZfs) {
+        err = raidzErr.empty() ? "no valid ZFS vdev labels or uberblocks found" : raidzErr;
+        return nullptr;
+    }
+    return std::make_shared<ZfsPoolVolume>(std::move(readers), std::move(vdevIds), std::move(partStarts));
+}
+
 } // namespace zfs
 } // namespace byteback

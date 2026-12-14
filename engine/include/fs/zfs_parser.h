@@ -112,6 +112,17 @@ bool deriveZfsPassphraseKey(const std::string& passphrase, const uint8_t salt[8]
                             uint32_t iterations, size_t keyBytes,
                             std::vector<uint8_t>& keyOut);
 
+// Parse a user-supplied ZFS unlock secret into a ZfsCryptoKey:
+// accepts raw hex key (32/48/64 hex chars, optional "ccm:" prefix for AES-CCM)
+// or derives a 256-bit key from a passphrase using PBKDF2-HMAC-SHA1 (default
+// 350000 iters, or custom "iters=N:passphrase").
+bool parseZfsSecretToKey(const std::string& secret, const uint8_t salt[8],
+                         ZfsCryptoKey& out);
+
+// Probe whether a ZFS pool/dataset at [partStart, partStart+partSize) uses
+// OpenZFS native encryption (BP_IS_ENCRYPTED or org.zfsonlinux:encryption feature).
+bool isZfsDatasetEncrypted(DiskReader& reader, uint64_t partStart, uint64_t partSize);
+
 // Decrypt & authenticate one OpenZFS native-encrypted block (AES-128/192/256 GCM or CCM)
 // using the blkptr's 12-byte IV (blk_dva[2]) and 16-byte MAC (cksum[2..3]).
 bool zfsDecryptBlock(const Blkptr& bp, const ZfsCryptoKey& key,
@@ -169,7 +180,8 @@ struct ZfsNode {
     bool isDir = false;
     bool deleted = false;
     struct Run {
-        uint64_t physByte = 0;   // absolute disk byte offset of the block
+        uint64_t vdevId = 0;     // top-level vdev id (0 for single-vdev)
+        uint64_t physByte = 0;   // vdev-relative (or linear pool) byte offset of the block
         uint64_t physBytes = 0;  // psize on disk
         uint64_t logicalBytes = 0; // lsize uncompressed
         uint64_t fileOffset = 0;
@@ -289,6 +301,36 @@ std::shared_ptr<VirtualVolume> assembleZfsRaidzVolume(
 // with err set when the geometry cannot be probed or too many children
 // are absent for the parity level.
 std::shared_ptr<VirtualVolume> assembleZfsRaidzFromEvidencePaths(
+    const std::vector<std::string>& paths, std::string& err);
+
+// Multi-vdev striped/concat ZFS pool volume: maps top-level vdevs (0..K-1) into
+// non-overlapping sector-aligned address windows so scanZfsAt and recovery_engine
+// both resolve DVAs across all vdevs cleanly.
+class ZfsPoolVolume : public VirtualVolume {
+public:
+    ZfsPoolVolume(std::vector<std::shared_ptr<DiskReader>> readers,
+                  std::vector<uint64_t> vdevIds,
+                  std::vector<uint64_t> partStarts);
+    std::vector<uint8_t> read(size_t offset, size_t length) const override;
+    uint64_t capacity() const override { return totalCapacity_; }
+    std::string resumeKey() const override { return "zfs-pool"; }
+
+    const std::vector<ZfsVdevSource>& vdevSources() const { return sources_; }
+    uint64_t vdevLinearBase(uint64_t vdevId) const;
+    uint64_t primaryPartSize() const { return primaryPartSize_; }
+
+private:
+    std::vector<std::shared_ptr<DiskReader>> owned_;
+    std::vector<ZfsVdevSource> sources_;
+    std::vector<uint64_t> linearBases_;
+    std::vector<uint64_t> vdevSizes_;
+    uint64_t primaryPartSize_ = 0;
+    uint64_t totalCapacity_ = 0;
+};
+
+// Assemble either a RAID-Z vdev (preferred when labels declare raidz) or a
+// multi-vdev striped/concat ZfsPoolVolume from pipe-separated evidence images.
+std::shared_ptr<VirtualVolume> assembleZfsPoolFromEvidencePaths(
     const std::vector<std::string>& paths, std::string& err);
 
 // RAID-Z scan-coordinator entry mirroring scanZfsAt.

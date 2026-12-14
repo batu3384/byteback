@@ -1,4 +1,5 @@
 #include "fs/storage_spaces.h"
+#include "fs/virtual_raid.h"
 #include "byteback_io.h"
 #include "fs/virtual_raid.h"
 #include "io/volume_mapper_win.h"
@@ -580,9 +581,15 @@ bool buildPool(const Database& db, Pool& out, std::string& err) {
                 err = "space interleave or column extent outside the facts";
                 return false;
             }
-            if (d.f[K_ParityGroups].v != 1 && s.resiliency == Resiliency::Parity) {
-                err = "spaces with more than one parity group unsupported";
-                return false;
+            const uint64_t pg = d.f[K_ParityGroups].v ? d.f[K_ParityGroups].v : 1ull;
+            if (s.resiliency == Resiliency::Parity) {
+                if (pg == 0 || pg > 16 || (s.columns % pg) != 0 || (s.columns / pg) <= s.redundancy) {
+                    err = "spaces parity group geometry outside valid bounds";
+                    return false;
+                }
+                s.parityGroups = static_cast<uint32_t>(pg);
+            } else {
+                s.parityGroups = 1;
             }
             out.spaces.push_back(std::move(s));
             break;
@@ -823,8 +830,12 @@ struct ExtentKey {
 struct TierGeom {
     sspaces::SpaceRec space;
     uint32_t dataCols = 1;
+    uint32_t parityGroups = 1;
+    uint32_t groupTotalCols = 1;
+    uint32_t groupDataCols = 1;
     uint64_t groupBytes = 0;
-    uint8_t coeffs[15]{};
+    bool useGf256 = false;
+    uint8_t coeffs[32]{};
 };
 
 class StorageSpacesVolume final : public VirtualVolume {
@@ -838,12 +849,24 @@ public:
         for (auto& sp : spaces) {
             TierGeom tg;
             tg.space = std::move(sp);
-            tg.dataCols = tg.space.resiliency == sspaces::Resiliency::Parity
-                              ? tg.space.columns - tg.space.redundancy
-                              : tg.space.columns;
+            tg.parityGroups = (tg.space.resiliency == sspaces::Resiliency::Parity && tg.space.parityGroups >= 1)
+                                  ? tg.space.parityGroups : 1u;
+            tg.groupTotalCols = tg.space.columns / tg.parityGroups;
+            tg.groupDataCols = tg.space.resiliency == sspaces::Resiliency::Parity
+                                   ? (tg.groupTotalCols - tg.space.redundancy)
+                                   : tg.groupTotalCols;
+            tg.dataCols = tg.groupDataCols * tg.parityGroups;
             tg.groupBytes = static_cast<uint64_t>(tg.dataCols) * tg.space.colExtent;
             if (tg.space.resiliency == sspaces::Resiliency::Parity && tg.space.redundancy == 2) {
-                gf16Coeffs(tg.dataCols, tg.coeffs);
+                if (tg.groupDataCols <= 15) {
+                    tg.useGf256 = false;
+                    gf16Coeffs(tg.groupDataCols, tg.coeffs);
+                } else {
+                    tg.useGf256 = true;
+                    for (uint32_t j = 0; j < tg.groupDataCols && j < 32; ++j) {
+                        tg.coeffs[j] = raid6_math::gfPow(static_cast<int>(j));
+                    }
+                }
             }
             tiers_.push_back(std::move(tg));
         }
@@ -995,18 +1018,22 @@ private:
         return false;
     }
 
-    // Load one parity row (every column piece at rowNum), rebuild missing
-    // pieces from P/Q, then copy len bytes of the wanted data piece.
+    // Load one parity row (or sub-group when parityGroups > 1), rebuild missing
+    // pieces from P/Q (bit-sliced GF(16) for <=15 data cols, GF(256) for 16..32),
+    // then copy len bytes of the wanted data piece.
     void readParity(const TierGeom& tg, uint64_t vunit, uint64_t rowNum, uint64_t pieceInRow, uint64_t in,
                     uint8_t* dst, size_t len) const {
         const size_t il = static_cast<size_t>(tg.space.interleave);
-        const uint32_t n = tg.space.columns;
-        const uint32_t dataCols = tg.dataCols;
+        const uint32_t n = tg.groupTotalCols;
+        const uint32_t dataCols = tg.groupDataCols;
+        const uint32_t pgIdx = static_cast<uint32_t>(pieceInRow / dataCols);
+        const uint32_t localPiece = static_cast<uint32_t>(pieceInRow % dataCols);
+        const uint32_t colBase = pgIdx * n;
         std::vector<uint8_t> row(static_cast<size_t>(n) * il);
         uint64_t missing = 0;
         unsigned nmiss = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t col = static_cast<uint32_t>((dataCols * rowNum + i) % n);
+            const uint32_t col = colBase + static_cast<uint32_t>((dataCols * rowNum + i) % n);
             if (!readColumnRaw(vunit, col, rowNum * tg.space.interleave,
                                row.data() + static_cast<size_t>(i) * il, il)) {
                 missing |= (1ULL << i);
@@ -1016,9 +1043,19 @@ private:
         if (nmiss > tg.space.redundancy)
             throw std::runtime_error("storage spaces: too many pieces of a parity row missing");
 
-        // Verify/rebuild: P' = P + present data pieces must end zero; Q'
-        // likewise in GF(16). A missing parity piece (zeros in the row
-        // buffer) is excluded from its own accumulator.
+        auto mulPiece = [&](uint8_t* outP, const uint8_t* inP, uint8_t c, bool add) {
+            if (!tg.useGf256) {
+                gf16MulPiece(outP, inP, c, il, add);
+            } else if (add) {
+                for (size_t x = 0; x < il; ++x) outP[x] ^= raid6_math::gfMul(inP[x], c);
+            } else {
+                for (size_t x = 0; x < il; ++x) outP[x] = raid6_math::gfMul(inP[x], c);
+            }
+        };
+        auto invCoeff = [&](uint8_t c) -> uint8_t {
+            return tg.useGf256 ? raid6_math::gfDiv(1, c) : gf16Inv(c);
+        };
+
         const bool dual = tg.space.redundancy == 2;
         std::vector<uint8_t> pacc(il), qacc(il);
         std::memcpy(pacc.data(), row.data() + static_cast<size_t>(dataCols) * il, il);
@@ -1038,7 +1075,7 @@ private:
             }
             const uint8_t* piece = row.data() + static_cast<size_t>(j) * il;
             for (size_t x = 0; x < il; ++x) pacc[x] ^= piece[x];
-            if (dual) gf16MulPiece(qacc.data(), piece, tg.coeffs[j], il, true);
+            if (dual) mulPiece(qacc.data(), piece, tg.coeffs[j], true);
         }
         auto zero = [](const uint8_t* p, size_t z) {
             for (size_t x = 0; x < z; ++x)
@@ -1052,26 +1089,26 @@ private:
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
             std::memcpy(pieceA, pacc.data(), il);
             if (dual && !qGone) {
-                gf16MulPiece(qacc.data(), pieceA, tg.coeffs[a], il, true);
+                mulPiece(qacc.data(), pieceA, tg.coeffs[a], true);
                 if (!zero(qacc.data(), il))
                     throw std::runtime_error("storage spaces: rebuilt piece fails Q");
             }
         } else if (nd == 1 && pGone && dual && !qGone) {
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
-            gf16MulPiece(pieceA, qacc.data(), gf16Inv(tg.coeffs[a]), il, false);
+            mulPiece(pieceA, qacc.data(), invCoeff(tg.coeffs[a]), false);
         } else if (nd == 2 && dual && !pGone && !qGone) {
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
             uint8_t* pieceB = row.data() + static_cast<size_t>(b) * il;
             std::vector<uint8_t> t1(il);
-            gf16MulPiece(t1.data(), pacc.data(), tg.coeffs[a], il, false);
+            mulPiece(t1.data(), pacc.data(), tg.coeffs[a], false);
             for (size_t x = 0; x < il; ++x) t1[x] ^= qacc[x];
-            gf16MulPiece(pieceB, t1.data(), gf16Inv(static_cast<uint8_t>(tg.coeffs[a] ^ tg.coeffs[b])), il, false);
+            mulPiece(pieceB, t1.data(), invCoeff(static_cast<uint8_t>(tg.coeffs[a] ^ tg.coeffs[b])), false);
             std::memcpy(pieceA, pacc.data(), il);
             for (size_t x = 0; x < il; ++x) pieceA[x] ^= pieceB[x];
         } else {
             throw std::runtime_error("storage spaces: parity row cannot be rebuilt");
         }
-        std::memcpy(dst, row.data() + static_cast<size_t>(pieceInRow) * il + in, len);
+        std::memcpy(dst, row.data() + static_cast<size_t>(localPiece) * il + in, len);
     }
 
     std::vector<MemberBinding> members_;
@@ -1222,18 +1259,21 @@ std::shared_ptr<VirtualVolume> assembleStorageSpaces(
     // Validate each tier's geometry and extent bounds against its own tier space.
     for (size_t ti = 0; ti < tierSpaces.size(); ++ti) {
         const auto& sp = tierSpaces[ti];
-        const uint32_t dc = sp.resiliency == sspaces::Resiliency::Parity
-                                ? sp.columns - sp.redundancy
-                                : sp.columns;
-        if (sp.resiliency == sspaces::Resiliency::Parity && sp.redundancy == 2 && dc > 15) {
-            err = "dual parity with more than 15 data columns unsupported";
+        const uint32_t pg = (sp.resiliency == sspaces::Resiliency::Parity && sp.parityGroups >= 1) ? sp.parityGroups : 1u;
+        const uint32_t colsPerGroup = sp.columns / pg;
+        const uint32_t groupDc = sp.resiliency == sspaces::Resiliency::Parity
+                                     ? (colsPerGroup - sp.redundancy)
+                                     : colsPerGroup;
+        if (sp.resiliency == sspaces::Resiliency::Parity && sp.redundancy == 2 && groupDc > 32) {
+            err = "dual parity with more than 32 data columns per group unsupported";
             return nullptr;
         }
     }
     for (const ExtentKey& k : extents) {
         const auto& sp = tierSpaces[k.tierIdx];
+        const uint32_t pg = (sp.resiliency == sspaces::Resiliency::Parity && sp.parityGroups >= 1) ? sp.parityGroups : 1u;
         const uint32_t dc = sp.resiliency == sspaces::Resiliency::Parity
-                                ? sp.columns - sp.redundancy
+                                ? (sp.columns - sp.redundancy * pg)
                                 : sp.columns;
         const uint64_t gBytes = static_cast<uint64_t>(dc) * sp.colExtent;
         const uint64_t gUnits = gBytes / sspaces::kUnit;

@@ -108,6 +108,7 @@ struct SpaceRec {
     uint32_t redundancy = 0;
     uint32_t copies = 1;
     uint32_t columns = 1;
+    uint32_t parityGroups = 1;
     uint64_t interleave = 0;
     uint64_t storeIndex = 0;
     uint64_t parentId = 0;
