@@ -206,6 +206,7 @@ set(CORE_SOURCES
   src/carver/video_reconstructor.cpp
   src/carver/parsers/bounded_size_parsers.cpp
   src/carver/parsers/extended_parsers.cpp
+  src/carver/parsers/pro_format_parsers.cpp
   src/math/entropy.cpp
   src/memory/memory_pool.cpp
   src/scan_coordinator.cpp

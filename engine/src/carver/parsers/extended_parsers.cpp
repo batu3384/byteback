@@ -1469,11 +1469,16 @@ const std::unordered_set<std::string>& extendedParserExts() {
 } // namespace
 
 bool hasExtendedStructuralParser(const std::string& ext) {
-    return extendedParserExts().count(ext) > 0;
+    return extendedParserExts().count(ext) > 0 || hasProFormatParser(ext);
 }
 
 StructuralParseResult parseExtendedFormat(const std::string& ext, const uint8_t* data, size_t size) {
     if (!data || size == 0) return {};
+
+    if (hasProFormatParser(ext)) {
+        auto pr = parseProFormat(ext, data, size);
+        if (pr.valid) return pr;
+    }
 
     // Dispatch specialized structural parsers first.
     if (ext == "dvr-ms") return parseAsfBounded(data, size, 0, size, {});

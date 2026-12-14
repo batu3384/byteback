@@ -209,6 +209,11 @@ StructuralParseResult parseSwf(const uint8_t* data, size_t size);
 bool hasExtendedStructuralParser(const std::string& ext);
 StructuralParseResult parseExtendedFormat(const std::string& ext, const uint8_t* data, size_t size);
 
+// Phase J companion structural parsers for 195+ open binary, scientific, media,
+// archive, 3D, database, font, and system formats.
+bool hasProFormatParser(const std::string& ext);
+StructuralParseResult parseProFormat(const std::string& ext, const uint8_t* data, size_t size);
+
 } // namespace carver
 } // namespace byteback
 

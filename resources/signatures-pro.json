@@ -2814,5 +2814,21 @@
         "header":  "6d6f7a4c7a343000",
         "footer":  "",
         "max_size":  67108864
+    },
+    {
+        "format":  "Nikon N-RAW Video",
+        "extension":  ".nraw",
+        "category":  "Video",
+        "header":  "00000018667479706e726177",
+        "footer":  "",
+        "max_size":  17179869184
+    },
+    {
+        "format":  "Nikon NEV RAW Video",
+        "extension":  ".nev",
+        "category":  "Video",
+        "header":  "00000018667479706e657620",
+        "footer":  "",
+        "max_size":  17179869184
     }
 ]

@@ -625,14 +625,14 @@ TEST(SignatureCatalog, ActiveSignaturesAreStructurallyBoundedAndClean) {
 
     CarvingEngine carver;
     ASSERT_TRUE(carver.loadSignatures(""));
-    EXPECT_GE(carver.activeUniqueExtensionCount(), 200u);
-    EXPECT_GE(carver.activeSignatureCount(), 600u);
+    EXPECT_GE(carver.activeUniqueExtensionCount(), 400u);
+    EXPECT_GE(carver.activeSignatureCount(), 800u);
 
     uint32_t total = 0, active = 0, uniqueExt = 0;
     EXPECT_EQ(bb_signature_stats(&total, &active, &uniqueExt), 0);
     EXPECT_GE(total, 900u);
-    EXPECT_GE(active, 600u);
-    EXPECT_GE(uniqueExt, 200u);
+    EXPECT_GE(active, 800u);
+    EXPECT_GE(uniqueExt, 400u);
 
     // No plain-text XML magic may exist in the loaded catalog.
     const std::vector<uint8_t> xmlMagic = {'<', '?', 'x', 'm', 'l', ' '};
@@ -706,5 +706,89 @@ TEST(ExtendedParsers, ExactSizeBoundingForNewProFormats) {
         auto res = carver::parseExtendedFormat("wad", wad.data(), wad.size());
         EXPECT_TRUE(res.valid);
         EXPECT_EQ(res.size, 96u);
+    }
+}
+
+TEST(ExtendedParsers, PhaseJProFormatExactBoundsAndFailClosed) {
+    // 1. Netpbm PPM ("P6\n2 2\n255\n" = 11 bytes + 12 RGB bytes = 23 bytes)
+    {
+        std::vector<uint8_t> ppm(64, 0xCC);
+        const char* hdr = "P6\n2 2\n255\n";
+        std::memcpy(ppm.data(), hdr, 11);
+        auto r = carver::parseExtendedFormat("ppm", ppm.data(), ppm.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 23u);
+    }
+    // 2. ASTC 4x4x1 texture 8x8x1 -> 16 + 4*16 = 80 bytes
+    {
+        std::vector<uint8_t> astc(128, 0);
+        astc[0] = 0x13; astc[1] = 0xAB; astc[2] = 0xA1; astc[3] = 0x5C;
+        astc[4] = 4; astc[5] = 4; astc[6] = 1;
+        astc[7] = 8; astc[10] = 8; astc[13] = 1;
+        auto r = carver::parseExtendedFormat("astc", astc.data(), astc.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 80u);
+    }
+    // 3. Sun Raster (32B header + 0 map + 64B data = 96 bytes)
+    {
+        std::vector<uint8_t> ras(128, 0);
+        ras[0] = 0x59; ras[1] = 0xA6; ras[2] = 0x6A; ras[3] = 0x95;
+        ras[7] = 8; ras[11] = 8; ras[15] = 8; ras[19] = 64; ras[23] = 1;
+        auto r = carver::parseExtendedFormat("ras", ras.data(), ras.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 96u);
+    }
+    // 4. Autodesk 3DS (main chunk 0x4D4D + total 200 bytes + subchunk 0x0002)
+    {
+        std::vector<uint8_t> m3ds(256, 0);
+        m3ds[0] = 0x4D; m3ds[1] = 0x4D; m3ds[2] = 200; m3ds[6] = 0x02;
+        auto r = carver::parseExtendedFormat("3ds", m3ds.data(), m3ds.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 200u);
+    }
+    // 5. SafeTensors (8 + headerLen + max data_offset end)
+    {
+        const std::string hdr = R"({"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})";
+        std::vector<uint8_t> st(128, 0);
+        st[0] = static_cast<uint8_t>(hdr.size());
+        std::memcpy(st.data() + 8, hdr.data(), hdr.size());
+        auto r = carver::parseExtendedFormat("safetensors", st.data(), st.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 8u + hdr.size() + 8u);
+    }
+    // 6. NumPy .npy (10 + hdrLen + 2*3*4 = 24 bytes payload)
+    {
+        const std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }\n";
+        std::vector<uint8_t> npy(256, 0);
+        std::memcpy(npy.data(), "\x93NUMPY", 6);
+        npy[6] = 1; npy[7] = 0;
+        npy[8] = static_cast<uint8_t>(dict.size());
+        std::memcpy(npy.data() + 10, dict.data(), dict.size());
+        auto r = carver::parseExtendedFormat("npy", npy.data(), npy.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 10u + dict.size() + 24u);
+    }
+    // 7. iNES ROM (16B header + 1*16KiB PRG + 1*8KiB CHR = 24592 bytes)
+    {
+        std::vector<uint8_t> nes(32768, 0);
+        std::memcpy(nes.data(), "NES\x1A", 4);
+        nes[4] = 1; nes[5] = 1;
+        auto r = carver::parseExtendedFormat("nes", nes.data(), nes.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 24592u);
+    }
+    // 8. Self-described CBOR (D9 D9 F7 + 1-element map {1: "ok"} = 3 + 1 + 1 + 3 = 8 bytes)
+    {
+        std::vector<uint8_t> cbor = {0xD9, 0xD9, 0xF7, 0xA1, 0x01, 0x62, 'o', 'k', 0xFF, 0xFF};
+        auto r = carver::parseExtendedFormat("cbor", cbor.data(), cbor.size());
+        EXPECT_TRUE(r.valid);
+        EXPECT_EQ(r.size, 8u);
+    }
+    // 9. Fail-closed check: random garbage MUST be rejected by all new parsers
+    std::vector<uint8_t> junk(4096, 0xA5);
+    for (const char* ext : {"ppm", "astc", "ras", "3ds", "safetensors", "npy", "nes",
+                            "cbor", "fits", "bpg", "pdb", "eot", "pfb", "dfont", "lz",
+                            "lzo", "arj", "idx", "amr", "fsb", "e57", "las", "usdc"}) {
+        EXPECT_FALSE(carver::parseExtendedFormat(ext, junk.data(), junk.size()).valid) << ext;
     }
 }
