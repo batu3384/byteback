@@ -711,6 +711,14 @@ void ScanController::startScan(const QString& driveId, bool deep, const QString&
         return;
     }
 
+    if (thermalLimitC_ > 0) {
+        bb_scan_set_thermal_limit(session_, thermalLimitC_);
+    }
+    if (!runtimeImagePath_.isEmpty()) {
+        const QByteArray rtBytes = runtimeImagePath_.toUtf8();
+        bb_scan_set_runtime_image(session_, rtBytes.constData());
+    }
+
     terminalEventSeen_ = false;
     bindSessionReaders();
     if (bb_scan_start(session_, &ScanController::progressCallback,
@@ -2862,6 +2870,25 @@ void ScanController::setHideKnownOs(bool hide)
         resultsModel_.reload();
     }
     emit hideKnownOsChanged();
+}
+
+void ScanController::setThermalLimitC(int maxTempC)
+{
+    const int clamped = (maxTempC >= 45 && maxTempC <= 95) ? maxTempC : 0;
+    if (thermalLimitC_ == clamped) return;
+    thermalLimitC_ = clamped;
+    if (session_ != nullptr) {
+        bb_scan_set_thermal_limit(session_, clamped);
+    }
+    emit scanProtectionChanged();
+}
+
+void ScanController::setRuntimeImagePath(const QString& path)
+{
+    const QString cleaned = path.trimmed();
+    if (runtimeImagePath_ == cleaned) return;
+    runtimeImagePath_ = cleaned;
+    emit scanProtectionChanged();
 }
 
 void ScanController::playAudioPreview(qulonglong fileId, const QString& ext)

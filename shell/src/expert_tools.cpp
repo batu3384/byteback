@@ -94,6 +94,9 @@ ExpertTools::~ExpertTools()
     if (vssFuture_.isRunning()) {
         vssFuture_.waitForFinished();
     }
+    if (utilityFuture_.isRunning()) {
+        utilityFuture_.waitForFinished();
+    }
     if (repairFuture_.isRunning()) {
         repairFuture_.waitForFinished();
     }
@@ -867,6 +870,7 @@ void ExpertTools::applySectorPatch(const QString& sourceId, qulonglong byteOffse
         hexPatchBusy_ = false;
         if (out.ok) {
             lastHexUndoPath_ = undoBackupPath;
+            hexUndoStack_.push_back(undoBackupPath);
             hexPatchStatus_ = out.message;
             hexPatchError_.clear();
         } else {
@@ -1125,4 +1129,185 @@ void ExpertTools::launchWinPeBuilder(const QString& targetPath, bool isUsb)
     winPeStatus_ = tr("WinPE bootable media creation is only available on Windows.");
 #endif
     emit winPeChanged();
+}
+
+void ExpertTools::patchHexTemplateField(const QString& sourceId, qulonglong structOffset,
+                                        const QString& templateName, const QString& fieldName,
+                                        const QString& newValue, const QString& undoBackupPath)
+{
+    if (hexPatchBusy_ || sourceId.trimmed().isEmpty() || templateName.trimmed().isEmpty() ||
+        fieldName.trimmed().isEmpty() || undoBackupPath.trimmed().isEmpty()) {
+        return;
+    }
+    const int gen = ++hexPatchGeneration_;
+    hexPatchBusy_ = true;
+    hexPatchError_.clear();
+    hexPatchStatus_ = tr("Saving undo backup and patching field '%1'...").arg(fieldName);
+    emit hexPatchChanged();
+
+    const QByteArray srcU = sourceId.toUtf8();
+    const QByteArray tplU = templateName.toUtf8();
+    const QByteArray fldU = fieldName.toUtf8();
+    const QByteArray valU = newValue.toUtf8();
+    const QByteArray undoU = undoBackupPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen, undoBackupPath] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != hexPatchGeneration_) return;
+        hexPatchBusy_ = false;
+        if (out.ok) {
+            lastHexUndoPath_ = undoBackupPath;
+            hexUndoStack_.push_back(undoBackupPath);
+            hexPatchStatus_ = out.message;
+            hexPatchError_.clear();
+        } else {
+            hexPatchError_ = out.message;
+            hexPatchStatus_.clear();
+        }
+        emit hexPatchChanged();
+    });
+    hexPatchFuture_ = QtConcurrent::run([srcU, structOffset, tplU, fldU, valU, undoU, fieldName] {
+        MediaRepairOutcome out;
+        if (bb_patch_hex_template_field(srcU.constData(), static_cast<uint64_t>(structOffset),
+                                        tplU.constData(), fldU.constData(), valU.constData(),
+                                        undoU.constData()) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = QStringLiteral("Updated field '%1' at 0x%2 (undo backup saved).")
+                              .arg(fieldName, QString::number(structOffset, 16));
+        }
+        return out;
+    });
+    watcher->setFuture(hexPatchFuture_);
+}
+
+void ExpertTools::popHexUndo(const QString& sourceId)
+{
+    if (hexPatchBusy_ || sourceId.trimmed().isEmpty() || hexUndoStack_.isEmpty()) {
+        return;
+    }
+    const QString undoPath = hexUndoStack_.takeLast();
+    lastHexUndoPath_ = hexUndoStack_.isEmpty() ? QString() : hexUndoStack_.last();
+    restoreSectorPatchUndo(sourceId, undoPath);
+}
+
+void ExpertTools::extractMobileArtifacts(const QString& dbPath)
+{
+    if (utilityBusy_ || dbPath.trimmed().isEmpty()) return;
+    const int gen = ++utilityGeneration_;
+    utilityBusy_ = true;
+    utilityError_.clear();
+    emit utilityChanged();
+
+    const QByteArray pathU = dbPath.toUtf8();
+    auto* watcher = new QFutureWatcher<PartRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<PartRepairOutcome>::finished, this, [this, watcher, gen] {
+        const PartRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != utilityGeneration_) return;
+        utilityBusy_ = false;
+        mobileArtifactsJson_ = out.json;
+        utilityError_ = out.error;
+        emit utilityChanged();
+    });
+    utilityFuture_ = QtConcurrent::run([pathU] {
+        PartRepairOutcome out;
+        std::vector<char> buf(512u * 1024u, 0);
+        if (bb_extract_mobile_artifacts(pathU.constData(), buf.data(), buf.size()) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+        } else {
+            out.json = QString::fromUtf8(buf.data());
+        }
+        return out;
+    });
+    watcher->setFuture(utilityFuture_);
+}
+
+void ExpertTools::findDuplicates(const QString& folderPath)
+{
+    if (utilityBusy_ || folderPath.trimmed().isEmpty()) return;
+    const int gen = ++utilityGeneration_;
+    utilityBusy_ = true;
+    utilityError_.clear();
+    emit utilityChanged();
+
+    const QByteArray pathU = folderPath.toUtf8();
+    auto* watcher = new QFutureWatcher<PartRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<PartRepairOutcome>::finished, this, [this, watcher, gen] {
+        const PartRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != utilityGeneration_) return;
+        utilityBusy_ = false;
+        duplicatesJson_ = out.json;
+        utilityError_ = out.error;
+        emit utilityChanged();
+    });
+    utilityFuture_ = QtConcurrent::run([pathU] {
+        PartRepairOutcome out;
+        std::vector<char> buf(512u * 1024u, 0);
+        if (bb_find_duplicates(pathU.constData(), buf.data(), buf.size()) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+        } else {
+            out.json = QString::fromUtf8(buf.data());
+        }
+        return out;
+    });
+    watcher->setFuture(utilityFuture_);
+}
+
+void ExpertTools::analyzeFolderSpace(const QString& folderPath)
+{
+    if (utilityBusy_ || folderPath.trimmed().isEmpty()) return;
+    const int gen = ++utilityGeneration_;
+    utilityBusy_ = true;
+    utilityError_.clear();
+    emit utilityChanged();
+
+    const QByteArray pathU = folderPath.toUtf8();
+    auto* watcher = new QFutureWatcher<PartRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<PartRepairOutcome>::finished, this, [this, watcher, gen] {
+        const PartRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != utilityGeneration_) return;
+        utilityBusy_ = false;
+        spaceJson_ = out.json;
+        utilityError_ = out.error;
+        emit utilityChanged();
+    });
+    utilityFuture_ = QtConcurrent::run([pathU] {
+        PartRepairOutcome out;
+        std::vector<char> buf(512u * 1024u, 0);
+        if (bb_analyze_folder_space(pathU.constData(), buf.data(), buf.size()) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+        } else {
+            out.json = QString::fromUtf8(buf.data());
+        }
+        return out;
+    });
+    watcher->setFuture(utilityFuture_);
+}
+
+void ExpertTools::manageWindowsVaultService(bool install)
+{
+#ifdef _WIN32
+    const QString exe = QCoreApplication::applicationFilePath();
+    const std::wstring wExe = QDir::toNativeSeparators(exe).toStdWString();
+    const std::wstring wArg = install ? L"--install-service" : L"--uninstall-service";
+    const HINSTANCE rc = ShellExecuteW(
+        nullptr, L"runas", wExe.c_str(), wArg.c_str(), nullptr, SW_HIDE);
+    if (reinterpret_cast<intptr_t>(rc) > 32) {
+        vaultServiceStatus_ = install
+            ? tr("Requested elevated installation of BytebackVaultService (Windows Session 0 Service).")
+            : tr("Requested elevated removal of BytebackVaultService.");
+    } else {
+        vaultServiceStatus_ = tr("Administrator elevation was cancelled or denied.");
+    }
+#else
+    Q_UNUSED(install);
+    vaultServiceStatus_ = tr("Windows System Service is only available on Windows.");
+#endif
+    emit vaultServiceChanged();
 }

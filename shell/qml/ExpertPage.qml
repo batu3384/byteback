@@ -19,6 +19,9 @@ Item {
     property int hexPageSize: 512
     property var currentOffset: 0
     property string hexTemplate: ""
+    property string detectedTemplateName: page.parseTemplateName()
+    property string selectedFieldName: ""
+    property string selectedFieldValue: ""
     property var hexTemplateFields: page.parseTemplateJson()
 
     function redecodeTemplate() {
@@ -37,6 +40,17 @@ Item {
             page.scan.loadHexPageAsync(page.row.fileId, target, page.hexPageSize, false)
         }
         page.redecodeTemplate()
+    }
+
+    function parseTemplateName() {
+        var raw = page.scan.hexTemplateJson
+        if (!raw || raw.length === 0) return ""
+        try {
+            var obj = JSON.parse(raw)
+            return obj.template || ""
+        } catch (e) {
+            return ""
+        }
     }
 
     function parseTemplateJson() {
@@ -100,6 +114,22 @@ Item {
             if (p.length > 0 && page.scan.tools) {
                 page.scan.tools.applySectorPatch(page.scan.sourceId, page.currentOffset,
                                                  patchHexInput.text, p)
+            }
+        }
+    }
+
+    FileDialog {
+        id: fieldUndoSaveDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Save template field patch undo backup as")
+        nameFilters: [qsTr("Byteback Hex Undo (*.hxundo)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            var tpl = page.hexTemplate.length > 0 ? page.hexTemplate : page.detectedTemplateName
+            if (p.length > 0 && tpl.length > 0 && page.selectedFieldName.length > 0 && page.scan.tools) {
+                page.scan.tools.patchHexTemplateField(page.scan.sourceId, page.currentOffset,
+                                                      tpl, page.selectedFieldName,
+                                                      fieldValueEdit.text, p)
             }
         }
     }
@@ -533,14 +563,14 @@ Item {
                 width: parent.width
                 model: [
                     "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
-                    "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "XFS Superblock",
+                    "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "F2FS Superblock", "XFS Superblock",
                     "Btrfs Superblock", "APFS Container", "ReFS Boot", "ZFS Uberblock",
                     "UFS1/2 Superblock", "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB",
                     "Windows LDM", "BitLocker FVE", "LUKS", "PE Executable", "ELF"
                 ]
                 property var values: [
                     "", "mbr", "gpt", "ntfs_boot", "mft_record",
-                    "fat32_bpb", "exfat_boot", "ext4_superblock", "xfs_superblock",
+                    "fat32_bpb", "exfat_boot", "ext4_superblock", "f2fs_superblock", "xfs_superblock",
                     "btrfs_superblock", "apfs_nxsb", "refs_boot", "zfs_uberblock",
                     "ufs_superblock", "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb",
                     "ldm_privhead", "bitlocker_fve", "luks", "pe", "elf"
@@ -570,6 +600,47 @@ Item {
                 text: qsTr("No structure recognized at this offset.")
             }
 
+            // Inline template field editor (raw source mode, auto-updates GPT CRC-32)
+            Column {
+                width: parent.width
+                spacing: 6
+                visible: page.rawMode && page.selectedFieldName.length > 0 && page.scan.tools
+
+                Text {
+                    width: parent.width
+                    elide: Text.ElideRight
+                    font.pixelSize: Theme.fontSize.micro
+                    font.bold: true
+                    color: page.tokens.accent
+                    textFormat: Text.PlainText
+                    text: qsTr("Edit field: %1").arg(page.selectedFieldName)
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 6
+
+                    AppField {
+                        id: fieldValueEdit
+                        tokens: page.tokens
+                        width: Math.max(90, parent.width - applyFieldBtn.width - 6)
+                        height: 30
+                        text: page.selectedFieldValue
+                        Accessible.name: qsTr("New template field value")
+                    }
+
+                    AppButton {
+                        id: applyFieldBtn
+                        tokens: page.tokens
+                        compact: true
+                        variant: "danger"
+                        text: qsTr("Patch")
+                        enabled: page.scan.tools && !page.scan.tools.hexPatchBusy && fieldValueEdit.text.length > 0
+                        onClicked: fieldUndoSaveDialog.open()
+                    }
+                }
+            }
+
             Flickable {
                 width: parent.width
                 height: parent.height - y
@@ -597,7 +668,11 @@ Item {
                                 id: fieldMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
-                                onClicked: page.selectFieldBytes(modelData.offset, modelData.length)
+                                onClicked: {
+                                    page.selectFieldBytes(modelData.offset, modelData.length)
+                                    page.selectedFieldName = modelData.name || ""
+                                    page.selectedFieldValue = modelData.value || ""
+                                }
                             }
 
                             Column {
@@ -719,10 +794,14 @@ Item {
                 tokens: page.tokens
                 compact: true
                 variant: "secondary"
-                text: qsTr("Undo last hex patch")
+                text: (page.scan.tools && page.scan.tools.hexUndoDepth > 0)
+                      ? qsTr("Undo hex patch (%1)").arg(page.scan.tools.hexUndoDepth)
+                      : qsTr("Undo last hex patch")
                 enabled: page.scan.tools && !page.scan.tools.hexPatchBusy
                 onClicked: {
-                    if (page.scan.tools.lastHexUndoPath && page.scan.tools.lastHexUndoPath.length > 0) {
+                    if (page.scan.tools.hexUndoDepth > 0) {
+                        page.scan.tools.popHexUndo(page.scan.sourceId)
+                    } else if (page.scan.tools.lastHexUndoPath && page.scan.tools.lastHexUndoPath.length > 0) {
                         page.scan.tools.restoreSectorPatchUndo(page.scan.sourceId, page.scan.tools.lastHexUndoPath)
                     } else {
                         hexUndoOpenDialog.open()

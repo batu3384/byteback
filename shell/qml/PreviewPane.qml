@@ -111,6 +111,7 @@ Rectangle {
             if (next > 95) {
                 pane.videoPlaying = false
                 pane.videoSeekPct = 0
+                if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
             } else {
                 pane.videoSeekPct = next
             }
@@ -370,7 +371,16 @@ Rectangle {
                     variant: pane.videoPlaying ? "danger" : "primary"
                     iconName: pane.videoPlaying ? "stop" : "play"
                     text: pane.videoPlaying ? qsTr("Pause") : qsTr("Play")
-                    onClicked: pane.videoPlaying = !pane.videoPlaying
+                    onClicked: {
+                        pane.videoPlaying = !pane.videoPlaying
+                        if (pane.scan) {
+                            if (pane.videoPlaying && pane.scan.playAudioPreview) {
+                                pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp4")
+                            } else if (!pane.videoPlaying && pane.scan.stopAudioPreview) {
+                                pane.scan.stopAudioPreview()
+                            }
+                        }
+                    }
                 }
 
                 Repeater {

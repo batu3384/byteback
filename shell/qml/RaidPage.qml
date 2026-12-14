@@ -61,13 +61,18 @@ Item {
         var algo = algoBox.currentIndex
         var ord = orderField.text.trim()
         if (ord.length === 0) ord = page.defaultOrderString(page.members.length)
-        manualLayout.text = "level=" + lvl + ";stripe=" + stripe + ";offset=" + off + ";algorithm=" + algo + ";order=" + ord
+        var dly = parseInt(delayField.text.trim(), 10)
+        if (isNaN(dly) || dly < 1) dly = 1
+        var out = "level=" + lvl + ";stripe=" + stripe + ";offset=" + off + ";algorithm=" + algo + ";order=" + ord
+        if (dly > 1) out += ";delay=" + dly
+        if (reverseCheck.checked) out += ";reverse=1"
+        manualLayout.text = out
         verifiedLayout.checked = false
     }
 
     function applyReportToControls() {
         if (!page.report || page.report.valid !== true) return
-        if (page.report.levelIndex !== undefined && page.report.levelIndex >= 0 && page.report.levelIndex <= 9) {
+        if (page.report.levelIndex !== undefined && page.report.levelIndex >= 0 && page.report.levelIndex <= 10) {
             levelBox.currentIndex = page.report.levelIndex
         }
         if (page.report.stripeBytes !== undefined) {
@@ -96,7 +101,7 @@ Item {
             var v = kv[1].trim()
             if (k === "level") {
                 var lv = parseInt(v, 10)
-                if (!isNaN(lv) && lv >= 0 && lv <= 9) levelBox.currentIndex = lv
+                if (!isNaN(lv) && lv >= 0 && lv <= 10) levelBox.currentIndex = lv
             } else if (k === "stripe") {
                 var st = parseInt(v, 10)
                 var sidx = page.stripePresets.indexOf(st)
@@ -109,6 +114,11 @@ Item {
                 if (!isNaN(al) && al >= 0 && al <= 3) algoBox.currentIndex = al
             } else if (k === "order" && v.length > 0) {
                 orderField.text = v
+            } else if (k === "delay") {
+                var dl = parseInt(v, 10)
+                if (!isNaN(dl) && dl >= 1 && dl <= 256) delayField.text = String(dl)
+            } else if (k === "reverse") {
+                reverseCheck.checked = (v === "1" || v.toLowerCase() === "true")
             }
         }
     }
@@ -242,6 +252,16 @@ Item {
                 enabled: !page.tools.raidSearching
                 onClicked: page.volumeMode = 5
             }
+
+            AppButton {
+                tokens: page.tokens
+                variant: page.volumeMode === 6 ? "pill" : "secondary"
+                checked: page.volumeMode === 6
+                iconName: "drive"
+                text: qsTr("Apple Fusion Drive")
+                enabled: !page.tools.raidSearching
+                onClicked: page.volumeMode = 6
+            }
         }
     }
 
@@ -363,14 +383,16 @@ Item {
                                 : page.volumeMode === 3 ? qsTr("Scan Storage Spaces pool")
                                 : page.volumeMode === 4 ? qsTr("Scan raidz pool")
                                 : page.volumeMode === 5 ? qsTr("Scan btrfs volume")
+                                : page.volumeMode === 6 ? qsTr("Scan Apple Fusion Drive")
                                 : qsTr("Scan Windows LDM")
-                            enabled: page.hasRealMember && page.members.length >= ((page.volumeMode === 4 || page.volumeMode === 5) ? 2 : 1) && page.members.length <= (page.volumeMode === 4 ? 32 : 64)
+                            enabled: page.hasRealMember && page.members.length >= ((page.volumeMode === 4 || page.volumeMode === 5 || page.volumeMode === 6) ? 2 : 1) && page.members.length <= (page.volumeMode === 6 ? 2 : (page.volumeMode === 4 ? 32 : 64))
                             onClicked: {
-                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : page.volumeMode === 5 ? "btrfs:" : "ldm:"
+                                var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : page.volumeMode === 5 ? "btrfs:" : page.volumeMode === 6 ? "fusion:" : "ldm:"
                                 var label = page.volumeMode === 1 ? qsTr("LVM2 volume")
                                           : page.volumeMode === 3 ? qsTr("Storage Spaces pool")
                                           : page.volumeMode === 4 ? qsTr("ZFS raidz pool")
                                           : page.volumeMode === 5 ? qsTr("Btrfs multi-device")
+                                          : page.volumeMode === 6 ? qsTr("Apple Fusion Drive")
                                           : qsTr("Windows LDM volume")
                                 page.openScanType(prefix + page.members.join("|"), label)
                             }
@@ -558,7 +580,7 @@ Item {
                                 id: levelBox
                                 tokens: page.tokens
                                 width: 124
-                                model: ["RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E", "RAID 50", "RAID 60", "RAID 5E"]
+                                model: ["RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E", "RAID 50", "RAID 60", "RAID 5E", "RAID 4"]
                                 currentIndex: 2
                                 Accessible.name: qsTr("RAID level")
                                 onActivated: page.syncManualFromControls()
@@ -615,6 +637,30 @@ Item {
                                 placeholderText: "0,1,2"
                                 Accessible.name: qsTr("Zero-based member order")
                                 onTextEdited: page.syncManualFromControls()
+                            }
+                        }
+
+                        Column {
+                            spacing: 4
+                            Text { font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Parity delay") }
+                            AppField {
+                                id: delayField
+                                tokens: page.tokens
+                                width: 84
+                                text: "1"
+                                Accessible.name: qsTr("Parity rotation delay (1 to 256)")
+                                onTextEdited: page.syncManualFromControls()
+                            }
+                        }
+
+                        Column {
+                            spacing: 4
+                            Text { font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Direction") }
+                            AppCheck {
+                                id: reverseCheck
+                                tokens: page.tokens
+                                text: qsTr("Reverse layout")
+                                onToggled: page.syncManualFromControls()
                             }
                         }
                     }

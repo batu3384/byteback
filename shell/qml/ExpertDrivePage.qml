@@ -166,6 +166,34 @@ Item {
         }
     }
 
+    FileDialog {
+        id: mobileDbDialog
+        title: qsTr("Choose a mobile SQLite database (sms.db, AddressBook, WhatsApp)")
+        nameFilters: [qsTr("SQLite databases (*.db *.sqlite *.sqlitedb *.storedata)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.scan.tools) page.scan.tools.extractMobileArtifacts(p)
+        }
+    }
+
+    FolderDialog {
+        id: dupFolderDialog
+        title: qsTr("Choose a folder to scan for duplicate files")
+        onAccepted: {
+            var p = page.scan.localPath(selectedFolder)
+            if (p.length > 0 && page.scan.tools) page.scan.tools.findDuplicates(p)
+        }
+    }
+
+    FolderDialog {
+        id: spaceFolderDialog
+        title: qsTr("Choose a folder to analyze disk space usage")
+        onAccepted: {
+            var p = page.scan.localPath(selectedFolder)
+            if (p.length > 0 && page.scan.tools) page.scan.tools.analyzeFolderSpace(p)
+        }
+    }
+
     ScrollView {
         id: scroller
         anchors.left: parent.left
@@ -1419,6 +1447,185 @@ Item {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+                        visible: page.scan.tools !== null
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "shield"
+                            text: qsTr("Install Windows Service (Session 0)")
+                            onClicked: if (page.scan.tools) page.scan.tools.manageWindowsVaultService(true)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: qsTr("Remove Windows Service")
+                            onClicked: if (page.scan.tools) page.scan.tools.manageWindowsVaultService(false)
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools && page.scan.tools.vaultServiceStatus.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.accent
+                        textFormat: Text.PlainText
+                        text: page.scan.tools ? page.scan.tools.vaultServiceStatus : ""
+                    }
+                }
+            }
+
+            // Forensic & Maintenance Utilities (SQLite Mobile Artifacts, Duplicate Finder, Disk Space Analyzer)
+            Rectangle {
+                width: parent.width
+                height: utilCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: utilCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.heading
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("Forensic & disk utilities")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("Extract live and deleted records from iOS/Android SQLite databases (SMS, Contacts, Calls, WhatsApp), find exact duplicate files by SHA-256, or inspect folder space usage.")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "database"
+                            text: qsTr("Mobile SQLite forensics…")
+                            enabled: page.scan.tools && !page.scan.tools.utilityBusy
+                            onClicked: mobileDbDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "copy"
+                            text: qsTr("Find duplicate files…")
+                            enabled: page.scan.tools && !page.scan.tools.utilityBusy
+                            onClicked: dupFolderDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "folder"
+                            text: qsTr("Analyze disk space…")
+                            enabled: page.scan.tools && !page.scan.tools.utilityBusy
+                            onClicked: spaceFolderDialog.open()
+                        }
+
+                        BusyIndicator {
+                            width: 22
+                            height: 22
+                            running: page.scan.tools && page.scan.tools.utilityBusy
+                            visible: running
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools && page.scan.tools.utilityError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.scan.tools ? page.scan.tools.utilityError : ""
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools && page.scan.tools.mobileArtifactsJson.length > 0
+                        wrapMode: Text.WordWrap
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: {
+                            if (!page.scan.tools || page.scan.tools.mobileArtifactsJson.length === 0) return ""
+                            try {
+                                var m = JSON.parse(page.scan.tools.mobileArtifactsJson)
+                                return qsTr("SQLite [%1]: %2 live record(s), %3 deleted/WAL record(s) carved.")
+                                    .arg(m.kind || "sqlite").arg(m.liveCount || 0).arg(m.deletedCount || 0)
+                            } catch (e) { return "" }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools && page.scan.tools.duplicatesJson.length > 0
+                        wrapMode: Text.WordWrap
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: {
+                            if (!page.scan.tools || page.scan.tools.duplicatesJson.length === 0) return ""
+                            try {
+                                var d = JSON.parse(page.scan.tools.duplicatesJson)
+                                return qsTr("Duplicates: %1 group(s), %2 redundant file(s), %3 reclaimable.")
+                                    .arg(d.totalGroups || 0).arg(d.totalDuplicateFiles || 0).arg(Format.formatSize(d.totalWastedBytes || 0))
+                            } catch (e) { return "" }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools && page.scan.tools.spaceJson.length > 0
+                        wrapMode: Text.WordWrap
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: {
+                            if (!page.scan.tools || page.scan.tools.spaceJson.length === 0) return ""
+                            try {
+                                var sp = JSON.parse(page.scan.tools.spaceJson)
+                                var top = (sp.folders && sp.folders.length > 0)
+                                    ? (" · " + sp.folders[0].name + " (" + Format.formatSize(sp.folders[0].bytes || 0) + ")")
+                                    : ""
+                                return qsTr("Space: %1 across %2 file(s)%3")
+                                    .arg(Format.formatSize(sp.totalBytes || 0)).arg(sp.fileCount || 0).arg(top)
+                            } catch (e) { return "" }
                         }
                     }
                 }

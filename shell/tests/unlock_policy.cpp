@@ -52,6 +52,12 @@ void kindFollowsContainerAndSecretShape()
           "encrypted iOS backup takes a password");
     check(unlockKindFor(BB_ENCRYPTION_IOS_BACKUP, QString()) == -1,
           "encrypted iOS backup requires a secret");
+    check(unlockKindFor(BB_ENCRYPTION_ZFS_NATIVE, QStringLiteral("zfs-pass")) == BB_UNLOCK_ZFS_NATIVE,
+          "ZFS native encrypted pool takes a passphrase or hex key");
+    check(unlockKindFor(BB_ENCRYPTION_ECRYPTFS, QStringLiteral("ecryptfs-pass")) == BB_UNLOCK_ECRYPTFS,
+          "eCryptFS takes a passphrase or 16-byte FEK");
+    check(unlockKindFor(BB_ENCRYPTION_WD_BRIDGE, QStringLiteral("initio:wd-pass")) == BB_UNLOCK_WD_BRIDGE,
+          "WD hardware bridge takes a bridge mode/passphrase");
     check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("C:\\Keys\\usb.BEK")) == BB_UNLOCK_BITLOCKER_BEK,
           "BitLocker accepts .BEK keyfile path");
     check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("__CLEARKEY__")) == BB_UNLOCK_BITLOCKER_CLEARKEY,

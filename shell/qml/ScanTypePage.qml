@@ -116,6 +116,18 @@ Item {
         }
     }
 
+    FileDialog {
+        id: runtimeImageDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Choose where to save the live backup copy")
+        nameFilters: [qsTr("Disk image (*.dd *.img)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan && page.scan.localPath && page.scan.runtimeImagePath !== undefined) {
+                page.scan.runtimeImagePath = page.scan.localPath(selectedFile)
+            }
+        }
+    }
+
     function startSearch(deep) {
         if (page.scan && page.scan.tools && page.scan.tools.lostSearching) {
             page.scan.tools.stopLostSearch()
@@ -389,6 +401,91 @@ Item {
                 }
             }
 
+            // Drive Protection Options (Overheating auto-pause & live backup copy)
+            Rectangle {
+                id: protectionCard
+                width: parent.width
+                visible: page.scan && page.scan.thermalLimitC !== undefined
+                height: visible ? protectionCol.implicitHeight + 24 : 0
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: protectionCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 8
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.caption
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("Drive protection (optional)")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        Text {
+                            height: 30
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Pause if drive gets hot:")
+                        }
+
+                        AppCombo {
+                            id: thermalLimitBox
+                            tokens: page.tokens
+                            compact: true
+                            width: 112
+                            model: [qsTr("Off"), "55 °C", "60 °C", "65 °C"]
+                            property var values: [0, 55, 60, 65]
+                            Accessible.name: qsTr("Overheating temperature limit")
+                            onActivated: function(idx) {
+                                if (page.scan && page.scan.thermalLimitC !== undefined) {
+                                    page.scan.thermalLimitC = thermalLimitBox.values[idx]
+                                }
+                            }
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "copy"
+                            text: (page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0)
+                                  ? qsTr("Live copy: %1").arg(page.scan.runtimeImagePath.split(/[\\/]/).pop())
+                                  : qsTr("Save live copy while scanning…")
+                            onClicked: runtimeImageDialog.open()
+                        }
+
+                        AppButton {
+                            visible: page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "x"
+                            text: qsTr("Clear")
+                            onClicked: {
+                                if (page.scan && page.scan.runtimeImagePath !== undefined) {
+                                    page.scan.runtimeImagePath = ""
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Opt-in VeraCrypt toggle (VeraCrypt volumes have no identifiable header)
             Rectangle {
                 id: veraCryptCard
@@ -469,9 +566,15 @@ Item {
                             textFormat: Text.PlainText
                             text: page.effectiveEncryption === 6
                                   ? qsTr("This phone backup is encrypted. Enter the backup password you set in iTunes or Finder.")
-                                  : ((page.manualVeraCrypt && page.effectiveEncryption <= 0)
-                                     ? qsTr("Enter your VeraCrypt volume password to unlock and scan it.")
-                                     : qsTr("This drive or partition is encrypted. Enter its password to scan it."))
+                                  : page.effectiveEncryption === 7
+                                    ? qsTr("This ZFS storage pool is encrypted. Enter its passphrase or key to unlock and scan it.")
+                                    : page.effectiveEncryption === 8
+                                      ? qsTr("This Linux encrypted folder (eCryptFS) is locked. Enter its passphrase to unlock it.")
+                                      : page.effectiveEncryption === 9
+                                        ? qsTr("This external drive uses hardware encryption. Enter your drive password to unlock it.")
+                                        : ((page.manualVeraCrypt && page.effectiveEncryption <= 0)
+                                           ? qsTr("Enter your VeraCrypt volume password to unlock and scan it.")
+                                           : qsTr("This drive or partition is encrypted. Enter its password to scan it."))
                         }
                     }
 

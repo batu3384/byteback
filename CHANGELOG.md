@@ -5,6 +5,50 @@ pre-1.0 during the consumer/Qt transition.
 
 ## [Unreleased]
 
+### Added (Full Competitive Parity Sprint — Phases O–T)
+
+- **Phase O (`ea86a6d`) — ZFS End-to-End Unlock, RAID-4/Reverse/Delay & Storage Spaces Multi-Group:**
+  - Wired `BB_ENCRYPTION_ZFS_NATIVE` (`7`) and `BB_UNLOCK_ZFS_NATIVE` (`10`) end-to-end across C ABI pins,
+    `api_scan.cpp`, `DiskReader`, and `ZfsPoolVolume` (`zfs:` multi-vdev pool assembly + native AES-GCM/CCM).
+  - Added `RaidLevel::RAID4` (`10`), `VirtualRaid::setParityDelay(1..256)`, and `VirtualRaid::setReverseLayout(bool)`
+    with `delay=`/`reverse=` URI parsing.
+  - Upgraded Storage Spaces to multi-parity-group (`1..16`) and GF(256) dual-parity (`16..32` data columns).
+- **Phase P (`9b4a1d7`) — Enterprise NAS, Linux & Hardware Bridge Crypto:**
+  - Added LVM2 Thin Provisioning (`dm-thin` 2-level B-tree + `LvmThinVolume`).
+  - Added Linux eCryptFS decryption (`BB_ENCRYPTION_ECRYPTFS = 8`, `BB_UNLOCK_ECRYPTFS = 11`, `ecryptfs:` URI, Tag-3 + FNEK).
+  - Added Western Digital USB Hardware Bridge decryption (Initio 1607, JMicron 538, Symwave 6316, Oxford 943;
+    `BB_ENCRYPTION_WD_BRIDGE = 9`, `BB_UNLOCK_WD_BRIDGE = 12`).
+  - Added Encrypted Apple DMG v2 (`encrcdsa` PBKDF2-SHA1 + 3DES/AES-CBC + HMAC-SHA1) payload extraction.
+- **Phase Q (`715c0c9`) — Modern Filesystems (F2FS, Apple Fusion Drive, ReFS 3.14 & Dedup):**
+  - Added Linux F2FS read-only filesystem parser (superblock, NAT, direct/indirect/inline data & dentries, deleted
+    inode sweep) + `f2fs_superblock` hex template.
+  - Added Apple Fusion Drive tiering (`ApfsFusionVolume`, `nx_fusion_mt_oid` Middle Tree redirect, `fusion:<ssd>|<hdd>` URI).
+  - Added ReFS 3.14 & ReFS Data Deduplication (`$REPARSE_POINT 0xC0` `IO_REPARSE_TAG_DEDUP` chunk-store reassembly).
+- **Phase R (`9e6cfcf`) — Hardware-Safe Imaging, AFF4 Container & ACR Camera Video:**
+  - Added `RuntimeImageVolume` (`bb_scan_set_runtime_image`) sparse single-read cache + `.rtmap` + ddrescue `.map`.
+  - Added `ThermalGuard` (`bb_scan_set_thermal_limit`) SMART temperature auto-pause & cooldown resume.
+  - Added selective Win32 I/O error-code skip/retry policy (`bb_set_io_error_policy`).
+  - Added AFF4 1.0 forensic container reader & writer (`aff4_source.cpp`, Stored/Deflate/LZ4) auto-opened by `DiskReader`.
+  - Upgraded ACR camera video reconstruction with Sony XAVC, Canon CRM, GoPro, DJI, Insta360 profiles, gyro trailer
+    preservation, and moovless multi-cluster fragmented H.264/HEVC synthesis.
+- **Phase S (`fbe1cb9`) — SQLite/Mobile Forensics, Android `.ab`, Utilities, Template Patcher & Windows SCM Service:**
+  - Added raw SQLite 3 freeblock/unallocated/freelist/WAL deleted-record forensics + iOS/WhatsApp mobile artifact
+    parser (`bb_extract_mobile_artifacts`).
+  - Added Android `.ab` (`ANDROID BACKUP` plain + AES-256-CBC PBKDF2-HMAC-SHA1) TAR extractor (`androidab:` URI),
+    root ADB block-device probe, and direct iOS USB (`idevice_id`/`idevicebackup2`) hooks.
+  - Added `bb_find_duplicates` (size -> partial SHA-256 -> full SHA-256), `bb_analyze_folder_space`, and
+    `bb_patch_hex_template_field` (template-guided field editor with automatic GPT Header CRC-32 recalculation).
+  - Added true Windows Session 0 SCM service CLI (`--install-service`, `--uninstall-service`, `--vault-service`).
+- **Phase T — Qt 6.8.3 UI Integration, Turkish i18n & Full Regression Verification:**
+  - Wired ZFS/eCryptFS/WD unlock policy & prompts, thermal auto-pause & live runtime copy (`ScanTypePage.qml`),
+    RAID-4/Reverse/Delay & Apple Fusion Drive (`RaidPage.qml`), `f2fs_superblock` template + inline field patcher +
+    multi-step undo stack (`ExpertPage.qml`), Windows SCM service controls + Mobile SQLite / Duplicate / Disk Space
+    utility cards (`ExpertDrivePage.qml`), and synced video+audio preview playback (`PreviewPane.qml`).
+  - Updated `shell/translations/byteback_tr.ts` to `706/706` (100%, `0` unfinished).
+  - Verified full engine suite (`1,411/1,415` passed, `4` optional/admin skipped, `0` failed), full Qt shell suite
+    (`25/25` passed, `0` failed), and `scripts/package-windows.ps1 -Version 2.0.0` Qt-free `PATH` smoke test
+    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=207`, `SMOKE_OK`, exit `0`).
+
 ### Added (Competitor Benchmark Parity — Phases J–N)
 
 - **Phase J (`7b22489`) — 400+ Active Structurally-Bounded Signature Formats:**
@@ -342,6 +386,50 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
 - macOS is not supported yet.
 
 ## [Unreleased]
+
+### Added (Full Competitive Parity Sprint — Phases O–T)
+
+- **Phase O (`ea86a6d`) — ZFS End-to-End Unlock, RAID-4/Reverse/Delay & Storage Spaces Multi-Group:**
+  - Wired `BB_ENCRYPTION_ZFS_NATIVE` (`7`) and `BB_UNLOCK_ZFS_NATIVE` (`10`) end-to-end across C ABI pins,
+    `api_scan.cpp`, `DiskReader`, and `ZfsPoolVolume` (`zfs:` multi-vdev pool assembly + native AES-GCM/CCM).
+  - Added `RaidLevel::RAID4` (`10`), `VirtualRaid::setParityDelay(1..256)`, and `VirtualRaid::setReverseLayout(bool)`
+    with `delay=`/`reverse=` URI parsing.
+  - Upgraded Storage Spaces to multi-parity-group (`1..16`) and GF(256) dual-parity (`16..32` data columns).
+- **Phase P (`9b4a1d7`) — Enterprise NAS, Linux & Hardware Bridge Crypto:**
+  - Added LVM2 Thin Provisioning (`dm-thin` 2-level B-tree + `LvmThinVolume`).
+  - Added Linux eCryptFS decryption (`BB_ENCRYPTION_ECRYPTFS = 8`, `BB_UNLOCK_ECRYPTFS = 11`, `ecryptfs:` URI, Tag-3 + FNEK).
+  - Added Western Digital USB Hardware Bridge decryption (Initio 1607, JMicron 538, Symwave 6316, Oxford 943;
+    `BB_ENCRYPTION_WD_BRIDGE = 9`, `BB_UNLOCK_WD_BRIDGE = 12`).
+  - Added Encrypted Apple DMG v2 (`encrcdsa` PBKDF2-SHA1 + 3DES/AES-CBC + HMAC-SHA1) payload extraction.
+- **Phase Q (`715c0c9`) — Modern Filesystems (F2FS, Apple Fusion Drive, ReFS 3.14 & Dedup):**
+  - Added Linux F2FS read-only filesystem parser (superblock, NAT, direct/indirect/inline data & dentries, deleted
+    inode sweep) + `f2fs_superblock` hex template.
+  - Added Apple Fusion Drive tiering (`ApfsFusionVolume`, `nx_fusion_mt_oid` Middle Tree redirect, `fusion:<ssd>|<hdd>` URI).
+  - Added ReFS 3.14 & ReFS Data Deduplication (`$REPARSE_POINT 0xC0` `IO_REPARSE_TAG_DEDUP` chunk-store reassembly).
+- **Phase R (`9e6cfcf`) — Hardware-Safe Imaging, AFF4 Container & ACR Camera Video:**
+  - Added `RuntimeImageVolume` (`bb_scan_set_runtime_image`) sparse single-read cache + `.rtmap` + ddrescue `.map`.
+  - Added `ThermalGuard` (`bb_scan_set_thermal_limit`) SMART temperature auto-pause & cooldown resume.
+  - Added selective Win32 I/O error-code skip/retry policy (`bb_set_io_error_policy`).
+  - Added AFF4 1.0 forensic container reader & writer (`aff4_source.cpp`, Stored/Deflate/LZ4) auto-opened by `DiskReader`.
+  - Upgraded ACR camera video reconstruction with Sony XAVC, Canon CRM, GoPro, DJI, Insta360 profiles, gyro trailer
+    preservation, and moovless multi-cluster fragmented H.264/HEVC synthesis.
+- **Phase S (`fbe1cb9`) — SQLite/Mobile Forensics, Android `.ab`, Utilities, Template Patcher & Windows SCM Service:**
+  - Added raw SQLite 3 freeblock/unallocated/freelist/WAL deleted-record forensics + iOS/WhatsApp mobile artifact
+    parser (`bb_extract_mobile_artifacts`).
+  - Added Android `.ab` (`ANDROID BACKUP` plain + AES-256-CBC PBKDF2-HMAC-SHA1) TAR extractor (`androidab:` URI),
+    root ADB block-device probe, and direct iOS USB (`idevice_id`/`idevicebackup2`) hooks.
+  - Added `bb_find_duplicates` (size -> partial SHA-256 -> full SHA-256), `bb_analyze_folder_space`, and
+    `bb_patch_hex_template_field` (template-guided field editor with automatic GPT Header CRC-32 recalculation).
+  - Added true Windows Session 0 SCM service CLI (`--install-service`, `--uninstall-service`, `--vault-service`).
+- **Phase T — Qt 6.8.3 UI Integration, Turkish i18n & Full Regression Verification:**
+  - Wired ZFS/eCryptFS/WD unlock policy & prompts, thermal auto-pause & live runtime copy (`ScanTypePage.qml`),
+    RAID-4/Reverse/Delay & Apple Fusion Drive (`RaidPage.qml`), `f2fs_superblock` template + inline field patcher +
+    multi-step undo stack (`ExpertPage.qml`), Windows SCM service controls + Mobile SQLite / Duplicate / Disk Space
+    utility cards (`ExpertDrivePage.qml`), and synced video+audio preview playback (`PreviewPane.qml`).
+  - Updated `shell/translations/byteback_tr.ts` to `706/706` (100%, `0` unfinished).
+  - Verified full engine suite (`1,411/1,415` passed, `4` optional/admin skipped, `0` failed), full Qt shell suite
+    (`25/25` passed, `0` failed), and `scripts/package-windows.ps1 -Version 2.0.0` Qt-free `PATH` smoke test
+    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=207`, `SMOKE_OK`, exit `0`).
 
 ### Added (Competitor Benchmark Parity — Phases J–N)
 

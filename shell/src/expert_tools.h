@@ -112,7 +112,14 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString hexPatchStatus READ hexPatchStatus NOTIFY hexPatchChanged)
     Q_PROPERTY(QString hexPatchError READ hexPatchError NOTIFY hexPatchChanged)
     Q_PROPERTY(QString lastHexUndoPath READ lastHexUndoPath NOTIFY hexPatchChanged)
+    Q_PROPERTY(int hexUndoDepth READ hexUndoDepth NOTIFY hexPatchChanged)
     Q_PROPERTY(QString winPeStatus READ winPeStatus NOTIFY winPeChanged)
+    Q_PROPERTY(QString vaultServiceStatus READ vaultServiceStatus NOTIFY vaultServiceChanged)
+    Q_PROPERTY(bool utilityBusy READ utilityBusy NOTIFY utilityChanged)
+    Q_PROPERTY(QString mobileArtifactsJson READ mobileArtifactsJson NOTIFY utilityChanged)
+    Q_PROPERTY(QString duplicatesJson READ duplicatesJson NOTIFY utilityChanged)
+    Q_PROPERTY(QString spaceJson READ spaceJson NOTIFY utilityChanged)
+    Q_PROPERTY(QString utilityError READ utilityError NOTIFY utilityChanged)
 
 public:
     explicit ExpertTools(QObject* parent = nullptr);
@@ -167,7 +174,14 @@ public:
     QString hexPatchStatus() const { return hexPatchStatus_; }
     QString hexPatchError() const { return hexPatchError_; }
     QString lastHexUndoPath() const { return lastHexUndoPath_; }
+    int hexUndoDepth() const { return static_cast<int>(hexUndoStack_.size()); }
     QString winPeStatus() const;
+    QString vaultServiceStatus() const { return vaultServiceStatus_; }
+    bool utilityBusy() const { return utilityBusy_; }
+    QString mobileArtifactsJson() const { return mobileArtifactsJson_; }
+    QString duplicatesJson() const { return duplicatesJson_; }
+    QString spaceJson() const { return spaceJson_; }
+    QString utilityError() const { return utilityError_; }
 
     // Reads the layout of a RAID set from its member sources (2 to 16). Detection only.
     Q_INVOKABLE void detectRaid(const QStringList& sources);
@@ -202,7 +216,16 @@ public:
     // Safe undo-backed raw hex sector patcher (writes CRC-32-verified "BBHXUNDO" backup first).
     Q_INVOKABLE void applySectorPatch(const QString& sourceId, qulonglong byteOffset,
                                       const QString& hexBytes, const QString& undoBackupPath);
+    Q_INVOKABLE void patchHexTemplateField(const QString& sourceId, qulonglong structOffset,
+                                           const QString& templateName, const QString& fieldName,
+                                           const QString& newValue, const QString& undoBackupPath);
     Q_INVOKABLE void restoreSectorPatchUndo(const QString& sourceId, const QString& undoBackupPath);
+    Q_INVOKABLE void popHexUndo(const QString& sourceId);
+    // Mobile SQLite forensics, Duplicate Finder, Disk Space Analyzer, and Windows SCM Service
+    Q_INVOKABLE void extractMobileArtifacts(const QString& dbPath);
+    Q_INVOKABLE void findDuplicates(const QString& folderPath);
+    Q_INVOKABLE void analyzeFolderSpace(const QString& folderPath);
+    Q_INVOKABLE void manageWindowsVaultService(bool install);
     // NSRL known-good MD5 database filter.
     Q_INVOKABLE void loadNsrlDb(const QString& path);
     Q_INVOKABLE void clearNsrlDb();
@@ -245,6 +268,8 @@ signals:
     void partRepairChanged();
     void hexPatchChanged();
     void winPeChanged();
+    void vaultServiceChanged();
+    void utilityChanged();
 
 private:
     static int lostContinue(uint64_t current, uint64_t total, void* user);
@@ -326,9 +351,18 @@ private:
     QString hexPatchStatus_;
     QString hexPatchError_;
     QString lastHexUndoPath_;
+    QStringList hexUndoStack_;
     int hexPatchGeneration_ = 0;
     QFuture<MediaRepairOutcome> hexPatchFuture_;
     QString winPeStatus_;
+    QString vaultServiceStatus_;
+    bool utilityBusy_ = false;
+    QString mobileArtifactsJson_;
+    QString duplicatesJson_;
+    QString spaceJson_;
+    QString utilityError_;
+    int utilityGeneration_ = 0;
+    QFuture<PartRepairOutcome> utilityFuture_;
 };
 
 #endif // BYTEBACK_EXPERT_TOOLS_H

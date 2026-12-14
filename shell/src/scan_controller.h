@@ -110,6 +110,8 @@ class ScanController : public QObject
     Q_PROPERTY(QString virtualMountStatus READ virtualMountStatus NOTIFY virtualMountChanged)
     Q_PROPERTY(QStringList availableMountLetters READ availableMountLetters NOTIFY virtualMountChanged)
     Q_PROPERTY(bool hideKnownOs READ hideKnownOs WRITE setHideKnownOs NOTIFY hideKnownOsChanged)
+    Q_PROPERTY(int thermalLimitC READ thermalLimitC WRITE setThermalLimitC NOTIFY scanProtectionChanged)
+    Q_PROPERTY(QString runtimeImagePath READ runtimeImagePath WRITE setRuntimeImagePath NOTIFY scanProtectionChanged)
 
 public:
     enum State {
@@ -174,6 +176,10 @@ public:
     QStringList availableMountLetters() const { return byteback::shell::VirtualDriveMount::availableDriveLetters(); }
     bool hideKnownOs() const { return hideKnownOs_; }
     void setHideKnownOs(bool hide);
+    int thermalLimitC() const { return thermalLimitC_; }
+    void setThermalLimitC(int maxTempC);
+    QString runtimeImagePath() const { return runtimeImagePath_; }
+    void setRuntimeImagePath(const QString& path);
 
     Q_INVOKABLE void playAudioPreview(qulonglong fileId, const QString& ext);
     Q_INVOKABLE void stopAudioPreview();
@@ -310,6 +316,7 @@ signals:
     void audioPreviewChanged();
     void virtualMountChanged();
     void hideKnownOsChanged();
+    void scanProtectionChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -487,6 +494,8 @@ private:
     QFuture<QPair<bool, QString>> mountFuture_;
     QVector<QFuture<void>> pendingDriveInfoFutures_;
     bool hideKnownOs_ = false;
+    int thermalLimitC_ = 0;
+    QString runtimeImagePath_;
     QString errorMessage_;
 };
 
