@@ -203,7 +203,15 @@ inline int validateZip(const uint8_t* data, size_t size) {
     for (size_t i = scanStart; i + 4 <= size; ++i) {
         if (data[i] == 'P' && data[i + 1] == 'K') {
             if (data[i + 2] == 0x01 && data[i + 3] == 0x02) sawCentral = true;
-            if (data[i + 2] == 0x05 && data[i + 3] == 0x06) sawEocd = true;
+            if (data[i + 2] == 0x05 && data[i + 3] == 0x06) {
+                if (i + 22 <= size) {
+                    const uint16_t commentLen = static_cast<uint16_t>(
+                        data[i + 20] | (static_cast<uint16_t>(data[i + 21]) << 8));
+                    if (i + 22 + commentLen <= size) sawEocd = true;
+                } else if (i + 4 == size) {
+                    sawEocd = true;
+                }
+            }
         }
     }
     if (sawEocd && sawCentral) return 95;
@@ -221,9 +229,11 @@ inline bool rebuildMissingZipDirectory(std::vector<uint8_t>& buf) {
     }
     auto hasEocd = [&]() {
         const size_t start = buf.size() > 65557 ? buf.size() - 65557 : 0;
-        for (size_t i = start; i + 4 <= buf.size(); ++i) {
+        for (size_t i = start; i + 22 <= buf.size(); ++i) {
             if (buf[i] == 'P' && buf[i + 1] == 'K' && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
-                return true;
+                const uint16_t commentLen = static_cast<uint16_t>(
+                    buf[i + 20] | (static_cast<uint16_t>(buf[i + 21]) << 8));
+                if (i + 22 + commentLen <= buf.size()) return true;
             }
         }
         return false;

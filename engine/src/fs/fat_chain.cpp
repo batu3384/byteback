@@ -37,11 +37,13 @@ std::vector<ChainRun> chainRuns(FatEntryReader readEntry, int fatBits,
     auto isEoc = [fatBits](uint32_t v) {
         if (fatBits == 12) return v >= 0xFF8;
         if (fatBits == 16) return v >= 0xFFF8;
+        if (fatBits == 64) return v >= 0xFFFFFFF8u; // exFAT full 32-bit entries
         return v >= 0x0FFFFFF8;
     };
     auto isBad = [fatBits](uint32_t v) {
         if (fatBits == 12) return v == 0xFF7;
         if (fatBits == 16) return v == 0xFFF7;
+        if (fatBits == 64) return v == 0xFFFFFFF7u; // exFAT bad cluster
         return v == 0x0FFFFFF7;
     };
 

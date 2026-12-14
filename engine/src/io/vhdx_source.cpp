@@ -585,27 +585,34 @@ bool extractVhdxPayloadImpl(const uint8_t* image, size_t n, std::vector<uint8_t>
             const uint64_t pIdx = payloadIndex - 1;
             const uint64_t chunkIdx = pIdx / chunkRatio;
             const uint64_t sbBatIdx = chunkIdx * (chunkRatio + 1) + chunkRatio;
+            const uint64_t batCap = batLen / 8;
             const uint64_t sectorsPerBlock = blockSize / logicalSector;
-            if (sbBatIdx < batEntries && sectorsPerBlock > 0) {
-                const uint64_t sbEntry = readLe64(bat + static_cast<size_t>(sbBatIdx) * 8);
-                const uint32_t sbState = static_cast<uint32_t>(sbEntry & 7ull);
-                const uint64_t sbFileOff = (sbEntry >> 20) * k1MiB;
-                const uint64_t bitStart = (pIdx % chunkRatio) * sectorsPerBlock;
-                if (sbState == 6 && sbFileOff > 0 && sbFileOff + k1MiB <= n) {
-                    const uint8_t* sb = image + static_cast<size_t>(sbFileOff);
-                    const uint64_t nSec = (chunk + logicalSector - 1) / logicalSector;
-                    for (uint64_t s = 0; s < nSec; ++s) {
-                        const uint64_t bit = bitStart + s;
-                        if ((bit / 8) < k1MiB && (sb[static_cast<size_t>(bit / 8)] & (1u << (bit % 8))) != 0) {
-                            const size_t offInBlk = static_cast<size_t>(s * logicalSector);
-                            const size_t copyLen = std::min<size_t>(logicalSector, chunk - offInBlk);
-                            std::memcpy(payload.data() + static_cast<size_t>(virtOff) + offInBlk,
-                                        image + static_cast<size_t>(fileOff) + offInBlk, copyLen);
-                        }
-                    }
-                    continue;
+            if (sbBatIdx >= batCap || sectorsPerBlock == 0) {
+                err = "VHDX partially-present block missing sector bitmap BAT entry";
+                payload.clear();
+                return false;
+            }
+            const uint64_t sbEntry = readLe64(bat + static_cast<size_t>(sbBatIdx) * 8);
+            const uint32_t sbState = static_cast<uint32_t>(sbEntry & 7ull);
+            const uint64_t sbFileOff = (sbEntry >> 20) * k1MiB;
+            const uint64_t bitStart = (pIdx % chunkRatio) * sectorsPerBlock;
+            if (sbState != 6 || sbFileOff == 0 || sbFileOff > n || k1MiB > n - sbFileOff) {
+                err = "VHDX partially-present block has invalid sector bitmap";
+                payload.clear();
+                return false;
+            }
+            const uint8_t* sb = image + static_cast<size_t>(sbFileOff);
+            const uint64_t nSec = (chunk + logicalSector - 1) / logicalSector;
+            for (uint64_t s = 0; s < nSec; ++s) {
+                const uint64_t bit = bitStart + s;
+                if ((bit / 8) < k1MiB && (sb[static_cast<size_t>(bit / 8)] & (1u << (bit % 8))) != 0) {
+                    const size_t offInBlk = static_cast<size_t>(s * logicalSector);
+                    const size_t copyLen = std::min<size_t>(logicalSector, chunk - offInBlk);
+                    std::memcpy(payload.data() + static_cast<size_t>(virtOff) + offInBlk,
+                                image + static_cast<size_t>(fileOff) + offInBlk, copyLen);
                 }
             }
+            continue;
         }
         std::memcpy(payload.data() + static_cast<size_t>(virtOff), image + static_cast<size_t>(fileOff),
                     chunk);

@@ -37,6 +37,8 @@ inline bool isDiscoverySourceName(const std::string& source) {
            source == "xfs_dir_unread" || source == "xfs_sb_unread" ||
            source == "xfs_inode_unread" || source == "xfs_bmap_unread" ||
            source == "xfs_vol_name" ||
+           source == "vmfs_dir_unread" || source == "vmfs_fd_unread" ||
+           source == "vmfs_bitmap_unread" || source == "vmfs_vol_name" ||
            source == "unalloc_map_unread" ||
            source == "probe_unread" ||
            source == "carver_unread" ||
@@ -53,6 +55,7 @@ inline const char* discoverySourcesSqlInList() {
            "'ntfs_recycle_meta',"
            "'ntfs_i30','ntfs_i30_unalloc','ntfs_i30_unread','ntfs_mft_unread','ntfs_efs','ntfs_object_id','ntfs_vol_name','Folder','refs_volume','refs_supb_unread','refs_page_unread',"
            "'fat_dir_unread','fat_chain_unread','fat_vol_label','iso9660_vol_id','exfat_vol_label','udf_vol_id','udf_pvd_id','udf_fsd_id','ext4_dir_unread','ext4_journal','ext4_journal_unread','ext4_vol_name','xfs_dir_unread','xfs_sb_unread','xfs_inode_unread','xfs_bmap_unread','xfs_vol_name',"
+           "'vmfs_dir_unread','vmfs_fd_unread','vmfs_bitmap_unread','vmfs_vol_name',"
            "'unalloc_map_unread','probe_unread','carver_unread'";
 }
 

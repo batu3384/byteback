@@ -1629,12 +1629,38 @@ public:
             if (blkIdx >= bat_.size() || bat_[static_cast<size_t>(blkIdx)] == 0xFFFFFFFFu) {
                 std::memset(buf + done, 0, chunk);
             } else {
-                const uint64_t dataOff =
-                    static_cast<uint64_t>(bat_[static_cast<size_t>(blkIdx)]) * 512ull +
-                    bitmapBytes_ + inBlk;
+                const uint64_t blkBase = static_cast<uint64_t>(bat_[static_cast<size_t>(blkIdx)]) * 512ull;
+                if (bitmapBytes_ > 0) {
+                    if (!haveBitmap_ || cachedBitmapBlk_ != blkIdx) {
+                        bitmap_.assign(bitmapBytes_, 0);
+                        if (!backing_->read(blkBase, bitmap_.data(), bitmapBytes_)) {
+                            haveBitmap_ = false;
+                            lastErr_ = backing_->lastError();
+                            return false;
+                        }
+                        cachedBitmapBlk_ = blkIdx;
+                        haveBitmap_ = true;
+                    }
+                }
+                const uint64_t dataOff = blkBase + bitmapBytes_ + inBlk;
                 if (!backing_->read(dataOff, buf + done, chunk)) {
                     lastErr_ = backing_->lastError();
                     return false;
+                }
+                // MS VHD spec: MSB-first sector bitmap; bit 0 means unwritten/trimmed -> zero.
+                if (bitmapBytes_ > 0) {
+                    size_t sub = 0;
+                    while (sub < chunk) {
+                        const uint64_t blkByte = inBlk + sub;
+                        const uint64_t sec = blkByte / 512ull;
+                        const size_t inSec = static_cast<size_t>(blkByte % 512ull);
+                        const size_t step = std::min<size_t>(chunk - sub, 512u - inSec);
+                        const size_t bmByte = static_cast<size_t>(sec / 8);
+                        const bool present = bmByte < bitmap_.size() &&
+                                             ((bitmap_[bmByte] & static_cast<uint8_t>(0x80u >> (sec % 8))) != 0);
+                        if (!present) std::memset(buf + done + sub, 0, step);
+                        sub += step;
+                    }
                 }
             }
             done += chunk;
@@ -1651,6 +1677,9 @@ private:
     uint32_t blockSize_ = 0;
     uint32_t bitmapBytes_ = 0;
     std::vector<uint32_t> bat_;
+    std::vector<uint8_t> bitmap_;
+    uint64_t cachedBitmapBlk_ = 0;
+    bool haveBitmap_ = false;
     std::string lastErr_;
 };
 

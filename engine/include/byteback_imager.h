@@ -53,6 +53,13 @@ public:
     // or discarded to restart fresh from sector 0.
     void setAllowResume(bool allow) { allowResume_.store(allow); }
 
+    // Per-read hardware timeout in ms (honored by Windows overlapped physical reads).
+    void setReadTimeoutMs(uint32_t timeoutMs) { readTimeoutMs_.store(timeoutMs); }
+
+    // Optional RAW segment split size in bytes (e.g. 4 GiB - 1 MiB for FAT32 targets).
+    // 0 = single monolithic output file.
+    void setSplitSizeBytes(uint64_t splitBytes) { splitSizeBytes_.store(splitBytes); }
+
     // True when the last run ended before its source was fully read. The
     // bridge reports this explicitly — a completed image whose digest is
     // absent for any reason must not be misread as a cancel.
@@ -81,6 +88,8 @@ private:
     std::atomic<uint64_t> badSectorReads_{0};
     std::atomic<uint32_t> chunkSectorsOverride_{0};
     std::atomic<bool> allowResume_{true};
+    std::atomic<uint32_t> readTimeoutMs_{0};
+    std::atomic<uint64_t> splitSizeBytes_{0};
     std::string lastImageMd5_;
     std::string lastImageSha256_;
     std::atomic<bool> lastRunStopped_{false};

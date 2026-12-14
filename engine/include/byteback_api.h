@@ -48,7 +48,15 @@ typedef void (*bb_drive_cb)(const bb_drive_info* drive, void* user);
  * cb fires on an engine worker thread; user is caller-owned and passed through
  * unchanged. Returns the drive count or a negative error.
  */
-int bb_list_drives(bb_drive_cb cb, void* user); // returns count or negative error
+int bb_list_drives(bb_drive_cb cb, void* user);
+
+/*
+ * Enumerate discovered mobile backups (local iTunes/Apple Devices iOS backups
+ * as "iosbackup:<dir>"), connected Android MTP/ADB devices ("android-mtp:..." /
+ * "android-adb:..."), and network/iSCSI targets. Uses the same bb_drive_info
+ * structure and worker-thread callback contract as bb_list_drives.
+ */
+int bb_list_mobile_sources(bb_drive_cb cb, void* user); // returns count or negative error
 
 /*
  * Probe a byteback-agent on the LAN: verifies the pairing token against the

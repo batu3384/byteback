@@ -18,6 +18,9 @@ enum class RepairKind {
     JpegScanTruncated,    // garbage/zero tail cut at the last restart marker + EOI
     PngIdatFixed,         // truncated final IDAT length+CRC rewritten
     PngIendAppended,      // missing IEND appended (possibly after an IDAT fix)
+    JpegDonorTablesGrafted, // camera-sibling DQT/DHT/SOF transplanted from healthy reference photo
+    RawIfdRepaired,       // TIFF/CR2/NEF/ARW/DNG IFD strip/tile counts clamped & tail terminated
+    Mp4Rebuilt,           // moovless MP4/MOV/BRAW/INSV rebuilt using inline/reference codec profile
 };
 
 struct RepairOutcome {
@@ -31,9 +34,24 @@ struct RepairOutcome {
 // Input must begin with FF D8. Unrecoverable input yields repaired=false.
 RepairOutcome repairJpeg(const uint8_t* data, size_t size);
 
+// JPEG with sibling reference photo from the same camera: transplants the
+// donor camera's exact DQT/DHT quantization/Huffman tables when missing.
+RepairOutcome repairJpegWithReference(const uint8_t* data, size_t size,
+                                      const uint8_t* refData, size_t refSize);
+
 // PNG: validate the chunk chain (CRC32 per chunk), rewrite a truncated final
 // IDAT with correct length+CRC and append IEND when missing.
 RepairOutcome repairPng(const uint8_t* data, size_t size);
+
+// TIFF / Camera RAW (DNG, CR2, NEF, ARW, ORF, RW2): clamps out-of-bounds
+// strip/tile byte counts and terminates corrupt next-IFD links so RAW
+// processors can decode surviving image strips.
+RepairOutcome repairTiffRaw(const uint8_t* data, size_t size);
+
+// Standalone MP4/MOV/BRAW/INSV video repair using an optional healthy
+// reference recording from the same camera to supply missing moov/codec config.
+RepairOutcome repairMp4WithReference(const uint8_t* data, size_t size,
+                                     const uint8_t* refData, size_t refSize);
 
 } // namespace repair
 } // namespace byteback

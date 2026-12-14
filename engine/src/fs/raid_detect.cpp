@@ -518,7 +518,7 @@ bool scoreAdjacentMirrorPairs(const std::vector<DiskReader*>& members, uint64_t 
         size_t consistent = 0, total = 0;
         for (size_t k = 0; k < nSamples; ++k) {
             const uint64_t off = (nSamples > 1)
-                ? static_cast<uint64_t>(chunk) * (regions - 1) * k / (nSamples - 1)
+                ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
                 : 0;
             if (!readBlock(members[p], off, chunk, a) || !readBlock(members[p + 1], off, chunk, b))
                 continue;
@@ -585,7 +585,7 @@ bool detectRaidGeometryFixedOrder(const std::vector<DiskReader*>& members, RaidG
             // byte interpolation of (memberSize-chunk) missed the FAT16 4120-sector
             // mirror (only 2/32 samples landed on a 512B boundary).
             const uint64_t off = (nSamples > 1)
-                ? static_cast<uint64_t>(chunk) * (regions - 1) * k / (nSamples - 1)
+                ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
                 : 0;
             bool ok = true;
             for (size_t m = 0; m < n && ok; ++m) ok = readBlock(members[m], off, chunk, bufs[m]);

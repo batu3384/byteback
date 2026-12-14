@@ -50,7 +50,7 @@ struct HfsFork {
 
 bool readAt(DiskReader& reader, uint64_t offset, uint32_t size, std::vector<uint8_t>& out) {
     out.resize(size);
-    auto res = reader.readSectors(offset, size, out.data());
+    auto res = reader.readBytes(offset, size, out.data());
     return readComplete(res, size);
 }
 
@@ -630,6 +630,9 @@ void replayHfsJournal(CatalogCtx& ctx, const uint8_t* hdrSector) {
     const uint32_t jhdrSize = jnl32(hdr.data() + 40, be);
     if (size != jSize || jhdrSize < 44 || jhdrSize > 4096 || jhdrSize > size) return;
     if (blhdrSize < 48 || blhdrSize > 4096 || blhdrSize > size - jhdrSize) return;
+    if (jhdrSize > hdr.size()) {
+        if (!readAt(*ctx.reader, journalAbs, jhdrSize, hdr)) return;
+    }
     if (jnl32(hdr.data() + 36, be) != appleJournalCksum(hdr.data(), jhdrSize, 36)) return;
     if (start == end) return;
     if (start < jhdrSize || start >= size || end < jhdrSize || end > size) return;

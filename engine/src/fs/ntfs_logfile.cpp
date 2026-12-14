@@ -148,6 +148,7 @@ bool collectUnnamedData(const uint8_t* mftRec, uint32_t mftSize, DiskReader& rea
                     if (headerByte == 0x00) break;
                     uint8_t lenSize = headerByte & 0x0F;
                     uint8_t offSize = (headerByte >> 4) & 0x0F;
+                    if (lenSize == 0 || lenSize > 8 || offSize > 8) break;
                     currentRunPos++;
                     if (currentRunPos + lenSize + offSize > mftSize) break;
 
@@ -348,23 +349,30 @@ void scanNtfsLogFileHints(DiskReader& reader, uint64_t partitionOffsetBytes,
     auto* bs = reinterpret_cast<BootSector*>(boot.data());
 
     uint32_t spc = bs->sectorsPerCluster ? bs->sectorsPerCluster : 8;
-    uint32_t mftSize = mftRecordSize(bs->clustersPerMftRecord, sectorSize, spc);
+    const uint64_t clusterBytes = static_cast<uint64_t>(bps) * spc;
+    const uint32_t readerSpc = (clusterBytes >= sectorSize && (clusterBytes % sectorSize) == 0)
+        ? static_cast<uint32_t>(clusterBytes / sectorSize) : spc;
+    uint32_t mftSize = mftRecordSize(bs->clustersPerMftRecord, bps, spc);
     if (mftSize < 1024 || bs->mftCluster == 0) return;
-    uint64_t mftOffset = partitionOffsetBytes + bs->mftCluster * spc * sectorSize;
+    uint64_t mftOffset = partitionOffsetBytes + bs->mftCluster * clusterBytes;
     uint64_t logRecordOffset = mftOffset + 2ull * mftSize;
 
     std::vector<uint8_t> mftRec(mftSize);
-    if (!readComplete(reader.readSectors(logRecordOffset, mftSize, mftRec.data()), mftSize)) {
+    if (!readComplete(reader.readBytes(logRecordOffset, mftSize, mftRec.data()), mftSize)) {
         emitUnread();
         return;
     }
     if (std::memcmp(mftRec.data(), "FILE", 4) != 0) return;
+    if (mftSize >= 8) {
+        ntfs::applyUsaFixup(mftRec.data(), mftSize, sectorSize,
+                            ntfs::u16le(mftRec.data() + 4), ntfs::u16le(mftRec.data() + 6));
+    }
 
     const uint32_t kScanMax = 256u * 1024u * 1024u;
     std::vector<uint8_t> logBuf;
     bool unread = false;
     bool foundUnnamed = false;
-    if (!collectUnnamedData(mftRec.data(), mftSize, reader, volumeStartSector, sectorSize, spc,
+    if (!collectUnnamedData(mftRec.data(), mftSize, reader, volumeStartSector, sectorSize, readerSpc,
                             logBuf, kScanMax, &unread, &foundUnnamed)) {
         if (foundUnnamed) {
             emitUnread();

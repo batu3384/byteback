@@ -435,11 +435,11 @@ TEST(BtrfsParser, ZstdInflateRoundtrip) {
 TEST(BtrfsParser, LzoInflateRoundtrip) {
     std::vector<uint8_t> src(6000);
     for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i / 97) + 11);
-    // compress each 4K page with lzokay, wrap in btrfs framing
+    // compress each 4K page with lzokay, wrap in real Linux btrfs le32 framing
     std::vector<uint8_t> payload;
-    auto putBe32 = [](std::vector<uint8_t>& v, uint32_t x) {
-        v.push_back((x >> 24) & 0xFF); v.push_back((x >> 16) & 0xFF);
-        v.push_back((x >> 8) & 0xFF); v.push_back(x & 0xFF);
+    auto putLe32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF);
+        v.push_back((x >> 16) & 0xFF); v.push_back((x >> 24) & 0xFF);
     };
     std::vector<std::vector<uint8_t>> pages;
     for (size_t base = 0; base < src.size(); base += 4096) {
@@ -451,12 +451,12 @@ TEST(BtrfsParser, LzoInflateRoundtrip) {
         packed.resize(packedLen);
         pages.push_back(std::move(packed));
     }
-    uint32_t totalLen = 0;
+    uint32_t totalLen = 4; // Linux btrfs LZO total_len includes the 4-byte header
     for (const auto& p : pages) totalLen += static_cast<uint32_t>(4 + p.size());
     std::vector<uint8_t> stream;
-    putBe32(stream, totalLen);
+    putLe32(stream, totalLen);
     for (const auto& p : pages) {
-        putBe32(stream, static_cast<uint32_t>(p.size()));
+        putLe32(stream, static_cast<uint32_t>(p.size()));
         stream.insert(stream.end(), p.begin(), p.end());
     }
 

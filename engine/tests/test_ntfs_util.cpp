@@ -283,3 +283,20 @@ TEST(IndxRecord, LiveNameFromAllocationBlock) {
     std::vector<uint8_t> junk(1024, 0);
     EXPECT_TRUE(byteback::ntfs::parseIndxRecord(junk.data(), junk.size(), 512).empty());
 }
+
+TEST(UsaFixup, Uses512ByteStrideOn4KnDisks) {
+    // NTFS USA fixup stride is fixed at 512 bytes even on 4Kn physical drives.
+    std::vector<uint8_t> rec(1024, 0);
+    // USA at offset 48: USN=0x1234, orig0=0xAA55, orig1=0xBB66
+    rec[48] = 0x34; rec[49] = 0x12;
+    rec[50] = 0x55; rec[51] = 0xAA;
+    rec[52] = 0x66; rec[53] = 0xBB;
+    rec[510] = 0x34; rec[511] = 0x12;
+    rec[1022] = 0x34; rec[1023] = 0x12;
+
+    EXPECT_TRUE(applyUsaFixup(rec.data(), rec.size(), 4096, 48, 3));
+    EXPECT_EQ(rec[510], 0x55);
+    EXPECT_EQ(rec[511], 0xAA);
+    EXPECT_EQ(rec[1022], 0x66);
+    EXPECT_EQ(rec[1023], 0xBB);
+}

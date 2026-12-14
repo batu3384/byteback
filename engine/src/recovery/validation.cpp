@@ -28,7 +28,14 @@ int dispatchValidator(const std::string& ext, const uint8_t* data, size_t size) 
     if (ext == "riff") return validateRiff(data, size);
     if (ext == "bmp") return validateBmp(data, size);
     if (ext == "ts") return validateMpegTs(data, size);
-    if (ext == "sqlite" || ext == "db") return validateSqlite(data, size);
+    if (ext == "sqlite") return validateSqlite(data, size);
+    if (ext == "db") {
+        // Non-SQLite .db files (e.g. Windows Thumbs.db OLE2, thumbcache_*.db) must not fail as corrupt SQLite.
+        if (data && size >= 16 && std::memcmp(data, "SQLite format 3\0", 16) == 0) {
+            return validateSqlite(data, size);
+        }
+        return -1;
+    }
     if (ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
         ext == "qt" || ext == "3gp") return validateMp4(data, size);
     return -1; // no structural validator — do not fail on unknown types

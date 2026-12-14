@@ -200,6 +200,15 @@ StructuralParseResult parseDicom(const uint8_t* data, size_t size);
 StructuralParseResult parseAu(const uint8_t* data, size_t size);
 StructuralParseResult parseSwf(const uint8_t* data, size_t size);
 
+// Extended structural parser dispatch for container/self-describing formats
+// (IFF/FORM, W64, bplist, WASM, Mach-O, Java class, DEX, AR/DEB, CPIO, RPM,
+// SquashFS, CramFS, WIM, CHM/LIT, LNK, Minidump, EXR, QOI, KTX/KTX2, MRW,
+// R3D, DWG, FBX, WAD, BSP, SHP, FIT, HDF5, NetCDF, GRIB, Snappy, RealMedia,
+// Snoop, VGM, SPC, CRX, MozLZ4, SQLite WAL, TTA, Jet/ESE DB, KDBX, virtual
+// disk/forensic images, and length-prefixed binary formats).
+bool hasExtendedStructuralParser(const std::string& ext);
+StructuralParseResult parseExtendedFormat(const std::string& ext, const uint8_t* data, size_t size);
+
 } // namespace carver
 } // namespace byteback
 

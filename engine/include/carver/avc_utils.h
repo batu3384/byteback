@@ -91,6 +91,104 @@ inline bool parseAvcSpsDimensions(const uint8_t* nal, size_t nalLen, uint32_t& w
     return width > 0 && height > 0;
 }
 
+// Extract VUI timing (num_units_in_tick / time_scale -> timescale & frameDuration)
+// from an H.264 SPS NAL per ITU-T H.264 §7.3.2.1.1 + §E.1.1 so 24/25/50/60/120fps
+// recordings recover exact playback rate instead of hardcoded 30 fps.
+inline bool parseAvcSpsTiming(const uint8_t* nal, size_t nalLen,
+                              uint32_t& timescaleOut, uint32_t& frameDurationOut) {
+    if (!nal || nalLen < 10 || (nal[0] & 0x1F) != 7) return false;
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(nalLen);
+    for (size_t i = 1; i < nalLen; ++i) {
+        if (i + 2 < nalLen && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3) {
+            rbsp.push_back(0);
+            rbsp.push_back(0);
+            i += 2;
+            continue;
+        }
+        rbsp.push_back(nal[i]);
+    }
+    if (rbsp.size() < 8) return false;
+    const uint8_t profileIdc = rbsp[0];
+    AvcBitReader br{rbsp.data(), rbsp.size()};
+    br.bitPos = 24;
+    br.readUe(); // seq_parameter_set_id
+    if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 || profileIdc == 244 ||
+        profileIdc == 44 || profileIdc == 83 || profileIdc == 86 || profileIdc == 118 ||
+        profileIdc == 128 || profileIdc == 138 || profileIdc == 139 || profileIdc == 134 ||
+        profileIdc == 135) {
+        const uint32_t chroma = br.readUe();
+        if (chroma == 3) br.getBit();
+        br.readUe();
+        br.readUe();
+        br.getBit();
+        if (br.getBit()) {
+            const int n = chroma != 3 ? 8 : 12;
+            for (int i = 0; i < n; ++i) {
+                if (!br.getBit()) continue;
+                int last = 8, next = 8;
+                const int cnt = i < 6 ? 16 : 64;
+                for (int j = 0; j < cnt; ++j) {
+                    if (next) {
+                        const int delta = static_cast<int>(br.readUe());
+                        next = (last + delta + 256) % 256;
+                    }
+                    last = next ? next : last;
+                }
+            }
+        }
+    }
+    br.readUe();
+    const uint32_t poc = br.readUe();
+    if (poc == 0) {
+        br.readUe();
+    } else if (poc == 1) {
+        br.getBit();
+        br.readUe();
+        br.readUe();
+        const uint32_t cycles = br.readUe();
+        if (cycles > 255) return false;
+        for (uint32_t i = 0; i < cycles; ++i) br.readUe();
+    }
+    br.readUe();
+    br.getBit();
+    br.readUe();
+    br.readUe();
+    const bool frameMbsOnly = br.getBit();
+    if (!frameMbsOnly) br.getBit(); // mb_adaptive_frame_field_flag
+    br.getBit(); // direct_8x8_inference_flag
+    if (br.getBit()) { // frame_cropping_flag
+        br.readUe(); br.readUe(); br.readUe(); br.readUe();
+    }
+    if (!br.getBit()) return false; // vui_parameters_present_flag
+    auto readBits = [&](int n) -> uint32_t {
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i) v = (v << 1) | (br.getBit() ? 1u : 0u);
+        return v;
+    };
+    if (br.getBit()) { // aspect_ratio_info_present_flag
+        if (readBits(8) == 255u) { readBits(16); readBits(16); }
+    }
+    if (br.getBit()) br.getBit(); // overscan_info_present_flag
+    if (br.getBit()) { // video_signal_type_present_flag
+        readBits(4);
+        if (br.getBit()) readBits(24); // colour_description_present_flag
+    }
+    if (br.getBit()) { br.readUe(); br.readUe(); } // chroma_loc_info_present_flag
+    if (!br.getBit()) return false; // timing_info_present_flag
+    if (br.bitPos + 65 > br.size * 8) return false;
+    const uint32_t numUnits = readBits(32);
+    const uint32_t timeScale = readBits(32);
+    if (numUnits == 0 || timeScale == 0) return false;
+    // Per H.264 §E.2.1: field rate = time_scale / num_units_in_tick, frame rate = time_scale / (2 * num_units_in_tick).
+    const double fps = static_cast<double>(timeScale) / (2.0 * static_cast<double>(numUnits));
+    if (fps < 5.0 || fps > 240.0) return false;
+    timescaleOut = 90000u;
+    frameDurationOut = static_cast<uint32_t>(90000.0 / fps + 0.5);
+    if (frameDurationOut == 0) frameDurationOut = 3000u;
+    return true;
+}
+
 
 // --- H.265/HEVC helpers (ITU-T H.265) --------------------------------------
 namespace hevc {

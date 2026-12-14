@@ -154,6 +154,12 @@ set(CORE_SOURCES
   src/fs/hfs_catalog.cpp
   src/fs/ntfs_logfile.cpp
   src/fs/vss_scanner.cpp
+  src/fs/vss_raw.cpp
+  src/fs/ntfs_wof.cpp
+  src/fs/ntfs_efs_dedup.cpp
+  src/fs/ios_backup.cpp
+  src/fs/android_source.cpp
+  src/io/network_source.cpp
   src/fs/volume_identity.cpp
   src/fs/bitlocker_fve.cpp
   src/fs/bitlocker_unlock.cpp
@@ -179,12 +185,14 @@ set(CORE_SOURCES
   src/fs/raid_layout.cpp
   src/fs/raid_detect.cpp
   src/fs/xfs_parser.cpp
+  src/fs/vmfs_parser.cpp
   src/fs/btrfs_parser.cpp
   src/imager/disk_imager.cpp
   src/imager/rescue_mapfile.cpp
   src/imager/disk_imager_rescue.cpp
   src/crypto/md5.cpp
   src/crypto/aes_xts.cpp
+  src/crypto/veracrypt_ciphers.cpp
   src/crypto/aes_kwp.cpp
   src/crypto/aes_ccm.cpp
   src/crypto/sha256.cpp
@@ -197,6 +205,7 @@ set(CORE_SOURCES
   src/carver/parsers/mp4_carver.cpp
   src/carver/video_reconstructor.cpp
   src/carver/parsers/bounded_size_parsers.cpp
+  src/carver/parsers/extended_parsers.cpp
   src/math/entropy.cpp
   src/memory/memory_pool.cpp
   src/scan_coordinator.cpp
@@ -209,6 +218,7 @@ set(CORE_SOURCES
   src/recovery/validation.cpp
   src/recovery/media_repair.cpp
   src/recovery/preview_reader.cpp
+  src/smart/smart_data.cpp
   src/api/api_drives.cpp
   src/api/api_expert.cpp
   src/api/api_scan.cpp
@@ -258,7 +268,7 @@ else()
   target_link_libraries(byteback-core INTERFACE Threads::Threads)
 endif()
 if(WIN32)
-  target_link_libraries(byteback-core PUBLIC setupapi winhttp)
+  target_link_libraries(byteback-core PUBLIC setupapi winhttp crypt32 ncrypt mpr portabledeviceguids ole32)
 endif()
 
 option(BYTEBACK_SANITIZERS "Enable compiler sanitizers for the recovery engine" OFF)
@@ -365,6 +375,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_fuzz_parsers.cpp
     tests/test_virtual_raid_io.cpp
     tests/test_xfs_parser.cpp
+    tests/test_vmfs_parser.cpp
     tests/test_btrfs_parser.cpp
     tests/test_raid_detect.cpp
     tests/test_signature_carve.cpp
@@ -397,6 +408,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_crypto_fve.cpp
     tests/test_luks.cpp
     tests/test_veracrypt.cpp
+    tests/test_mobile_network.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE

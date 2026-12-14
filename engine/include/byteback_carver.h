@@ -54,9 +54,12 @@ public:
 
     bool loadSignatures(const std::string& jsonPath);
     size_t signatureCount() const { return signatures.size(); }
+    size_t activeSignatureCount() const;
+    size_t activeUniqueExtensionCount() const;
+    size_t dormantSignatureCount() const;
     const std::vector<FileSignature>& getSignatures() const { return signatures; }
 
-    // Load both shipped signature files from an absolute path. Empty clears
+    // Load all shipped signature files from an absolute path. Empty clears
     // the process-wide snapshot. Returns signature count or -1 on failure.
     static int setResourceSignatureDir(const std::string& dir);
 
@@ -68,6 +71,7 @@ public:
 
     // Loads embedded + resource JSON once; safe to call from UI before scan.
     static size_t globalSignatureCount();
+    static void globalSignatureStats(size_t& totalOut, size_t& activeOut, size_t& uniqueExtOut);
     bool scan(DiskReader& reader, FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning = nullptr);
     bool scanRange(DiskReader& reader, uint64_t firstSector, uint64_t lastSector,
                    FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning = nullptr);

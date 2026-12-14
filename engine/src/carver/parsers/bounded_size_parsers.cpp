@@ -75,10 +75,11 @@ StructuralParseResult parseBigTiff(const uint8_t* data, size_t size, bool le) {
     uint64_t ifd = rd64at(data + 8, le);
     int chain = 0;
     bool sawStrips = false;
-    while (ifd != 0 && ifd + 8 <= size && chain < 8) {
+    while (ifd != 0 && ifd <= size && size - ifd >= 8 && chain < 8) {
         const uint64_t count = rd64at(data + ifd, le);
-        if (count == 0 || count > 4096 || ifd + 8 + 20ull * count + 8 > size) return r;
-        end = std::max<uint64_t>(end, ifd + 8 + 20ull * count + 8);
+        const uint64_t need = 8ull + 20ull * count + 8ull;
+        if (count == 0 || count > 4096 || need > size - ifd) return r;
+        end = std::max<uint64_t>(end, ifd + need);
         const uint8_t* ent = data + ifd + 8;
         for (uint64_t i = 0; i < count; ++i, ent += 20) {
             const uint16_t tag = rd16(ent, le);
@@ -87,10 +88,17 @@ StructuralParseResult parseBigTiff(const uint8_t* data, size_t size, bool le) {
             const size_t vsz = (type == 3) ? 2u : (type == 4) ? 4u : (type == 16) ? 8u : 0u;
             if (vsz == 0) continue; // strips only ever use SHORT/LONG/LONG8
             if (tag != 273 && tag != 324 && tag != 279 && tag != 325) continue;
+            if (cnt > 4096) return r;
             const uint64_t total = vsz * cnt;
-            if (cnt > 4096 || total > size) return r;
-            const uint8_t* val = (total <= 8) ? ent + 12 : data + rd64at(ent + 12, le);
-            if (val + total > data + size) return r;
+            if (total > size) return r;
+            const uint8_t* val = nullptr;
+            if (total <= 8) {
+                val = ent + 12;
+            } else {
+                const uint64_t valOff = rd64at(ent + 12, le);
+                if (valOff > size || total > size - valOff) return r;
+                val = data + valOff;
+            }
             // Offset tags pair with the matching byte-count tag by index.
             if (tag == 273 || tag == 324) {
                 // Locate the sibling byte-count entry in this IFD.
@@ -106,8 +114,15 @@ StructuralParseResult parseBigTiff(const uint8_t* data, size_t size, bool le) {
                     const uint64_t c2 = rd64at(e2 + 4, le);
                     if (c2 > 4096) continue;
                     const uint64_t total2 = vsz2 * c2;
-                    const uint8_t* v2 = (total2 <= 8) ? e2 + 12 : data + rd64at(e2 + 12, le);
-                    if (total2 > size || v2 + total2 > data + size) continue;
+                    if (total2 > size) continue;
+                    const uint8_t* v2 = nullptr;
+                    if (total2 <= 8) {
+                        v2 = e2 + 12;
+                    } else {
+                        const uint64_t off2 = rd64at(e2 + 12, le);
+                        if (off2 > size || total2 > size - off2) continue;
+                        v2 = data + off2;
+                    }
                     for (uint64_t k = 0; k < c2; ++k) {
                         counts[k] = (vsz2 == 2) ? rd16(v2 + 2 * k, le)
                                     : (vsz2 == 4) ? rd32(v2 + 4 * k, le)
@@ -1178,35 +1193,41 @@ StructuralParseResult parseElf(const uint8_t* data, size_t size) {
     uint64_t maxEnd = (cls == 1) ? 52 : 64;
     bool sawSegmentOrSection = false;
     if (phoff > 0 && phnum > 0 && phnum <= 256 && phentsize >= (cls == 1 ? 32 : 56)) {
-        const uint64_t phEnd = phoff + static_cast<uint64_t>(phnum) * phentsize;
-        if (phEnd <= (512ull << 20)) maxEnd = std::max<uint64_t>(maxEnd, phEnd);
-        if (phEnd <= size) {
-            for (uint16_t i = 0; i < phnum; ++i) {
-                const uint8_t* ph = data + phoff + static_cast<size_t>(i) * phentsize;
-                const uint64_t pOff = (cls == 1) ? rd32(ph + 4, le) : r64(ph + 8);
-                const uint64_t pFilesz = (cls == 1) ? rd32(ph + 16, le) : r64(ph + 32);
-                if (pFilesz > 0 && pOff <= (512ull << 20) && pFilesz <= (512ull << 20)) {
-                    maxEnd = std::max<uint64_t>(maxEnd, pOff + pFilesz);
-                    sawSegmentOrSection = true;
+        const uint64_t phBytes = static_cast<uint64_t>(phnum) * phentsize;
+        if (phoff <= UINT64_MAX - phBytes) {
+            const uint64_t phEnd = phoff + phBytes;
+            if (phEnd <= (512ull << 20)) maxEnd = std::max<uint64_t>(maxEnd, phEnd);
+            if (phoff <= size && phBytes <= size - phoff) {
+                for (uint16_t i = 0; i < phnum; ++i) {
+                    const uint8_t* ph = data + phoff + static_cast<size_t>(i) * phentsize;
+                    const uint64_t pOff = (cls == 1) ? rd32(ph + 4, le) : r64(ph + 8);
+                    const uint64_t pFilesz = (cls == 1) ? rd32(ph + 16, le) : r64(ph + 32);
+                    if (pFilesz > 0 && pOff <= (512ull << 20) && pFilesz <= (512ull << 20)) {
+                        maxEnd = std::max<uint64_t>(maxEnd, pOff + pFilesz);
+                        sawSegmentOrSection = true;
+                    }
                 }
             }
         }
     }
     if (shoff > 0 && shnum > 0 && shnum <= 4096 && shentsize >= (cls == 1 ? 40 : 64)) {
-        const uint64_t shEnd = shoff + static_cast<uint64_t>(shnum) * shentsize;
-        if (shEnd <= (512ull << 20)) {
-            maxEnd = std::max<uint64_t>(maxEnd, shEnd);
-            sawSegmentOrSection = true;
-        }
-        if (shEnd <= size) {
-            for (uint16_t i = 0; i < shnum; ++i) {
-                const uint8_t* sh = data + shoff + static_cast<size_t>(i) * shentsize;
-                const uint32_t shType = rd32(sh + 4, le);
-                if (shType == 8) continue; // SHT_NOBITS (.bss) occupies no file bytes
-                const uint64_t sOff = (cls == 1) ? rd32(sh + 16, le) : r64(sh + 24);
-                const uint64_t sSize = (cls == 1) ? rd32(sh + 20, le) : r64(sh + 32);
-                if (sSize > 0 && sOff <= (512ull << 20) && sSize <= (512ull << 20)) {
-                    maxEnd = std::max<uint64_t>(maxEnd, sOff + sSize);
+        const uint64_t shBytes = static_cast<uint64_t>(shnum) * shentsize;
+        if (shoff <= UINT64_MAX - shBytes) {
+            const uint64_t shEnd = shoff + shBytes;
+            if (shEnd <= (512ull << 20)) {
+                maxEnd = std::max<uint64_t>(maxEnd, shEnd);
+                sawSegmentOrSection = true;
+            }
+            if (shoff <= size && shBytes <= size - shoff) {
+                for (uint16_t i = 0; i < shnum; ++i) {
+                    const uint8_t* sh = data + shoff + static_cast<size_t>(i) * shentsize;
+                    const uint32_t shType = rd32(sh + 4, le);
+                    if (shType == 8) continue; // SHT_NOBITS (.bss) occupies no file bytes
+                    const uint64_t sOff = (cls == 1) ? rd32(sh + 16, le) : r64(sh + 24);
+                    const uint64_t sSize = (cls == 1) ? rd32(sh + 20, le) : r64(sh + 32);
+                    if (sSize > 0 && sOff <= (512ull << 20) && sSize <= (512ull << 20)) {
+                        maxEnd = std::max<uint64_t>(maxEnd, sOff + sSize);
+                    }
                 }
             }
         }
@@ -1592,14 +1613,17 @@ StructuralParseResult parseSfnt(const uint8_t* data, size_t size) {
     if (std::memcmp(data, "ttcf", 4) == 0) {
         if (size < 12) return r;
         const uint32_t numFonts = be32(data + 8);
-        if (numFonts == 0 || numFonts > 64 || 12ull + 4ull * numFonts > size) return r;
-        uint64_t end = 12 + 4ull * numFonts;
+        const uint64_t tableEnd = 12ull + 4ull * numFonts;
+        if (numFonts == 0 || numFonts > 64 || tableEnd > size) return r;
+        uint64_t end = tableEnd;
         for (uint32_t f = 0; f < numFonts; ++f) {
             const uint32_t fontOff = be32(data + 12 + 4ull * f);
-            if (fontOff >= size || fontOff + 12 > size) return r;
+            // Reject offsets pointing back into the TTC header or nested 'ttcf' (prevents infinite recursion).
+            if (fontOff < tableEnd || fontOff >= size || size - fontOff < 12) return r;
+            if (std::memcmp(data + fontOff, "ttcf", 4) == 0) return r;
             auto sub = parseSfnt(data + fontOff, size - fontOff);
             if (!sub.valid) return r;
-            end = std::max(end, static_cast<uint64_t>(fontOff) + sub.size);
+            end = std::max<uint64_t>(end, static_cast<uint64_t>(fontOff) + sub.size);
         }
         r.valid = true;
         r.size = end;

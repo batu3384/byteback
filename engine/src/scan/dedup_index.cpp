@@ -220,6 +220,13 @@ bool DedupIndex::overlapsExistingCarve(const FileRecord& fr) {
     const Entry* hit = findOverlap(carveEntries_, carvePrefixMaxEnd_, fr.startSector, carveEnd,
                                    carveSpan, carvePending_);
     if (!hit) return false;
+    // Do not let a small embedded thumbnail (e.g. EXIF/RAW/PDF/MP4 preview JPEG
+    // resolved earlier at FF D9) suppress the much larger parent container that
+    // wholly encloses it.
+    const uint64_t priorSpan = hit->endSector >= hit->startSector ? (hit->endSector - hit->startSector + 1) : 1;
+    if (fr.startSector <= hit->startSector && carveEnd >= hit->endSector && carveSpan > priorSpan * 2) {
+        return false;
+    }
     return true;
 }
 

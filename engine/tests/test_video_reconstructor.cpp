@@ -2,6 +2,7 @@
 #include "carver/avc_utils.h"
 #include "carver/structural_parsers.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 #include <fstream>
@@ -1207,4 +1208,433 @@ TEST(VideoReconstructor, AdtsStreamRecoversEndToEnd) {
     std::filesystem::remove_all(destDir);
     store.close();
     std::filesystem::remove(dbPath);
+}
+
+namespace {
+
+std::vector<uint8_t> buildBox(const char type[4], const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> box;
+    appendBe32t(box, static_cast<uint32_t>(8 + body.size()));
+    box.insert(box.end(), type, type + 4);
+    box.insert(box.end(), body.begin(), body.end());
+    return box;
+}
+
+std::vector<uint8_t> extractMoovAtom(const std::vector<uint8_t>& movie) {
+    size_t pos = 0;
+    while (pos + 8 <= movie.size()) {
+        uint64_t len = (static_cast<uint64_t>(movie[pos]) << 24) |
+                       (static_cast<uint64_t>(movie[pos + 1]) << 16) |
+                       (static_cast<uint64_t>(movie[pos + 2]) << 8) |
+                       static_cast<uint64_t>(movie[pos + 3]);
+        if (len == 1 && pos + 16 <= movie.size()) {
+            len = 0;
+            for (int i = 0; i < 8; ++i) len = (len << 8) | movie[pos + 8 + i];
+        }
+        if (len < 8 || pos + len > movie.size()) break;
+        if (std::memcmp(movie.data() + pos + 4, "moov", 4) == 0) {
+            return std::vector<uint8_t>(movie.begin() + static_cast<std::ptrdiff_t>(pos),
+                                        movie.begin() + static_cast<std::ptrdiff_t>(pos + len));
+        }
+        pos += static_cast<size_t>(len);
+    }
+    return {};
+}
+
+} // namespace
+
+TEST(VideoReconstructor, ParseMoovSampleIndexReadsAvcSamplesAndProfile) {
+    std::vector<uint8_t> spsPps;
+    const auto sps = buildMinimalSps720p();
+    appendBe32t(spsPps, static_cast<uint32_t>(sps.size()));
+    spsPps.insert(spsPps.end(), sps.begin(), sps.end());
+    appendNalt(spsPps, 0x68, 4, 0x43);
+
+    std::vector<uint8_t> payload;
+    std::vector<VideoFrame> frames;
+    auto addFrame = [&](bool key, uint32_t len, uint8_t fill) {
+        VideoFrame f;
+        f.offset = payload.size();
+        appendNalt(payload, key ? 0x65 : 0x41, len, fill);
+        f.length = static_cast<uint32_t>(payload.size() - f.offset);
+        f.keyframe = key;
+        frames.push_back(f);
+    };
+    addFrame(true, 1200, 0x11);
+    addFrame(false, 400, 0x22);
+    addFrame(true, 900, 0x33);
+
+    CodecProfile profile;
+    profile.codec = CodecProfile::Avc;
+    profile.width = 1280;
+    profile.height = 720;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000;
+    profile.spsPps = spsPps;
+
+    VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(profile, frames, payload);
+    ASSERT_FALSE(movie.empty());
+    const auto moov = extractMoovAtom(movie);
+    ASSERT_FALSE(moov.empty());
+
+    MoovSampleIndex idx;
+    ASSERT_TRUE(parseMoovSampleIndex(moov.data(), moov.size(), idx));
+    EXPECT_EQ(idx.profile.codec, CodecProfile::Avc);
+    EXPECT_EQ(idx.profile.width, 1280u);
+    EXPECT_EQ(idx.profile.height, 720u);
+    EXPECT_EQ(idx.profile.timescale, 90000u);
+    EXPECT_EQ(idx.profile.frameDuration, 3000u);
+    ASSERT_EQ(idx.samples.size(), 3u);
+    EXPECT_TRUE(idx.samples[0].keyframe);
+    EXPECT_FALSE(idx.samples[1].keyframe);
+    EXPECT_TRUE(idx.samples[2].keyframe);
+    EXPECT_EQ(idx.samples[0].size, frames[0].length);
+    EXPECT_EQ(idx.samples[1].size, frames[1].length);
+    EXPECT_EQ(idx.samples[2].size, frames[2].length);
+    EXPECT_EQ(idx.mediaEnd, idx.samples.back().offset + idx.samples.back().size);
+
+    uint64_t mdatOff = 0, mdatLen = 0;
+    ASSERT_TRUE(locateMdatPayload(movie.data(), movie.size(), mdatOff, mdatLen));
+    const auto outcome = analyzeMoovSampleIndex(idx, mdatOff);
+    ASSERT_TRUE(outcome.ok);
+    EXPECT_EQ(outcome.frameCount, 3);
+    EXPECT_EQ(outcome.keyframes, 2);
+}
+
+TEST(VideoReconstructor, ParseMoovSampleIndexRejectsMalformedInputs) {
+    MoovSampleIndex idx;
+    EXPECT_FALSE(parseMoovSampleIndex(nullptr, 0, idx));
+    std::vector<uint8_t> tiny(32, 0);
+    EXPECT_FALSE(parseMoovSampleIndex(tiny.data(), tiny.size(), idx));
+
+    std::vector<uint8_t> junk(1024, 0x5A);
+    EXPECT_FALSE(parseMoovSampleIndex(junk.data(), junk.size(), idx));
+
+    std::vector<uint8_t> mvhdBody(96, 0);
+    const auto emptyMoov = buildBox("moov", buildBox("mvhd", mvhdBody));
+    EXPECT_FALSE(parseMoovSampleIndex(emptyMoov.data(), emptyMoov.size(), idx));
+}
+
+TEST(VideoReconstructor, MoovClusterWalkerChecksAvcAndDevcAnchors) {
+    constexpr uint32_t kCluster = 32u * 1024u;
+    MoovSampleIndex idx;
+    idx.mediaEnd = 3ull * kCluster;
+    idx.samples.push_back({100, 1005, MoovSampleKind::Avc, true});
+    idx.samples.push_back({2ull * kCluster + 64, 128, MoovSampleKind::Devc, false});
+
+    MoovClusterWalker walker(idx, kCluster);
+    ASSERT_EQ(walker.clusterCount(), 3u);
+
+    std::vector<uint8_t> c0(kCluster, 0);
+    c0[100] = 0x00; c0[101] = 0x00; c0[102] = 0x03; c0[103] = 0xE9; // len=1001 (+4 = 1005)
+    c0[104] = 0x65; // IDR NAL
+    EXPECT_EQ(walker.check(0, c0.data(), c0.size()), MoovClusterValidation::Ok);
+    c0[104] = 0x85; // forbidden_zero_bit set
+    EXPECT_EQ(walker.check(0, c0.data(), c0.size()), MoovClusterValidation::Bad);
+
+    std::vector<uint8_t> c1(kCluster, 0x33);
+    EXPECT_EQ(walker.check(1, c1.data(), c1.size()), MoovClusterValidation::Unknown);
+
+    std::vector<uint8_t> c2(kCluster, 0);
+    std::memcpy(c2.data() + 64, "DEVC", 4);
+    EXPECT_EQ(walker.check(2, c2.data(), c2.size()), MoovClusterValidation::Ok);
+    c2[64] = 'X';
+    EXPECT_EQ(walker.check(2, c2.data(), c2.size()), MoovClusterValidation::Bad);
+}
+
+TEST(VideoReconstructor, MoovGuidedDeinterleaveReconstructsInterleavedGoProRecording) {
+    // 32 KiB clusters, NO inline SPS/PPS in mdat (parameters live only in detached moov).
+    // Logical file spans 3 clusters, interleaved on disk with JPEG and foreign LRV bursts.
+    constexpr uint32_t kCluster = 32u * 1024u;
+
+    std::vector<uint8_t> spsPps;
+    const auto sps = buildMinimalSps720p();
+    appendBe32t(spsPps, static_cast<uint32_t>(sps.size()));
+    spsPps.insert(spsPps.end(), sps.begin(), sps.end());
+    appendNalt(spsPps, 0x68, 4, 0x43);
+
+    std::vector<uint8_t> mdatPayload;
+    std::vector<VideoFrame> origFrames;
+    auto pushFrame = [&](bool key, uint32_t bodyLen, uint8_t fill) {
+        VideoFrame f;
+        f.offset = mdatPayload.size();
+        appendNalt(mdatPayload, key ? 0x65 : 0x41, bodyLen, fill);
+        f.length = static_cast<uint32_t>(mdatPayload.size() - f.offset);
+        f.keyframe = key;
+        origFrames.push_back(f);
+    };
+
+    CodecProfile profile;
+    profile.codec = CodecProfile::Avc;
+    profile.width = 1280;
+    profile.height = 720;
+    profile.timescale = 90000;
+    profile.frameDuration = 3000;
+    profile.spsPps = spsPps;
+
+    // 4 frames spanning 3 clusters (~92 KiB total), each logical cluster has a frame start anchor:
+    //   cluster 0: Frame 0 (~0..20 KiB), Frame 1 starts (~20..34 KiB)
+    //   cluster 1: Frame 2 starts (~34..68 KiB)
+    //   cluster 2: Frame 3 starts (~68..92 KiB)
+    pushFrame(true, 20000, 0x11);
+    pushFrame(false, 14000, 0x22);
+    pushFrame(true, 34000, 0x33);
+    pushFrame(false, 24000, 0x44);
+
+    VideoReconstructor rec;
+    const auto logicalMovie = rec.assembleMovie(profile, origFrames, mdatPayload);
+    ASSERT_FALSE(logicalMovie.empty());
+    const auto moov = extractMoovAtom(logicalMovie);
+    ASSERT_FALSE(moov.empty());
+
+    uint64_t mdatOff = 0, mdatLen = 0;
+    ASSERT_TRUE(locateMdatPayload(logicalMovie.data(), logicalMovie.size(), mdatOff, mdatLen));
+    const uint64_t mediaEnd = mdatOff + mdatPayload.size();
+    ASSERT_GT(mediaEnd, 2ull * kCluster);
+    ASSERT_LT(mediaEnd, 3ull * kCluster);
+
+    std::vector<uint8_t> disk(1024 * 1024, 0);
+    const uint64_t fileStart = 128 * 1024;
+    auto writeLogicalCluster = [&](uint64_t logicalIdx, uint64_t physIdx) {
+        const uint64_t srcOff = logicalIdx * kCluster;
+        const uint64_t avail = srcOff < mediaEnd ? std::min<uint64_t>(kCluster, mediaEnd - srcOff) : 0;
+        if (avail > 0) {
+            std::memcpy(disk.data() + fileStart + physIdx * kCluster,
+                        logicalMovie.data() + srcOff, static_cast<size_t>(avail));
+        }
+    };
+
+    // Physical layout at fileStart:
+    //   phys 0: logical 0 (ftyp + mdat + Frame 0 + Frame 1 head)
+    //   phys 1: foreign JPEG burst (must be skipped)
+    //   phys 2: foreign garbage (rejected by cluster 1 anchor)
+    //   phys 3: logical 1 (Frame 1 tail + Frame 2 head)
+    //   phys 4: foreign garbage (rejected by cluster 2 anchor)
+    //   phys 5: logical 2 (Frame 2 tail + Frame 3)
+    writeLogicalCluster(0, 0);
+    disk[fileStart + 1 * kCluster + 0] = 0xFF;
+    disk[fileStart + 1 * kCluster + 1] = 0xD8;
+    disk[fileStart + 1 * kCluster + 2] = 0xFF;
+    disk[fileStart + 1 * kCluster + 3] = 0xE1;
+    std::memset(disk.data() + fileStart + 2 * kCluster, 0xAA, kCluster);
+    writeLogicalCluster(1, 3);
+    std::memset(disk.data() + fileStart + 4 * kCluster, 0xBB, kCluster);
+    writeLogicalCluster(2, 5);
+
+    const uint64_t moovDiskOff = 512 * 1024;
+    std::memcpy(disk.data() + moovDiskOff, moov.data(), moov.size());
+
+    byteback::DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
+    byteback::MetadataStore store;
+    const auto dbPath = bytebackTestTemp("bb_video_moov_deinterleave", ".db").string();
+    std::filesystem::remove(dbPath);
+    ASSERT_TRUE(store.open(dbPath));
+    const int64_t scanId = store.createScan(0, "deep", reader.getDiskSize() / sectorSize);
+    ASSERT_GT(scanId, 0);
+
+    std::vector<byteback::FileRecord> found;
+    std::atomic<bool> running{true};
+    byteback::ScanBounds bounds;
+    byteback::ScanTarget target;
+    byteback::runDeepScan(reader, [&](const byteback::FileRecord& fr) {
+        if (!fr.name.empty()) {
+            found.push_back(fr);
+            store.insertFile(scanId, fr);
+        }
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr, bounds, target, nullptr);
+
+    const byteback::FileRecord* recon = nullptr;
+    for (const auto& fr : found) {
+        if (fr.reconstructed && fr.source == "video_reconstructed") { recon = &fr; break; }
+    }
+    ASSERT_NE(recon, nullptr) << "moov-guided de-interleaver emitted no reconstruction";
+    EXPECT_NE(recon->reconstructJson.find("\"chunks\":["), std::string::npos);
+
+    const auto destDir = bytebackTestTemp("bb_video_moov_deinterleave_out").string();
+    std::filesystem::remove_all(destDir);
+    byteback::RecoveryEngine engine;
+    const auto result = engine.recoverFile(reader, *recon, destDir);
+    ASSERT_TRUE(result.success) << result.error;
+
+    std::ifstream in(result.destPath, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::vector<uint8_t> recovered((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    ASSERT_FALSE(recovered.empty());
+
+    for (size_t i = 0; i < origFrames.size(); ++i) {
+        const auto bytes = rec.extractFrameBytes(recovered, i);
+        ASSERT_EQ(bytes.size(), origFrames[i].length) << "frame " << i;
+        EXPECT_EQ(std::memcmp(bytes.data(), mdatPayload.data() + origFrames[i].offset, bytes.size()), 0)
+            << "frame " << i << " bytes corrupted";
+    }
+
+    std::filesystem::remove_all(destDir);
+    store.close();
+    std::filesystem::remove(dbPath);
+}
+
+
+TEST(VideoReconstructorPhase2, StreamingProResMjpegAndLpcmAssembly) {
+    using namespace byteback;
+    // 1) Apple ProRes (icpf) classification + streaming assembly
+    {
+        std::vector<uint8_t> mdat;
+        for (int f = 0; f < 3; ++f) {
+            const uint32_t sz = 128;
+            mdat.push_back(0); mdat.push_back(0); mdat.push_back(0); mdat.push_back(static_cast<uint8_t>(sz));
+            mdat.push_back('i'); mdat.push_back('c'); mdat.push_back('p'); mdat.push_back('f');
+            mdat.push_back(0); mdat.push_back(28); // hdrSize = 28
+            mdat.push_back(0); mdat.push_back(0);  // version
+            mdat.push_back('a'); mdat.push_back('p'); mdat.push_back('l'); mdat.push_back('0');
+            mdat.push_back(0x07); mdat.push_back(0x80); // 1920
+            mdat.push_back(0x04); mdat.push_back(0x38); // 1080
+            mdat.insert(mdat.end(), sz - 20, static_cast<uint8_t>(0x33 + f));
+        }
+        auto outcome = carver::analyzeProResMdatPayload(mdat.data(), mdat.size());
+        ASSERT_TRUE(outcome.ok);
+        EXPECT_EQ(outcome.frameCount, 3);
+        EXPECT_EQ(outcome.width, 1920u);
+        EXPECT_EQ(outcome.height, 1080u);
+        EXPECT_NE(outcome.paramsJson.find("\"codec\":\"prores\""), std::string::npos);
+
+        carver::CodecProfile prof;
+        prof.codec = carver::CodecProfile::ProRes;
+        prof.width = 1920;
+        prof.height = 1080;
+        std::vector<carver::VideoFrame> frames = {
+            {0, 128, true, 0}, {128, 128, true, 0}, {256, 128, true, 0}
+        };
+        carver::VideoReconstructor rec;
+        auto movie = rec.assembleMovie(prof, frames, mdat);
+        ASSERT_FALSE(movie.empty());
+        EXPECT_EQ(rec.extractFrameBytes(movie, 1).size(), 128u);
+    }
+
+    // 2) MJPEG classification + assembly
+    {
+        std::vector<uint8_t> mdat;
+        for (int f = 0; f < 3; ++f) {
+            std::vector<uint8_t> jpg = {
+                0xFF, 0xD8,
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11, 0x00,
+                0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+                0x12, 0x34, 0x56, 0x78,
+                0xFF, 0xD9
+            };
+            mdat.insert(mdat.end(), jpg.begin(), jpg.end());
+        }
+        auto outcome = carver::analyzeMjpegMdatPayload(mdat.data(), mdat.size());
+        ASSERT_TRUE(outcome.ok);
+        EXPECT_EQ(outcome.frameCount, 3);
+        EXPECT_EQ(outcome.width, 640u);
+        EXPECT_EQ(outcome.height, 480u);
+        EXPECT_NE(outcome.paramsJson.find("\"codec\":\"mjpeg\""), std::string::npos);
+    }
+
+    // 3) Streaming multi-window AVC analysis + LPCM track 2 muxing
+    {
+        std::vector<uint8_t> stream;
+        auto pushBe32 = [&](uint32_t v) {
+            stream.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            stream.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            stream.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            stream.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        // Minimal Baseline 64x48 SPS + PPS
+        const std::vector<uint8_t> sps = {0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x07, 0xE4};
+        const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+        pushBe32(static_cast<uint32_t>(sps.size())); stream.insert(stream.end(), sps.begin(), sps.end());
+        pushBe32(static_cast<uint32_t>(pps.size())); stream.insert(stream.end(), pps.begin(), pps.end());
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t nalHdr = (i == 0) ? 0x65 : 0x41;
+            pushBe32(64);
+            stream.push_back(nalHdr);
+            stream.insert(stream.end(), 63, static_cast<uint8_t>(0x10 + i));
+        }
+        auto ro = carver::analyzeVideoMdatStreaming(
+            stream.size(), false, nullptr,
+            [&](uint64_t relOff, uint8_t* dst, size_t want) -> size_t {
+                if (relOff >= stream.size()) return 0;
+                const size_t n = std::min<size_t>(want, stream.size() - static_cast<size_t>(relOff));
+                std::memcpy(dst, stream.data() + relOff, n);
+                return n;
+            });
+        ASSERT_TRUE(ro.ok);
+        EXPECT_EQ(ro.frameCount, 4);
+        EXPECT_EQ(ro.keyframes, 1);
+    }
+}
+
+#include "recovery/media_repair.h"
+#include "byteback_api.h"
+#include <filesystem>
+#include <fstream>
+
+TEST(MediaRepairPhase2, DonorJpegRawIfdAndStandaloneApi) {
+    // 1) Camera-donor JPEG DQT/DHT transplant
+    std::vector<uint8_t> donor = {
+        0xFF, 0xD8,
+        0xFF, 0xDB, 0x00, 0x05, 0x00, 0x11, 0x22, // distinctive donor DQT
+        0xFF, 0xC4, 0x00, 0x05, 0x00, 0x33, 0x44, // distinctive donor DHT
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0xAA, 0xBB, 0xFF, 0xD9
+    };
+    std::vector<uint8_t> brokenJpg = {
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0x55, 0x66
+    };
+    auto jr = byteback::repair::repairJpegWithReference(brokenJpg.data(), brokenJpg.size(),
+                                                        donor.data(), donor.size());
+    ASSERT_TRUE(jr.repaired);
+    EXPECT_EQ(jr.kind, byteback::repair::RepairKind::JpegDonorTablesGrafted);
+    EXPECT_EQ(jr.data[jr.data.size() - 2], 0xFF);
+    EXPECT_EQ(jr.data[jr.data.size() - 1], 0xD9);
+
+    // 2) Truncated TIFF/RAW IFD strip byte count clamp & bad next-IFD zeroing
+    std::vector<uint8_t> raw(64, 0);
+    raw[0] = 'I'; raw[1] = 'I'; raw[2] = 0x2A; raw[3] = 0x00;
+    raw[4] = 8; // IFD0 at offset 8
+    raw[8] = 2; // 2 entries
+    // Entry 0: tag 273 (StripOffsets), type 4 (LONG), count 1, value 48
+    raw[10] = 0x11; raw[11] = 0x01; raw[12] = 4; raw[14] = 1; raw[18] = 48;
+    // Entry 1: tag 279 (StripByteCounts), type 4 (LONG), count 1, value 9999 (out of bounds!)
+    raw[22] = 0x17; raw[23] = 0x01; raw[24] = 4; raw[26] = 1; raw[30] = 0x0F; raw[31] = 0x27;
+    // Next IFD pointer at 8 + 2 + 24 = 34 -> corrupt offset 50000
+    raw[34] = 0x50; raw[35] = 0xC3;
+    auto rr = byteback::repair::repairTiffRaw(raw.data(), raw.size());
+    ASSERT_TRUE(rr.repaired);
+    EXPECT_EQ(rr.kind, byteback::repair::RepairKind::RawIfdRepaired);
+    // StripByteCounts clamped to 64 - 48 = 16, next-IFD zeroed
+    EXPECT_EQ(rr.data[30], 16u);
+    EXPECT_EQ(rr.data[31], 0u);
+    EXPECT_EQ(rr.data[34], 0u);
+    EXPECT_EQ(rr.data[35], 0u);
+
+    // 3) Standalone C API bb_repair_media_file end-to-end
+    const auto tmpDir = std::filesystem::temp_directory_path();
+    const auto inPath = tmpDir / "byteback_phase2_broken.jpg";
+    const auto refPath = tmpDir / "byteback_phase2_donor.jpg";
+    const auto outPath = tmpDir / "byteback_phase2_fixed.jpg";
+    {
+        std::ofstream f1(inPath, std::ios::binary);
+        f1.write(reinterpret_cast<const char*>(brokenJpg.data()), static_cast<std::streamsize>(brokenJpg.size()));
+        std::ofstream f2(refPath, std::ios::binary);
+        f2.write(reinterpret_cast<const char*>(donor.data()), static_cast<std::streamsize>(donor.size()));
+    }
+    char summary[128]{};
+    EXPECT_EQ(bb_repair_media_file(inPath.u8string().c_str(), refPath.u8string().c_str(),
+                                   outPath.u8string().c_str(), summary, sizeof(summary)), 0);
+    EXPECT_NE(std::string(summary).find("donor"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(outPath));
+    std::error_code ec;
+    std::filesystem::remove(inPath, ec);
+    std::filesystem::remove(refPath, ec);
+    std::filesystem::remove(outPath, ec);
 }

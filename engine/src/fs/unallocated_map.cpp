@@ -1,5 +1,6 @@
 #include "fs/unallocated_map.h"
 #include "fs/ntfs_util.h"
+#include "fs/vmfs_parser.h"
 #include "byteback_db.h"
 #include <algorithm>
 #include <atomic>
@@ -19,7 +20,7 @@ void markUnallocatedMapUnread() {
 }
 
 bool readMapBytes(DiskReader& reader, uint64_t off, uint32_t n, uint8_t* buf) {
-    if (!readComplete(reader.readSectors(off, n, buf), n)) {
+    if (!readComplete(reader.readBytes(off, n, buf), n)) {
         markUnallocatedMapUnread();
         return false;
     }
@@ -199,7 +200,12 @@ std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOf
         rec0.assign(recBytes, 0);
         const uint64_t off = volOffsetBytes + startCluster * clusterBytes;
         if (!readMapBytes(reader, off, recBytes, rec0.data())) return false;
-        return std::strncmp(reinterpret_cast<char*>(rec0.data()), "FILE", 4) == 0;
+        if (std::strncmp(reinterpret_cast<char*>(rec0.data()), "FILE", 4) != 0) return false;
+        if (recBytes >= 8) {
+            ntfs::applyUsaFixup(rec0.data(), recBytes, sectorSize,
+                                ntfs::u16le(rec0.data() + 4), ntfs::u16le(rec0.data() + 6));
+        }
+        return true;
     };
     std::vector<uint8_t> rec0;
     std::vector<FileRecord::DataRun> mftRuns;
@@ -381,13 +387,14 @@ struct FatWindow {
         return !buf.empty();
     }
 
-    // Returns a pointer valid for at least 1 byte at table offset `idx`, or
+    // Returns a pointer valid for at least `need` bytes at table offset `idx`, or
     // nullptr past the table end / on a read failure.
-    const uint8_t* at(uint64_t idx) {
-        if (!reader || idx >= tableBytes) return nullptr;
-        if (idx < bufStart || idx + 8 > bufStart + bufLen) {
-            const uint64_t winStart = (idx / kFatWindowBytes) * kFatWindowBytes;
+    const uint8_t* at(uint64_t idx, uint64_t need = 4) {
+        if (!reader || idx >= tableBytes || need == 0 || need > tableBytes - idx) return nullptr;
+        if (idx < bufStart || idx + need > bufStart + bufLen) {
+            const uint64_t winStart = (idx / 512ull) * 512ull;
             const uint64_t len = std::min<uint64_t>(buf.size(), tableBytes - winStart);
+            if (len < (idx - winStart) + need) return nullptr;
             if (!readMapBytes(*reader, baseOffset + winStart, static_cast<uint32_t>(len), buf.data())) {
                 return nullptr;
             }
@@ -625,7 +632,9 @@ std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOf
         }
         if (bitmapBlock == 0) continue;
 
-        const uint64_t groupBlockStart = static_cast<uint64_t>(g) * blocksPerGroup;
+        const uint64_t groupBlockStart =
+            static_cast<uint64_t>(sb->s_first_data_block) + static_cast<uint64_t>(g) * blocksPerGroup;
+        if (groupBlockStart >= blocksCount) break;
         const uint32_t blocksInGroup =
             static_cast<uint32_t>(std::min<uint64_t>(blocksPerGroup, blocksCount - groupBlockStart));
         const uint64_t bitmapOff = volOffsetBytes + bitmapBlock * blockSize;
@@ -717,13 +726,10 @@ std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOff
         } else {
             entryOffsetBytes = cluster * 4;
         }
-        const uint8_t* entBuf = fat.at(entryOffsetBytes);
+        const uint64_t entryNeed = (fatBits == 12 || fatBits == 16) ? 2u : 4u;
+        const uint8_t* entBuf = fat.at(entryOffsetBytes, entryNeed);
         if (!entBuf) return 0xFFFFFFFF; // past the table / unreadable: allocated
         if (fatBits == 12) {
-            // CA-030: a straddling FAT12 entry's second byte can lie one byte
-            // past the table end (sector-straddling entries at the last byte
-            // of the FAT overread the heap by one byte in the old path).
-            if (entryOffsetBytes + 1 >= fatBytes) return 0xFFFFFFFF;
             uint16_t word = static_cast<uint16_t>(entBuf[0] | (entBuf[1] << 8));
             if (cluster & 1) word >>= 4;
             else word &= 0x0FFF;
@@ -732,7 +738,8 @@ std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOff
         if (fatBits == 16) {
             return static_cast<uint32_t>(entBuf[0] | (entBuf[1] << 8));
         }
-        return static_cast<uint32_t>(entBuf[0] | (entBuf[1] << 8) | (entBuf[2] << 16) | (uint32_t)(entBuf[3] << 24));
+        return (static_cast<uint32_t>(entBuf[0]) | (static_cast<uint32_t>(entBuf[1]) << 8) |
+                (static_cast<uint32_t>(entBuf[2]) << 16) | (static_cast<uint32_t>(entBuf[3]) << 24)) & 0x0FFFFFFFu;
     };
 
     uint64_t runStartCluster = 0;
@@ -750,6 +757,26 @@ std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOff
     }
     if (runLen > 0) {
         pushRange(out, dataStartSector + (runStartCluster - 2) * spc, runLen * spc);
+    }
+    mergeSectorRangesInPlace(out);
+    return out;
+}
+
+std::vector<SectorRange> buildVmfsUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
+                                              uint64_t volSizeBytes) {
+    std::vector<SectorRange> out;
+    uint32_t sectorSize = reader.getSectorSize();
+    if (sectorSize == 0) sectorSize = 512;
+    VmfsParser vmfs;
+    if (!vmfs.open(reader, volOffsetBytes)) return out;
+    std::vector<std::pair<uint64_t, uint64_t>> byteRuns;
+    if (!vmfs.freeFileBlockRanges(volSizeBytes, byteRuns)) return out;
+    for (const auto& [rel, len] : byteRuns) {
+        if (len == 0 || rel > UINT64_MAX - volOffsetBytes) continue;
+        const uint64_t absStart = volOffsetBytes + rel;
+        const uint64_t startSector = absStart / sectorSize;
+        const uint64_t endSector = (absStart + len + sectorSize - 1) / sectorSize;
+        if (endSector > startSector) pushRange(out, startSector, endSector - startSector);
     }
     mergeSectorRangesInPlace(out);
     return out;
@@ -773,6 +800,8 @@ std::vector<SectorRange> buildUnallocatedRanges(DiskReader& reader, VolumeFsKind
             return buildExFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Ext4:
             return buildExt4Unallocated(reader, volumeOffsetBytes, volumeSizeBytes);
+        case VolumeFsKind::Vmfs:
+            return buildVmfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Refs:
         case VolumeFsKind::Apfs:
         case VolumeFsKind::Hfs:

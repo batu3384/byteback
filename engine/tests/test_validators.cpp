@@ -10,6 +10,7 @@
 //   cmake --build engine/build --config Release --target byteback_tests
 //   ctest --test-dir engine/build --output-on-failure
 #include "carver/file_validators.h"
+#include "carver/structural_parsers.h"
 
 #include <gtest/gtest.h>
 #include <cstdint>
@@ -311,4 +312,16 @@ TEST(MpegTsValidator, AcceptsFiveAlignedPackets) {
     std::vector<uint8_t> buf(188 * 5, 0);
     for (size_t i = 0; i < 5; ++i) buf[i * 188] = 0x47;
     EXPECT_GE(validateMpegTs(buf.data(), buf.size()), 90);
+}
+
+TEST(StructuralParsers, SfntTtcOffsetZeroDoesNotRecurse) {
+    // Crafted TrueType Collection with fontOffset[0] == 0: previously caused
+    // unbounded recursion and stack overflow in parseSfnt().
+    std::vector<uint8_t> ttc(64, 0);
+    ttc[0] = 't'; ttc[1] = 't'; ttc[2] = 'c'; ttc[3] = 'f';
+    ttc[4] = 0; ttc[5] = 1; ttc[6] = 0; ttc[7] = 0; // version 1.0
+    ttc[8] = 0; ttc[9] = 0; ttc[10] = 0; ttc[11] = 1; // numFonts = 1
+    // fontOffset[0] = 0 (self-referential)
+    const auto r = parseSfnt(ttc.data(), ttc.size());
+    EXPECT_FALSE(r.valid);
 }

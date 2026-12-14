@@ -5,6 +5,7 @@
 #include "carver/content_classifier.h"
 #include "carver/embedded_metadata.h"
 #include "crypto/byteback_md5.h"
+#include "io/simd_scan.h"
 #include "recovery/path_util.h"
 #include <iostream>
 #include <fstream>
@@ -82,14 +83,16 @@ bool hasStructuralSizeParser(const std::string& ext) {
            ext == "rf64" || ext == "dsf" || ext == "pf" ||
            ext == "flac" || ext == "caf" || ext == "flp" ||
            ext == "wv" || ext == "ape" || ext == "mpc" ||
-           ext == "dcm" || ext == "au" || ext == "swf" || ext == "cur";
+           ext == "dcm" || ext == "au" || ext == "swf" || ext == "cur" ||
+           carver::hasExtendedStructuralParser(ext);
 }
 
 // Bounded-targeted parse for formats whose size derives from headers beyond
 // the probe window (mp4 boxes, MKV Segment vint, OGG page walk).
 bool applyBoundedTargetedParse(const std::string& ext, DiskReader& reader, uint64_t carveStartOffset,
                                const uint8_t* probe, size_t probeSize, uint64_t maxSize,
-                               uint64_t& actualSize, std::string& effExt, int& confidence) {
+                               uint64_t& actualSize, std::string& effExt, int& confidence,
+                               bool& bounded) {
     auto readAt = [&reader](uint64_t off, uint32_t len, uint8_t* out) {
         auto res = reader.readBytes(off, len, out);
         return res.success && res.bytesRead >= len;
@@ -125,14 +128,18 @@ bool applyBoundedTargetedParse(const std::string& ext, DiskReader& reader, uint6
         return false;
     }
     if (!pr.valid) return true; // handled: no bound available (dormant)
-    if (pr.size > 0 && pr.size <= maxSize) actualSize = pr.size;
+    if (pr.size > 0 && pr.size <= maxSize) {
+        actualSize = pr.size;
+        bounded = true;
+    }
     if (!pr.extension.empty()) effExt = pr.extension;
     if (pr.confidence > confidence) confidence = pr.confidence;
     return true;
 }
 
 void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size_t size,
-                               uint64_t& actualSize, std::string& effExt, int& confidence) {
+                               uint64_t& actualSize, std::string& effExt, int& confidence,
+                               bool* bounded = nullptr) {
     carver::StructuralParseResult pr;
     if (isZipFamilyExt(ext)) pr = carver::parseZipFamily(data, size);
     else if (ext == "sqlite" ||
@@ -194,17 +201,22 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "au") pr = carver::parseAu(data, size);
     else if (ext == "swf") pr = carver::parseSwf(data, size);
     else if (ext == "cur") pr = carver::parseIco(data, size);
+    else if (carver::hasExtendedStructuralParser(ext)) pr = carver::parseExtendedFormat(ext, data, size);
     else return;
 
     if (!pr.valid) return;
-    if (pr.size > 0 && pr.size <= actualSize) actualSize = pr.size;
+    if (pr.size > 0 && pr.size <= actualSize) {
+        actualSize = pr.size;
+        if (bounded) *bounded = true;
+    }
     if (!pr.extension.empty()) effExt = pr.extension;
     if (pr.confidence > confidence) confidence = pr.confidence;
 }
 
 // Weak BM magic: drop clear FPs; demote shaky hits to .bin.
 bool refineBmpCarve(const uint8_t* data, size_t size, std::string& filename,
-                    std::string& effExt, uint64_t& actualSize, int& confidence) {
+                    std::string& effExt, uint64_t& actualSize, int& confidence,
+                    bool* bounded = nullptr) {
     if (effExt != "bmp") return true;
     const int score = (data && size) ? carver::validateBmp(data, size) : 0;
     confidence = score;
@@ -212,7 +224,10 @@ bool refineBmpCarve(const uint8_t* data, size_t size, std::string& filename,
     if (data && size >= 6) {
         const uint32_t bfSize = static_cast<uint32_t>(data[2]) | (static_cast<uint32_t>(data[3]) << 8) |
                                 (static_cast<uint32_t>(data[4]) << 16) | (static_cast<uint32_t>(data[5]) << 24);
-        if (bfSize >= 14 && bfSize <= actualSize) actualSize = bfSize;
+        if (bfSize >= 14 && bfSize <= actualSize) {
+            actualSize = bfSize;
+            if (bounded) *bounded = true;
+        }
     }
     if (score < 70) {
         const auto dot = filename.find_last_of('.');
@@ -283,7 +298,8 @@ bool refineExpiredCarve(const FileSignature& sig, DiskReader* reader, uint64_t c
                         std::string& filename, std::string& effExt, uint64_t& actualSize,
                         int& confidence) {
     const uint64_t unboundedSize = actualSize;
-    if (!refineBmpCarve(data, probeSize, filename, effExt, actualSize, confidence)) return false;
+    bool bounded = false;
+    if (!refineBmpCarve(data, probeSize, filename, effExt, actualSize, confidence, &bounded)) return false;
 
     const int vScore = (data && probeSize) ? dispatchValidator(effExt, data, probeSize) : 0;
     if (vScore > 0) confidence = vScore;
@@ -294,13 +310,13 @@ bool refineExpiredCarve(const FileSignature& sig, DiskReader* reader, uint64_t c
         // CA-018/CA-022: targeted reads — movies and streams bound exactly
         // instead of clamping to the 1MB probe.
         if (applyBoundedTargetedParse(effExt, *reader, carveStartOffset, data, probeSize,
-                                      unboundedSize, actualSize, effExt, confidence)) {
+                                      unboundedSize, actualSize, effExt, confidence, bounded)) {
             // handled (bounded or dormant)
         } else {
-            applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence);
+            applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence, &bounded);
         }
     } else {
-        applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence);
+        applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence, &bounded);
     }
 
     if (effExt == "riff" && data && probeSize >= 12) {
@@ -318,7 +334,7 @@ bool refineExpiredCarve(const FileSignature& sig, DiskReader* reader, uint64_t c
     }
 
     if (!data || probeSize == 0) return false;
-    if (actualSize >= unboundedSize) return false; // size never bounded -> phantom
+    if (!bounded || actualSize == 0) return false; // size never bounded -> phantom
 
     if (sig.footer.empty()) {
         if (vScore > 0 && vScore < 50) return false;
@@ -705,7 +721,7 @@ void appendFtypMediaSignatures(std::vector<FileSignature>& signatures) {
     // len 0x20). Emit every plausible length per brand — duplicates collapse
     // in the dedup window and the bounded parse re-derives the true brand.
     for (const auto& r : rows) {
-        for (uint32_t boxLen = 0x18; boxLen <= 0x30; boxLen += 4) {
+        for (uint32_t boxLen = 0x14; boxLen <= 0x30; boxLen += 4) {
             FileSignature s;
             s.id = static_cast<int>(signatures.size());
             s.format = r.fmt;
@@ -746,6 +762,11 @@ int CarvingEngine::setResourceSignatureDir(const std::string& dir) {
         for (const char* name : {"signatures-extended.json", "signatures-supplement.json"}) {
             if (!appendSignaturesFromJson(loaded, pathToUtf8(path / name), hexFn)) return -1;
         }
+        const auto proPath = path / "signatures-pro.json";
+        std::error_code ec;
+        if (std::filesystem::exists(proPath, ec)) {
+            if (!appendSignaturesFromJson(loaded, pathToUtf8(proPath), hexFn)) return -1;
+        }
     }
     const auto count = static_cast<int>(loaded.size());
     std::lock_guard<std::mutex> lock(g_resourceSignatureMutex);
@@ -768,9 +789,49 @@ bool CarvingEngine::setSignatureOverlay(const std::string& path) {
     return true;
 }
 
+size_t CarvingEngine::activeSignatureCount() const {
+    size_t active = 0;
+    for (const auto& sig : signatures) {
+        std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (!sig.footer.empty() || hasStructuralSizeParser(ext)) ++active;
+    }
+    return active;
+}
+
+size_t CarvingEngine::activeUniqueExtensionCount() const {
+    std::set<std::string> exts;
+    for (const auto& sig : signatures) {
+        std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (ext.empty()) continue;
+        if (!sig.footer.empty() || hasStructuralSizeParser(ext)) exts.insert(ext);
+    }
+    return exts.size();
+}
+
+size_t CarvingEngine::dormantSignatureCount() const {
+    return signatures.size() - activeSignatureCount();
+}
+
 size_t CarvingEngine::globalSignatureCount() {
     CarvingEngine engine;
     return engine.loadSignatures("") ? engine.signatureCount() : 0;
+}
+
+void CarvingEngine::globalSignatureStats(size_t& totalOut, size_t& activeOut, size_t& uniqueExtOut) {
+    CarvingEngine engine;
+    if (!engine.loadSignatures("")) {
+        totalOut = activeOut = uniqueExtOut = 0;
+        return;
+    }
+    totalOut = engine.signatureCount();
+    activeOut = engine.activeSignatureCount();
+    uniqueExtOut = engine.activeUniqueExtensionCount();
 }
 
 bool CarvingEngine::loadSignatures(const std::string& jsonPath) {
@@ -1094,15 +1155,13 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         const int* next32 = acNext_.data();
 
         for (uint32_t i = 0; i < chunkLen; ++i) {
-            if (currentState == zeroSinkState_ && i + 64 <= chunkLen) {
-                uint64_t acc = 0;
-                for (uint32_t k = 0; k < 64; k += 8) {
-                    uint64_t v = 0;
-                    std::memcpy(&v, chunkData + i + k, 8);
-                    acc |= v;
+            if (currentState == zeroSinkState_) {
+                if (i + 4096 <= chunkLen && simd::isAllZeroBlock(chunkData + i, 4096)) {
+                    i += 4095;
+                    continue;
                 }
-                if (acc == 0) {
-                    i += 63; // loop ++i advances to +64
+                if (i + 64 <= chunkLen && simd::isAllZeroBlock(chunkData + i, 64)) {
+                    i += 63;
                     continue;
                 }
             }
@@ -1149,15 +1208,20 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                 const uint64_t backtrack = static_cast<uint64_t>(sig.header.size()) + sig.headerOffset;
                 if (currentAbsoluteOffset + 1 < backtrack) continue;
 
-                // CA-006: signatures that share a magic (leftover collisions)
-                // must not open a SECOND carve at the same bytes — one
-                // candidate per start offset, whatever the family.
+                // CA-006: signatures that share the exact same start offset must
+                // not open a duplicate carve; however, when a longer more-specific
+                // prefix arrives later at the exact same start (e.g. 10B CR2 over 4B
+                // TIFF, or 12B isom/cr3 over 8B MP4), upgrade the active carve.
                 if (!alreadyActive) {
-                    uint64_t thisStart = currentAbsoluteOffset + 1 - backtrack;
-                    const uint64_t winFrom = thisStart >= 512 ? thisStart - 511 : 0;
-                    auto w = activeCarves.lower_bound(winFrom);
-                    if (w != activeCarves.end() && w->first <= thisStart) {
-                        alreadyActive = true;
+                    const uint64_t thisStart = currentAbsoluteOffset + 1 - backtrack;
+                    auto existing = activeCarves.find(thisStart);
+                    if (existing != activeCarves.end()) {
+                        const auto& existingSig = signatures[existing->second.sigId];
+                        if (sig.header.size() > existingSig.header.size()) {
+                            eraseCarve(existing);
+                        } else {
+                            alreadyActive = true;
+                        }
                     }
                 }
 
@@ -1195,9 +1259,20 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                     const ActiveCarve& carve = it->second;
                     {
                         uint64_t fileEndOffset = currentAbsoluteOffset + 1; // End of footer
+                        std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
+                        if (isZipFamilyExt(ext) && fileEndOffset + 18 <= diskSize) {
+                            // ZIP EOCD footer PK\x05\x06 is followed by 18 fixed bytes + commentLen.
+                            uint8_t eocdTail[18]{};
+                            auto tailRes = reader.readBytes(fileEndOffset, sizeof(eocdTail), eocdTail);
+                            if (tailRes.success && tailRes.bytesRead == sizeof(eocdTail)) {
+                                const uint16_t commentLen = static_cast<uint16_t>(
+                                    eocdTail[16] | (static_cast<uint16_t>(eocdTail[17]) << 8));
+                                const uint64_t extended = fileEndOffset + 18ull + commentLen;
+                                fileEndOffset = std::min<uint64_t>(extended, std::min<uint64_t>(carve.endOffsetLimit, diskSize));
+                            }
+                        }
                         if (fileEndOffset <= carve.endOffsetLimit) {
                             uint64_t actualSize = fileEndOffset - carve.startOffset;
-                            std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
 
                             // Fast Object Validation: run structural validation
                             // regardless of BGC budget; BGC budget only caps
@@ -1277,9 +1352,11 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                     // CA-018/CA-022: targeted reads beat the 1MB probe clamp.
                                     // NB: maxSize==actualSize here on purpose — the footer already
                                     // fixed the exact size; the walk may only refine within it.
+                                    bool footerBounded = false;
                                     if (!applyBoundedTargetedParse(effExt, reader, carve.startOffset,
                                                                    probeBuf.data(), probeBuf.size(),
-                                                                   actualSize, actualSize, effExt, confidence)) {
+                                                                   actualSize, actualSize, effExt, confidence,
+                                                                   footerBounded)) {
                                         // CA-003: actualSize can exceed the 1MB probe; never
                                         // hand the parser a size larger than the buffer.
                                         applyStructuralRefinement(effExt, probeBuf.data(),
@@ -1350,7 +1427,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                 const uint64_t leadOff = carve.startOffset % sectorSize;
                                 fr.runs.push_back({carve.startOffset / sectorSize,
                                                    (leadOff + bgc.frag1Len + sectorSize - 1) / sectorSize,
-                                                   leadOff + bgc.frag1Len,
+                                                   bgc.frag1Len,
                                                    leadOff});
                                 const uint64_t frag2Start = carve.startOffset + bgc.frag1Len + bgc.gapLen;
                                 const uint64_t f2Off = frag2Start % sectorSize;
@@ -1360,14 +1437,14 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                     const uint64_t f3Len = actualSize > used2 ? actualSize - used2 : 0;
                                     fr.runs.push_back({frag2Start / sectorSize,
                                                        (f2Off + bgc.frag2Len + sectorSize - 1) / sectorSize,
-                                                       f2Off + bgc.frag2Len,
+                                                       bgc.frag2Len,
                                                        f2Off});
                                     if (f3Len > 0) {
                                         const uint64_t frag3Start = frag2Start + bgc.frag2Len + bgc.gap2Len;
                                         const uint64_t f3Off = frag3Start % sectorSize;
                                         fr.runs.push_back({frag3Start / sectorSize,
                                                            (f3Off + f3Len + sectorSize - 1) / sectorSize,
-                                                           f3Off + f3Len,
+                                                           f3Len,
                                                            f3Off});
                                     }
                                 } else {
@@ -1376,7 +1453,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                     if (f2Len > 0) {
                                         fr.runs.push_back({frag2Start / sectorSize,
                                                            (f2Off + f2Len + sectorSize - 1) / sectorSize,
-                                                           f2Off + f2Len,
+                                                           f2Len,
                                                            f2Off});
                                     }
                                 }
@@ -1437,7 +1514,10 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         auto resolveAndErase = [&](std::map<uint64_t, ActiveCarve>::iterator it) {
             const auto& sig = signatures[it->second.sigId];
             std::string effExt = sig.extension.empty() ? "" : sig.extension.substr(1);
-            uint64_t actualSize = sig.maxSize;
+            const uint64_t rangeEndByte = std::min<uint64_t>(diskSize, rangeEndSector * sectorSize);
+            const uint64_t maxAvail = rangeEndByte > it->second.startOffset
+                ? (rangeEndByte - it->second.startOffset) : 0;
+            uint64_t actualSize = std::min<uint64_t>(sig.maxSize, maxAvail);
             int confidence = sig.footer.empty() ? 55 : 70;
             const uint32_t probe = clampProbeSectorsToDisk(
                 std::min<uint64_t>(sig.maxSize, 1u << 20), it->second.startOffset, diskSize, sectorSize);

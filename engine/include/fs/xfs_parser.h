@@ -20,6 +20,7 @@ struct XfsSuperblock {
     uint32_t agcount = 0;
     uint64_t rootino = 0;
     uint8_t blocklog = 0;
+    uint8_t sectlog = 0;
     uint8_t inodelog = 0;
     uint8_t inopblog = 0;
     uint8_t agblklog = 0;

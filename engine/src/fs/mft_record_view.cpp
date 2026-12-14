@@ -14,7 +14,7 @@ bool loadRec0ForRuns(DiskReader& reader, uint64_t partitionOffsetBytes, uint32_t
                      const uint8_t* boot, std::vector<uint8_t>& rec0, bool* rec0Unread) {
     rec0.assign(recBytes, 0);
     const uint64_t rec0Off = partitionOffsetBytes + mftLcn * static_cast<uint64_t>(spc) * bps;
-    auto rec0Res = reader.readSectors(rec0Off, recBytes, rec0.data());
+    auto rec0Res = reader.readBytes(rec0Off, recBytes, rec0.data());
     if (ioUnread(rec0Res, recBytes)) {
         if (rec0Unread) *rec0Unread = true;
         rec0.clear();
@@ -31,7 +31,7 @@ bool loadRec0ForRuns(DiskReader& reader, uint64_t partitionOffsetBytes, uint32_t
     if (mirrLcn == 0 || mirrLcn == mftLcn) return false;
     rec0.assign(recBytes, 0);
     const uint64_t mirrOff = partitionOffsetBytes + mirrLcn * static_cast<uint64_t>(spc) * bps;
-    auto mirrRes = reader.readSectors(mirrOff, recBytes, rec0.data());
+    auto mirrRes = reader.readBytes(mirrOff, recBytes, rec0.data());
     if (!readComplete(mirrRes, recBytes)) {
         rec0.clear();
         return false;
@@ -66,7 +66,7 @@ bool readRecordFromRuns(DiskReader& reader, const std::vector<FileRecord::DataRu
         }
         const uint32_t take = static_cast<uint32_t>(
             std::min<uint64_t>(recBytes - filled, runBytes - skip));
-        auto res = reader.readSectors(readOff, take, rec.data() + filled);
+        auto res = reader.readBytes(readOff, take, rec.data() + filled);
         if (!readComplete(res, take)) return false;
         filled += take;
         skip = 0;
@@ -117,7 +117,7 @@ std::optional<MftRecordView> getMftRecordView(DiskReader& reader, uint64_t mftRe
             }
             recOff = mappedOff;
         } else {
-            auto recRes = reader.readSectors(recOff, recBytes, rec.data());
+            auto recRes = reader.readBytes(recOff, recBytes, rec.data());
             if (ioUnread(recRes, recBytes)) {
                 if (unread) *unread = true;
                 return std::nullopt;
@@ -128,7 +128,7 @@ std::optional<MftRecordView> getMftRecordView(DiskReader& reader, uint64_t mftRe
             *unread = true;
             return std::nullopt;
         }
-        auto recRes = reader.readSectors(recOff, recBytes, rec.data());
+        auto recRes = reader.readBytes(recOff, recBytes, rec.data());
         if (ioUnread(recRes, recBytes)) {
             if (unread) *unread = true;
             return std::nullopt;

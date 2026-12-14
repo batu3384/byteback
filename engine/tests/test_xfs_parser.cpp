@@ -784,11 +784,11 @@ TEST(XfsParser, V3InodeCrcOkAndMismatch) {
     ASSERT_EQ(o, 0x700u);
     EXPECT_FALSE(xfsDinodeCrcOk(img.data() + o, s.inodesize))
         << "unstamped v3 inode (di_crc=0) must not verify";
-    const uint32_t crc = refsCrc32cSkip4(img.data() + o, s.inodesize, 100);
-    img[o + 100] = static_cast<uint8_t>(crc);
-    img[o + 101] = static_cast<uint8_t>(crc >> 8);
-    img[o + 102] = static_cast<uint8_t>(crc >> 16);
-    img[o + 103] = static_cast<uint8_t>(crc >> 24);
+    std::vector<uint8_t> zeroed(img.begin() + static_cast<std::ptrdiff_t>(o),
+                                img.begin() + static_cast<std::ptrdiff_t>(o + s.inodesize));
+    zeroed[100] = zeroed[101] = zeroed[102] = zeroed[103] = 0;
+    const uint32_t crc = refsCrc32c(zeroed.data(), zeroed.size());
+    Wb32(img, o + 100, crc);
     EXPECT_TRUE(xfsDinodeCrcOk(img.data() + o, s.inodesize));
     img[o + 56] ^= 1; // di_size
     EXPECT_FALSE(xfsDinodeCrcOk(img.data() + o, s.inodesize));

@@ -224,3 +224,51 @@ TEST(HexTemplatesFacade, GarbageNegativeMatch)
     EXPECT_EQ(bb_hex_decode_template(buf.data(), static_cast<uint32_t>(buf.size()),
                                      nullptr, json, sizeof json), -1);
 }
+
+
+TEST(HexTemplatesPhase6, DetectsSixEnterpriseStructureTemplates) {
+    // 1) ReFS Boot Sector
+    std::vector<uint8_t> refs(512, 0);
+    std::memcpy(refs.data() + 3, "ReFS\0\0\0\0", 8);
+    std::memcpy(refs.data() + 0x10, "FSRS", 4);
+    refs[0x28] = 3; refs[0x29] = 4;
+    auto r1 = byteback::detectHexTemplate(refs.data(), static_cast<uint32_t>(refs.size()));
+    EXPECT_TRUE(r1.matched);
+    EXPECT_EQ(r1.templateName, "refs_boot");
+
+    // 2) ZFS Uberblock
+    std::vector<uint8_t> zfs(128, 0);
+    zfs[0] = 0x0C; zfs[1] = 0xB1; zfs[2] = 0xBA; zfs[3] = 0x00;
+    auto r2 = byteback::detectHexTemplate(zfs.data(), static_cast<uint32_t>(zfs.size()));
+    EXPECT_TRUE(r2.matched);
+    EXPECT_EQ(r2.templateName, "zfs_uberblock");
+
+    // 3) VMFS VOLINFO
+    std::vector<uint8_t> vmfs(1024, 0);
+    vmfs[0] = 0x0D; vmfs[1] = 0xD0; vmfs[2] = 0x01; vmfs[3] = 0xC0;
+    vmfs[4] = 6;
+    auto r3 = byteback::detectHexTemplate(vmfs.data(), static_cast<uint32_t>(vmfs.size()));
+    EXPECT_TRUE(r3.matched);
+    EXPECT_EQ(r3.templateName, "vmfs_volinfo");
+
+    // 4) HFS+ Volume Header
+    std::vector<uint8_t> hfs(128, 0);
+    hfs[0] = 'H'; hfs[1] = '+';
+    auto r4 = byteback::detectHexTemplate(hfs.data(), static_cast<uint32_t>(hfs.size()));
+    EXPECT_TRUE(r4.matched);
+    EXPECT_EQ(r4.templateName, "hfsplus_header");
+
+    // 5) Storage Spaces SDBC
+    std::vector<uint8_t> sdb(64, 0);
+    std::memcpy(sdb.data(), "SDBC", 4);
+    auto r5 = byteback::detectHexTemplate(sdb.data(), static_cast<uint32_t>(sdb.size()));
+    EXPECT_TRUE(r5.matched);
+    EXPECT_EQ(r5.templateName, "storage_spaces_sdb");
+
+    // 6) LDM PRIVHEAD
+    std::vector<uint8_t> ldm(512, 0);
+    std::memcpy(ldm.data(), "PRIVHEAD", 8);
+    auto r6 = byteback::detectHexTemplate(ldm.data(), static_cast<uint32_t>(ldm.size()));
+    EXPECT_TRUE(r6.matched);
+    EXPECT_EQ(r6.templateName, "ldm_privhead");
+}

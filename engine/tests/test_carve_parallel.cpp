@@ -496,6 +496,7 @@ TEST(CarveParallelCoordinator, ResumeAfterCancelFindsSameFilesAsOneRun) {
     std::vector<size_t> offs;
     for (uint64_t off = kMiB / 2; off < 40 * kMiB; off += kMiB) offs.push_back(static_cast<size_t>(off));
     offs.push_back(static_cast<size_t>(48 * kMiB + kMiB / 2)); // stop trigger, 4th range
+    offs.push_back(static_cast<size_t>(52 * kMiB + kMiB / 2)); // post-stop file, 5th range
     const auto img = buildMultiPngDisk(static_cast<size_t>(kDisk), offs);
     const std::vector<SectorRange> ranges = {
         {0, 40 * kMiB / 512},

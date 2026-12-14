@@ -333,6 +333,66 @@ bool bytesAt(const uint8_t* data, uint32_t len, uint32_t off, const char* sig, u
 
 } // namespace
 
+static const FieldDef kRefsBoot[] = {
+    {"Jump instruction", 0x00, 3, FieldType::Hex},
+    {"OEM ID (ReFS)", 0x03, 8, FieldType::Ascii},
+    {"FS identifier (FSRS)", 0x10, 4, FieldType::Ascii},
+    {"Boot sector length", 0x14, 2, FieldType::U16LE},
+    {"Volume sectors", 0x18, 8, FieldType::U64LE},
+    {"Bytes per sector", 0x20, 4, FieldType::U32LE},
+    {"Sectors per cluster", 0x24, 4, FieldType::U32LE},
+    {"Major version", 0x28, 1, FieldType::U8},
+    {"Minor version", 0x29, 1, FieldType::U8},
+    {"Volume serial", 0x38, 8, FieldType::Hex},
+};
+
+static const FieldDef kZfsUberblock[] = {
+    {"Uberblock magic", 0x00, 8, FieldType::Hex},
+    {"SPA version", 0x08, 8, FieldType::U64LE},
+    {"Transaction group (TXG)", 0x10, 8, FieldType::U64LE},
+    {"GUID sum", 0x18, 8, FieldType::Hex},
+    {"Timestamp (Unix)", 0x20, 8, FieldType::U64LE},
+    {"Root blkptr DVA0", 0x28, 16, FieldType::Hex},
+};
+
+static const FieldDef kVmfsVolinfo[] = {
+    {"VOLINFO magic", 0x00, 4, FieldType::Hex},
+    {"VMFS version", 0x04, 4, FieldType::U32LE},
+    {"Volume name", 0x12, 28, FieldType::Ascii},
+    {"LVM size bytes", 0x200, 8, FieldType::U64LE},
+    {"First segment", 0x278, 4, FieldType::U32LE},
+    {"Last segment", 0x280, 4, FieldType::U32LE},
+    {"Extent count", 0x290, 4, FieldType::U32LE},
+};
+
+static const FieldDef kHfsPlusHeader[] = {
+    {"Signature (H+/HX)", 0x00, 2, FieldType::Ascii},
+    {"Version", 0x02, 2, FieldType::U16BE},
+    {"Attributes", 0x04, 4, FieldType::Hex},
+    {"Last mounted version", 0x08, 4, FieldType::Ascii},
+    {"File count", 0x20, 4, FieldType::U32BE},
+    {"Folder count", 0x24, 4, FieldType::U32BE},
+    {"Block size", 0x28, 4, FieldType::U32BE},
+    {"Total blocks", 0x2C, 4, FieldType::U32BE},
+    {"Free blocks", 0x30, 4, FieldType::U32BE},
+};
+
+static const FieldDef kStorageSpacesSdb[] = {
+    {"Signature (SDBC/SDBB)", 0x00, 4, FieldType::Ascii},
+    {"Record size", 0x04, 4, FieldType::U32BE},
+    {"Pool GUID", 0x10, 16, FieldType::Hex},
+    {"Drive GUID", 0x20, 16, FieldType::Hex},
+};
+
+static const FieldDef kLdmPrivhead[] = {
+    {"Signature (PRIVHEAD)", 0x00, 8, FieldType::Ascii},
+    {"Checksum", 0x08, 4, FieldType::Hex},
+    {"Major version", 0x0C, 2, FieldType::U16BE},
+    {"Minor version", 0x0E, 2, FieldType::U16BE},
+    {"Disk ID GUID", 0x30, 36, FieldType::Ascii},
+    {"Disk group GUID", 0xB8, 36, FieldType::Ascii},
+};
+
 HexTemplateResult decodeHexTemplate(const uint8_t* data, uint32_t len, const char* templateName)
 {
     if (data == nullptr || templateName == nullptr) return {};
@@ -350,6 +410,12 @@ HexTemplateResult decodeHexTemplate(const uint8_t* data, uint32_t len, const cha
     if (name == "luks") return decodeFields(name.c_str(), data, len, kLuks, ARRAY_LEN(kLuks));
     if (name == "gpt") return decodeFields(name.c_str(), data, len, kGpt, ARRAY_LEN(kGpt));
     if (name == "mbr") return decodeFields(name.c_str(), data, len, kMbr, ARRAY_LEN(kMbr));
+    if (name == "refs_boot") return decodeFields(name.c_str(), data, len, kRefsBoot, ARRAY_LEN(kRefsBoot));
+    if (name == "zfs_uberblock") return decodeFields(name.c_str(), data, len, kZfsUberblock, ARRAY_LEN(kZfsUberblock));
+    if (name == "vmfs_volinfo") return decodeFields(name.c_str(), data, len, kVmfsVolinfo, ARRAY_LEN(kVmfsVolinfo));
+    if (name == "hfsplus_header") return decodeFields(name.c_str(), data, len, kHfsPlusHeader, ARRAY_LEN(kHfsPlusHeader));
+    if (name == "storage_spaces_sdb") return decodeFields(name.c_str(), data, len, kStorageSpacesSdb, ARRAY_LEN(kStorageSpacesSdb));
+    if (name == "ldm_privhead") return decodeFields(name.c_str(), data, len, kLdmPrivhead, ARRAY_LEN(kLdmPrivhead));
     if (name == "elf") return decodeFields(name.c_str(), data, len, kElf, ARRAY_LEN(kElf));
     if (name == "pe") {
         // The PE header lives at the offset stored at 0x3C; decode it as a
@@ -403,6 +469,18 @@ HexTemplateResult detectHexTemplate(const uint8_t* data, uint32_t len)
         return decodeHexTemplate(data, len, "mft_record");
     if (bytesAt(data, len, 3, "NTFS    ", 8))
         return decodeHexTemplate(data, len, "ntfs_boot");
+    if (bytesAt(data, len, 3, "ReFS\0\0\0\0", 8) || bytesAt(data, len, 3, "ReFS", 4))
+        return decodeHexTemplate(data, len, "refs_boot");
+    if (bytesAt(data, len, 0, "PRIVHEAD", 8))
+        return decodeHexTemplate(data, len, "ldm_privhead");
+    if (bytesAt(data, len, 0, "SDBC", 4) || bytesAt(data, len, 0, "SDBB", 4))
+        return decodeHexTemplate(data, len, "storage_spaces_sdb");
+    if (len >= 8 && (le32(data) == 0x00BAB10Cu || (data[0] == 0x00 && data[1] == 0xBA && data[2] == 0xB1 && data[3] == 0x0C)))
+        return decodeHexTemplate(data, len, "zfs_uberblock");
+    if (len >= 8 && le32(data) == 0xC001D00Du)
+        return decodeHexTemplate(data, len, "vmfs_volinfo");
+    if (bytesAt(data, len, 0, "H+", 2) || bytesAt(data, len, 0, "HX", 2))
+        return decodeHexTemplate(data, len, "hfsplus_header");
     if (bytesAt(data, len, 3, "EXFAT   ", 8))
         return decodeHexTemplate(data, len, "exfat_boot");
     if (bytesAt(data, len, 3, "-FVE-FS-", 8))

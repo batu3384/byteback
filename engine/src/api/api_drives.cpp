@@ -6,6 +6,9 @@
 #include "byteback_api.h"
 #include "api_common.h"
 #include "byteback_io.h"
+#include "fs/ios_backup.h"
+#include "fs/android_source.h"
+#include "io/network_source.h"
 #ifndef _WIN32
 #include "io/volume_mapper_posix.h"
 #endif
@@ -150,6 +153,69 @@ int bb_list_drives(bb_drive_cb cb, void* user) {
         worker.join();
     } catch (...) {
         byteback::api::setError("bb_list_drives: could not start worker thread");
+        return -1;
+    }
+    if (count < 0) {
+        byteback::api::setError(error);
+        return -1;
+    }
+    return count;
+}
+
+int bb_list_mobile_sources(bb_drive_cb cb, void* user) {
+    if (!cb) {
+        byteback::api::setError("bb_list_mobile_sources: callback is null");
+        return -1;
+    }
+    int count = 0;
+    std::string error;
+    try {
+        std::thread worker([&] {
+            try {
+                for (const auto& b : byteback::discoverIosBackups()) {
+                    bb_drive_info info{};
+                    byteback::api::copyTruncated(info.id, sizeof(info.id), b.id);
+                    std::string label = "iOS Backup: " + b.deviceName;
+                    if (!b.iosVersion.empty()) label += " (iOS " + b.iosVersion + ")";
+                    if (b.encrypted) label += " [Encrypted]";
+                    byteback::api::copyTruncated(info.label, sizeof(info.label), label);
+                    info.size_bytes = b.totalBytes;
+                    info.is_removable = 1;
+                    info.is_system = 0;
+                    info.is_ssd = -1;
+                    cb(&info, user);
+                    ++count;
+                }
+                for (const auto& dev : byteback::discoverAndroidDevices()) {
+                    bb_drive_info info{};
+                    byteback::api::copyTruncated(info.id, sizeof(info.id), dev.id);
+                    byteback::api::copyTruncated(info.label, sizeof(info.label), dev.displayName);
+                    info.size_bytes = 0;
+                    info.is_removable = 1;
+                    info.is_system = 0;
+                    info.is_ssd = -1;
+                    cb(&info, user);
+                    ++count;
+                }
+                for (const auto& net : byteback::discoverNetworkSources()) {
+                    bb_drive_info info{};
+                    byteback::api::copyTruncated(info.id, sizeof(info.id), net.id);
+                    byteback::api::copyTruncated(info.label, sizeof(info.label), net.displayName);
+                    info.size_bytes = net.sizeBytes;
+                    info.is_removable = 0;
+                    info.is_system = 0;
+                    info.is_ssd = -1;
+                    cb(&info, user);
+                    ++count;
+                }
+            } catch (...) {
+                error = "bb_list_mobile_sources: discovery failed";
+                count = -1;
+            }
+        });
+        worker.join();
+    } catch (...) {
+        byteback::api::setError("bb_list_mobile_sources: could not start worker thread");
         return -1;
     }
     if (count < 0) {

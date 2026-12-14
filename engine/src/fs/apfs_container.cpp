@@ -166,7 +166,7 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
                         ApfsAccum& acc, bool fromStaleTree, bool fromSnapshot = false) {
     if (blockSize < 80) return false;
     const uint32_t otype = readLe32(block + 24) & 0xFFFFu;
-    if (otype != kObjBtreeNode) return false;
+    if (otype != kObjBtreeNode && otype != kObjBtreeRoot) return false;
     const uint16_t btnFlags = static_cast<uint16_t>(block[32] | (block[33] << 8));
     if (!(btnFlags & kBtnLeaf)) return false;
     if (block[34] != 0 || block[35] != 0) return false; // btn_level == 0
@@ -540,7 +540,7 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
     }
     if (blk.size() < 80) return;
     uint32_t otype = readLe32(blk.data() + 24) & 0xFFFFu;
-    if (otype != kObjBtreeNode) return;
+    if (otype != kObjBtreeNode && otype != kObjBtreeRoot) return;
     const uint16_t btnFlags = static_cast<uint16_t>(blk[32] | (blk[33] << 8));
     const uint16_t tableLen = static_cast<uint16_t>(blk[0x2A] | (blk[0x2B] << 8));
     const uint64_t keysStart = 56ull + tableLen;
@@ -597,7 +597,7 @@ void collectOmapLeafPaddrs(const uint8_t* block, uint32_t blockSize, uint64_t bl
     (void)blockCount;
     if (!block || blockSize < 80) return;
     uint32_t otype = readLe32(block + 24) & 0xFFFFu;
-    if (otype != kObjBtreeNode) return;
+    if (otype != kObjBtreeNode && otype != kObjBtreeRoot) return;
     const uint16_t btnFlags = static_cast<uint16_t>(block[32] | (block[33] << 8));
     uint16_t level = static_cast<uint16_t>(block[34] | (block[35] << 8));
     if (level != 0) return;
@@ -628,7 +628,7 @@ struct ApfsSnapEntry {
 bool collectSnapMetaNode(const uint8_t* block, uint32_t blockSize, std::vector<ApfsSnapEntry>& snaps) {
     if (blockSize < 80) return false;
     const uint32_t otype = readLe32(block + 24) & 0xFFFFu;
-    if (otype != kObjBtreeNode) return false;
+    if (otype != kObjBtreeNode && otype != kObjBtreeRoot) return false;
     const uint16_t btnFlags = static_cast<uint16_t>(block[32] | (block[33] << 8));
     if (!(btnFlags & kBtnLeaf)) return false;
     if (block[34] != 0 || block[35] != 0) return false;

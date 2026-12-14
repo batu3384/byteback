@@ -347,7 +347,8 @@ void ParseDirBlock(const uint8_t* b, uint32_t len, bool blockDir, bool dir3,
     uint32_t dataEnd = len;
     if (blockDir) {
         if (len < 8) return;
-        const uint64_t nLeaf = static_cast<uint64_t>(Be32(b + len - 8)) + Be32(b + len - 4);
+        // xfs_dir2_block_tail.count already includes stale entries (xfs_da_format.h).
+        const uint64_t nLeaf = static_cast<uint64_t>(Be32(b + len - 8));
         if (nLeaf > len / 8u) return; // corrupt tail
         const uint64_t end = static_cast<uint64_t>(len) - 8 - 8 * nLeaf;
         if (end < (dir3 ? 64u : 16u)) return;
@@ -463,9 +464,10 @@ void WalkInode(WalkCtx& ctx, uint64_t ino, const std::string& path,
 
 void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint64_t>* visited) {
     // xfs_agi: magic 'XAGI' BE32@0, agi_unlinked[XFS_AGI_UNLINKED_BUCKETS]
-    // BE32[64] @40. AGI lives at AG+1024 (XFS_AGI_DADDR = 2 × 512-byte BB).
+    // BE32[64] @40. AGI lives at AG + 2 * sb_sectsize (1024 on 512B, 8192 on 4Kn).
     constexpr uint32_t kAgiMagic = 0x58414749;
-    constexpr size_t kAgiByteOff = 1024;
+    const uint64_t agiByteOff = (ctx.sb.sectlog >= 9 && ctx.sb.sectlog <= 16)
+        ? (2ull << ctx.sb.sectlog) : 1024ull;
     constexpr size_t kUnlinkedOff = 40;
     constexpr int kBuckets = 64;
     constexpr size_t kAgiBytes = kUnlinkedOff + static_cast<size_t>(kBuckets) * 4;
@@ -476,7 +478,7 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
     for (uint32_t ag = 0; ag < ctx.sb.agcount; ++ag) {
         std::vector<uint8_t> agi(kAgiBytes);
         const uint64_t off = ctx.partOffset +
-                             static_cast<uint64_t>(ag) * ctx.sb.agblocks * ctx.sb.blocksize + kAgiByteOff;
+                             static_cast<uint64_t>(ag) * ctx.sb.agblocks * ctx.sb.blocksize + agiByteOff;
         if (!readComplete(ctx.reader->readBytes(off, kAgiBytes, agi.data()), kAgiBytes)) continue;
         if (Be32(agi.data()) != kAgiMagic) continue;
         for (int b = 0; b < kBuckets; ++b) {
@@ -530,6 +532,7 @@ bool parseXfsSb(const uint8_t* buf, XfsSuperblock& sb) {
         if (n > 0) sb.fname.assign(raw, n);
     }
     sb.blocklog = buf[120];          // sb_blocklog
+    sb.sectlog = buf[121];           // sb_sectlog
     sb.inodelog = buf[122];          // sb_inodelog
     sb.inopblog = buf[123];          // sb_inopblog
     sb.agblklog = buf[124];          // sb_agblklog
@@ -548,10 +551,14 @@ bool parseXfsSb(const uint8_t* buf, XfsSuperblock& sb) {
 } // namespace
 
 bool xfsDinodeCrcOk(const uint8_t* inode, size_t len) {
-    if (!inode || len < 104) return false;
+    if (!inode || len < 104 || len > 65536) return false;
     if (Be16(inode) != kInodeMagic) return false;
     if (inode[4] < 3) return true; // v1/v2: no di_crc
-    return refsCrc32cSkip4MatchesLe(inode, len, 100); // XFS_DINODE_CRC_OFF
+    // Linux fs/xfs/libxfs/xfs_cksum.h: CRC32C over the inode with di_crc @100..103 zeroed,
+    // compared against the big-endian stored di_crc.
+    std::vector<uint8_t> copy(inode, inode + len);
+    copy[100] = copy[101] = copy[102] = copy[103] = 0;
+    return refsCrc32c(copy.data(), copy.size()) == Be32(inode + 100);
 }
 
 bool XfsParser::open(DiskReader& reader, uint64_t partitionOffsetBytes) {

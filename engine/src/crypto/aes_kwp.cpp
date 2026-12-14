@@ -31,25 +31,28 @@ bool aesKwpUnwrap(const uint8_t* kek, size_t kekLen,
     std::vector<uint8_t> r((n + 1) * 8);
     std::memcpy(r.data() + 8, wrapped + 8, n * 8);
 
+    auto scrub = [](void* p, size_t len) {
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+        for (size_t k = 0; k < len; ++k) vp[k] = 0;
+    };
+    uint8_t b[16]{};
+    uint8_t ax[8]{};
+    uint8_t dec[16]{};
     for (int j = 5; j >= 0; --j) {
         for (size_t i = n; i >= 1; --i) {
-            uint8_t b[16];
             uint64_t t = static_cast<uint64_t>(n * static_cast<size_t>(j) + i);
-            uint8_t ax[8];
             std::memcpy(ax, a, 8);
             for (int k = 0; k < 8; ++k) ax[7 - k] ^= static_cast<uint8_t>(t >> (8 * k));
             std::memcpy(b, ax, 8);
             std::memcpy(b + 8, r.data() + i * 8, 8);
-            uint8_t dec[16];
             aesBlockDec(kek, kekLen, b, dec);
             std::memcpy(a, dec, 8);
             std::memcpy(r.data() + i * 8, dec + 8, 8);
         }
     }
-    auto scrub = [](void* p, size_t len) {
-        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
-        for (size_t k = 0; k < len; ++k) vp[k] = 0;
-    };
+    scrub(b, sizeof(b));
+    scrub(ax, sizeof(ax));
+    scrub(dec, sizeof(dec));
     static const uint8_t kIv[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6};
     uint8_t diff = 0;
     for (int k = 0; k < 8; ++k) diff |= static_cast<uint8_t>(a[k] ^ kIv[k]);

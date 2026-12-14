@@ -35,6 +35,9 @@
 #include "fs/luks.h"
 #include "fs/veracrypt.h"
 #include "fs/vss_raw.h"
+#include "fs/ios_backup.h"
+#include "fs/android_source.h"
+#include "io/network_source.h"
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
@@ -1128,6 +1131,8 @@ constexpr const char kBtrfsPrefix[] = "btrfs:";
 constexpr const char kVmfsPrefix[] = "vmfs:";
 constexpr const char kLayeredPrefix[] = "layered:";
 constexpr const char kRawVssPrefix[] = "rawvss:";
+constexpr const char kIosBackupPrefix[] = "iosbackup:";
+constexpr const char kAndroidPrefix[] = "android:";
 constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
 
 bool isLiveVssPath(const std::string& sourceId) {
@@ -1192,13 +1197,16 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kVmfsPrefix) ||
            startsWithNoCase(sourceId, kLayeredPrefix) ||
            startsWithNoCase(sourceId, kRawVssPrefix) ||
+           startsWithNoCase(sourceId, kIosBackupPrefix) ||
+           startsWithNoCase(sourceId, kAndroidPrefix) ||
            isLiveVssPath(sourceId);
 }
 
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
                    byteback::ScanTarget& target, int& driveIndex) {
     if (isRaidSourceId(sourceId)) return false;
-    std::string norm = sourceId;
+    const std::string normalizedUri = byteback::normalizeNetworkImageUri(sourceId);
+    std::string norm = normalizedUri;
 #ifdef _WIN32
     for (char& c : norm) {
         if (c == '/') c = '\\';
@@ -1255,7 +1263,7 @@ bool resolveSource(const std::string& sourceId, std::string& drivePath,
             startsWithNoCase(norm, "\\\\?\\UNC\\");
         if (!fileForm) return false;
     }
-    target.imagePath = sourceId;
+    target.imagePath = normalizedUri;
     drivePath = "image";
     driveIndex = byteback::kScanImageDriveIndex;
     return true;
@@ -1398,6 +1406,14 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
             return nullptr;
         }
         return std::make_shared<LiveVolumeAdapter>(std::move(r), sourceId);
+    }
+    if (startsWithNoCase(sourceId, kIosBackupPrefix)) {
+        const std::string dir = sourceId.substr(sizeof(kIosBackupPrefix) - 1);
+        return byteback::assembleIosBackupVolume(dir, err);
+    }
+    if (startsWithNoCase(sourceId, kAndroidPrefix)) {
+        const std::string body = sourceId.substr(sizeof(kAndroidPrefix) - 1);
+        return byteback::assembleAndroidSourceVolume(body, err);
     }
     if (startsWithNoCase(sourceId, kRawVssPrefix)) {
         // Format: "rawvss:<volOff>:<storeGuidHex>|<baseSourceId>"

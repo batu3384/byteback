@@ -141,8 +141,11 @@ inline std::string utf16leToUtf8(const uint16_t* units, size_t count) {
 inline bool applyUsaFixup(uint8_t* record, size_t recordSize, size_t sectorSize,
                           uint16_t usaOffset, uint16_t usaCount) {
     if (!record || recordSize == 0 || sectorSize == 0) return false;
-    if (usaCount < 2) return false;                       // need seq + >=1 entry
-    if (usaCount - 1 > recordSize / sectorSize) return false; // more entries than sectors
+    if (usaCount < 2) return false; // need seq + >=1 entry
+    // NTFS USA (Update Sequence Array) stride is always 512 bytes by spec
+    // (USA_SECTOR_SIZE), even on 4Kn (4096-byte) physical disks.
+    constexpr size_t kUsaStride = 512;
+    if (usaCount - 1 > recordSize / kUsaStride) return false;
 
     if (static_cast<size_t>(usaOffset) + sizeof(uint16_t) * usaCount > recordSize) return false;
 
@@ -150,16 +153,14 @@ inline bool applyUsaFixup(uint8_t* record, size_t recordSize, size_t sectorSize,
     uint16_t seq = usa[0];
 
     for (uint16_t i = 1; i < usaCount; ++i) {
-        size_t sectorEnd = static_cast<size_t>(i) * sectorSize - sizeof(uint16_t);
+        size_t sectorEnd = static_cast<size_t>(i) * kUsaStride - sizeof(uint16_t);
         if (sectorEnd + sizeof(uint16_t) > recordSize) return false;
 
         uint16_t* tail = reinterpret_cast<uint16_t*>(record + sectorEnd);
         if (*tail != seq) {
-            // Sequence mismatch — record was partially overwritten or comes
-            // from stale slack. Stop restoring; caller decides whether to keep.
             return false;
         }
-        *tail = usa[i]; // restore the original bytes the record held on disk
+        *tail = usa[i];
     }
     return true;
 }

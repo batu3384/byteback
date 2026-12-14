@@ -360,7 +360,7 @@ TEST(UnallocatedMap, UnreadExt4GroupKeepsSiblingMapAndMarksUnread) {
     EXPECT_TRUE(g_unallocatedMapUnread.load(std::memory_order_relaxed));
     EXPECT_FALSE(rangeCovers(ranges, 7 * 2));  // group 0 allocated block 7
     EXPECT_TRUE(rangeCovers(ranges, 8 * 2));   // group 0 free block 8
-    EXPECT_FALSE(rangeCovers(ranges, 64 * 2)); // unread group 1 is not all-free
+    EXPECT_FALSE(rangeCovers(ranges, 65 * 2)); // unread group 1 (starts at 1+64=65) is not all-free
 
     auto collected = collectUnallocatedForScan(reader, 0, reader.getDiskSize() / 512);
     EXPECT_TRUE(g_unallocatedMapUnread.load(std::memory_order_relaxed));

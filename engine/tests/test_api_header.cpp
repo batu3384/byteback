@@ -99,6 +99,7 @@ using bb_last_error_fn = const char* (*)(void);
     static_assert(std::is_same<decltype(&api), fn_type>::value, #api " signature mismatch")
 
 BB_ASSERT_EXACT_SIGNATURE(bb_list_drives, bb_list_drives_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_list_mobile_sources, bb_list_drives_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_create, bb_scan_create_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_start, bb_scan_start_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_scan_cancel, bb_scan_cancel_fn);

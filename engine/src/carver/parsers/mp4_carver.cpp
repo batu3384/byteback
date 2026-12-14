@@ -160,13 +160,12 @@ StructuralParseResult parseIsobmffBounded(const uint8_t* probe, size_t probeSize
         }
         if (atomSize == 0) {
             // Size 0 = "extends to end of file" — legal in unfinalized
-            // recordings (power-loss dashcam/phone clips: mdat size 0). Only
-            // a KNOWN payload type extends the file to the bound; a zero size
-            // on an unknown type is slack after a complete file (zeros), and
-            // must keep the walk end at the last complete box.
+            // recordings (power-loss dashcam/phone clips: mdat size 0), which
+            // have no discoverable end for raw signature carving (left to
+            // VideoReconstructor). Drop as unbounded rather than truncating to
+            // a 24-byte ftyp phantom or emitting an arbitrary disk tail.
             if (isMdat || std::memcmp(type, "moov", 4) == 0) {
-                walkEnd = limit;
-                off = limit;
+                return StructuralParseResult{};
             }
             break;
         }

@@ -129,8 +129,13 @@ std::string sha256Hex(const uint8_t* data, size_t len) {
     return ctx.finalHex();
 }
 
+static void scrubCryptoBuf(void* p, size_t len) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < len; ++i) vp[i] = 0;
+}
+
 void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t dataLen, uint8_t out[32]) {
-    uint8_t kh[32];
+    uint8_t kh[32]{};
     const uint8_t* k = key;
     size_t kn = keyLen;
     if (kn > 64) {
@@ -155,6 +160,12 @@ void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t d
     outer.update(opad, 64);
     outer.update(idig, 32);
     outer.final(out);
+    scrubCryptoBuf(kh, sizeof(kh));
+    scrubCryptoBuf(ipad, sizeof(ipad));
+    scrubCryptoBuf(opad, sizeof(opad));
+    scrubCryptoBuf(idig, sizeof(idig));
+    scrubCryptoBuf(&inner, sizeof(inner));
+    scrubCryptoBuf(&outer, sizeof(outer));
 }
 
 void pbkdf2HmacSha256(const uint8_t* pass, size_t passLen, const uint8_t* salt, size_t saltLen,
@@ -179,6 +190,8 @@ void pbkdf2HmacSha256(const uint8_t* pass, size_t passLen, const uint8_t* salt, 
         }
         const size_t n = std::min<size_t>(outLen - done, 32);
         std::memcpy(out + done, t, n);
+        scrubCryptoBuf(u, sizeof(u));
+        scrubCryptoBuf(t, sizeof(t));
         done += n;
         ++block;
     }

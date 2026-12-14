@@ -301,7 +301,7 @@ inline std::vector<uint8_t> buildExt4CarveVolume() {
     std::memcpy(img.data() + 2 * bs, &gd, sizeof(gd));
 
     const size_t bmp = 4 * bs;
-    img[bmp] = 0xFF; // blocks 0-7 allocated; blocks 8+ clear in following bytes
+    img[bmp] = 0x7F; // s_first_data_block=1 => bits 0..6 cover blocks 1..7; block 8+ free
     return img;
 }
 

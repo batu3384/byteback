@@ -127,7 +127,7 @@ std::vector<FileRecord::DataRun> buildRunsFromChain(
                           : (uint64_t)cluster * 4;
         uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
         uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
-        if (fatBits == 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
+        if (fatBits >= 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
         if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
         if (sector != cachedFatSec) {
             auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
@@ -137,7 +137,8 @@ std::vector<FileRecord::DataRun> buildRunsFromChain(
             }
             cachedFatSec = sector;
         }
-        if (fatBits == 32) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
+        if (fatBits == 64) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
+        if (fatBits == 32) return ((uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24)) & 0x0FFFFFFFu;
         if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
         // FAT12: a 12-bit entry can straddle the last byte of one sector and byte 0 of the next.
         uint8_t b0 = sec[off];
@@ -220,13 +221,15 @@ uint32_t readFatEntry(DiskReader& reader, uint64_t fatStartSector, uint32_t byte
                       : (uint64_t)cluster * 4;
     uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
     uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
-    if (fatBits == 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
+    if (fatBits >= 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
     if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
     std::vector<uint8_t> sec(bytesPerSector);
     auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
     if (!readComplete(res, bytesPerSector)) return fat::kFatUnread;
-    if (fatBits == 32) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
-                               ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
+    if (fatBits == 64) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
+                              ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
+    if (fatBits == 32) return ((uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
+                               ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24)) & 0x0FFFFFFFu;
     if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
     uint8_t b0 = sec[off];
     uint8_t b1 = 0;
@@ -961,7 +964,8 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                 }
             } else {
                 const size_t maxClus = std::max<size_t>(1u << 20, static_cast<size_t>(needClus) + 16u);
-                runsex = buildRunsFromChain(reader, fatStartSector, bytesPerSector, 32,
+                // fatBits=64 selects exFAT's full 32-bit unmasked FAT entries (EOC >= 0xFFFFFFF8).
+                runsex = buildRunsFromChain(reader, fatStartSector, bytesPerSector, 64,
                                             pending.firstCluster, spc,
                                             dataStartSector, maxClus, &thisUnread);
             }
@@ -1083,10 +1087,6 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
 
                 if (typeCode == 0x05) {
                     uint16_t newChk = static_cast<uint16_t>(e[2]) | (static_cast<uint16_t>(e[3]) << 8);
-                    if (pending.active && (!pending.haveStream || pending.name.empty()) &&
-                        newChk != pending.setChecksum) {
-                        continue;
-                    }
                     emitPending(currentPath);
                     pending.active = true;
                     pending.inUse = inUse;
@@ -1101,7 +1101,8 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                     pending.modified = dosTimestampToUnix(
                         static_cast<uint16_t>(e[12]) | (static_cast<uint16_t>(e[13]) << 8),
                         static_cast<uint16_t>(e[14]) | (static_cast<uint16_t>(e[15]) << 8));
-                } else if (typeCode == 0x40 && pending.active) {
+                } else if (typeCode == 0x40 && pending.active &&
+                           (!pending.haveStream || inUse == pending.inUse)) {
                     // File Stream Extension dentry (0xC0 in-use / 0x40 deleted).
                     // GeneralSecondaryFlags is byte 1 (bit 1 = NoFatChain),
                     // FileNameLength is byte 3, FirstCluster 20..23, DataLength
