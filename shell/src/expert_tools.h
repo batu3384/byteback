@@ -108,6 +108,10 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString partRepairError READ partRepairError NOTIFY partRepairChanged)
     Q_PROPERTY(QString partRepairStatus READ partRepairStatus NOTIFY partRepairChanged)
     Q_PROPERTY(QString lastUndoBackupPath READ lastUndoBackupPath NOTIFY partRepairChanged)
+    Q_PROPERTY(bool hexPatchBusy READ hexPatchBusy NOTIFY hexPatchChanged)
+    Q_PROPERTY(QString hexPatchStatus READ hexPatchStatus NOTIFY hexPatchChanged)
+    Q_PROPERTY(QString hexPatchError READ hexPatchError NOTIFY hexPatchChanged)
+    Q_PROPERTY(QString lastHexUndoPath READ lastHexUndoPath NOTIFY hexPatchChanged)
     Q_PROPERTY(QString winPeStatus READ winPeStatus NOTIFY winPeChanged)
 
 public:
@@ -159,6 +163,10 @@ public:
     QString partRepairError() const;
     QString partRepairStatus() const { return partRepairStatus_; }
     QString lastUndoBackupPath() const { return lastUndoBackupPath_; }
+    bool hexPatchBusy() const { return hexPatchBusy_; }
+    QString hexPatchStatus() const { return hexPatchStatus_; }
+    QString hexPatchError() const { return hexPatchError_; }
+    QString lastHexUndoPath() const { return lastHexUndoPath_; }
     QString winPeStatus() const;
 
     // Reads the layout of a RAID set from its member sources (2 to 16). Detection only.
@@ -191,6 +199,10 @@ public:
     Q_INVOKABLE void applyPartitionRepair(const QString& sourceId, const QString& planJson,
                                           const QString& undoBackupPath);
     Q_INVOKABLE void restorePartitionUndo(const QString& sourceId, const QString& undoBackupPath);
+    // Safe undo-backed raw hex sector patcher (writes CRC-32-verified "BBHXUNDO" backup first).
+    Q_INVOKABLE void applySectorPatch(const QString& sourceId, qulonglong byteOffset,
+                                      const QString& hexBytes, const QString& undoBackupPath);
+    Q_INVOKABLE void restoreSectorPatchUndo(const QString& sourceId, const QString& undoBackupPath);
     // NSRL known-good MD5 database filter.
     Q_INVOKABLE void loadNsrlDb(const QString& path);
     Q_INVOKABLE void clearNsrlDb();
@@ -231,6 +243,7 @@ signals:
     void vssChanged();
     void mediaRepairChanged();
     void partRepairChanged();
+    void hexPatchChanged();
     void winPeChanged();
 
 private:
@@ -309,6 +322,12 @@ private:
     int partRepairGeneration_ = 0;
     QFuture<PartRepairOutcome> partRepairFuture_;
     QFuture<MediaRepairOutcome> partApplyFuture_;
+    bool hexPatchBusy_ = false;
+    QString hexPatchStatus_;
+    QString hexPatchError_;
+    QString lastHexUndoPath_;
+    int hexPatchGeneration_ = 0;
+    QFuture<MediaRepairOutcome> hexPatchFuture_;
     QString winPeStatus_;
 };
 

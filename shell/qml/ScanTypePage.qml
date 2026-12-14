@@ -467,9 +467,11 @@ Item {
                             font.bold: true
                             color: page.tokens.text
                             textFormat: Text.PlainText
-                            text: (page.manualVeraCrypt && page.effectiveEncryption <= 0)
-                                  ? qsTr("Enter your VeraCrypt volume password to unlock and scan it.")
-                                  : qsTr("This drive or partition is encrypted. Enter its password to scan it.")
+                            text: page.effectiveEncryption === 6
+                                  ? qsTr("This phone backup is encrypted. Enter the backup password you set in iTunes or Finder.")
+                                  : ((page.manualVeraCrypt && page.effectiveEncryption <= 0)
+                                     ? qsTr("Enter your VeraCrypt volume password to unlock and scan it.")
+                                     : qsTr("This drive or partition is encrypted. Enter its password to scan it."))
                         }
                     }
 

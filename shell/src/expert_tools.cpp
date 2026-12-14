@@ -9,6 +9,7 @@
 #include <QFutureWatcher>
 #include <QMetaObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QVariantMap>
 #include <QtConcurrent>
 
@@ -101,6 +102,9 @@ ExpertTools::~ExpertTools()
     }
     if (partApplyFuture_.isRunning()) {
         partApplyFuture_.waitForFinished();
+    }
+    if (hexPatchFuture_.isRunning()) {
+        hexPatchFuture_.waitForFinished();
     }
     if (imageJob_) {
         bb_image_destroy(imageJob_);
@@ -805,6 +809,130 @@ void ExpertTools::restorePartitionUndo(const QString& sourceId, const QString& u
         return out;
     });
     watcher->setFuture(partApplyFuture_);
+}
+
+void ExpertTools::applySectorPatch(const QString& sourceId, qulonglong byteOffset,
+                                   const QString& hexBytes, const QString& undoBackupPath)
+{
+    if (hexPatchBusy_ || sourceId.trimmed().isEmpty() || undoBackupPath.trimmed().isEmpty()) {
+        return;
+    }
+    QString cleaned;
+    cleaned.reserve(hexBytes.size());
+    const QStringList tokens = hexBytes.trimmed().split(QRegularExpression(QStringLiteral("[\\s,;:-]+")),
+                                                        Qt::SkipEmptyParts);
+    for (QString tok : tokens) {
+        if (tok.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)) tok = tok.mid(2);
+        cleaned.append(tok);
+    }
+    if (cleaned.isEmpty() || (cleaned.size() % 2) != 0) {
+        hexPatchError_ = tr("Enter an even number of hexadecimal digits (e.g. 55 AA).");
+        hexPatchStatus_.clear();
+        emit hexPatchChanged();
+        return;
+    }
+    std::vector<uint8_t> rawBytes;
+    rawBytes.reserve(static_cast<size_t>(cleaned.size() / 2));
+    for (int i = 0; i < cleaned.size(); i += 2) {
+        bool ok = false;
+        const uint val = cleaned.mid(i, 2).toUInt(&ok, 16);
+        if (!ok) {
+            hexPatchError_ = tr("Invalid hex byte '%1'.").arg(cleaned.mid(i, 2));
+            hexPatchStatus_.clear();
+            emit hexPatchChanged();
+            return;
+        }
+        rawBytes.push_back(static_cast<uint8_t>(val));
+    }
+    if (rawBytes.empty() || rawBytes.size() > 65536u) {
+        hexPatchError_ = tr("Patch length must be between 1 and 65,536 bytes.");
+        hexPatchStatus_.clear();
+        emit hexPatchChanged();
+        return;
+    }
+
+    const int gen = ++hexPatchGeneration_;
+    hexPatchBusy_ = true;
+    hexPatchError_.clear();
+    hexPatchStatus_ = tr("Writing undo backup and patching %1 byte(s)...").arg(rawBytes.size());
+    emit hexPatchChanged();
+
+    const QByteArray srcU = sourceId.toUtf8();
+    const QByteArray undoU = undoBackupPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen, undoBackupPath] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != hexPatchGeneration_) return;
+        hexPatchBusy_ = false;
+        if (out.ok) {
+            lastHexUndoPath_ = undoBackupPath;
+            hexPatchStatus_ = out.message;
+            hexPatchError_.clear();
+        } else {
+            hexPatchError_ = out.message;
+            hexPatchStatus_.clear();
+        }
+        emit hexPatchChanged();
+    });
+    hexPatchFuture_ = QtConcurrent::run([srcU, byteOffset, rawBytes = std::move(rawBytes), undoU] {
+        MediaRepairOutcome out;
+        if (bb_apply_sector_patch(srcU.constData(), static_cast<uint64_t>(byteOffset),
+                                  rawBytes.data(), static_cast<uint32_t>(rawBytes.size()),
+                                  undoU.constData()) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = QStringLiteral("Patched %1 byte(s) at 0x%2. Verified undo backup saved.")
+                              .arg(rawBytes.size())
+                              .arg(QString::number(byteOffset, 16));
+        }
+        return out;
+    });
+    watcher->setFuture(hexPatchFuture_);
+}
+
+void ExpertTools::restoreSectorPatchUndo(const QString& sourceId, const QString& undoBackupPath)
+{
+    if (hexPatchBusy_ || sourceId.trimmed().isEmpty() || undoBackupPath.trimmed().isEmpty()) {
+        return;
+    }
+    const int gen = ++hexPatchGeneration_;
+    hexPatchBusy_ = true;
+    hexPatchError_.clear();
+    hexPatchStatus_ = tr("Restoring original bytes from undo backup...");
+    emit hexPatchChanged();
+
+    const QByteArray srcU = sourceId.toUtf8();
+    const QByteArray undoU = undoBackupPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != hexPatchGeneration_) return;
+        hexPatchBusy_ = false;
+        if (out.ok) {
+            hexPatchStatus_ = out.message;
+            hexPatchError_.clear();
+        } else {
+            hexPatchError_ = out.message;
+            hexPatchStatus_.clear();
+        }
+        emit hexPatchChanged();
+    });
+    hexPatchFuture_ = QtConcurrent::run([srcU, undoU] {
+        MediaRepairOutcome out;
+        if (bb_restore_sector_patch_undo(srcU.constData(), undoU.constData()) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = QStringLiteral("Original bytes restored from verified undo backup.");
+        }
+        return out;
+    });
+    watcher->setFuture(hexPatchFuture_);
 }
 
 void ExpertTools::loadNsrlDb(const QString& path)

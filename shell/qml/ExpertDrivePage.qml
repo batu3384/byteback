@@ -1260,6 +1260,20 @@ Item {
                             onToggled: if (typeof healthVault !== "undefined" && healthVault) healthVault.vaultEnabled = checked
                         }
 
+                        AppCheck {
+                            tokens: page.tokens
+                            checked: (typeof healthVault !== "undefined" && healthVault) ? healthVault.runAtLogin : false
+                            text: qsTr("Start Vault & SMART monitor at Windows login")
+                            onToggled: if (typeof healthVault !== "undefined" && healthVault) healthVault.runAtLogin = checked
+                        }
+
+                        AppCheck {
+                            tokens: page.tokens
+                            checked: (typeof healthVault !== "undefined" && healthVault) ? healthVault.explorerContextMenu : false
+                            text: qsTr("Add Explorer folder right-click menu")
+                            onToggled: if (typeof healthVault !== "undefined" && healthVault) healthVault.explorerContextMenu = checked
+                        }
+
                         AppButton {
                             tokens: page.tokens
                             variant: "secondary"

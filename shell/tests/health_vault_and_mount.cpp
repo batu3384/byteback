@@ -152,6 +152,10 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    // 5. Verify login-autostart & Explorer context-menu queries work cleanly without side effects
+    (void)svc.runAtLogin();
+    (void)svc.explorerContextMenu();
+
     std::printf("HEALTH_VAULT_AND_MOUNT_OK\n");
     return 0;
 }

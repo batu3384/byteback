@@ -90,6 +90,104 @@ Item {
         }
     }
 
+    FileDialog {
+        id: hexUndoSaveDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Save hex patch undo backup as")
+        nameFilters: [qsTr("Byteback Hex Undo (*.hxundo)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.scan.tools) {
+                page.scan.tools.applySectorPatch(page.scan.sourceId, page.currentOffset,
+                                                 patchHexInput.text, p)
+            }
+        }
+    }
+
+    FileDialog {
+        id: hexUndoOpenDialog
+        title: qsTr("Choose hex patch undo backup to restore")
+        nameFilters: [qsTr("Byteback Hex Undo (*.hxundo)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.scan.tools) {
+                page.scan.tools.restoreSectorPatchUndo(page.scan.sourceId, p)
+            }
+        }
+    }
+
+    Connections {
+        target: page.scan && page.scan.tools ? page.scan.tools : null
+        function onHexPatchChanged() {
+            if (!page.scan.tools.hexPatchBusy &&
+                page.scan.tools.hexPatchError.length === 0 &&
+                page.scan.tools.hexPatchStatus.length > 0) {
+                page.loadHexAt(page.currentOffset)
+            }
+        }
+    }
+
+    Popup {
+        id: hexPatchConfirmPopup
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, page.width - 48)
+        padding: 20
+        background: Rectangle {
+            radius: Theme.radius.panel
+            color: page.tokens.surface
+            border.width: 1
+            border.color: page.tokens.dangerBorder
+        }
+        contentItem: Column {
+            spacing: 12
+
+            Text {
+                width: parent.width
+                font.pixelSize: Theme.fontSize.heading
+                font.bold: true
+                color: page.tokens.danger
+                textFormat: Text.PlainText
+                text: qsTr("Confirm raw sector hex patch")
+            }
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.caption
+                color: page.tokens.textSecondary
+                textFormat: Text.PlainText
+                text: qsTr("This writes raw bytes at offset 0x%1 on '%2'. Byteback saves a CRC-32-verified undo backup (.hxundo) first and refuses the active Windows system disk. Continue?")
+                      .arg(page.currentOffset.toString(16))
+                      .arg(page.scan.sourceId || "")
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: 8
+
+                AppButton {
+                    tokens: page.tokens
+                    variant: "secondary"
+                    compact: true
+                    text: qsTr("Cancel")
+                    onClicked: hexPatchConfirmPopup.close()
+                }
+
+                AppButton {
+                    tokens: page.tokens
+                    variant: "danger"
+                    compact: true
+                    text: qsTr("Save undo & patch")
+                    onClicked: {
+                        hexPatchConfirmPopup.close()
+                        hexUndoSaveDialog.open()
+                    }
+                }
+            }
+        }
+    }
+
     Column {
         id: heading
         anchors.left: parent.left
@@ -437,15 +535,15 @@ Item {
                     "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
                     "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "XFS Superblock",
                     "Btrfs Superblock", "APFS Container", "ReFS Boot", "ZFS Uberblock",
-                    "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB", "Windows LDM",
-                    "BitLocker FVE", "LUKS", "PE Executable", "ELF"
+                    "UFS1/2 Superblock", "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB",
+                    "Windows LDM", "BitLocker FVE", "LUKS", "PE Executable", "ELF"
                 ]
                 property var values: [
                     "", "mbr", "gpt", "ntfs_boot", "mft_record",
                     "fat32_bpb", "exfat_boot", "ext4_superblock", "xfs_superblock",
                     "btrfs_superblock", "apfs_nxsb", "refs_boot", "zfs_uberblock",
-                    "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb", "ldm_privhead",
-                    "bitlocker_fve", "luks", "pe", "elf"
+                    "ufs_superblock", "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb",
+                    "ldm_privhead", "bitlocker_fve", "luks", "pe", "elf"
                 ]
                 Accessible.name: qsTr("Structure template")
                 onActivated: function(idx) {
@@ -588,9 +686,59 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 22
                 height: 22
-                running: page.scan.expertBusy
+                running: page.scan.expertBusy || (page.scan.tools && page.scan.tools.hexPatchBusy)
                 visible: running
             }
+        }
+
+        // Undo-backed raw hex sector patcher (raw source mode only)
+        Flow {
+            width: parent.width
+            visible: page.rawMode && (page.scan.sourceId || "").length > 0 && page.scan.tools
+            spacing: 8
+
+            AppField {
+                id: patchHexInput
+                tokens: page.tokens
+                width: 220
+                height: 32
+                placeholderText: qsTr("Hex bytes to patch at 0x%1 (e.g. 55 AA)").arg(page.currentOffset.toString(16))
+                Accessible.name: qsTr("Hex bytes to patch at current offset")
+            }
+
+            AppButton {
+                tokens: page.tokens
+                compact: true
+                variant: "danger"
+                text: qsTr("Patch bytes (with undo)")
+                enabled: page.scan.tools && !page.scan.tools.hexPatchBusy && patchHexInput.text.trim().length >= 2
+                onClicked: hexPatchConfirmPopup.open()
+            }
+
+            AppButton {
+                tokens: page.tokens
+                compact: true
+                variant: "secondary"
+                text: qsTr("Undo last hex patch")
+                enabled: page.scan.tools && !page.scan.tools.hexPatchBusy
+                onClicked: {
+                    if (page.scan.tools.lastHexUndoPath && page.scan.tools.lastHexUndoPath.length > 0) {
+                        page.scan.tools.restoreSectorPatchUndo(page.scan.sourceId, page.scan.tools.lastHexUndoPath)
+                    } else {
+                        hexUndoOpenDialog.open()
+                    }
+                }
+            }
+        }
+
+        Text {
+            width: parent.width
+            visible: page.scan.tools && (page.scan.tools.hexPatchStatus.length > 0 || page.scan.tools.hexPatchError.length > 0)
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontSize.caption
+            color: (page.scan.tools && page.scan.tools.hexPatchError.length > 0) ? page.tokens.danger : page.tokens.success
+            textFormat: Text.PlainText
+            text: page.scan.tools ? (page.scan.tools.hexPatchError.length > 0 ? page.scan.tools.hexPatchError : page.scan.tools.hexPatchStatus) : ""
         }
 
         Text {

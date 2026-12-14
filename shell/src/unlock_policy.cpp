@@ -24,6 +24,9 @@ int unlockKindFor(int encryption, const QString& secret)
     if (encryption == BB_ENCRYPTION_VERACRYPT) {
         return BB_UNLOCK_VERACRYPT;
     }
+    if (encryption == BB_ENCRYPTION_IOS_BACKUP) {
+        return BB_UNLOCK_IOS_BACKUP;
+    }
     const QString trimmed = secret.trimmed();
     if (trimmed.compare(QStringLiteral("__CLEARKEY__"), Qt::CaseInsensitive) == 0) {
         return BB_UNLOCK_BITLOCKER_CLEARKEY;
