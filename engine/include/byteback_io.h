@@ -386,6 +386,10 @@ public:
         VeraCryptSerpentTwofishAes = 11,
         VeraCryptCamellia = 12,
         VeraCryptCamelliaSerpent = 13,
+        WdInitio1607 = 14,
+        WdJMicron538 = 15,
+        WdSymwave6316 = 16,
+        WdOxford943 = 17,
     };
 
     // AES-XTS FVEK: 32 bytes (AES-128-XTS) or 64 bytes (AES-256-XTS), or

@@ -232,8 +232,12 @@ TEST(ApiLayoutPins, PublicStructsAndEnumsMatchPinnedLayout) {
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_BITLOCKER_CLEARKEY), 8);
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_IOS_BACKUP), 9);
     EXPECT_EQ(static_cast<int>(BB_UNLOCK_ZFS_NATIVE), 10);
+    EXPECT_EQ(static_cast<int>(BB_UNLOCK_ECRYPTFS), 11);
+    EXPECT_EQ(static_cast<int>(BB_UNLOCK_WD_BRIDGE), 12);
     EXPECT_EQ(static_cast<int>(BB_ENCRYPTION_IOS_BACKUP), 6);
     EXPECT_EQ(static_cast<int>(BB_ENCRYPTION_ZFS_NATIVE), 7);
+    EXPECT_EQ(static_cast<int>(BB_ENCRYPTION_ECRYPTFS), 8);
+    EXPECT_EQ(static_cast<int>(BB_ENCRYPTION_WD_BRIDGE), 9);
     EXPECT_EQ(sizeof(bb_vss_snapshot_info), 408u);
     EXPECT_EQ(sizeof(bb_image_options_v3), 1960u);
     EXPECT_EQ(offsetof(bb_image_options_v3, split_size_bytes), 32u);

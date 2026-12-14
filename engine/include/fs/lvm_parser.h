@@ -15,6 +15,29 @@ namespace byteback {
 
 class DiskReader;
 class VirtualRaid;
+class VirtualVolume;
+
+// Linux dm-thin metadata superblock (drivers/md/dm-thin-metadata.c, magic 27022010).
+struct Lvm2ThinSuperblock {
+    uint64_t magic = 0;
+    uint32_t version = 0;
+    uint64_t transId = 0;
+    uint64_t dataMappingRoot = 0;
+    uint64_t deviceDetailsRoot = 0;
+    uint32_t dataBlockSizeSectors = 0;     // in 512-byte sectors (e.g. 128 = 64 KiB)
+    uint32_t metadataBlockSizeSectors = 8; // 4096 bytes
+};
+
+// Parse a 4096-byte dm-thin metadata superblock at block 0 of a _tmeta volume.
+bool parseLvm2ThinSuperblock(const uint8_t* block, size_t len, Lvm2ThinSuperblock& out);
+
+// Assemble a read-only virtual volume for a dm-thin logical volume (`deviceId`)
+// backed by separate metadata (`metaReader`, _tmeta) and data (`dataReader`, _tdata)
+// readers. Walks the 2-level dm-thin B-tree (dev_id -> block map -> phys_block).
+std::shared_ptr<VirtualVolume> assembleLvmThinVolume(
+    std::shared_ptr<DiskReader> metaReader,
+    std::shared_ptr<DiskReader> dataReader,
+    uint64_t deviceId, uint64_t virtualSizeBytes, std::string& errOut);
 
 struct Lvm2Pv {
     uint64_t labelSector = 1;

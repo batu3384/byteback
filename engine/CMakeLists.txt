@@ -194,6 +194,8 @@ set(CORE_SOURCES
   src/crypto/md5.cpp
   src/crypto/aes_xts.cpp
   src/crypto/veracrypt_ciphers.cpp
+  src/crypto/ecryptfs.cpp
+  src/crypto/wd_bridge.cpp
   src/crypto/aes_kwp.cpp
   src/crypto/aes_ccm.cpp
   src/crypto/sha256.cpp
@@ -413,6 +415,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_mobile_network.cpp
     tests/test_phase_k_enterprise.cpp
     tests/test_phase_o_raid_zfs.cpp
+    tests/test_phase_p_nas_crypto.cpp
   )
   target_link_libraries(byteback_tests
     PRIVATE

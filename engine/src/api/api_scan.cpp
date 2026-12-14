@@ -38,6 +38,8 @@
 #include "fs/ios_backup.h"
 #include "fs/android_source.h"
 #include "io/network_source.h"
+#include "crypto/ecryptfs.h"
+#include "crypto/wd_bridge.h"
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
@@ -1005,6 +1007,20 @@ bool unlockSession(bb_scan_session* s) {
         }
         reader->setZfsSecret(s->unlockSecret);
         scrubSecret();
+    } else if (s->unlockKind == BB_UNLOCK_ECRYPTFS) {
+        // eCryptFS virtual volume is decrypted and assembled at session creation.
+        scrubSecret();
+        return true;
+    } else if (s->unlockKind == BB_UNLOCK_WD_BRIDGE) {
+        auto unlocked = byteback::wd_bridge::unlockWdBridge(*reader, s->unlockSecret);
+        const bool applied = unlocked.success && byteback::wd_bridge::applyWdBridgeKey(*reader, unlocked);
+        scrubVec(unlocked.dek);
+        if (!applied) {
+            scrubSecret();
+            setError("bb_scan_start: could not unlock WD hardware bridge volume: " + unlocked.error);
+            return false;
+        }
+        scrubSecret();
     } else if (s->unlockKind == BB_UNLOCK_VERACRYPT) {
         byteback::VeraCryptUnlockResult unlocked =
             byteback::unlockVeraCryptWithPassword(*reader, s->unlockSecret, volumeOffsetBytes);
@@ -1147,6 +1163,7 @@ constexpr const char kLayeredPrefix[] = "layered:";
 constexpr const char kRawVssPrefix[] = "rawvss:";
 constexpr const char kIosBackupPrefix[] = "iosbackup:";
 constexpr const char kAndroidPrefix[] = "android:";
+constexpr const char kEcryptFsPrefix[] = "ecryptfs:";
 constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
 
 bool isLiveVssPath(const std::string& sourceId) {
@@ -1213,6 +1230,7 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kRawVssPrefix) ||
            startsWithNoCase(sourceId, kIosBackupPrefix) ||
            startsWithNoCase(sourceId, kAndroidPrefix) ||
+           startsWithNoCase(sourceId, kEcryptFsPrefix) ||
            isLiveVssPath(sourceId);
 }
 
@@ -1833,7 +1851,7 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
     s->dbPath = opts->db_path;
     s->partitionStartSector = exOpts->partition_start_sector;
     s->partitionSizeSectors = exOpts->partition_size_sectors;
-    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_ZFS_NATIVE) {
+    if (opts->unlock_kind < BB_UNLOCK_NONE || opts->unlock_kind > BB_UNLOCK_WD_BRIDGE) {
         setError("bb_scan_create: unknown unlock kind");
         delete s;
         return nullptr;
@@ -1854,6 +1872,10 @@ bb_scan_session* bb_scan_create_ex(const bb_scan_options_ex* exOpts) {
             (s->sourceId[2] == 's' || s->sourceId[2] == 'S') &&
             s->sourceId.compare(3, 7, "backup:") == 0) {
             s->raid = byteback::assembleIosBackupVolume(s->sourceId.substr(10), err, s->unlockSecret);
+        } else if (s->sourceId.size() > 9 &&
+                   (s->sourceId[0] == 'e' || s->sourceId[0] == 'E') &&
+                   s->sourceId.compare(1, 8, "cryptfs:") == 0) {
+            s->raid = byteback::ecryptfs::assembleEcryptFsVolume(s->sourceId.substr(9), s->unlockSecret, err);
         } else {
             s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
         }
@@ -1920,7 +1942,9 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
             unlock_kind != BB_UNLOCK_BITLOCKER_BEK &&
             unlock_kind != BB_UNLOCK_BITLOCKER_CLEARKEY &&
             unlock_kind != BB_UNLOCK_IOS_BACKUP &&
-            unlock_kind != BB_UNLOCK_ZFS_NATIVE) {
+            unlock_kind != BB_UNLOCK_ZFS_NATIVE &&
+            unlock_kind != BB_UNLOCK_ECRYPTFS &&
+            unlock_kind != BB_UNLOCK_WD_BRIDGE) {
             setError("bb_scan_open: unsupported unlock kind");
             return nullptr;
         }
@@ -1949,6 +1973,10 @@ bb_scan_session* bb_scan_open_ex(const char* source_id, const char* db_path,
             (s->sourceId[2] == 's' || s->sourceId[2] == 'S') &&
             s->sourceId.compare(3, 7, "backup:") == 0) {
             s->raid = byteback::assembleIosBackupVolume(s->sourceId.substr(10), err, s->unlockSecret);
+        } else if (s->sourceId.size() > 9 &&
+                   (s->sourceId[0] == 'e' || s->sourceId[0] == 'E') &&
+                   s->sourceId.compare(1, 8, "cryptfs:") == 0) {
+            s->raid = byteback::ecryptfs::assembleEcryptFsVolume(s->sourceId.substr(9), s->unlockSecret, err);
         } else {
             s->raid = byteback::api::assembleRaidSet(s->sourceId, err);
         }
@@ -2987,6 +3015,13 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
                    ? BB_ENCRYPTION_IOS_BACKUP
                    : BB_ENCRYPTION_NONE;
     }
+    if (srcStr.size() > 9 &&
+        (srcStr[0] == 'e' || srcStr[0] == 'E') &&
+        srcStr.compare(1, 8, "cryptfs:") == 0) {
+        return byteback::ecryptfs::isEcryptFsDirectory(srcStr.substr(9))
+                   ? BB_ENCRYPTION_ECRYPTFS
+                   : BB_ENCRYPTION_NONE;
+    }
     byteback::DiskReader reader;
     if (byteback::api::isRaidSourceId(source_id)) {
         std::string err;
@@ -3044,6 +3079,11 @@ int bb_detect_encryption_at(const char* source_id, uint64_t offset_sectors) {
                                                  ? reader.getDiskSize() - offset_sectors * 512
                                                  : 0)) {
         return BB_ENCRYPTION_ZFS_NATIVE;
+    }
+    // Western Digital MyBook/MyPassport hardware bridge keyblock near end-of-disk.
+    byteback::wd_bridge::KeyblockInfo wdKb;
+    if (offset_sectors == 0 && byteback::wd_bridge::detectWdKeyblock(reader, wdKb)) {
+        return BB_ENCRYPTION_WD_BRIDGE;
     }
     return BB_ENCRYPTION_NONE;
 }

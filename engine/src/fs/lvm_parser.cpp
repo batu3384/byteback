@@ -815,4 +815,158 @@ std::shared_ptr<VirtualRaid> assembleLvmFromEvidencePaths(const std::vector<std:
     return assembleLvmFromOpenDisks(raw);
 }
 
+// ---------------------------------------------------------------------------
+// Linux dm-thin (LVM2 Thin Provisioning) metadata B-tree & virtual volume
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint64_t kDmThinMagic = 27022010ull; // 0x019C595A
+constexpr uint32_t kBtreeInternal = 1u;
+constexpr uint32_t kBtreeLeaf = 2u;
+
+bool btreeLookupU64(DiskReader& meta, uint32_t metaBlockBytes, uint64_t rootBlock,
+                    uint64_t key, uint64_t& valOut) {
+    if (metaBlockBytes < 4096 || rootBlock == 0) return false;
+    std::vector<uint8_t> node(metaBlockBytes);
+    uint64_t cur = rootBlock;
+    for (int depth = 0; depth < 16; ++depth) {
+        if (!meta.readBytes(cur * metaBlockBytes, metaBlockBytes, node.data()).success) return false;
+        const uint32_t flags = readLe32(node.data() + 4);
+        const uint32_t nrEntries = readLe32(node.data() + 16);
+        const uint32_t maxEntries = readLe32(node.data() + 20);
+        const uint32_t valSize = readLe32(node.data() + 24);
+        if (nrEntries == 0 || nrEntries > maxEntries || valSize < 8) return false;
+        const size_t keysOff = 32;
+        const size_t valsOff = keysOff + static_cast<size_t>(maxEntries) * 8;
+        if (valsOff + static_cast<size_t>(maxEntries) * valSize > metaBlockBytes) return false;
+
+        if ((flags & kBtreeLeaf) != 0) {
+            // Exact binary search on sorted uint64_t keys
+            uint32_t lo = 0, hi = nrEntries;
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                const uint64_t k = readLe64(node.data() + keysOff + static_cast<size_t>(mid) * 8);
+                if (k == key) {
+                    valOut = readLe64(node.data() + valsOff + static_cast<size_t>(mid) * valSize);
+                    return true;
+                }
+                if (k < key) lo = mid + 1;
+                else hi = mid;
+            }
+            return false;
+        }
+        if ((flags & kBtreeInternal) != 0) {
+            // Lower-bound child selection: largest key <= target
+            uint32_t childIdx = 0;
+            for (uint32_t i = 0; i < nrEntries; ++i) {
+                const uint64_t k = readLe64(node.data() + keysOff + static_cast<size_t>(i) * 8);
+                if (k <= key) childIdx = i;
+                else break;
+            }
+            cur = readLe64(node.data() + valsOff + static_cast<size_t>(childIdx) * valSize);
+            if (cur == 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+class LvmThinVolume final : public VirtualVolume {
+public:
+    LvmThinVolume(std::shared_ptr<DiskReader> meta, std::shared_ptr<DiskReader> data,
+                  uint32_t metaBlockBytes, uint64_t dataBlockBytes,
+                  uint64_t devMappingRoot, uint64_t virtualSizeBytes)
+        : meta_(std::move(meta)), data_(std::move(data)),
+          metaBlockBytes_(metaBlockBytes), dataBlockBytes_(dataBlockBytes),
+          devMappingRoot_(devMappingRoot), capacity_(virtualSizeBytes) {}
+
+    uint64_t capacity() const override { return capacity_; }
+    std::string resumeKey() const override {
+        return "lvm-thin:root=" + std::to_string(devMappingRoot_) + ":sz=" + std::to_string(capacity_);
+    }
+
+    std::vector<uint8_t> read(size_t offset, size_t length) const override {
+        if (length == 0 || offset >= capacity_) return {};
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(length, capacity_ - offset));
+        std::vector<uint8_t> out(want, 0);
+        size_t done = 0;
+        while (done < want) {
+            const uint64_t cur = static_cast<uint64_t>(offset) + done;
+            const uint64_t vBlock = cur / dataBlockBytes_;
+            const uint64_t inBlk = cur % dataBlockBytes_;
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(want - done, dataBlockBytes_ - inBlk));
+            uint64_t rawVal = 0;
+            if (btreeLookupU64(*meta_, metaBlockBytes_, devMappingRoot_, vBlock, rawVal)) {
+                const uint64_t physBlock = rawVal >> 24; // dm-thin packs (phys_block << 24) | time_24
+                const uint64_t physOff = physBlock * dataBlockBytes_ + inBlk;
+                (void)data_->readBytes(physOff, static_cast<uint32_t>(take), out.data() + done);
+            }
+            done += take;
+        }
+        return out;
+    }
+
+private:
+    std::shared_ptr<DiskReader> meta_;
+    std::shared_ptr<DiskReader> data_;
+    uint32_t metaBlockBytes_ = 4096;
+    uint64_t dataBlockBytes_ = 65536;
+    uint64_t devMappingRoot_ = 0;
+    uint64_t capacity_ = 0;
+};
+
+} // namespace
+
+bool parseLvm2ThinSuperblock(const uint8_t* block, size_t len, Lvm2ThinSuperblock& out) {
+    out = Lvm2ThinSuperblock{};
+    if (!block || len < 344) return false;
+    const uint64_t magic = readLe64(block + 32);
+    const uint32_t ver = readLe32(block + 40);
+    if (magic != kDmThinMagic || ver == 0 || ver > 2) return false;
+    const uint32_t dataBlkSectors = readLe32(block + 336);
+    const uint32_t metaBlkSectors = readLe32(block + 340);
+    if (dataBlkSectors == 0 || dataBlkSectors > 2097152u) return false;
+    if (metaBlkSectors != 8u && metaBlkSectors != 16u && metaBlkSectors != 64u) return false;
+    out.magic = magic;
+    out.version = ver;
+    out.transId = readLe64(block + 48);
+    out.dataMappingRoot = readLe64(block + 320);
+    out.deviceDetailsRoot = readLe64(block + 328);
+    out.dataBlockSizeSectors = dataBlkSectors;
+    out.metadataBlockSizeSectors = metaBlkSectors;
+    return out.dataMappingRoot != 0;
+}
+
+std::shared_ptr<VirtualVolume> assembleLvmThinVolume(
+    std::shared_ptr<DiskReader> metaReader,
+    std::shared_ptr<DiskReader> dataReader,
+    uint64_t deviceId, uint64_t virtualSizeBytes, std::string& errOut) {
+    if (!metaReader || !dataReader || !metaReader->isOpen() || !dataReader->isOpen()) {
+        errOut = "dm-thin metadata and data readers must be open";
+        return nullptr;
+    }
+    uint8_t sbBuf[4096]{};
+    if (!metaReader->readBytes(0, sizeof(sbBuf), sbBuf).success) {
+        errOut = "cannot read dm-thin metadata superblock";
+        return nullptr;
+    }
+    Lvm2ThinSuperblock sb;
+    if (!parseLvm2ThinSuperblock(sbBuf, sizeof(sbBuf), sb)) {
+        errOut = "invalid dm-thin metadata superblock";
+        return nullptr;
+    }
+    const uint32_t metaBlkBytes = sb.metadataBlockSizeSectors * 512u;
+    const uint64_t dataBlkBytes = static_cast<uint64_t>(sb.dataBlockSizeSectors) * 512ull;
+    uint64_t devRoot = 0;
+    if (!btreeLookupU64(*metaReader, metaBlkBytes, sb.dataMappingRoot, deviceId, devRoot) || devRoot == 0) {
+        errOut = "dm-thin device id not found in data mapping tree";
+        return nullptr;
+    }
+    const uint64_t cap = virtualSizeBytes > 0 ? virtualSizeBytes : dataReader->getDiskSize();
+    return std::make_shared<LvmThinVolume>(std::move(metaReader), std::move(dataReader),
+                                           metaBlkBytes, dataBlkBytes, devRoot, cap);
+}
+
 } // namespace byteback

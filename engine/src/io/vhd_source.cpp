@@ -6,6 +6,10 @@
 #include "zlib.h"
 #define NOMINMAX
 #include "bzlib.h"
+#include <mbedtls/aes.h>
+#include <mbedtls/des.h>
+#include <mbedtls/md.h>
+#include <mbedtls/pkcs5.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -1775,6 +1779,118 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& pa
 
 std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err) {
     return openVirtualDiskByteSourceDepth(path, err, 0);
+}
+
+bool isEncryptedDmg(const uint8_t* head, size_t len) {
+    return head && len >= 12 && std::memcmp(head, "encrcdsa", 8) == 0 && readBe32(head + 8) == 2u;
+}
+
+bool extractEncryptedDmgPayload(const uint8_t* image, size_t n, const std::string& password,
+                                std::vector<uint8_t>& payload, std::string& err) {
+    payload.clear();
+    if (!isEncryptedDmg(image, n) || n < 512) {
+        err = "not a v2 encrypted DMG (encrcdsa)";
+        return false;
+    }
+    if (password.empty()) {
+        err = "encrypted DMG requires a password";
+        return false;
+    }
+    const uint32_t keyBits = readBe32(image + 28);
+    const uint32_t blockSize = readBe32(image + 40);
+    const uint64_t dataSize = readBe64(image + 48);
+    const uint64_t dataOffset = readBe64(image + 56);
+    const uint32_t kdfIters = readBe32(image + 88);
+    const uint32_t saltLen = readBe32(image + 92);
+    const uint32_t blobIvLen = readBe32(image + 128);
+    const uint32_t blobKeyBits = readBe32(image + 164);
+    const uint32_t blobAlgo = readBe32(image + 168);
+    const uint32_t blobLen = readBe32(image + 172);
+    if ((keyBits != 128u && keyBits != 256u) || blockSize == 0 || (blockSize % 16) != 0 ||
+        blockSize > (1u << 20) || dataOffset >= n || dataSize == 0 || dataSize > n - dataOffset ||
+        dataSize > kVhdFamilyMaxExpandBytes || kdfIters == 0 || kdfIters > 10000000u ||
+        saltLen == 0 || saltLen > 32u || (blobIvLen != 8u && blobIvLen != 16u) ||
+        blobLen < 40u || blobLen > 128u || 176u + blobLen > n) {
+        err = "encrypted DMG v2 header fields out of bounds";
+        return false;
+    }
+
+    const size_t wrapKeyBytes = (blobKeyBits == 192u) ? 24u : (blobKeyBits == 256u ? 32u : 16u);
+    std::vector<uint8_t> derivedKey(wrapKeyBytes);
+    if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA1,
+                                      reinterpret_cast<const unsigned char*>(password.data()),
+                                      password.size(), image + 96, saltLen, kdfIters,
+                                      static_cast<uint32_t>(derivedKey.size()), derivedKey.data()) != 0) {
+        err = "encrypted DMG PBKDF2 derivation failed";
+        return false;
+    }
+
+    std::vector<uint8_t> unwrapped(blobLen, 0);
+    if (blobAlgo == 17u && wrapKeyBytes == 24u && blobIvLen == 8u && (blobLen % 8) == 0) {
+        mbedtls_des3_context des3;
+        mbedtls_des3_init(&des3);
+        uint8_t iv[8]{};
+        std::memcpy(iv, image + 132, 8);
+        mbedtls_des3_set3key_dec(&des3, derivedKey.data());
+        mbedtls_des3_crypt_cbc(&des3, MBEDTLS_DES_DECRYPT, blobLen, iv, image + 176, unwrapped.data());
+        mbedtls_des3_free(&des3);
+    } else if ((wrapKeyBytes == 16u || wrapKeyBytes == 32u) && blobIvLen == 16u && (blobLen % 16) == 0) {
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        uint8_t iv[16]{};
+        std::memcpy(iv, image + 132, 16);
+        mbedtls_aes_setkey_dec(&aes, derivedKey.data(), static_cast<unsigned int>(wrapKeyBytes * 8));
+        mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, blobLen, iv, image + 176, unwrapped.data());
+        mbedtls_aes_free(&aes);
+    } else {
+        err = "unsupported encrypted DMG keyblob algorithm";
+        return false;
+    }
+
+    const size_t aesKeyLen = keyBits / 8u;
+    if (unwrapped.size() < aesKeyLen + 20u) {
+        err = "unwrapped DMG keyblob too short";
+        return false;
+    }
+    const uint8_t* aesKey = unwrapped.data();
+    const uint8_t* hmacKey = unwrapped.data() + aesKeyLen;
+
+    std::vector<uint8_t> decryptedDmg(static_cast<size_t>(dataSize), 0);
+    mbedtls_aes_context dataAes;
+    mbedtls_aes_init(&dataAes);
+    mbedtls_aes_setkey_dec(&dataAes, aesKey, keyBits);
+    const mbedtls_md_info_t* sha1Info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+
+    const uint64_t numChunks = (dataSize + blockSize - 1) / blockSize;
+    for (uint64_t c = 0; c < numChunks; ++c) {
+        const size_t off = static_cast<size_t>(c * blockSize);
+        const size_t chunkLen = static_cast<size_t>(std::min<uint64_t>(blockSize, dataSize - off));
+        const size_t aligned = (chunkLen / 16) * 16;
+        uint8_t cBe[4] = {
+            static_cast<uint8_t>((c >> 24) & 0xFF), static_cast<uint8_t>((c >> 16) & 0xFF),
+            static_cast<uint8_t>((c >> 8) & 0xFF), static_cast<uint8_t>(c & 0xFF)
+        };
+        uint8_t hmacOut[20]{};
+        mbedtls_md_hmac(sha1Info, hmacKey, 20, cBe, 4, hmacOut);
+        uint8_t iv[16]{};
+        std::memcpy(iv, hmacOut, 16);
+        if (aligned > 0) {
+            mbedtls_aes_crypt_cbc(&dataAes, MBEDTLS_AES_DECRYPT, aligned, iv,
+                                  image + dataOffset + off, decryptedDmg.data() + off);
+        }
+        if (chunkLen > aligned) {
+            std::memcpy(decryptedDmg.data() + off + aligned,
+                        image + dataOffset + off + aligned, chunkLen - aligned);
+        }
+    }
+    mbedtls_aes_free(&dataAes);
+
+    if (decryptedDmg.size() >= kDmgKoly &&
+        std::memcmp(decryptedDmg.data() + decryptedDmg.size() - kDmgKoly, "koly", 4) == 0) {
+        return extractDmgPayload(decryptedDmg.data(), decryptedDmg.size(), payload, err);
+    }
+    payload = std::move(decryptedDmg);
+    return true;
 }
 
 } // namespace byteback

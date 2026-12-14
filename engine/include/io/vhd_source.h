@@ -24,6 +24,9 @@ std::vector<uint8_t> wrapQcow2(const std::vector<uint8_t>& payload, bool hasBack
                                bool compressed = false, const std::string& backingRelative = {});
 std::vector<uint8_t> wrapDmg(const std::vector<uint8_t>& payload, uint32_t blockType = 1,
                              bool encrypted = false);
+bool isEncryptedDmg(const uint8_t* head, size_t len);
+bool extractEncryptedDmgPayload(const uint8_t* image, size_t n, const std::string& password,
+                                std::vector<uint8_t>& payload, std::string& err);
 bool extractVhdPayload(const uint8_t* image, size_t n, std::vector<uint8_t>& payload,
                        std::string& err, const std::string& imagePath = {});
 bool extractVhdFile(const std::string& path, std::vector<uint8_t>& payload, std::string& err);

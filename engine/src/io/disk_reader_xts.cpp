@@ -1,6 +1,7 @@
 #include "byteback_io.h"
 #include "crypto/byteback_aes.h"
 #include "crypto/veracrypt_ciphers.h"
+#include "crypto/wd_bridge.h"
 
 #include <algorithm>
 #include <cstring>
@@ -60,6 +61,10 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
 
     crypto::VeraCryptCipher vcCipher = crypto::VeraCryptCipher::Aes;
     const bool isVeraCryptCustom = mapVeraCryptMode(cipherMode_, vcCipher);
+    const bool isWdBridge = (cipherMode_ == DiskCipherMode::WdInitio1607 ||
+                             cipherMode_ == DiskCipherMode::WdJMicron538 ||
+                             cipherMode_ == DiskCipherMode::WdSymwave6316 ||
+                             cipherMode_ == DiskCipherMode::WdOxford943);
     const bool isBitLockerCbc = (cipherMode_ == DiskCipherMode::BitLockerAes128Cbc ||
                                  cipherMode_ == DiskCipherMode::BitLockerAes256Cbc ||
                                  cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant ||
@@ -81,6 +86,22 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
 
         const uint64_t rel = abs - xtsFromBytes_;
         const uint64_t unitOff64 = rel % unitBytes;
+        if (isWdBridge) {
+            if (unitOff64 != 0 || sizeBytes - pos < unitBytes) {
+                const uint32_t skip = static_cast<uint32_t>(
+                    std::min<uint64_t>(unitBytes - unitOff64, sizeBytes - pos));
+                pos += skip;
+                continue;
+            }
+            wd_bridge::Chip chip = wd_bridge::Chip::None;
+            if (cipherMode_ == DiskCipherMode::WdInitio1607) chip = wd_bridge::Chip::Initio1607;
+            else if (cipherMode_ == DiskCipherMode::WdJMicron538) chip = wd_bridge::Chip::JMicron538;
+            else if (cipherMode_ == DiskCipherMode::WdSymwave6316) chip = wd_bridge::Chip::Symwave6316;
+            else if (cipherMode_ == DiskCipherMode::WdOxford943) chip = wd_bridge::Chip::Oxford943;
+            wd_bridge::cryptSector(chip, xtsKey_, xtsKeyLen_, buffer + pos, buffer + pos, unitBytes, false);
+            pos += unitBytes;
+            continue;
+        }
         if (isBitLockerCbc) {
             // BitLocker AES-CBC / Elephant transforms full sector units.
             if (unitOff64 != 0 || sizeBytes - pos < unitBytes) {

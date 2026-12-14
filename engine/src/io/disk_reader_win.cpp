@@ -575,10 +575,15 @@ bool DiskReader::setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCiphe
         (mode == DiskCipherMode::BitLockerAes256Cbc && (keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes128CbcElephant && (keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes256CbcElephant && keyBytes == 64) ||
-        ((mode == DiskCipherMode::VeraCryptSerpent || mode == DiskCipherMode::VeraCryptTwofish) && keyBytes == 64) ||
+        ((mode == DiskCipherMode::VeraCryptSerpent || mode == DiskCipherMode::VeraCryptTwofish ||
+          mode == DiskCipherMode::VeraCryptCamellia) && keyBytes == 64) ||
         ((mode == DiskCipherMode::VeraCryptAesTwofish || mode == DiskCipherMode::VeraCryptSerpentAes ||
-          mode == DiskCipherMode::VeraCryptTwofishSerpent) && keyBytes == 128) ||
-        ((mode == DiskCipherMode::VeraCryptAesTwofishSerpent || mode == DiskCipherMode::VeraCryptSerpentTwofishAes) && keyBytes == 192);
+          mode == DiskCipherMode::VeraCryptTwofishSerpent ||
+          mode == DiskCipherMode::VeraCryptCamelliaSerpent) && keyBytes == 128) ||
+        ((mode == DiskCipherMode::VeraCryptAesTwofishSerpent || mode == DiskCipherMode::VeraCryptSerpentTwofishAes) && keyBytes == 192) ||
+        ((mode == DiskCipherMode::WdInitio1607 || mode == DiskCipherMode::WdJMicron538 ||
+          mode == DiskCipherMode::WdSymwave6316 || mode == DiskCipherMode::WdOxford943) &&
+         (keyBytes == 16 || keyBytes == 32));
     if (!key || !validLen) {
         xtsKeyLen_ = 0;
         cipherMode_ = DiskCipherMode::Xts;
