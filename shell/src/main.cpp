@@ -23,6 +23,7 @@
 #include "byteback_api.h"
 #include "diagnostics.h"
 #include "drives_model.h"
+#include "health_vault_service.h"
 #include "language_manager.h"
 #include "preview_provider.h"
 #include "results_model.h"
@@ -262,7 +263,9 @@ int runProductionQmlSmoke()
 {
     QQmlApplicationEngine engine;
     byteback::shell::UiSettings uiSettings;
+    byteback::shell::HealthVaultService healthVault;
     engine.rootContext()->setContextProperty(QStringLiteral("uiSettings"), &uiSettings);
+    engine.rootContext()->setContextProperty(QStringLiteral("healthVault"), &healthVault);
     installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
@@ -289,7 +292,8 @@ int runProductionQmlSmoke()
         QStringLiteral("ScanningPage.qml"), QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
         QStringLiteral("RecoveryPage.qml"), QStringLiteral("SessionsPage.qml"), QStringLiteral("ExpertPage.qml"),
         QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml"),
-        QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml")};
+        QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml"),
+        QStringLiteral("RemoteConnectDialog.qml")};
     int declaredTexts = 0;
     int plaintextTexts = 0;
     for (const QString& name : productionQml) {
@@ -689,14 +693,17 @@ int main(int argc, char* argv[])
     QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
                                .filePath(lockName));
     instanceLock.setStaleLockTime(0);
-    if (!instanceLock.tryLock(100)) {
+    if (!instanceLock.tryLock(1500)) {
         std::fprintf(stderr, "Byteback is already running.\n");
         return 0;
     }
 
     QQmlApplicationEngine engine;
     byteback::shell::UiSettings uiSettings;
+    byteback::shell::HealthVaultService healthVault;
+    uiSettings.setInstanceLock(&instanceLock);
     engine.rootContext()->setContextProperty(QStringLiteral("uiSettings"), &uiSettings);
+    engine.rootContext()->setContextProperty(QStringLiteral("healthVault"), &healthVault);
     byteback::shell::bindTranslationEngine(&engine);
     installPreviewProvider(engine);
     engine.load(QUrl(QStringLiteral("qrc:/qt/qml/Byteback/qml/Main.qml")));

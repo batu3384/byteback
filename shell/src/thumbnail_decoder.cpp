@@ -5,12 +5,153 @@
 #include <QMutexLocker>
 #include <QSize>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include <objbase.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
+
 namespace {
 
-// Matches the decoder's own limits: a 16 megapixel ceiling and a 32 MB
-// allocation cap, so a hostile header cannot exhaust memory.
-constexpr qint64 kMaxPixels = 16LL * 1024 * 1024;
-constexpr int kAllocationLimitMb = 32;
+// 100 MP ceiling supports 24-60 MP DSLR/mirrorless photos (scaled on decode
+// via setScaledSize) while still rejecting hostile gigapixel headers (e.g. 65536x65536).
+constexpr qint64 kMaxPixels = 100LL * 1024 * 1024;
+constexpr int kAllocationLimitMb = 128;
+
+#ifdef _WIN32
+// Windows Imaging Component (WIC) fallback for HEIC, AVIF, TIFF, and Camera RAW
+// (DNG/CR2/CR3/NEF/ARW) whenever Qt's built-in image plugins cannot decode the stream.
+QImage decodeWithWic(const QByteArray& bytes, int maxEdge)
+{
+    if (bytes.isEmpty() || maxEdge <= 0) {
+        return {};
+    }
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        return {};
+    }
+    const bool needUninit = SUCCEEDED(coHr);
+
+    QImage result;
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICBitmapFlipRotator* rotator = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    IWICMetadataQueryReader* meta = nullptr;
+
+    do {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&factory))) || !factory) {
+            break;
+        }
+        if (FAILED(factory->CreateStream(&stream)) || !stream) {
+            break;
+        }
+        if (FAILED(stream->InitializeFromMemory(
+                reinterpret_cast<BYTE*>(const_cast<char*>(bytes.constData())),
+                static_cast<DWORD>(bytes.size())))) {
+            break;
+        }
+        if (FAILED(factory->CreateDecoderFromStream(stream, nullptr,
+                                                    WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) {
+            break;
+        }
+        if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
+            break;
+        }
+        UINT w = 0, h = 0;
+        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) {
+            break;
+        }
+        if (static_cast<qint64>(w) * static_cast<qint64>(h) > kMaxPixels) {
+            break;
+        }
+        const double scale = qMin(1.0, static_cast<double>(maxEdge) / static_cast<double>(qMax(w, h)));
+        const UINT dstW = static_cast<UINT>(qMax(1, qRound(static_cast<double>(w) * scale)));
+        const UINT dstH = static_cast<UINT>(qMax(1, qRound(static_cast<double>(h) * scale)));
+
+        IWICBitmapSource* source = frame;
+        if (dstW < w || dstH < h) {
+            if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler ||
+                FAILED(scaler->Initialize(frame, dstW, dstH, WICBitmapInterpolationModeFant))) {
+                // Fail cleanly rather than allocating an unscaled 100 MP image buffer.
+                break;
+            }
+            source = scaler;
+        }
+        // Apply EXIF Orientation tag (1..8) if present so portrait HEIC/RAW/TIFF photos render upright.
+        if (SUCCEEDED(frame->GetMetadataQueryReader(&meta)) && meta) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(meta->GetMetadataByName(L"/app1/ifd/{ushort=274}", &pv)) &&
+                (pv.vt == VT_UI2 || pv.vt == VT_UI4)) {
+                const uint32_t orient = (pv.vt == VT_UI2) ? pv.uiVal : pv.ulVal;
+                WICBitmapTransformOptions xform = WICBitmapTransformRotate0;
+                switch (orient) {
+                case 2: xform = WICBitmapTransformFlipHorizontal; break;
+                case 3: xform = WICBitmapTransformRotate180; break;
+                case 4: xform = WICBitmapTransformFlipVertical; break;
+                case 5: xform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal); break;
+                case 6: xform = WICBitmapTransformRotate90; break;
+                case 7: xform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal); break;
+                case 8: xform = WICBitmapTransformRotate270; break;
+                default: break;
+                }
+                if (xform != WICBitmapTransformRotate0 &&
+                    SUCCEEDED(factory->CreateBitmapFlipRotator(&rotator)) && rotator &&
+                    SUCCEEDED(rotator->Initialize(source, xform))) {
+                    source = rotator;
+                }
+            }
+            PropVariantClear(&pv);
+        }
+        if (FAILED(factory->CreateFormatConverter(&converter)) || !converter) {
+            break;
+        }
+        if (FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
+                                         WICBitmapDitherTypeNone, nullptr, 0.0,
+                                         WICBitmapPaletteTypeCustom))) {
+            break;
+        }
+        UINT outW = 0, outH = 0;
+        converter->GetSize(&outW, &outH);
+        if (outW == 0 || outH == 0 || static_cast<qint64>(outW) * static_cast<qint64>(outH) > kMaxPixels) {
+            break;
+        }
+        QImage img(static_cast<int>(outW), static_cast<int>(outH), QImage::Format_ARGB32_Premultiplied);
+        if (img.isNull()) {
+            break;
+        }
+        const UINT stride = static_cast<UINT>(img.bytesPerLine());
+        const UINT bufSize = stride * outH;
+        if (SUCCEEDED(converter->CopyPixels(nullptr, stride, bufSize, img.bits()))) {
+            result = std::move(img);
+        }
+    } while (false);
+
+    if (meta) meta->Release();
+    if (converter) converter->Release();
+    if (rotator) rotator->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (needUninit) CoUninitialize();
+    return result;
+}
+#endif
 
 } // namespace
 
@@ -28,16 +169,23 @@ QImage decodeThumbnail(const QByteArray& bytes, int maxEdge)
     reader.setAutoTransform(true);
     reader.setAllocationLimit(kAllocationLimitMb);
     const QSize size = reader.size();
-    if (!size.isValid() || size.width() <= 0 || size.height() <= 0) {
-        return {};
+    if (size.isValid() && size.width() > 0 && size.height() > 0) {
+        if (static_cast<qint64>(size.width()) * size.height() > kMaxPixels) {
+            return {};
+        }
+        const double scale = qMin(1.0, static_cast<double>(maxEdge) / qMax(size.width(), size.height()));
+        reader.setScaledSize(QSize(qMax(1, qRound(size.width() * scale)),
+                                   qMax(1, qRound(size.height() * scale))));
+        QImage img = reader.read();
+        if (!img.isNull()) {
+            return img;
+        }
     }
-    if (static_cast<qint64>(size.width()) * size.height() > kMaxPixels) {
-        return {};
-    }
-    const double scale = qMin(1.0, static_cast<double>(maxEdge) / qMax(size.width(), size.height()));
-    reader.setScaledSize(QSize(qMax(1, qRound(size.width() * scale)),
-                               qMax(1, qRound(size.height() * scale))));
-    return reader.read();
+#ifdef _WIN32
+    return decodeWithWic(bytes, maxEdge);
+#else
+    return {};
+#endif
 }
 
 bool ThumbnailCache::get(const QString& key, QImage& out)

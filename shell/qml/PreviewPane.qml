@@ -20,7 +20,7 @@ Rectangle {
         if (pane.row.category === "Image") return true
         var e = (pane.row.extension || "").toLowerCase()
         return e === "jpg" || e === "jpeg" || e === "png" || e === "gif" || e === "bmp" ||
-               e === "webp" || e === "tif" || e === "tiff" ||
+               e === "webp" || e === "tif" || e === "tiff" || e === "heic" || e === "heif" || e === "avif" ||
                e === "cr2" || e === "nef" || e === "arw" || e === "dng" ||
                e === "orf" || e === "rw2" || e === "raf" || e === "cr3"
     }
@@ -31,7 +31,17 @@ Rectangle {
         return e === "txt" || e === "log" || e === "csv" || e === "json" ||
                e === "xml" || e === "md" || e === "ini" || e === "cfg" ||
                e === "html" || e === "htm" || e === "js" || e === "py" || e === "cpp" || e === "h" ||
-               e === "docx" || e === "xlsx" || e === "pptx" || e === "odt" || e === "ods" || e === "odp"
+               e === "doc" || e === "xls" || e === "ppt" ||
+               e === "docx" || e === "xlsx" || e === "pptx" || e === "odt" || e === "ods" || e === "odp" ||
+               e === "zip" || e === "tar" || e === "7z" || e === "jar" || e === "apk" || e === "epub" || e === "cbz"
+    }
+
+    function isAudioFile() {
+        if (!pane.hasSelection) return false
+        if (pane.row.category === "Audio") return true
+        var e = (pane.row.extension || "").toLowerCase()
+        return e === "mp3" || e === "wav" || e === "m4a" || e === "wma" ||
+               e === "aac" || e === "flac" || e === "ogg"
     }
 
     function isPdfFile() {
@@ -56,11 +66,16 @@ Rectangle {
     }
 
     property int pdfPage: 0
+    property int videoSeekPct: 0
+    property bool videoPlaying: false
     readonly property bool showPdf: pane.isPdfFile()
     readonly property int pdfPageCount: (pane.showPdf && pane.scan && pane.scan.pdfPageCount) ? pane.scan.pdfPageCount : 0
     readonly property bool showVideo: !pane.showPdf && pane.isVideoFile()
-    readonly property bool showImage: pane.isImageFile() && !pane.showPdf && !pane.showVideo
-    readonly property bool showText: pane.hasSelection && !pane.showImage && pane.isTextFile()
+    readonly property bool showAudio: !pane.showPdf && !pane.showVideo && pane.isAudioFile()
+    readonly property bool showImage: pane.isImageFile() && !pane.showPdf && !pane.showVideo && !pane.showAudio
+    readonly property bool showText: pane.hasSelection && !pane.showImage && !pane.showAudio && pane.isTextFile()
+    readonly property bool audioPlaying: (pane.scan && pane.scan.audioPlaying === true)
+    readonly property string audioError: (pane.scan && pane.scan.audioError) ? pane.scan.audioError : ""
     readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
     readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
         ? pane.scan.textPreview
@@ -74,9 +89,33 @@ Rectangle {
 
     onRowChanged: {
         pane.pdfPage = 0
+        pane.videoSeekPct = 0
+        pane.videoPlaying = false
+        if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
         pane.requestTextPreview()
     }
+    Component.onDestruction: {
+        pane.videoPlaying = false
+        if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
+    }
     Component.onCompleted: pane.requestTextPreview()
+
+    Timer {
+        id: videoPlayTimer
+        interval: 900
+        repeat: true
+        running: pane.videoPlaying && pane.showVideo && pane.visible
+        onTriggered: {
+            if (videoImage.status === Image.Loading) return
+            var next = pane.videoSeekPct + 5
+            if (next > 95) {
+                pane.videoPlaying = false
+                pane.videoSeekPct = 0
+            } else {
+                pane.videoSeekPct = next
+            }
+        }
+    }
 
     radius: Theme.radius.panel
     color: pane.tokens.surface
@@ -179,7 +218,7 @@ Rectangle {
                     sourceSize.width: 1024
                     sourceSize.height: 1024
                     visible: pane.showVideo
-                    source: visible ? ("image://preview-video/" + pane.row.fileId + "/" + pane.row.sizeBytes + "/" + (pane.scan ? pane.scan.sessionToken : 0)) : ""
+                    source: visible ? ("image://preview-video/" + pane.row.fileId + "/" + pane.row.sizeBytes + "/" + pane.videoSeekPct + "/" + (pane.scan ? pane.scan.sessionToken : 0)) : ""
                     Accessible.role: Accessible.Graphic
                     Accessible.name: pane.hasSelection ? qsTr("Preview of %1").arg(pane.row.name) : ""
                 }
@@ -192,17 +231,101 @@ Rectangle {
                     visible: running
                 }
 
-                Text {
+                Flickable {
                     anchors.fill: parent
-                    anchors.margins: 10
+                    anchors.margins: 8
                     visible: pane.showText && !pane.textLoading && pane.textSnippet.length > 0
-                    wrapMode: Text.WrapAnywhere
-                    elide: Text.ElideRight
-                    font.family: "Consolas"
-                    font.pixelSize: Theme.fontSize.micro
-                    color: pane.tokens.text
-                    textFormat: Text.PlainText
-                    text: pane.textSnippet
+                    clip: true
+                    contentWidth: width
+                    contentHeight: textSnippetEdit.implicitHeight
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    TextEdit {
+                        id: textSnippetEdit
+                        width: parent.width
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: pane.tokens.text
+                        textFormat: TextEdit.PlainText
+                        text: pane.textSnippet
+                    }
+                }
+
+                // Click-to-zoom trigger for visual previews (images, PDFs, video keyframes)
+                MouseArea {
+                    anchors.fill: parent
+                    visible: (pane.showImage && large.status === Image.Ready) ||
+                             (pane.showPdf && pdfImage.status === Image.Ready) ||
+                             (pane.showVideo && videoImage.status === Image.Ready)
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: zoomPopup.open()
+                }
+
+                Rectangle {
+                    visible: (pane.showImage && large.status === Image.Ready) ||
+                             (pane.showPdf && pdfImage.status === Image.Ready) ||
+                             (pane.showVideo && videoImage.status === Image.Ready)
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.margins: 8
+                    width: 24
+                    height: 24
+                    radius: 6
+                    color: pane.tokens.scrim
+
+                    AppIcon {
+                        anchors.centerIn: parent
+                        name: "search"
+                        size: 13
+                        color: "#FFFFFF"
+                    }
+                }
+
+                // Inline Audio Player Stage
+                Column {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    spacing: 10
+                    visible: pane.showAudio
+
+                    AppIcon {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        name: "audio"
+                        size: 32
+                        color: pane.tokens.accent
+                    }
+
+                    Row {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        spacing: 8
+
+                        AppButton {
+                            tokens: pane.tokens
+                            variant: pane.audioPlaying ? "danger" : "primary"
+                            compact: true
+                            iconName: pane.audioPlaying ? "stop" : "play"
+                            text: pane.audioPlaying ? qsTr("Stop audio") : qsTr("Play preview")
+                            onClicked: {
+                                if (!pane.scan) return
+                                if (pane.audioPlaying) pane.scan.stopAudioPreview()
+                                else pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp3")
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: pane.audioError.length > 0
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.micro
+                        color: pane.tokens.danger
+                        textFormat: Text.PlainText
+                        text: pane.audioError
+                    }
                 }
 
                 Column {
@@ -212,7 +335,7 @@ Rectangle {
                     visible: (pane.showImage && large.status === Image.Error) ||
                              (pane.showPdf && pdfImage.status === Image.Error) ||
                              (pane.showVideo && videoImage.status === Image.Error) ||
-                             (!pane.showImage && !pane.showPdf && !pane.showVideo && !pane.textLoading && pane.textSnippet.length === 0)
+                             (!pane.showImage && !pane.showPdf && !pane.showVideo && !pane.showAudio && !pane.textLoading && pane.textSnippet.length === 0)
 
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -231,6 +354,37 @@ Rectangle {
                         text: pane.showPdf
                               ? qsTr("This PDF cannot be previewed. It may be damaged or locked with a password.")
                               : qsTr("No preview is available for this file.")
+                    }
+                }
+            }
+
+            // Video frame scrubber & continuous frame-step playback
+            Flow {
+                width: parent.width
+                spacing: 6
+                visible: pane.showVideo
+
+                AppButton {
+                    tokens: pane.tokens
+                    compact: true
+                    variant: pane.videoPlaying ? "danger" : "primary"
+                    iconName: pane.videoPlaying ? "stop" : "play"
+                    text: pane.videoPlaying ? qsTr("Pause") : qsTr("Play")
+                    onClicked: pane.videoPlaying = !pane.videoPlaying
+                }
+
+                Repeater {
+                    model: [0, 25, 50, 75]
+                    delegate: AppButton {
+                        required property int modelData
+                        tokens: pane.tokens
+                        compact: true
+                        variant: pane.videoSeekPct === modelData ? "primary" : "secondary"
+                        text: modelData + "%"
+                        onClicked: {
+                            pane.videoPlaying = false
+                            pane.videoSeekPct = modelData
+                        }
                     }
                 }
             }
@@ -393,6 +547,88 @@ Rectangle {
                             return parts.join(" · ")
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Full-size Lightbox Popup for inspecting recovered photos, PDFs, and video keyframes
+    Popup {
+        id: zoomPopup
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min((parent ? parent.width : 960) - 64, 960)
+        height: Math.min((parent ? parent.height : 700) - 64, 720)
+        modal: true
+        focus: true
+        padding: 16
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        Overlay.modal: Rectangle {
+            color: pane.tokens.scrim
+        }
+
+        background: Rectangle {
+            radius: Theme.radius.panel
+            color: pane.tokens.surface
+            border.width: 1
+            border.color: pane.tokens.borderStrong
+        }
+
+        contentItem: Column {
+            spacing: 10
+
+            Item {
+                width: parent.width
+                height: 32
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.right: zoomCloseBtn.left
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideMiddle
+                    font.pixelSize: Theme.fontSize.heading
+                    font.weight: Font.DemiBold
+                    color: pane.tokens.text
+                    textFormat: Text.PlainText
+                    text: pane.hasSelection ? pane.row.name : ""
+                }
+
+                AppButton {
+                    id: zoomCloseBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    tokens: pane.tokens
+                    compact: true
+                    variant: "ghost"
+                    iconName: "x"
+                    text: qsTr("Close")
+                    onClicked: zoomPopup.close()
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: Math.max(120, parent.height - 42)
+                radius: Theme.radius.card
+                color: pane.tokens.placeholder
+                border.width: 1
+                border.color: pane.tokens.borderSubtle
+                clip: true
+
+                Image {
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
+                    sourceSize.width: 1920
+                    sourceSize.height: 1920
+                    source: !zoomPopup.opened ? ""
+                          : pane.showImage ? large.source
+                          : pane.showPdf ? pdfImage.source
+                          : pane.showVideo ? videoImage.source : ""
                 }
             }
         }

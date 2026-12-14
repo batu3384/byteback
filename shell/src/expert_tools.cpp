@@ -3,13 +3,27 @@
 #include "byteback_api.h"
 #include "expert_format.h"
 
+#include <QCoreApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QMetaObject>
+#include <QProcess>
 #include <QVariantMap>
 #include <QtConcurrent>
 
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -25,8 +39,11 @@ struct LostCtx {
 QString raidLevelName(int level)
 {
     // Order of byteback::RaidLevel in the engine; see bb_raid_info.
-    static const char* const names[] = {"RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E"};
-    return level >= 0 && level < 7 ? QString::fromLatin1(names[level]) : QString();
+    static const char* const names[] = {
+        "RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E",
+        "RAID 50", "RAID 60", "RAID 5E"
+    };
+    return level >= 0 && level < 10 ? QString::fromLatin1(names[level]) : QString();
 }
 
 void collectLost(const bb_partition_info* part, void* user)
@@ -69,6 +86,21 @@ ExpertTools::~ExpertTools()
     }
     if (ewfVerifyFuture_.isRunning()) {
         ewfVerifyFuture_.waitForFinished();
+    }
+    if (remoteFuture_.isRunning()) {
+        remoteFuture_.waitForFinished();
+    }
+    if (vssFuture_.isRunning()) {
+        vssFuture_.waitForFinished();
+    }
+    if (repairFuture_.isRunning()) {
+        repairFuture_.waitForFinished();
+    }
+    if (partRepairFuture_.isRunning()) {
+        partRepairFuture_.waitForFinished();
+    }
+    if (partApplyFuture_.isRunning()) {
+        partApplyFuture_.waitForFinished();
     }
     if (imageJob_) {
         bb_image_destroy(imageJob_);
@@ -129,6 +161,21 @@ QString ExpertTools::raidPreviewError() const { return raidPreviewError_; }
 bool ExpertTools::ewfVerifying() const { return ewfVerifying_; }
 bool ExpertTools::ewfVerifyOk() const { return ewfVerifyOk_; }
 QString ExpertTools::ewfVerifyMessage() const { return ewfVerifyMessage_; }
+QString ExpertTools::nsrlPath() const { return nsrlPath_; }
+qulonglong ExpertTools::nsrlCount() const { return nsrlCount_; }
+QString ExpertTools::nsrlError() const { return nsrlError_; }
+bool ExpertTools::efsLoaded() const { return efsLoaded_; }
+QString ExpertTools::efsStatus() const { return efsStatus_; }
+QVariantList ExpertTools::vssSnapshots() const { return vssSnapshots_; }
+bool ExpertTools::vssLoading() const { return vssLoading_; }
+QString ExpertTools::vssError() const { return vssError_; }
+bool ExpertTools::repairRunning() const { return repairRunning_; }
+bool ExpertTools::repairOk() const { return repairOk_; }
+QString ExpertTools::repairMessage() const { return repairMessage_; }
+bool ExpertTools::partRepairLoading() const { return partRepairLoading_; }
+QString ExpertTools::partRepairJson() const { return partRepairJson_; }
+QString ExpertTools::partRepairError() const { return partRepairError_; }
+QString ExpertTools::winPeStatus() const { return winPeStatus_; }
 
 void ExpertTools::resetRaidPreview()
 {
@@ -355,7 +402,7 @@ void ExpertTools::previewRaidCandidate(const QStringList& sources, int level,
                                        int algorithm, const QVariantList& order,
                                        qulonglong readOffset)
 {
-    if (sources.size() < 2 || sources.size() > 16) {
+    if (sources.size() < 2 || sources.size() > 64) {
         return;
     }
     const int generation = ++raidPreviewGeneration_;
@@ -486,7 +533,10 @@ bool ExpertTools::hasPartialImage(const QString& destPath) const
 }
 
 void ExpertTools::startImage(const QString& sourceId, const QString& destPath, bool ewf,
-                             bool allowResume, bool reversePass, int maxRetries)
+                             bool allowResume, bool reversePass, int maxRetries, int readTimeoutMs,
+                             qulonglong splitSizeBytes, int ewfCompression,
+                             const QString& caseNumber, const QString& evidenceNumber,
+                             const QString& examiner, const QString& notes)
 {
     if (imageRunning_) {
         return;
@@ -497,22 +547,25 @@ void ExpertTools::startImage(const QString& sourceId, const QString& destPath, b
     imageContext_->generation = generation;
     const QByteArray source = sourceId.toUtf8();
     const QByteArray dest = destPath.toUtf8();
-    bb_image_job* started = nullptr;
-    if (ewf) {
-        // EWF is a streaming format: out-of-order rescue writes cannot be
-        // patched in, so the multipass machine is RAW-only.
-        started = bb_image_start_ex(source.constData(), dest.constData(), BB_IMAGE_EWF,
-                                    allowResume ? 1 : 0,
-                                    &ExpertTools::imageProgress, imageContext_.get());
-    } else {
-        bb_image_options_v2 opts{};
-        opts.format = BB_IMAGE_RAW;
-        opts.allow_resume = allowResume ? 1 : 0;
-        opts.reverse_pass = reversePass ? 1 : 0;
-        opts.max_retries = maxRetries;
-        started = bb_image_start_v2(source.constData(), dest.constData(), &opts,
-                                    &ExpertTools::imageProgress, imageContext_.get());
-    }
+    bb_image_options_v3 opts{};
+    opts.format = ewf ? BB_IMAGE_EWF : BB_IMAGE_RAW;
+    opts.allow_resume = allowResume ? 1 : 0;
+    opts.use_rescue = (!ewf && splitSizeBytes == 0) ? 1 : 0;
+    opts.reverse_pass = reversePass ? 1 : 0;
+    opts.max_retries = maxRetries;
+    opts.read_timeout_ms = readTimeoutMs;
+    opts.ewf_compression = ewf ? std::max(0, std::min(9, ewfCompression)) : 0;
+    opts.split_size_bytes = ewf ? 0ull : static_cast<uint64_t>(splitSizeBytes);
+    auto copyOpt = [](char* dstBuf, size_t cap, const QString& val) {
+        const QByteArray u = val.trimmed().toUtf8();
+        if (!u.isEmpty()) std::snprintf(dstBuf, cap, "%s", u.constData());
+    };
+    copyOpt(opts.case_number, sizeof(opts.case_number), caseNumber);
+    copyOpt(opts.evidence_number, sizeof(opts.evidence_number), evidenceNumber);
+    copyOpt(opts.examiner, sizeof(opts.examiner), examiner);
+    copyOpt(opts.notes, sizeof(opts.notes), notes);
+    bb_image_job* started = bb_image_start_v3(source.constData(), dest.constData(), &opts,
+                                              &ExpertTools::imageProgress, imageContext_.get());
     if (!started) {
         imageContext_.reset();
         imageError_ = QString::fromUtf8(bb_last_error());
@@ -532,7 +585,7 @@ void ExpertTools::startImage(const QString& sourceId, const QString& destPath, b
     imagePhase_.clear();
     imageSpeedBps_ = 0;
     imageHeatmap_.clear();
-    imageMapPath_ = ewf ? QString() : destPath + QStringLiteral(".map");
+    imageMapPath_ = (ewf || splitSizeBytes > 0) ? QString() : (destPath + QStringLiteral(".map"));
     emit imageChanged();
 }
 
@@ -597,4 +650,351 @@ void ExpertTools::finishImage(int generation)
     imageContext_.reset();
     imageRunning_ = false;
     emit imageChanged();
+}
+
+void ExpertTools::startDiskClone(const QString& sourceId, const QString& targetDriveId, int readTimeoutMs)
+{
+    if (imageRunning_) return;
+    const int generation = ++imageGeneration_;
+    imageContext_ = std::make_unique<ImageContext>();
+    imageContext_->self = this;
+    imageContext_->generation = generation;
+    const QByteArray src = sourceId.toUtf8();
+    const QByteArray dst = targetDriveId.toUtf8();
+    bb_image_job* started = bb_clone_disk_raw(src.constData(), dst.constData(), readTimeoutMs,
+                                              &ExpertTools::imageProgress, imageContext_.get());
+    if (!started) {
+        imageContext_.reset();
+        imageError_ = QString::fromUtf8(bb_last_error());
+        emit imageChanged();
+        return;
+    }
+    imageJob_ = started;
+    imageContext_->job.store(started, std::memory_order_release);
+    imageRunning_ = true;
+    imageIsEwf_ = false;
+    imageState_ = -1;
+    imageProgress_ = 0;
+    imageMd5_.clear();
+    imageSha256_.clear();
+    imageBadSectors_ = 0;
+    imageError_.clear();
+    imagePhase_ = QStringLiteral("cloning");
+    imageSpeedBps_ = 0;
+    imageHeatmap_.clear();
+    imageMapPath_.clear();
+    emit imageChanged();
+}
+
+void ExpertTools::previewPartitionRepair(const QString& sourceId)
+{
+    if (partRepairLoading_ || sourceId.trimmed().isEmpty()) return;
+    const int gen = ++partRepairGeneration_;
+    partRepairLoading_ = true;
+    partRepairJson_.clear();
+    partRepairError_.clear();
+    emit partRepairChanged();
+
+    const QByteArray srcUtf8 = sourceId.toUtf8();
+    auto* watcher = new QFutureWatcher<PartRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<PartRepairOutcome>::finished, this, [this, watcher, gen] {
+        const PartRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != partRepairGeneration_) return;
+        partRepairLoading_ = false;
+        partRepairJson_ = out.json;
+        partRepairError_ = out.error;
+        emit partRepairChanged();
+    });
+    partRepairFuture_ = QtConcurrent::run([srcUtf8] {
+        PartRepairOutcome out;
+        std::vector<char> buf(65536, '\0');
+        if (bb_repair_partition_table_preview(srcUtf8.constData(), buf.data(), buf.size()) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+        } else {
+            out.json = QString::fromUtf8(buf.data());
+        }
+        return out;
+    });
+    watcher->setFuture(partRepairFuture_);
+}
+
+void ExpertTools::applyPartitionRepair(const QString& sourceId, const QString& planJson,
+                                       const QString& undoBackupPath)
+{
+    if (partRepairLoading_ || sourceId.trimmed().isEmpty() ||
+        planJson.trimmed().isEmpty() || undoBackupPath.trimmed().isEmpty()) {
+        return;
+    }
+    const int gen = ++partRepairGeneration_;
+    partRepairLoading_ = true;
+    partRepairError_.clear();
+    partRepairStatus_ = tr("Writing undo backup and applying partition table...");
+    emit partRepairChanged();
+
+    const QByteArray srcU = sourceId.toUtf8();
+    const QByteArray planU = planJson.toUtf8();
+    const QByteArray undoU = undoBackupPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen, undoBackupPath] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != partRepairGeneration_) return;
+        partRepairLoading_ = false;
+        if (out.ok) {
+            lastUndoBackupPath_ = undoBackupPath;
+            partRepairStatus_ = out.message;
+            partRepairError_.clear();
+        } else {
+            partRepairError_ = out.message;
+            partRepairStatus_.clear();
+        }
+        emit partRepairChanged();
+    });
+    partApplyFuture_ = QtConcurrent::run([srcU, planU, undoU] {
+        MediaRepairOutcome out;
+        if (bb_apply_partition_table_repair(srcU.constData(), planU.constData(), undoU.constData()) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = QStringLiteral("Partition table updated. Verified undo backup saved.");
+        }
+        return out;
+    });
+    watcher->setFuture(partApplyFuture_);
+}
+
+void ExpertTools::restorePartitionUndo(const QString& sourceId, const QString& undoBackupPath)
+{
+    if (partRepairLoading_ || sourceId.trimmed().isEmpty() || undoBackupPath.trimmed().isEmpty()) {
+        return;
+    }
+    const int gen = ++partRepairGeneration_;
+    partRepairLoading_ = true;
+    partRepairError_.clear();
+    partRepairStatus_ = tr("Restoring partition table from undo backup...");
+    emit partRepairChanged();
+
+    const QByteArray srcU = sourceId.toUtf8();
+    const QByteArray undoU = undoBackupPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != partRepairGeneration_) return;
+        partRepairLoading_ = false;
+        if (out.ok) {
+            partRepairStatus_ = out.message;
+            partRepairError_.clear();
+        } else {
+            partRepairError_ = out.message;
+            partRepairStatus_.clear();
+        }
+        emit partRepairChanged();
+    });
+    partApplyFuture_ = QtConcurrent::run([srcU, undoU] {
+        MediaRepairOutcome out;
+        if (bb_restore_partition_table_undo(srcU.constData(), undoU.constData()) != 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = QStringLiteral("Original partition table restored from verified undo backup.");
+        }
+        return out;
+    });
+    watcher->setFuture(partApplyFuture_);
+}
+
+void ExpertTools::loadNsrlDb(const QString& path)
+{
+    if (path.trimmed().isEmpty()) return;
+    uint64_t count = 0;
+    const QByteArray utf8 = path.toUtf8();
+    if (bb_set_nsrl_db(utf8.constData(), &count) != 0) {
+        nsrlError_ = QString::fromUtf8(bb_last_error());
+        emit nsrlChanged();
+        return;
+    }
+    nsrlPath_ = path;
+    nsrlCount_ = static_cast<qulonglong>(count);
+    nsrlError_.clear();
+    emit nsrlChanged();
+}
+
+void ExpertTools::clearNsrlDb()
+{
+    bb_set_nsrl_db(nullptr, nullptr);
+    nsrlPath_.clear();
+    nsrlCount_ = 0;
+    nsrlError_.clear();
+    emit nsrlChanged();
+}
+
+void ExpertTools::loadEfsPfx(const QString& pfxPath, const QString& password)
+{
+    if (pfxPath.trimmed().isEmpty()) return;
+    const QByteArray pUtf8 = pfxPath.toUtf8();
+    const QByteArray pwUtf8 = password.toUtf8();
+    if (bb_set_efs_pfx(pUtf8.constData(), pwUtf8.constData()) != 0) {
+        efsLoaded_ = false;
+        efsStatus_ = QString::fromUtf8(bb_last_error());
+    } else {
+        efsLoaded_ = true;
+        efsStatus_ = tr("EFS certificate loaded: %1").arg(QFileInfo(pfxPath).fileName());
+    }
+    emit efsChanged();
+}
+
+void ExpertTools::clearEfsPfx()
+{
+    bb_set_efs_pfx(nullptr, nullptr);
+    efsLoaded_ = false;
+    efsStatus_.clear();
+    emit efsChanged();
+}
+
+void ExpertTools::loadVssSnapshots(const QString& sourceId)
+{
+    if (vssLoading_) return;
+    const int gen = ++vssGeneration_;
+    vssLoading_ = true;
+    vssError_.clear();
+    vssSnapshots_.clear();
+    emit vssChanged();
+
+    const QByteArray srcUtf8 = sourceId.toUtf8();
+    auto* watcher = new QFutureWatcher<VssListOutcome>(this);
+    connect(watcher, &QFutureWatcher<VssListOutcome>::finished, this, [this, watcher, gen] {
+        const VssListOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != vssGeneration_) return;
+        vssLoading_ = false;
+        vssSnapshots_ = out.snapshots;
+        vssError_ = out.error;
+        emit vssChanged();
+    });
+    vssFuture_ = QtConcurrent::run([srcUtf8] {
+        VssListOutcome out;
+        std::vector<bb_vss_snapshot_info> infos(64);
+        uint32_t count = 0;
+        if (bb_list_vss_snapshots(srcUtf8.isEmpty() ? nullptr : srcUtf8.constData(),
+                                  infos.data(), static_cast<uint32_t>(infos.size()), &count) != 0) {
+            out.error = QString::fromUtf8(bb_last_error());
+            return out;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            QVariantMap row;
+            row.insert(QStringLiteral("index"), infos[i].index);
+            row.insert(QStringLiteral("offlineRaw"), infos[i].is_offline_raw != 0);
+            row.insert(QStringLiteral("createdAt"), static_cast<qlonglong>(infos[i].created_at));
+            row.insert(QStringLiteral("sizeBytes"), static_cast<qulonglong>(infos[i].size_bytes));
+            row.insert(QStringLiteral("id"), QString::fromUtf8(infos[i].id));
+            row.insert(QStringLiteral("devicePath"), QString::fromUtf8(infos[i].device_path));
+            out.snapshots.append(row);
+        }
+        return out;
+    });
+    watcher->setFuture(vssFuture_);
+}
+
+void ExpertTools::repairMediaFile(const QString& corruptPath, const QString& referencePath,
+                                  const QString& outputPath)
+{
+    if (repairRunning_ || corruptPath.trimmed().isEmpty() || outputPath.trimmed().isEmpty()) return;
+    const int gen = ++repairGeneration_;
+    repairRunning_ = true;
+    repairOk_ = false;
+    repairMessage_ = tr("Repairing media file…");
+    emit mediaRepairChanged();
+
+    const QByteArray cUtf8 = corruptPath.toUtf8();
+    const QByteArray rUtf8 = referencePath.trimmed().toUtf8();
+    const QByteArray oUtf8 = outputPath.toUtf8();
+    auto* watcher = new QFutureWatcher<MediaRepairOutcome>(this);
+    connect(watcher, &QFutureWatcher<MediaRepairOutcome>::finished, this, [this, watcher, gen] {
+        const MediaRepairOutcome out = watcher->result();
+        watcher->deleteLater();
+        if (gen != repairGeneration_) return;
+        repairRunning_ = false;
+        repairOk_ = out.ok;
+        repairMessage_ = out.message;
+        emit mediaRepairChanged();
+    });
+    repairFuture_ = QtConcurrent::run([cUtf8, rUtf8, oUtf8] {
+        MediaRepairOutcome out;
+        char summary[512] = {};
+        const int rc = bb_repair_media_file(cUtf8.constData(),
+                                            rUtf8.isEmpty() ? nullptr : rUtf8.constData(),
+                                            oUtf8.constData(), summary, sizeof(summary));
+        if (rc < 0) {
+            out.ok = false;
+            out.message = QString::fromUtf8(bb_last_error());
+        } else {
+            out.ok = true;
+            out.message = summary[0] ? QString::fromUtf8(summary)
+                                     : (rc == 1 ? QStringLiteral("File is already intact.")
+                                                : QStringLiteral("Media file repaired successfully."));
+        }
+        return out;
+    });
+    watcher->setFuture(repairFuture_);
+}
+
+void ExpertTools::launchWinPeBuilder(const QString& targetPath, bool isUsb)
+{
+    const QString cleanTarget = targetPath.trimmed();
+    if (cleanTarget.isEmpty()) {
+        winPeStatus_ = isUsb ? tr("Choose a removable USB drive letter (e.g. E:) first.")
+                             : tr("Choose an output .iso path first.");
+        emit winPeChanged();
+        return;
+    }
+    // Reject shell metacharacters before launching elevated PowerShell.
+    if (cleanTarget.contains(QLatin1Char('"')) || cleanTarget.contains(QLatin1Char('&')) ||
+        cleanTarget.contains(QLatin1Char('|')) || cleanTarget.contains(QLatin1Char(';')) ||
+        cleanTarget.contains(QLatin1Char('<')) || cleanTarget.contains(QLatin1Char('>'))) {
+        winPeStatus_ = tr("Invalid characters in target path.");
+        emit winPeChanged();
+        return;
+    }
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QStringList scriptCandidates = {
+        QDir(appDir).filePath(QStringLiteral("scripts/build-winpe-usb.ps1")),
+        QDir(appDir).filePath(QStringLiteral("../../../scripts/build-winpe-usb.ps1")),
+        QDir::current().filePath(QStringLiteral("scripts/build-winpe-usb.ps1"))
+    };
+    QString scriptPath;
+    for (const QString& c : scriptCandidates) {
+        if (QFileInfo::exists(c)) {
+            scriptPath = QFileInfo(c).canonicalFilePath();
+            break;
+        }
+    }
+    if (scriptPath.isEmpty()) {
+        winPeStatus_ = tr("WinPE builder script (scripts/build-winpe-usb.ps1) not found.");
+        emit winPeChanged();
+        return;
+    }
+#ifdef _WIN32
+    const QString targetFlag = isUsb ? QStringLiteral("-UsbDrive") : QStringLiteral("-IsoPath");
+    const QString params = QStringLiteral("-NoExit -ExecutionPolicy Bypass -File \"%1\" -SourceDir \"%2\" %3 \"%4\"")
+                               .arg(QDir::toNativeSeparators(scriptPath),
+                                    QDir::toNativeSeparators(appDir),
+                                    targetFlag,
+                                    QDir::toNativeSeparators(cleanTarget));
+    const std::wstring wParams = params.toStdWString();
+    const HINSTANCE rc = ShellExecuteW(
+        nullptr, L"runas", L"powershell.exe", wParams.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t>(rc) > 32) {
+        winPeStatus_ = tr("Launched elevated WinPE builder for %1").arg(cleanTarget);
+    } else {
+        winPeStatus_ = tr("Could not start elevated PowerShell (UAC cancelled or denied).");
+    }
+#else
+    Q_UNUSED(isUsb);
+    winPeStatus_ = tr("WinPE bootable media creation is only available on Windows.");
+#endif
+    emit winPeChanged();
 }

@@ -80,6 +80,84 @@ Item {
         onAccepted: page.folder = page.scan.localPath(selectedFolder)
     }
 
+    FileDialog {
+        id: undoBackupDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Save partition table undo backup as")
+        nameFilters: [qsTr("Byteback undo backup (*.undo)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.tools) {
+                page.tools.applyPartitionRepair(page.effectiveSource, page.tools.partRepairJson, p)
+            }
+        }
+    }
+
+    Popup {
+        id: cloneConfirmPopup
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, page.width - 48)
+        padding: 20
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            radius: Theme.radius.card
+            color: page.tokens.surface
+            border.width: 1
+            border.color: page.tokens.danger
+        }
+
+        Column {
+            width: parent.width
+            spacing: 12
+
+            Text {
+                width: parent.width
+                font.pixelSize: Theme.fontSize.heading
+                font.bold: true
+                color: page.tokens.danger
+                textFormat: Text.PlainText
+                text: qsTr("Confirm destructive disk-to-disk clone")
+            }
+
+            Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.fontSize.body
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: qsTr("Every sector currently on %1 will be permanently overwritten with data from %2. This cannot be undone.")
+                      .arg(cloneTargetField.text.trim())
+                      .arg(page.effectiveSource)
+            }
+
+            Row {
+                spacing: 8
+
+                AppButton {
+                    tokens: page.tokens
+                    variant: "danger"
+                    iconName: "copy"
+                    text: qsTr("Overwrite target drive")
+                    onClicked: {
+                        cloneConfirmPopup.close()
+                        var timeouts = [0, 200, 500, 1000, 5000]
+                        var tMs = timeouts[timeoutCombo.currentIndex] || 0
+                        page.tools.startDiskClone(page.effectiveSource, cloneTargetField.text.trim(), tMs)
+                    }
+                }
+
+                AppButton {
+                    tokens: page.tokens
+                    variant: "ghost"
+                    text: qsTr("Cancel")
+                    onClicked: cloneConfirmPopup.close()
+                }
+            }
+        }
+    }
+
     Column {
         id: heading
         width: Math.min(parent.width - 56, 920)
@@ -205,8 +283,63 @@ Item {
 
                     Column {
                         width: parent.width
+                        spacing: 8
+                        visible: formatBox.checked
+
+                        Flow {
+                            width: parent.width
+                            spacing: 10
+
+                            Text {
+                                height: ewfCompCombo.implicitHeight
+                                verticalAlignment: Text.AlignVCenter
+                                font.pixelSize: Theme.fontSize.body
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("E01 compression (0–9):")
+                            }
+
+                            AppCombo {
+                                id: ewfCompCombo
+                                tokens: page.tokens
+                                width: 110
+                                enabled: !page.tools.imageRunning
+                                model: ["0 (None)", "1 (Fast)", "2", "3", "4", "5", "6 (Default)", "7", "8", "9 (Max)"]
+                                currentIndex: 1
+                                Accessible.name: qsTr("E01 compression level")
+                            }
+
+                            AppField {
+                                id: ewfCaseField
+                                tokens: page.tokens
+                                width: 180
+                                enabled: !page.tools.imageRunning
+                                placeholderText: qsTr("Case number (optional)")
+                                Accessible.name: qsTr("Forensic case number")
+                            }
+
+                            AppField {
+                                id: ewfExaminerField
+                                tokens: page.tokens
+                                width: 180
+                                enabled: !page.tools.imageRunning
+                                placeholderText: qsTr("Examiner (optional)")
+                                Accessible.name: qsTr("Forensic examiner")
+                            }
+                        }
+                    }
+
+                    Column {
+                        width: parent.width
                         spacing: 6
                         visible: !formatBox.checked
+
+                        AppCheck {
+                            id: splitRawBox
+                            tokens: page.tokens
+                            text: qsTr("Split raw image into 4 GiB FAT32-safe chunks (.001, .002, …)")
+                            enabled: !page.tools.imageRunning
+                        }
 
                         AppCheck {
                             id: reverseBox
@@ -215,11 +348,13 @@ Item {
                             enabled: !page.tools.imageRunning
                         }
 
-                        Row {
+                        Flow {
+                            width: parent.width
                             spacing: 10
 
                             Text {
-                                anchors.verticalCenter: parent.verticalCenter
+                                height: retryCombo.implicitHeight
+                                verticalAlignment: Text.AlignVCenter
                                 font.pixelSize: Theme.fontSize.body
                                 color: page.tokens.text
                                 textFormat: Text.PlainText
@@ -237,8 +372,26 @@ Item {
                             }
 
                             Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 420
+                                height: timeoutCombo.implicitHeight
+                                verticalAlignment: Text.AlignVCenter
+                                font.pixelSize: Theme.fontSize.body
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("Read timeout:")
+                            }
+
+                            AppCombo {
+                                id: timeoutCombo
+                                tokens: page.tokens
+                                width: 120
+                                enabled: !page.tools.imageRunning
+                                model: [qsTr("Default"), "200 ms", "500 ms", "1000 ms", "5000 ms"]
+                                currentIndex: 0
+                                Accessible.name: qsTr("Per-sector read timeout")
+                            }
+
+                            Text {
+                                width: Math.min(420, parent.width)
                                 wrapMode: Text.WordWrap
                                 font.pixelSize: Theme.fontSize.caption
                                 color: page.tokens.textMuted
@@ -296,9 +449,18 @@ Item {
                             iconName: "play"
                             text: page.partialExists && resumeBox.checked ? qsTr("Resume image") : qsTr("Start image")
                             enabled: !page.tools.imageRunning && page.outputPath.length > 0 && page.effectiveSource.length > 0
-                            onClicked: page.tools.startImage(page.effectiveSource, page.outputPath, formatBox.checked,
-                                                             page.partialExists ? resumeBox.checked : true,
-                                                             reverseBox.checked, retryCombo.currentIndex)
+                            onClicked: {
+                                var timeouts = [0, 200, 500, 1000, 5000]
+                                var tMs = timeouts[timeoutCombo.currentIndex] || 0
+                                var splitBytes = (!formatBox.checked && splitRawBox.checked) ? 4293918720 : 0
+                                var compLevel = formatBox.checked ? ewfCompCombo.currentIndex : 0
+                                page.tools.startImage(page.effectiveSource, page.outputPath, formatBox.checked,
+                                                      page.partialExists ? resumeBox.checked : true,
+                                                      reverseBox.checked, retryCombo.currentIndex, tMs,
+                                                      splitBytes, compLevel,
+                                                      ewfCaseField.text.trim(), "",
+                                                      ewfExaminerField.text.trim(), "")
+                            }
                         }
 
                         AppButton {
@@ -487,6 +649,129 @@ Item {
                 text: qsTr("Rescue mapfile: %1").arg(page.tools.imageMapPath)
             }
 
+            // Direct Disk-to-Disk Clone & Partition Repair Preview Card
+            Rectangle {
+                width: form.width
+                height: cloneCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: cloneCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.heading
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("Disk-to-disk clone & partition repair preview")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("Clone sector-for-sector to a separate empty physical drive (source disk, Windows system disk, and smaller targets are refused), or inspect a non-destructive partition table repair plan.")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppField {
+                            id: cloneTargetField
+                            tokens: page.tokens
+                            iconName: "drive"
+                            width: Math.min(280, parent.width)
+                            placeholderText: qsTr("Target drive path (e.g. PhysicalDrive2)")
+                            enabled: !page.tools.imageRunning
+                            Accessible.name: qsTr("Target physical drive for disk clone")
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "copy"
+                            text: qsTr("Clone to target drive")
+                            enabled: !page.tools.imageRunning && cloneTargetField.text.trim().length > 0 && page.effectiveSource.length > 0
+                            onClicked: cloneConfirmPopup.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "shield"
+                            text: page.tools.partRepairLoading ? qsTr("Analyzing…") : qsTr("Preview partition table repair")
+                            enabled: !page.tools.partRepairLoading && page.effectiveSource.length > 0
+                            onClicked: page.tools.previewPartitionRepair(page.effectiveSource)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "danger"
+                            iconName: "sparkles"
+                            text: qsTr("Apply repair (with undo backup)")
+                            enabled: !page.tools.partRepairLoading && page.tools.partRepairJson.length > 0 && page.effectiveSource.length > 0
+                            onClicked: undoBackupDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "refresh"
+                            text: qsTr("Undo last repair")
+                            visible: page.tools.lastUndoBackupPath.length > 0
+                            enabled: !page.tools.partRepairLoading && page.effectiveSource.length > 0
+                            onClicked: page.tools.restorePartitionUndo(page.effectiveSource, page.tools.lastUndoBackupPath)
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.tools.partRepairStatus.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        font.bold: true
+                        color: page.tokens.success
+                        textFormat: Text.PlainText
+                        text: page.tools.partRepairStatus
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.tools.partRepairError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.tools.partRepairError
+                    }
+
+                    TextEdit {
+                        width: parent.width
+                        visible: page.tools.partRepairJson.length > 0
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textSecondary
+                        textFormat: TextEdit.PlainText
+                        text: page.tools.partRepairJson
+                    }
+                }
+            }
+
             // Digest Verification Card (MD5 + SHA-256)
             Rectangle {
                 width: form.width
@@ -567,7 +852,7 @@ Item {
                 tokens: page.tokens
                 variant: "ghost"
                 iconName: "chevronLeft"
-                text: page.sourceOverride.length > 0 ? qsTr("Back to drives") : qsTr("Back to drive details")
+                text: qsTr("Back")
                 enabled: !page.tools.imageRunning
                 onClicked: page.StackView.view.pop()
             }

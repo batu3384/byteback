@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QObject>
 #include <QProcess>
 #include <QSettings>
@@ -97,15 +98,25 @@ public:
         return fi.exists() && fi.isFile();
     }
 
+    void setInstanceLock(QLockFile* lock) { instanceLock_ = lock; }
+
     Q_INVOKABLE bool relaunchAsAdministrator()
     {
 #ifdef _WIN32
         const QString exe = QCoreApplication::applicationFilePath();
         const std::wstring exeW = exe.toStdWString();
+        // Release single-instance lock before spawning the elevated child so
+        // the elevated instance does not exit immediately seeing our lock.
+        if (instanceLock_) {
+            instanceLock_->unlock();
+        }
         HINSTANCE h = ShellExecuteW(nullptr, L"runas", exeW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<intptr_t>(h) > 32) {
             QCoreApplication::quit();
             return true;
+        }
+        if (instanceLock_) {
+            instanceLock_->tryLock(100);
         }
         return false;
 #elif defined(Q_OS_LINUX)
@@ -134,6 +145,7 @@ private:
     QSettings settings_;
     QString themeMode_;
     bool expertMode_ = false;
+    QLockFile* instanceLock_ = nullptr;
 };
 
 } // namespace byteback::shell

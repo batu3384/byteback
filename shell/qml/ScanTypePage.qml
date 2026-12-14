@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import "Format.js" as Format
 import "Theme.js" as Theme
 
@@ -22,14 +23,24 @@ Item {
     readonly property bool needsAcknowledgement: page.isSsd !== 0
     property bool acknowledged: !page.needsAcknowledgement
     property bool showSecret: false
+    property bool manualVeraCrypt: false
+    property string veraKeyfilePath: ""
+    property string bekKeyfilePath: ""
+    property bool clearKeySelected: false
     property int effectiveEncryption: page.encryption
     property var selectedStart: -1
     property var selectedLength: 0
     readonly property bool encryptionProbing: (page.scan && page.scan.encryptionProbing === true)
-    readonly property bool needsSecret: page.effectiveEncryption > 0
-    readonly property bool canStart: page.acknowledged && !page.encryptionProbing && (!page.needsSecret || secretField.text.length > 0)
+    readonly property bool needsSecret: page.effectiveEncryption > 0 || page.manualVeraCrypt
+    readonly property bool hasUnlockInput: secretField.text.length > 0 ||
+                                           page.bekKeyfilePath.length > 0 ||
+                                           page.clearKeySelected ||
+                                           ((page.manualVeraCrypt || page.effectiveEncryption === 5) && page.veraKeyfilePath.length > 0)
+    readonly property bool canStart: page.acknowledged && !page.encryptionProbing && (!page.needsSecret || page.hasUnlockInput)
     readonly property string driveHealth: (page.scan && page.scan.health && page.scan.health.health) ? page.scan.health.health : ""
-    readonly property bool healthUnhealthy: page.driveHealth === "Bad" || page.driveHealth === "Warning"
+    readonly property int driveHealthVerdict: (page.scan && page.scan.health && page.scan.health.verdict) ? page.scan.health.verdict : 0
+    readonly property bool healthUnhealthy: page.driveHealthVerdict === 2 || page.driveHealthVerdict === 3 ||
+                                            (page.driveHealthVerdict === 0 && (page.driveHealth === "Bad" || page.driveHealth === "Warning"))
     readonly property bool infoLoading: (page.scan && page.scan.driveInfoLoading === true)
     readonly property bool lostSearching: (page.scan && page.scan.tools && page.scan.tools.lostSearching === true)
     readonly property int lostProgress: (page.scan && page.scan.tools && page.scan.tools.lostProgress) ? page.scan.tools.lostProgress : 0
@@ -70,6 +81,7 @@ Item {
         function onEncryptionProbeChanged() {
             if (!page.scan.encryptionProbing) {
                 page.effectiveEncryption = page.scan.probedEncryption
+                if (page.effectiveEncryption > 0) page.manualVeraCrypt = false
             }
         }
     }
@@ -80,13 +92,53 @@ Item {
         }
     }
 
+    FileDialog {
+        id: bekFileDialog
+        title: qsTr("Choose a BitLocker startup key file (.BEK)")
+        nameFilters: [qsTr("BitLocker key files (*.BEK *.bek)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan && page.scan.localPath) {
+                page.bekKeyfilePath = page.scan.localPath(selectedFile)
+                page.clearKeySelected = false
+                secretField.text = ""
+            }
+        }
+    }
+
+    FileDialog {
+        id: veraKeyfileDialog
+        title: qsTr("Choose a VeraCrypt keyfile")
+        nameFilters: [qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan && page.scan.localPath) {
+                page.veraKeyfilePath = page.scan.localPath(selectedFile)
+            }
+        }
+    }
+
     function startSearch(deep) {
         if (page.scan && page.scan.tools && page.scan.tools.lostSearching) {
             page.scan.tools.stopLostSearch()
         }
-        page.scan.startScan(page.driveId, deep, secretField.text,
-                            page.selectedStart, page.selectedLength, page.driveLabel)
+        var explicitEnc = (page.manualVeraCrypt && page.effectiveEncryption <= 0) ? 5 : 0
+        var finalSecret = secretField.text
+        if (page.effectiveEncryption === 1) {
+            if (page.clearKeySelected) finalSecret = "__CLEARKEY__"
+            else if (page.bekKeyfilePath.length > 0) finalSecret = page.bekKeyfilePath
+        }
+        if (page.manualVeraCrypt || page.effectiveEncryption === 5) {
+            var sep = "\u001f"
+            var pimText = veraPimField.text.trim()
+            if (pimText.length > 0) finalSecret += sep + "pim=" + pimText
+            if (page.veraKeyfilePath.length > 0) finalSecret += sep + "keyfile=" + page.veraKeyfilePath
+        }
+        page.scan.startScan(page.driveId, deep, finalSecret,
+                            page.selectedStart, page.selectedLength, page.driveLabel, explicitEnc)
         secretField.text = ""
+        veraPimField.text = ""
+        page.veraKeyfilePath = ""
+        page.bekKeyfilePath = ""
+        page.clearKeySelected = false
         page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
     }
 
@@ -166,7 +218,7 @@ Item {
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
-                border.color: page.tokens.warningBorder
+                border.color: page.driveHealthVerdict === 3 ? page.tokens.dangerBorder : page.tokens.warningBorder
 
                 Row {
                     id: healthRow
@@ -182,7 +234,7 @@ Item {
                         height: 8
                         radius: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
+                        color: page.driveHealthVerdict === 3 ? page.tokens.danger : page.tokens.warning
                     }
 
                     Text {
@@ -316,6 +368,16 @@ Item {
 
                     Text {
                         width: parent.width
+                        visible: !page.infoLoading && page.scan && page.scan.partitionError && page.scan.partitionError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.warning
+                        textFormat: Text.PlainText
+                        text: qsTr("Partitions could not be listed (%1). You can still search the whole drive.").arg((page.scan && page.scan.partitionError) ? page.scan.partitionError : "")
+                    }
+
+                    Text {
+                        width: parent.width
                         visible: page.lostSearching || page.lostList.length > 0
                         font.pixelSize: Theme.fontSize.caption
                         color: page.tokens.textMuted
@@ -323,6 +385,47 @@ Item {
                         text: page.lostSearching
                               ? qsTr("Searching for missing partitions (%1%)…").arg(page.lostProgress)
                               : qsTr("%1 lost partition(s) added to the list above.").arg(page.lostList.length)
+                    }
+                }
+            }
+
+            // Opt-in VeraCrypt toggle (VeraCrypt volumes have no identifiable header)
+            Rectangle {
+                id: veraCryptCard
+                width: parent.width
+                height: visible ? veraCryptCol.implicitHeight + 24 : 0
+                visible: page.effectiveEncryption <= 0 && !page.encryptionProbing
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.manualVeraCrypt ? page.tokens.accentBorder : page.tokens.border
+
+                Column {
+                    id: veraCryptCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 4
+
+                    AppCheck {
+                        id: veraCryptToggle
+                        objectName: "veraCryptToggle"
+                        tokens: page.tokens
+                        checked: page.manualVeraCrypt
+                        text: qsTr("This drive or file is encrypted with VeraCrypt")
+                        onToggled: page.manualVeraCrypt = checked
+                    }
+
+                    Text {
+                        width: parent.width
+                        leftPadding: 27
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("VeraCrypt volumes have no visible header, so select this option manually to enter your password.")
                     }
                 }
             }
@@ -364,7 +467,9 @@ Item {
                             font.bold: true
                             color: page.tokens.text
                             textFormat: Text.PlainText
-                            text: qsTr("This drive or partition is encrypted. Enter its password to scan it.")
+                            text: (page.manualVeraCrypt && page.effectiveEncryption <= 0)
+                                  ? qsTr("Enter your VeraCrypt volume password to unlock and scan it.")
+                                  : qsTr("This drive or partition is encrypted. Enter its password to scan it.")
                         }
                     }
 
@@ -393,6 +498,93 @@ Item {
                             iconName: "eye"
                             text: page.showSecret ? qsTr("Hide") : qsTr("Show")
                             onClicked: page.showSecret = !page.showSecret
+                        }
+                    }
+
+                    // BitLocker .BEK startup keyfile & Clear-Key unlock shortcuts
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+                        visible: page.effectiveEncryption === 1
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "folder"
+                            text: qsTr("Use startup key file (.BEK)")
+                            onClicked: bekFileDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "unlock"
+                            text: qsTr("Unlock suspended protection (Clear Key)")
+                            onClicked: {
+                                page.clearKeySelected = true
+                                page.bekKeyfilePath = ""
+                                secretField.text = ""
+                            }
+                        }
+
+                        StatusBadge {
+                            visible: page.clearKeySelected || page.bekKeyfilePath.length > 0
+                            text: page.clearKeySelected
+                                  ? qsTr("Clear Key active")
+                                  : qsTr("Key file: %1").arg(page.bekKeyfilePath.split(/[\\/]/).pop())
+                            bgColor: page.tokens.successSurface
+                            fgColor: page.tokens.success
+                        }
+
+                        AppButton {
+                            visible: page.clearKeySelected || page.bekKeyfilePath.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "x"
+                            text: qsTr("Clear")
+                            onClicked: {
+                                page.clearKeySelected = false
+                                page.bekKeyfilePath = ""
+                            }
+                        }
+                    }
+
+                    // Optional VeraCrypt PIM and Keyfile inputs
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+                        visible: page.manualVeraCrypt || page.effectiveEncryption === 5
+
+                        AppField {
+                            id: veraPimField
+                            tokens: page.tokens
+                            width: 140
+                            placeholderText: qsTr("PIM (optional)")
+                            Accessible.name: qsTr("VeraCrypt PIM")
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "file"
+                            text: page.veraKeyfilePath.length > 0 ? qsTr("Change keyfile") : qsTr("Add keyfile (optional)")
+                            onClicked: veraKeyfileDialog.open()
+                        }
+
+                        Text {
+                            visible: page.veraKeyfilePath.length > 0
+                            height: 32
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideMiddle
+                            width: Math.min(260, parent.width)
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: page.veraKeyfilePath
                         }
                     }
                 }

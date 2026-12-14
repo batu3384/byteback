@@ -1,7 +1,12 @@
 #include "drives_model.h"
 
+#include <QMap>
+#include <QRegularExpression>
+#include <QStorageInfo>
+#include <QStringList>
 #include <QtConcurrent/QtConcurrent>
 
+#include "api/api_common.h"
 #include "byteback_api.h"
 #include "diagnostics.h"
 
@@ -59,6 +64,72 @@ DrivesModel::EnumerationResult DrivesModel::enumerateDrives()
         } else if (count != static_cast<int>(result.rows.size())) {
             result.error = QStringLiteral("drive enumeration count mismatch");
             result.rows.clear();
+        } else {
+            // Map mounted Windows drive letters/labels (e.g. "C: (Windows), D:")
+            // onto their backing physical drive rows so users can identify disks
+            // without guessing from raw hardware model strings alone.
+            QMap<int, QStringList> diskVolumes;
+            for (const QStorageInfo& vol : QStorageInfo::mountedVolumes()) {
+                if (!vol.isValid() || !vol.isReady()) continue;
+                const QString root = vol.rootPath();
+                if (root.isEmpty()) continue;
+                const QByteArray utf8 = root.toUtf8();
+                const std::string canonical = byteback::api::canonicalizeExistingDir(
+                    std::string(utf8.constData(), static_cast<size_t>(utf8.size())));
+                if (canonical.empty()) continue;
+                const auto disks = byteback::api::destDiskNumbers(canonical);
+                if (!disks.has_value()) continue;
+                QString tag = root;
+                if (tag.endsWith(QLatin1Char('/')) || tag.endsWith(QLatin1Char('\\'))) {
+                    tag.chop(1);
+                }
+                const QString volName = vol.name().trimmed();
+                if (!volName.isEmpty()) {
+                    tag = QStringLiteral("%1 (%2)").arg(tag, volName);
+                }
+                for (int diskNum : *disks) {
+                    if (!diskVolumes[diskNum].contains(tag)) {
+                        diskVolumes[diskNum].append(tag);
+                    }
+                }
+            }
+            static const QRegularExpression kWinPhys(QStringLiteral("PhysicalDrive(\\d+)$"),
+                                                     QRegularExpression::CaseInsensitiveOption);
+            for (DriveRow& row : result.rows) {
+                const QRegularExpressionMatch m = kWinPhys.match(row.driveId);
+                if (m.hasMatch()) {
+                    const int diskNum = m.captured(1).toInt();
+                    const auto it = diskVolumes.constFind(diskNum);
+                    if (it != diskVolumes.constEnd() && !it.value().isEmpty()) {
+                        row.mountedVolumes = it.value().join(QStringLiteral(", "));
+                    }
+                }
+            }
+
+            // Append discovered iOS local backups, connected Android devices, and iSCSI/SMB sources
+            // (avoiding duplicates when an iSCSI LUN is already listed as PhysicalDriveN).
+            bb_list_mobile_sources([](const bb_drive_info* src, void* user) {
+                auto* rows = static_cast<QVector<DriveRow>*>(user);
+                const QString id = QString::fromUtf8(src->id);
+                for (const DriveRow& existing : *rows) {
+                    if (existing.driveId.compare(id, Qt::CaseInsensitive) == 0) return;
+                }
+                DriveRow row;
+                row.driveId = id;
+                row.label = QString::fromUtf8(src->label);
+                row.sizeBytes = src->size_bytes;
+                row.isRemovable = src->is_removable != 0;
+                row.isSystem = false;
+                row.isSsd = src->is_ssd;
+                if (id.startsWith(QStringLiteral("iosbackup:"), Qt::CaseInsensitive)) {
+                    row.mountedVolumes = QStringLiteral("iOS Backup");
+                } else if (id.startsWith(QStringLiteral("android-"), Qt::CaseInsensitive)) {
+                    row.mountedVolumes = QStringLiteral("Android");
+                } else if (id.startsWith(QStringLiteral("\\\\"))) {
+                    row.mountedVolumes = QStringLiteral("Network");
+                }
+                rows->push_back(std::move(row));
+            }, &result.rows);
         }
     } catch (...) {
         result.error = QStringLiteral("drive enumeration failed unexpectedly");
@@ -120,6 +191,8 @@ QVariant DrivesModel::data(const QModelIndex& index, int role) const
         return row.isSystem;
     case IsSsdRole:
         return row.isSsd;
+    case MountedVolumesRole:
+        return row.mountedVolumes;
     default:
         return {};
     }
@@ -133,7 +206,8 @@ QHash<int, QByteArray> DrivesModel::roleNames() const
         {SizeBytesRole, "sizeBytes"},
         {IsRemovableRole, "isRemovable"},
         {IsSystemRole, "isSystem"},
-        {IsSsdRole, "isSsd"}
+        {IsSsdRole, "isSsd"},
+        {MountedVolumesRole, "mountedVolumes"}
     };
 }
 

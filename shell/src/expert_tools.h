@@ -39,6 +39,21 @@ struct RemoteProbeOutcome {
     QString error;
 };
 
+struct VssListOutcome {
+    QVariantList snapshots;
+    QString error;
+};
+
+struct MediaRepairOutcome {
+    bool ok = false;
+    QString message;
+};
+
+struct PartRepairOutcome {
+    QString json;
+    QString error;
+};
+
 // Expert tools that work on a source by id, without a scan session: a
 // signature search for lost partitions, disk imaging, and RAID layout checks.
 // All run off the GUI thread and report through properties.
@@ -77,6 +92,23 @@ class ExpertTools : public QObject
     Q_PROPERTY(bool ewfVerifying READ ewfVerifying NOTIFY ewfVerifyChanged)
     Q_PROPERTY(bool ewfVerifyOk READ ewfVerifyOk NOTIFY ewfVerifyChanged)
     Q_PROPERTY(QString ewfVerifyMessage READ ewfVerifyMessage NOTIFY ewfVerifyChanged)
+    Q_PROPERTY(QString nsrlPath READ nsrlPath NOTIFY nsrlChanged)
+    Q_PROPERTY(qulonglong nsrlCount READ nsrlCount NOTIFY nsrlChanged)
+    Q_PROPERTY(QString nsrlError READ nsrlError NOTIFY nsrlChanged)
+    Q_PROPERTY(bool efsLoaded READ efsLoaded NOTIFY efsChanged)
+    Q_PROPERTY(QString efsStatus READ efsStatus NOTIFY efsChanged)
+    Q_PROPERTY(QVariantList vssSnapshots READ vssSnapshots NOTIFY vssChanged)
+    Q_PROPERTY(bool vssLoading READ vssLoading NOTIFY vssChanged)
+    Q_PROPERTY(QString vssError READ vssError NOTIFY vssChanged)
+    Q_PROPERTY(bool repairRunning READ repairRunning NOTIFY mediaRepairChanged)
+    Q_PROPERTY(bool repairOk READ repairOk NOTIFY mediaRepairChanged)
+    Q_PROPERTY(QString repairMessage READ repairMessage NOTIFY mediaRepairChanged)
+    Q_PROPERTY(bool partRepairLoading READ partRepairLoading NOTIFY partRepairChanged)
+    Q_PROPERTY(QString partRepairJson READ partRepairJson NOTIFY partRepairChanged)
+    Q_PROPERTY(QString partRepairError READ partRepairError NOTIFY partRepairChanged)
+    Q_PROPERTY(QString partRepairStatus READ partRepairStatus NOTIFY partRepairChanged)
+    Q_PROPERTY(QString lastUndoBackupPath READ lastUndoBackupPath NOTIFY partRepairChanged)
+    Q_PROPERTY(QString winPeStatus READ winPeStatus NOTIFY winPeChanged)
 
 public:
     explicit ExpertTools(QObject* parent = nullptr);
@@ -111,6 +143,23 @@ public:
     bool ewfVerifying() const;
     bool ewfVerifyOk() const;
     QString ewfVerifyMessage() const;
+    QString nsrlPath() const;
+    qulonglong nsrlCount() const;
+    QString nsrlError() const;
+    bool efsLoaded() const;
+    QString efsStatus() const;
+    QVariantList vssSnapshots() const;
+    bool vssLoading() const;
+    QString vssError() const;
+    bool repairRunning() const;
+    bool repairOk() const;
+    QString repairMessage() const;
+    bool partRepairLoading() const;
+    QString partRepairJson() const;
+    QString partRepairError() const;
+    QString partRepairStatus() const { return partRepairStatus_; }
+    QString lastUndoBackupPath() const { return lastUndoBackupPath_; }
+    QString winPeStatus() const;
 
     // Reads the layout of a RAID set from its member sources (2 to 16). Detection only.
     Q_INVOKABLE void detectRaid(const QStringList& sources);
@@ -128,7 +177,33 @@ public:
 
     // Images the source to destPath (a new file). ewf selects the E01 format.
     Q_INVOKABLE void startImage(const QString& sourceId, const QString& destPath, bool ewf,
-                                bool allowResume = true, bool reversePass = false, int maxRetries = 0);
+                                bool allowResume = true, bool reversePass = false, int maxRetries = 0,
+                                int readTimeoutMs = 0, qulonglong splitSizeBytes = 0,
+                                int ewfCompression = 0, const QString& caseNumber = QString(),
+                                const QString& evidenceNumber = QString(),
+                                const QString& examiner = QString(),
+                                const QString& notes = QString());
+    // Sector-for-sector disk-to-disk clone to another physical drive.
+    Q_INVOKABLE void startDiskClone(const QString& sourceId, const QString& targetDriveId,
+                                    int readTimeoutMs = 0);
+    // Non-destructive JSON partition table repair plan preview, verified apply, and undo restore.
+    Q_INVOKABLE void previewPartitionRepair(const QString& sourceId);
+    Q_INVOKABLE void applyPartitionRepair(const QString& sourceId, const QString& planJson,
+                                          const QString& undoBackupPath);
+    Q_INVOKABLE void restorePartitionUndo(const QString& sourceId, const QString& undoBackupPath);
+    // NSRL known-good MD5 database filter.
+    Q_INVOKABLE void loadNsrlDb(const QString& path);
+    Q_INVOKABLE void clearNsrlDb();
+    // NTFS EFS .PFX certificate loader.
+    Q_INVOKABLE void loadEfsPfx(const QString& pfxPath, const QString& password);
+    Q_INVOKABLE void clearEfsPfx();
+    // Live + offline raw VSS Shadow Copy snapshot enumeration.
+    Q_INVOKABLE void loadVssSnapshots(const QString& sourceId);
+    // Standalone corrupt photo/video repair with optional donor reference.
+    Q_INVOKABLE void repairMediaFile(const QString& corruptPath, const QString& referencePath,
+                                     const QString& outputPath);
+    // Launches scripts/build-winpe-usb.ps1 elevated (UAC) to build a WinPE ISO or USB.
+    Q_INVOKABLE void launchWinPeBuilder(const QString& targetPath, bool isUsb = false);
     // Polls the live rescue snapshot into the image heatmap properties.
     Q_INVOKABLE void refreshImageHeatmap();
     Q_INVOKABLE bool hasPartialImage(const QString& destPath) const;
@@ -151,6 +226,12 @@ signals:
     void raidPreviewChanged();
     void remoteProbeChanged();
     void ewfVerifyChanged();
+    void nsrlChanged();
+    void efsChanged();
+    void vssChanged();
+    void mediaRepairChanged();
+    void partRepairChanged();
+    void winPeChanged();
 
 private:
     static int lostContinue(uint64_t current, uint64_t total, void* user);
@@ -205,6 +286,30 @@ private:
     int remoteGeneration_ = 0;
     QFuture<RemoteProbeOutcome> remoteFuture_;
     QFuture<EwfVerifyOutcome> ewfVerifyFuture_;
+    QString nsrlPath_;
+    qulonglong nsrlCount_ = 0;
+    QString nsrlError_;
+    bool efsLoaded_ = false;
+    QString efsStatus_;
+    QVariantList vssSnapshots_;
+    bool vssLoading_ = false;
+    QString vssError_;
+    int vssGeneration_ = 0;
+    QFuture<VssListOutcome> vssFuture_;
+    bool repairRunning_ = false;
+    bool repairOk_ = false;
+    QString repairMessage_;
+    int repairGeneration_ = 0;
+    QFuture<MediaRepairOutcome> repairFuture_;
+    bool partRepairLoading_ = false;
+    QString partRepairJson_;
+    QString partRepairError_;
+    QString partRepairStatus_;
+    QString lastUndoBackupPath_;
+    int partRepairGeneration_ = 0;
+    QFuture<PartRepairOutcome> partRepairFuture_;
+    QFuture<MediaRepairOutcome> partApplyFuture_;
+    QString winPeStatus_;
 };
 
 #endif // BYTEBACK_EXPERT_TOOLS_H

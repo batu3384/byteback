@@ -91,14 +91,18 @@ ApplicationWindow {
 
     function navigateExpertDrive() {
         if (window.operationActive || !window.hasSource || window.activeSection === "driveDetails") return
+        var swapSibling = stack.currentItem && (stack.currentItem.navSection === "driveDetails" || stack.currentItem.navSection === "imaging")
         window.activeSection = "driveDetails"
-        stack.push(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
+        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
+        else stack.push(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
     }
 
     function navigateExpertImage() {
         if (window.operationActive || !window.hasSource || window.activeSection === "imaging") return
+        var swapSibling = stack.currentItem && (stack.currentItem.navSection === "driveDetails" || stack.currentItem.navSection === "imaging")
         window.activeSection = "imaging"
-        stack.push(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
+        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
+        else stack.push(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
     }
 
     DrivesModel {

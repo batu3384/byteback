@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import "Format.js" as Format
 import "Theme.js" as Theme
 
@@ -15,9 +16,16 @@ Item {
     )
     readonly property var parts: page.scan.partitions
     readonly property var health: page.scan.health
+    readonly property var healthAttributes: page.health.attributes || []
     readonly property bool healthLoaded: page.health.model !== undefined || page.health.error !== undefined || page.health.valid !== undefined
     readonly property bool healthFailed: page.health.error !== undefined || page.health.valid === false
     readonly property string healthStatus: (page.health.health || "").toString()
+    property string customSigError: ""
+    property string repairCorruptPath: ""
+    property string repairRefPath: ""
+    property string repairOutPath: ""
+    property string efsPfxPath: ""
+    property string pendingRestoreVersionPath: ""
     readonly property real totalSectors: {
         var end = 0
         for (var i = 0; i < page.parts.length; ++i)
@@ -32,8 +40,23 @@ Item {
         [qsTr("Reallocated sectors"), page.health.reallocatedSectors],
         [qsTr("Pending sectors"), page.health.pendingSectors],
         [qsTr("Solid state"), page.health.isSsd === 1 ? qsTr("Yes") : (page.health.isSsd === 0 ? qsTr("No") : qsTr("Unknown"))],
-        [qsTr("NVMe endurance used"), page.health.isNvme ? (page.health.percentageUsed >= 0 ? (page.health.percentageUsed + " %") : qsTr("Unknown")) : qsTr("Not an NVMe drive")]
+        [qsTr("NVMe endurance used"), page.health.isNvme ? (page.health.percentageUsed >= 0 ? (page.health.percentageUsed + " %") : qsTr("Unknown")) : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe critical warning"), page.health.isNvme ? page.formatHex(page.health.criticalWarning, 2) : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe available spare"), page.health.isNvme ? (page.health.availableSpare >= 0 ? (page.health.availableSpare + " %" + (page.health.availableSpareThreshold >= 0 ? (" / " + page.health.availableSpareThreshold + " %") : "")) : qsTr("Unknown")) : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe unsafe shutdowns"), page.health.isNvme ? page.health.unsafeShutdowns : qsTr("Not an NVMe drive")],
+        [qsTr("NVMe media errors"), page.health.isNvme ? page.health.mediaErrors : qsTr("Not an NVMe drive")],
+        [qsTr("Total bytes written"), Format.formatSize(page.health.totalBytesWritten || 0)]
     ] : []
+
+    function formatHex(value, width) {
+        var s = Number(value).toString(16).toUpperCase()
+        while (s.length < width) s = "0" + s
+        return "0x" + s
+    }
+
+    function smartNameWidth(width) {
+        return Math.max(70, width - 368)
+    }
 
     function healthBadgeBg() {
         var s = page.healthStatus.toLowerCase()
@@ -54,6 +77,93 @@ Item {
     Component.onCompleted: {
         page.scan.loadDriveInfo()
         if (page.scan.refreshForensicTelemetry) page.scan.refreshForensicTelemetry()
+    }
+
+    FileDialog {
+        id: customSigDialog
+        title: qsTr("Choose a custom signature JSON file")
+        nameFilters: [qsTr("JSON signature files (*.json)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan && page.scan.loadCustomSignatures) {
+                page.customSigError = page.scan.loadCustomSignatures(selectedFile)
+            }
+        }
+    }
+
+    FileDialog {
+        id: nsrlDialog
+        title: qsTr("Choose a NIST NSRL RDS hash database")
+        nameFilters: [qsTr("NSRL databases (*.txt *.csv *.sqlite *.db)"), qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.scan.tools) page.scan.tools.loadNsrlDb(p)
+        }
+    }
+
+    FileDialog {
+        id: efsPfxDialog
+        title: qsTr("Choose an NTFS EFS certificate (.PFX / .P12)")
+        nameFilters: [qsTr("PKCS#12 certificates (*.pfx *.p12)"), qsTr("All files (*)")]
+        onAccepted: {
+            page.efsPfxPath = page.scan.localPath(selectedFile)
+        }
+    }
+
+    FileDialog {
+        id: repairCorruptDialog
+        title: qsTr("Choose a corrupt photo or video file")
+        nameFilters: [qsTr("Media files (*.jpg *.jpeg *.png *.tif *.tiff *.dng *.cr2 *.nef *.arw *.mp4 *.mov *.m4v *.braw *.insv)"), qsTr("All files (*)")]
+        onAccepted: page.repairCorruptPath = page.scan.localPath(selectedFile)
+    }
+
+    FileDialog {
+        id: repairRefDialog
+        title: qsTr("Choose a healthy reference clip or photo from the same camera (optional)")
+        nameFilters: [qsTr("Media files (*.jpg *.jpeg *.mp4 *.mov *.m4v)"), qsTr("All files (*)")]
+        onAccepted: page.repairRefPath = page.scan.localPath(selectedFile)
+    }
+
+    FileDialog {
+        id: repairOutDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Save repaired media file as")
+        nameFilters: [qsTr("All files (*)")]
+        onAccepted: page.repairOutPath = page.scan.localPath(selectedFile)
+    }
+
+    FileDialog {
+        id: winPeIsoDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Save bootable WinPE rescue ISO as")
+        nameFilters: [qsTr("ISO disk image (*.iso)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0 && page.scan.tools) page.scan.tools.launchWinPeBuilder(p, false)
+        }
+    }
+
+    FolderDialog {
+        id: vaultFolderDialog
+        title: qsTr("Choose a folder to protect in Recovery Vault")
+        onAccepted: {
+            var p = page.scan.localPath(selectedFolder)
+            if (p.length > 0 && typeof healthVault !== "undefined" && healthVault) {
+                healthVault.addVaultFolder(p)
+            }
+        }
+    }
+
+    FolderDialog {
+        id: vaultRestoreDialog
+        title: qsTr("Choose destination folder to restore Vault version")
+        onAccepted: {
+            var dest = page.scan.localPath(selectedFolder)
+            if (dest.length > 0 && page.pendingRestoreVersionPath.length > 0 &&
+                typeof healthVault !== "undefined" && healthVault) {
+                healthVault.restoreVaultVersion(page.pendingRestoreVersionPath, dest)
+                page.pendingRestoreVersionPath = ""
+            }
+        }
     }
 
     ScrollView {
@@ -420,6 +530,129 @@ Item {
                             }
                         }
                     }
+
+                    Column {
+                        id: smartAttrTable
+                        width: parent.width
+                        visible: page.healthAttributes.length > 0
+                        height: visible ? implicitHeight : 0
+                        spacing: 4
+
+                        Text {
+                            font.pixelSize: Theme.fontSize.caption
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("SMART attributes")
+                        }
+
+                        Row {
+                            x: 8
+                            width: parent.width - 16
+                            spacing: 6
+
+                            Text {
+                                width: 34
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("ID")
+                            }
+                            Text {
+                                width: page.smartNameWidth(parent.width)
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Attribute")
+                            }
+                            Text {
+                                width: 100
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Value / worst / threshold")
+                            }
+                            Text {
+                                width: 100
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Raw")
+                            }
+                            Text {
+                                width: 110
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Flags")
+                            }
+                        }
+
+                        Repeater {
+                            model: page.healthAttributes
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: smartAttrTable.width
+                                height: 30
+                                radius: 6
+                                color: page.tokens.surfaceElevated
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 8
+                                    spacing: 6
+
+                                    Text {
+                                        width: 34
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.idHex
+                                    }
+                                    Text {
+                                        width: page.smartNameWidth(parent.width)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.name
+                                    }
+                                    Text {
+                                        width: 100
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: modelData.value + " / " + modelData.worst + " / " + modelData.threshold
+                                    }
+                                    Text {
+                                        width: 100
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: String(modelData.rawValue)
+                                    }
+                                    Text {
+                                        width: 110
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: (modelData.preFailure ? qsTr("Pre-failure") : qsTr("Advisory")) + " · " + page.formatHex(modelData.flags, 4)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -532,6 +765,646 @@ Item {
                             textFormat: Text.PlainText
                             text: (modelData.timestamp > 0 ? new Date(modelData.timestamp * 1000).toISOString() : "—") +
                                   "  [" + (modelData.action || "event") + "]  " + (modelData.filename || "")
+                        }
+                    }
+                }
+            }
+
+            // Custom File Signature Catalog Card
+            Rectangle {
+                width: parent.width
+                height: sigCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: sigCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 8
+
+                    Row {
+                        spacing: 8
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.heading
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("File signature catalog")
+                        }
+
+                        StatusBadge {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("%1 formats · %2 signatures")
+                                  .arg(page.scan.uniqueSignatureFormats || 0)
+                                  .arg(page.scan.activeSignatureCount || 0)
+                            bgColor: page.tokens.surfaceElevated
+                            fgColor: page.tokens.accent
+                            borderColor: page.tokens.borderSubtle
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: page.scan.customSignaturePath && page.scan.customSignaturePath.length > 0
+                              ? qsTr("Custom overlay active: %1").arg(page.scan.customSignaturePath)
+                              : qsTr("Load an additional JSON signature file to carve proprietary or custom binary formats.")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "code"
+                            text: qsTr("Load custom signatures (.json)")
+                            onClicked: customSigDialog.open()
+                        }
+
+                        AppButton {
+                            visible: page.scan.customSignaturePath && page.scan.customSignaturePath.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "x"
+                            text: qsTr("Clear overlay")
+                            onClicked: {
+                                page.customSigError = ""
+                                page.scan.clearCustomSignatures()
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.customSigError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.customSigError
+                    }
+                }
+            }
+
+            // Volume Shadow Copies (Live + Offline Raw VSS) Card
+            Rectangle {
+                width: parent.width
+                height: vssCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: vssCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 8
+
+                    Row {
+                        spacing: 8
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.heading
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Volume Shadow Copies (VSS)")
+                        }
+
+                        StatusBadge {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("%1 snapshot(s)").arg(page.scan.tools.vssSnapshots.length)
+                            bgColor: page.tokens.surfaceMuted
+                            fgColor: page.tokens.textMuted
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("Enumerates live Windows VSS snapshots and offline raw on-disk VSS shadow stores from disk images.")
+                    }
+
+                    AppButton {
+                        tokens: page.tokens
+                        variant: "secondary"
+                        compact: true
+                        iconName: "layers"
+                        text: page.scan.tools.vssLoading ? qsTr("Scanning VSS…") : qsTr("Discover VSS snapshots")
+                        enabled: !page.scan.tools.vssLoading
+                        onClicked: page.scan.tools.loadVssSnapshots(page.scan.sourceId)
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools.vssError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.scan.tools.vssError
+                    }
+
+                    Repeater {
+                        model: page.scan.tools.vssSnapshots
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: vssCol.width
+                            height: 36
+                            radius: 6
+                            color: page.tokens.surfaceElevated
+
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 8
+                                spacing: 8
+
+                                Text {
+                                    width: Math.max(80, parent.width - 130)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    elide: Text.ElideMiddle
+                                    font.family: "Consolas"
+                                    font.pixelSize: Theme.fontSize.micro
+                                    color: page.tokens.textSecondary
+                                    textFormat: Text.PlainText
+                                    text: (modelData.offlineRaw ? "[RAW-VSS] " : "[LIVE-VSS] ") +
+                                          "#" + modelData.index + "  " + modelData.id + "  " +
+                                          Format.formatSize(modelData.sizeBytes || 0) + "  " + modelData.devicePath
+                                }
+
+                                AppButton {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    tokens: page.tokens
+                                    variant: "secondary"
+                                    compact: true
+                                    iconName: "play"
+                                    text: qsTr("Scan snapshot")
+                                    enabled: (modelData.devicePath || "").length > 0
+                                    onClicked: {
+                                        var lbl = (modelData.offlineRaw ? "RAW-VSS #" : "VSS #") + modelData.index
+                                        page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
+                                            scan: page.scan,
+                                            driveId: modelData.devicePath,
+                                            driveLabel: lbl,
+                                            isSsd: 0,
+                                            encryption: 0
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // NSRL Hash Filter & NTFS EFS Certificate Card
+            Rectangle {
+                width: parent.width
+                height: forensicAuthCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: forensicAuthCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.heading
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("NSRL hash filter & NTFS EFS decryption")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "shield"
+                            text: qsTr("Load NSRL hash set")
+                            onClicked: nsrlDialog.open()
+                        }
+
+                        AppButton {
+                            visible: page.scan.tools.nsrlPath.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "x"
+                            text: qsTr("Clear NSRL")
+                            onClicked: page.scan.tools.clearNsrlDb()
+                        }
+
+                        StatusBadge {
+                            visible: page.scan.tools.nsrlCount > 0
+                            text: qsTr("%1 known-good hashes").arg(page.scan.tools.nsrlCount)
+                            bgColor: page.tokens.successSurface
+                            fgColor: page.tokens.success
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools.nsrlError.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.scan.tools.nsrlError
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "lock"
+                            text: page.efsPfxPath.length > 0 ? qsTr("Change .PFX") : qsTr("Select EFS .PFX certificate")
+                            onClicked: efsPfxDialog.open()
+                        }
+
+                        AppField {
+                            id: efsPasswordField
+                            tokens: page.tokens
+                            width: 180
+                            echoMode: TextInput.Password
+                            placeholderText: qsTr(".PFX password")
+                            Accessible.name: qsTr("EFS certificate password")
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "primary"
+                            compact: true
+                            text: qsTr("Load EFS key")
+                            enabled: page.efsPfxPath.length > 0
+                            onClicked: page.scan.tools.loadEfsPfx(page.efsPfxPath, efsPasswordField.text)
+                        }
+
+                        AppButton {
+                            visible: page.scan.tools.efsLoaded
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: qsTr("Clear EFS")
+                            onClicked: {
+                                page.efsPfxPath = ""
+                                efsPasswordField.text = ""
+                                page.scan.tools.clearEfsPfx()
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools.efsStatus.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.scan.tools.efsLoaded ? page.tokens.success : page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.scan.tools.efsStatus
+                    }
+                }
+            }
+
+            // Standalone Corrupt Photo / Video Repair Card
+            Rectangle {
+                width: parent.width
+                height: mediaRepairCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: mediaRepairCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 8
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.heading
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("Standalone corrupt photo & video repair")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("Repairs unplayable MP4/MOV/BRAW/INSV clips and damaged JPEG/PNG/TIFF/RAW images. Optionally provide a healthy sample from the same camera.")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            text: page.repairCorruptPath.length > 0 ? qsTr("Corrupt file selected") : qsTr("1. Corrupt file")
+                            onClicked: repairCorruptDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            text: page.repairRefPath.length > 0 ? qsTr("Reference selected") : qsTr("2. Healthy sample (optional)")
+                            onClicked: repairRefDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            text: page.repairOutPath.length > 0 ? qsTr("Output selected") : qsTr("3. Output path")
+                            onClicked: repairOutDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "primary"
+                            compact: true
+                            iconName: "sparkles"
+                            text: page.scan.tools.repairRunning ? qsTr("Repairing…") : qsTr("Repair file")
+                            enabled: !page.scan.tools.repairRunning && page.repairCorruptPath.length > 0 && page.repairOutPath.length > 0
+                            onClicked: page.scan.tools.repairMediaFile(page.repairCorruptPath, page.repairRefPath, page.repairOutPath)
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools.repairMessage.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.scan.tools.repairOk ? page.tokens.success : page.tokens.danger
+                        textFormat: Text.PlainText
+                        text: page.scan.tools.repairMessage
+                    }
+                }
+            }
+
+            // WinPE Bootable Rescue Media & Background SMART / Recovery Vault Protection Card
+            Rectangle {
+                width: parent.width
+                height: protectCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: protectCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Text {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSize.heading
+                        font.bold: true
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: qsTr("WinPE rescue media, SMART monitor & Recovery Vault")
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "disc"
+                            text: qsTr("Build WinPE rescue ISO")
+                            onClicked: winPeIsoDialog.open()
+                        }
+
+                        AppField {
+                            id: winPeUsbField
+                            tokens: page.tokens
+                            width: 110
+                            placeholderText: qsTr("USB (e.g. E:)")
+                            Accessible.name: qsTr("WinPE USB drive letter")
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "drive"
+                            text: qsTr("Build WinPE USB")
+                            enabled: winPeUsbField.text.trim().length > 0
+                            onClicked: if (page.scan.tools) page.scan.tools.launchWinPeBuilder(winPeUsbField.text.trim(), true)
+                        }
+
+                        AppCheck {
+                            tokens: page.tokens
+                            checked: (typeof healthVault !== "undefined" && healthVault) ? healthVault.smartMonitorEnabled : false
+                            text: qsTr("Background SMART alerts")
+                            onToggled: if (typeof healthVault !== "undefined" && healthVault) healthVault.smartMonitorEnabled = checked
+                        }
+
+                        AppCheck {
+                            tokens: page.tokens
+                            checked: (typeof healthVault !== "undefined" && healthVault) ? healthVault.vaultEnabled : false
+                            text: qsTr("Recovery Vault guard")
+                            onToggled: if (typeof healthVault !== "undefined" && healthVault) healthVault.vaultEnabled = checked
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            compact: true
+                            iconName: "folder"
+                            text: qsTr("Protect folder")
+                            onClicked: vaultFolderDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: qsTr("Open vault (%1)").arg((typeof healthVault !== "undefined" && healthVault) ? healthVault.vaultFileCount : 0)
+                            onClicked: if (typeof healthVault !== "undefined" && healthVault) healthVault.openVaultFolder()
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.scan.tools.winPeStatus.length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: page.scan.tools.winPeStatus
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: (typeof healthVault !== "undefined" && healthVault && healthVault.vaultLastEvent.length > 0)
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: (typeof healthVault !== "undefined" && healthVault) ? healthVault.vaultLastEvent : ""
+                    }
+
+                    Column {
+                        width: parent.width
+                        visible: (typeof healthVault !== "undefined" && healthVault && healthVault.vaultFolders.length > 0)
+                        spacing: 4
+
+                        Text {
+                            width: parent.width
+                            font.pixelSize: Theme.fontSize.caption
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Protected folders")
+                        }
+
+                        Repeater {
+                            model: (typeof healthVault !== "undefined" && healthVault) ? healthVault.vaultFolders : []
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: protectCol.width
+                                height: 32
+                                radius: 6
+                                color: page.tokens.surfaceElevated
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 8
+
+                                    Text {
+                                        width: Math.max(80, parent.width - 90)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideMiddle
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: String(modelData)
+                                    }
+
+                                    AppButton {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        tokens: page.tokens
+                                        variant: "ghost"
+                                        compact: true
+                                        text: qsTr("Remove")
+                                        onClicked: if (typeof healthVault !== "undefined" && healthVault) healthVault.removeVaultFolder(String(modelData))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Column {
+                        width: parent.width
+                        visible: (typeof healthVault !== "undefined" && healthVault && healthVault.vaultVersions.length > 0)
+                        spacing: 4
+
+                        Text {
+                            width: parent.width
+                            font.pixelSize: Theme.fontSize.caption
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Recent immutable Vault versions")
+                        }
+
+                        Repeater {
+                            model: (typeof healthVault !== "undefined" && healthVault) ? healthVault.vaultVersions.slice(0, 20) : []
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: protectCol.width
+                                height: 32
+                                radius: 6
+                                color: page.tokens.surfaceElevated
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 8
+
+                                    Text {
+                                        width: Math.max(80, parent.width - 96)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideMiddle
+                                        font.family: "Consolas"
+                                        font.pixelSize: Theme.fontSize.micro
+                                        color: page.tokens.textSecondary
+                                        textFormat: Text.PlainText
+                                        text: (modelData.savedAt || "") + "  " + (modelData.fileName || "") +
+                                              "  (" + Format.formatSize(modelData.sizeBytes || 0) + ")"
+                                    }
+
+                                    AppButton {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        tokens: page.tokens
+                                        variant: "secondary"
+                                        compact: true
+                                        text: qsTr("Restore")
+                                        enabled: (modelData.versionPath || "").length > 0
+                                        onClicked: {
+                                            page.pendingRestoreVersionPath = modelData.versionPath
+                                            vaultRestoreDialog.open()
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

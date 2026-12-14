@@ -26,7 +26,20 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <objbase.h>
+#include <mmsystem.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mfreadwrite.h>
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
 #endif
 
 // The shell is built in-tree against byteback-core. Reuse the facade's exact
@@ -210,6 +223,9 @@ QString formatHexLines(const QByteArray& buffer, qulonglong baseOffset)
 ScanController::ScanController(QObject* parent)
     : QObject(parent)
 {
+    recoveryFlushTimer_.setInterval(100);
+    connect(&recoveryFlushTimer_, &QTimer::timeout, this, &ScanController::flushRecoveryBatch);
+    refreshSignatureStats();
     refreshSessions();
     connect(&resultsModel_, &ResultsModel::selectionChanged,
             this, &ScanController::selectedTotalBytesChanged);
@@ -287,6 +303,42 @@ bool ScanController::isElevated() const
 }
 
 bool ScanController::signaturesLoaded() const { return signaturesLoaded_; }
+int ScanController::activeSignatureCount() const { return activeSignatureCount_; }
+int ScanController::uniqueSignatureFormats() const { return uniqueSignatureFormats_; }
+QString ScanController::customSignaturePath() const { return customSignaturePath_; }
+
+void ScanController::refreshSignatureStats()
+{
+    uint32_t total = 0, active = 0, uniqueExt = 0;
+    if (bb_signature_stats(&total, &active, &uniqueExt) == 0) {
+        activeSignatureCount_ = static_cast<int>(active);
+        uniqueSignatureFormats_ = static_cast<int>(uniqueExt);
+    }
+}
+
+QString ScanController::loadCustomSignatures(const QUrl& fileUrl)
+{
+    const QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    if (path.trimmed().isEmpty()) {
+        return tr("Choose a JSON signature file.");
+    }
+    const QByteArray utf8 = path.toUtf8();
+    if (bb_set_signature_overlay(utf8.constData()) != 0) {
+        return QString::fromUtf8(bb_last_error());
+    }
+    customSignaturePath_ = path;
+    refreshSignatureStats();
+    emit signaturesChanged();
+    return QString();
+}
+
+void ScanController::clearCustomSignatures()
+{
+    bb_set_signature_overlay(nullptr);
+    customSignaturePath_.clear();
+    refreshSignatureStats();
+    emit signaturesChanged();
+}
 qulonglong ScanController::bytesScanned() const { return bytesScanned_; }
 qulonglong ScanController::bytesTotal() const { return bytesTotal_; }
 int ScanController::scanElapsedSeconds() const
@@ -351,10 +403,27 @@ void ScanController::waitBackgroundFutures()
     if (pdfPageCountFuture_.isRunning()) {
         pdfPageCountFuture_.waitForFinished();
     }
+    if (audioStop_) {
+        audioStop_->store(true);
+    }
+    if (audioFuture_.isRunning()) {
+        audioFuture_.waitForFinished();
+    }
+    if (mountFuture_.isRunning()) {
+        mountFuture_.waitForFinished();
+    }
+    for (auto& f : pendingDriveInfoFutures_) {
+        if (f.isRunning()) f.waitForFinished();
+    }
+    pendingDriveInfoFutures_.clear();
     for (auto& f : pendingHexFutures_) {
         if (f.isRunning()) f.waitForFinished();
     }
     pendingHexFutures_.clear();
+    for (auto& f : pendingHexTemplateFutures_) {
+        if (f.isRunning()) f.waitForFinished();
+    }
+    pendingHexTemplateFutures_.clear();
     for (auto& f : pendingEncFutures_) {
         if (f.isRunning()) f.waitForFinished();
     }
@@ -385,8 +454,11 @@ int ScanController::detectEncryptionAt(const QString& driveId, qulonglong offset
 void ScanController::detectEncryptionAsync(const QString& driveId, qulonglong offsetSectors)
 {
     const int gen = ++encryptionProbeGeneration_;
+    probedEncValid_ = false;
     if (driveId.trimmed().isEmpty()) {
         probedEncryption_ = 0;
+        probedEncDriveId_.clear();
+        probedEncOffset_ = 0;
         encryptionProbing_ = false;
         emit encryptionProbeChanged();
         return;
@@ -395,11 +467,14 @@ void ScanController::detectEncryptionAsync(const QString& driveId, qulonglong of
     emit encryptionProbeChanged();
     const QByteArray idUtf8 = driveId.toUtf8();
     auto* watcher = new QFutureWatcher<int>(this);
-    connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher, gen] {
+    connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher, gen, driveId, offsetSectors] {
         const int res = watcher->result();
         watcher->deleteLater();
         if (gen != encryptionProbeGeneration_) return;
         probedEncryption_ = res > 0 ? res : 0;
+        probedEncDriveId_ = driveId;
+        probedEncOffset_ = offsetSectors;
+        probedEncValid_ = (res >= 0);
         encryptionProbing_ = false;
         emit encryptionProbeChanged();
     });
@@ -456,7 +531,7 @@ bool ScanController::saveDiagnostics(const QUrl& destination) const
 
 void ScanController::startScan(const QString& driveId, bool deep, const QString& secret,
                                qint64 partitionStartSector, qulonglong partitionSizeSectors,
-                               const QString& label)
+                               const QString& label, int explicitEncryption)
 {
     // A session cannot be replaced while a recovery batch still uses it.
     if (state_ == Scanning || state_ == Paused || recoveryRunning_) {
@@ -599,9 +674,16 @@ void ScanController::startScan(const QString& driveId, bool deep, const QString&
     optionsEx.partition_start_sector = partitionStartSector;
     optionsEx.partition_size_sectors = partitionSizeSectors;
     // A failed detection is not an encrypted source: the scan reports the real error.
+    // Reuse the async probe cached on ScanTypePage when source and offset match,
+    // avoiding a synchronous blocking disk read on the GUI thread.
     const uint64_t encOffset = partitionStartSector > 0 ? static_cast<uint64_t>(partitionStartSector) : 0;
-    const int detected = bb_detect_encryption_at(sourceId.constData(), encOffset);
-    const int unlock = unlockKindFor(detected < 0 ? BB_ENCRYPTION_NONE : detected, secret);
+    const int detected = (probedEncValid_ && probedEncDriveId_ == driveId && probedEncOffset_ == encOffset)
+        ? probedEncryption_
+        : bb_detect_encryption_at(sourceId.constData(), encOffset);
+    const int effectiveEncryption =
+        detected > 0 ? detected
+                     : (explicitEncryption == BB_ENCRYPTION_VERACRYPT ? BB_ENCRYPTION_VERACRYPT : BB_ENCRYPTION_NONE);
+    const int unlock = unlockKindFor(effectiveEncryption, secret);
     if (unlock < 0) {
         if (!currentSessionDir_.isEmpty()) QDir(currentSessionDir_).removeRecursively();
         currentSessionDir_.clear();
@@ -612,6 +694,7 @@ void ScanController::startScan(const QString& driveId, bool deep, const QString&
         setState(Failed);
         return;
     }
+    currentEncryptionKind_ = effectiveEncryption;
     const QByteArray secretBytes = secret.toUtf8();
     optionsEx.base.unlock_kind = unlock;
     optionsEx.base.unlock_secret = unlock != BB_UNLOCK_NONE ? secretBytes.constData() : nullptr;
@@ -703,6 +786,9 @@ void ScanController::writeSessionMeta(const QString& statusText)
     obj.insert(QStringLiteral("updatedAt"), static_cast<double>(QDateTime::currentSecsSinceEpoch()));
     obj.insert(QStringLiteral("partitionStart"), static_cast<double>(currentPartitionStart_));
     obj.insert(QStringLiteral("partitionSize"), static_cast<double>(currentPartitionSize_));
+    if (currentEncryptionKind_ > 0) {
+        obj.insert(QStringLiteral("encryptionKind"), currentEncryptionKind_);
+    }
     QFile file(QDir(currentSessionDir_).filePath(QStringLiteral("meta.json")));
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         file.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
@@ -942,9 +1028,22 @@ void ScanController::destroySession()
     ++contentGeneration_;
     ++expertGeneration_;
     ++hexGeneration_;
+    ++hexTemplateGeneration_;
     ++textPreviewGeneration_;
+    ++pdfPageCountGeneration_;
     ++driveInfoGeneration_;
     ++encryptionProbeGeneration_;
+    ++recoveryGeneration_;
+    stopAudioPreview();
+    unmountVirtualDrive();
+    recoveryFlushTimer_.stop();
+    {
+        std::lock_guard<std::mutex> lock(recoveryMutex_);
+        pendingRecoveryItems_.clear();
+        pendingRecoveryDone_ = 0;
+        pendingRecoveryTotal_ = 0;
+        pendingRecoveryProgressDirty_ = false;
+    }
     waitBackgroundFutures();
 
     resultsModel_.setPageReader(nullptr);
@@ -971,6 +1070,8 @@ void ScanController::destroySession()
     hexEntropy_ = 0.0;
     hexSearchHits_.clear();
     hexError_.clear();
+    hexTemplateJson_.clear();
+    hexTemplateLoading_ = false;
     textPreview_.clear();
     textPreviewLoading_ = false;
     timelineEvents_.clear();
@@ -987,6 +1088,7 @@ void ScanController::destroySession()
     emit contentChanged();
     emit expertBusyChanged();
     emit hexChanged();
+    emit hexTemplateChanged();
     emit textPreviewChanged();
     emit forensicTelemetryChanged();
     emit sessionTokenChanged();
@@ -1037,6 +1139,31 @@ DriveInfo readDriveInfo(const QByteArray driveId)
     info.health.insert(QStringLiteral("isSsd"), h.is_ssd);
     info.health.insert(QStringLiteral("isNvme"), h.is_nvme != 0);
     info.health.insert(QStringLiteral("percentageUsed"), h.percentage_used);
+    info.health.insert(QStringLiteral("verdict"), static_cast<int>(h.verdict));
+    info.health.insert(QStringLiteral("availableSpare"), h.available_spare);
+    info.health.insert(QStringLiteral("availableSpareThreshold"), h.available_spare_threshold);
+    info.health.insert(QStringLiteral("criticalWarning"), h.critical_warning);
+    info.health.insert(QStringLiteral("unsafeShutdowns"), static_cast<qulonglong>(h.unsafe_shutdowns));
+    info.health.insert(QStringLiteral("mediaErrors"), static_cast<qulonglong>(h.media_errors));
+    info.health.insert(QStringLiteral("totalBytesWritten"), static_cast<qulonglong>(h.total_bytes_written));
+
+    QVariantList attributes;
+    const uint32_t attributeCount = std::min<uint32_t>(h.attribute_count, static_cast<uint32_t>(BB_SMART_MAX_ATTRIBUTES));
+    for (uint32_t i = 0; i < attributeCount; ++i) {
+        const bb_smart_attribute_info& attr = h.attributes[i];
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), attr.id);
+        row.insert(QStringLiteral("idHex"), QStringLiteral("%1").arg(static_cast<int>(attr.id), 2, 16, QLatin1Char('0')).toUpper());
+        row.insert(QStringLiteral("name"), QString::fromUtf8(attr.name));
+        row.insert(QStringLiteral("value"), attr.value);
+        row.insert(QStringLiteral("worst"), attr.worst);
+        row.insert(QStringLiteral("threshold"), attr.threshold);
+        row.insert(QStringLiteral("flags"), attr.flags);
+        row.insert(QStringLiteral("preFailure"), attr.is_prefailure != 0);
+        row.insert(QStringLiteral("rawValue"), static_cast<qulonglong>(attr.raw_value));
+        attributes.append(row);
+    }
+    info.health.insert(QStringLiteral("attributes"), attributes);
     return info;
 }
 
@@ -1104,6 +1231,7 @@ bool ScanController::recoveryCancelled() const { return recoveryCancelled_; }
 int ScanController::recoveryDone() const { return recoveryDone_; }
 int ScanController::recoveryTotal() const { return recoveryTotal_; }
 int ScanController::recoveredCount() const { return recoveredCount_; }
+int ScanController::skippedCount() const { return skippedCount_; }
 QString ScanController::recoveryError() const { return recoveryError_; }
 QString ScanController::recoveryFolder() const { return recoveryFolder_; }
 RecoveryModel* ScanController::recoveryResults() { return &recoveryResults_; }
@@ -1115,6 +1243,7 @@ bool ScanController::driveInfoLoading() const { return driveInfoLoading_; }
 
 ExpertTools* ScanController::tools() { return &tools_; }
 QString ScanController::sourceId() const { return driveId_; }
+QString ScanController::sourceLabel() const { return currentSessionLabel_.isEmpty() ? driveId_ : currentSessionLabel_; }
 QVariantList ScanController::contentMatches() const { return contentMatches_; }
 bool ScanController::contentSearching() const { return contentSearching_; }
 QString ScanController::contentError() const { return contentError_; }
@@ -1195,7 +1324,13 @@ void ScanController::loadDriveInfoFor(const QString& sourceId)
         driveInfoLoading_ = false;
         emit driveInfoChanged();
     });
-    watcher->setFuture(QtConcurrent::run(readDriveInfo, sourceId.toUtf8()));
+    pendingDriveInfoFutures_.erase(
+        std::remove_if(pendingDriveInfoFutures_.begin(), pendingDriveInfoFutures_.end(),
+                       [](const QFuture<void>& f) { return f.isFinished(); }),
+        pendingDriveInfoFutures_.end());
+    QFuture<DriveInfo> fut = QtConcurrent::run(readDriveInfo, sourceId.toUtf8());
+    pendingDriveInfoFutures_.append(fut.then([](const DriveInfo&) {}));
+    watcher->setFuture(fut);
 }
 
 void ScanController::refreshSessions()
@@ -1288,10 +1423,15 @@ bool ScanController::openSession(const QString& sessionId, bool resumeScan, cons
     const QByteArray srcUtf8 = sourceId.toUtf8();
     const QByteArray dbUtf8 = dbPath.toUtf8();
     int unlockKind = BB_UNLOCK_NONE;
+    int openedEncryptionKind = BB_ENCRYPTION_NONE;
     QByteArray secretUtf8;
     {
         const qint64 pStart = static_cast<qint64>(obj.value(QStringLiteral("partitionStart")).toDouble(-1));
-        const int enc = bb_detect_encryption_at(srcUtf8.constData(), pStart > 0 ? static_cast<uint64_t>(pStart) : 0);
+        const int detectedEnc = bb_detect_encryption_at(srcUtf8.constData(), pStart > 0 ? static_cast<uint64_t>(pStart) : 0);
+        const int savedEnc = obj.value(QStringLiteral("encryptionKind")).toInt(0);
+        const int enc = detectedEnc > 0 ? detectedEnc
+                                        : (savedEnc == BB_ENCRYPTION_VERACRYPT ? BB_ENCRYPTION_VERACRYPT : BB_ENCRYPTION_NONE);
+        openedEncryptionKind = enc;
         if (enc > 0) {
             const int u = unlockKindFor(enc, secret);
             if (u < 0) {
@@ -1338,6 +1478,7 @@ bool ScanController::openSession(const QString& sessionId, bool resumeScan, cons
     currentSessionLabel_ = obj.value(QStringLiteral("label")).toString(sourceId);
     currentPartitionStart_ = static_cast<qint64>(obj.value(QStringLiteral("partitionStart")).toDouble(-1));
     currentPartitionSize_ = static_cast<qulonglong>(obj.value(QStringLiteral("partitionSize")).toDouble(0));
+    currentEncryptionKind_ = openedEncryptionKind;
     currentSessionCreatedAt_ = static_cast<qint64>(obj.value(QStringLiteral("createdAt")).toDouble());
     terminalEventSeen_ = (resumable == 0);
     bindSessionReaders();
@@ -1463,20 +1604,62 @@ void ScanController::startRecovery(const QString& destination, bool preserveStru
         return;
     }
     std::vector<uint64_t> ids;
+    ids.reserve(static_cast<size_t>(selected.size()));
     recoveryNames_.clear();
+    recoveryNames_.reserve(selected.size());
+    const QString placeholderPrefix = ResultsModel::tr("File #");
+    QHash<uint64_t, int> needsRealName;
     for (const QVariant& entry : selected) {
         const QVariantMap row = entry.toMap();
-        ids.push_back(row.value(QStringLiteral("fileId")).toULongLong());
-        recoveryNames_.append(row.value(QStringLiteral("name")).toString());
+        const uint64_t fid = row.value(QStringLiteral("fileId")).toULongLong();
+        const QString name = row.value(QStringLiteral("name")).toString();
+        const int idx = static_cast<int>(ids.size());
+        ids.push_back(fid);
+        recoveryNames_.append(name);
+        if (name.isEmpty() || name.startsWith(placeholderPrefix)) {
+            needsRealName.insert(fid, idx);
+        }
+    }
+    if (!needsRealName.isEmpty() && session_ != nullptr) {
+        constexpr uint32_t kPage = 500;
+        std::vector<bb_file_entry> page(kPage);
+        uint64_t cursor = 0;
+        while (!needsRealName.isEmpty()) {
+            uint32_t count = 0;
+            uint32_t gen = 0;
+            if (bb_query_files(session_, cursor, kPage, page.data(), &count, &gen) != 0 || count == 0) {
+                break;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                auto it = needsRealName.find(page[i].file_id);
+                if (it != needsRealName.end()) {
+                    const QString realName = QString::fromUtf8(page[i].name);
+                    if (!realName.isEmpty()) {
+                        recoveryNames_[it.value()] = realName;
+                    }
+                    needsRealName.erase(it);
+                }
+            }
+            cursor = page[count - 1].file_id;
+        }
     }
     recoveryResults_.clear();
     recoveryIndex_ = 0;
     recoveryDone_ = 0;
     recoveryTotal_ = static_cast<int>(ids.size());
     recoveredCount_ = 0;
+    skippedCount_ = 0;
     recoveryCancelled_ = false;
     recoveryError_.clear();
     recoveryFolder_ = destination;
+    ++recoveryGeneration_;
+    {
+        std::lock_guard<std::mutex> lock(recoveryMutex_);
+        pendingRecoveryItems_.clear();
+        pendingRecoveryDone_ = 0;
+        pendingRecoveryTotal_ = recoveryTotal_;
+        pendingRecoveryProgressDirty_ = false;
+    }
     // The engine copies the destination, and results come back in request order.
     const QByteArray folder = destination.toUtf8();
     bb_recover_options ropts{};
@@ -1506,6 +1689,7 @@ void ScanController::startRecovery(const QString& destination, bool preserveStru
         return;
     }
     recoveryRunning_ = true;
+    recoveryFlushTimer_.start();
     emit recoveryChanged();
 }
 
@@ -1521,12 +1705,22 @@ void ScanController::stopRecovery()
 void ScanController::resetRecovery()
 {
     if (recoveryRunning_) return;
+    recoveryFlushTimer_.stop();
+    ++recoveryGeneration_;
+    {
+        std::lock_guard<std::mutex> lock(recoveryMutex_);
+        pendingRecoveryItems_.clear();
+        pendingRecoveryDone_ = 0;
+        pendingRecoveryTotal_ = 0;
+        pendingRecoveryProgressDirty_ = false;
+    }
     recoveryResults_.clear();
     recoveryNames_.clear();
     recoveryIndex_ = 0;
     recoveryDone_ = 0;
     recoveryTotal_ = 0;
     recoveredCount_ = 0;
+    skippedCount_ = 0;
     recoveryCancelled_ = false;
     recoveryError_.clear();
     recoveryFolder_.clear();
@@ -1536,18 +1730,30 @@ void ScanController::resetRecovery()
 void ScanController::recoveryProgressCallback(uint32_t done, uint32_t total, void* user)
 {
     auto* self = static_cast<ScanController*>(user);
-    QMetaObject::invokeMethod(self, [self, done, total] {
-        self->setRecoveryProgress(static_cast<int>(done), static_cast<int>(total));
-    }, Qt::QueuedConnection);
+    bool scheduleImmediate = false;
+    {
+        std::lock_guard<std::mutex> lock(self->recoveryMutex_);
+        self->pendingRecoveryDone_ = static_cast<int>(done);
+        self->pendingRecoveryTotal_ = static_cast<int>(total);
+        self->pendingRecoveryProgressDirty_ = true;
+        scheduleImmediate = (total > 0 && done >= total);
+    }
+    if (scheduleImmediate) {
+        QMetaObject::invokeMethod(self, [self] {
+            self->flushRecoveryBatch();
+        }, Qt::QueuedConnection);
+    }
 }
 
 void ScanController::recoveryResultCallback(const bb_recover_result* result, void* user)
 {
     auto* self = static_cast<ScanController*>(user);
     const bool recovered = result->status == BB_RECOVER_OK;
+    int outcomeKind = RecoveryModel::Failed;
     QString outcome;
     switch (result->status) {
     case BB_RECOVER_OK:
+        outcomeKind = RecoveryModel::Recovered;
         outcome = result->repaired ? tr("Recovered (repaired)") : tr("Recovered");
         break;
     case BB_RECOVER_SOURCE_GONE:
@@ -1557,15 +1763,69 @@ void ScanController::recoveryResultCallback(const bb_recover_result* result, voi
         outcome = tr("Not recovered. The file could not be saved to this folder.");
         break;
     case BB_RECOVER_SKIPPED:
+        outcomeKind = RecoveryModel::Skipped;
         outcome = tr("Skipped. A file with the same name already exists.");
         break;
     default:
         outcome = tr("Not recovered. Recovery stopped. Any partial copy is incomplete.");
         break;
     }
-    QMetaObject::invokeMethod(self, [self, outcome, recovered] {
-        self->appendRecoveryResult(outcome, recovered);
-    }, Qt::QueuedConnection);
+    bool scheduleImmediate = false;
+    {
+        std::lock_guard<std::mutex> lock(self->recoveryMutex_);
+        self->pendingRecoveryItems_.push_back({outcome, recovered, outcomeKind});
+        // Immediate wakeup when the batch finishes or reaches a full page chunk.
+        if (self->pendingRecoveryTotal_ > 0 &&
+            (self->pendingRecoveryDone_ >= self->pendingRecoveryTotal_ ||
+             self->pendingRecoveryItems_.size() == 256)) {
+            scheduleImmediate = true;
+        }
+    }
+    if (scheduleImmediate) {
+        QMetaObject::invokeMethod(self, [self] {
+            self->flushRecoveryBatch();
+        }, Qt::QueuedConnection);
+    }
+}
+
+void ScanController::flushRecoveryBatch()
+{
+    QVector<PendingRecoveryItem> items;
+    int done = 0;
+    int total = 0;
+    bool progressDirty = false;
+    {
+        std::lock_guard<std::mutex> lock(recoveryMutex_);
+        items.swap(pendingRecoveryItems_);
+        done = pendingRecoveryDone_;
+        total = pendingRecoveryTotal_;
+        progressDirty = pendingRecoveryProgressDirty_;
+        pendingRecoveryProgressDirty_ = false;
+    }
+    if (items.isEmpty() && !progressDirty) {
+        return;
+    }
+    if (progressDirty) {
+        recoveryDone_ = done;
+        recoveryTotal_ = total;
+    }
+    if (!items.isEmpty()) {
+        QVector<RecoveryModel::Entry> batch;
+        batch.reserve(items.size());
+        for (const PendingRecoveryItem& it : items) {
+            const QString name = recoveryIndex_ < recoveryNames_.size() ? recoveryNames_.at(recoveryIndex_) : QString();
+            ++recoveryIndex_;
+            batch.push_back({name, it.outcome, it.recovered, it.outcomeKind});
+            if (it.outcomeKind == RecoveryModel::Recovered) {
+                ++recoveredCount_;
+            } else if (it.outcomeKind == RecoveryModel::Skipped) {
+                ++skippedCount_;
+            }
+        }
+        recoveryResults_.appendBatch(batch);
+    }
+    emit recoveryChanged();
+    finishRecoveryIfDone();
 }
 
 void ScanController::setRecoveryProgress(int done, int total)
@@ -1593,6 +1853,7 @@ void ScanController::finishRecoveryIfDone()
     if (!recoveryRunning_ || recoveryIndex_ < recoveryTotal_ || recoveryDone_ < recoveryTotal_) {
         return;
     }
+    recoveryFlushTimer_.stop();
     recoveryRunning_ = false;
     emit recoveryChanged();
 }
@@ -1709,7 +1970,7 @@ void ScanController::loadHexPageAsync(qulonglong fileId, qulonglong offset, int 
     watcher->setFuture(fut);
 }
 
-void ScanController::decodeHexTemplateAsync(const QString& templateName)
+void ScanController::decodeHexTemplateAsync(const QString& templateName, qint64 offsetArg)
 {
     if (!hexRawSource_ && session_ == nullptr) {
         hexTemplateJson_.clear();
@@ -1724,7 +1985,7 @@ void ScanController::decodeHexTemplateAsync(const QString& templateName)
     bb_scan_session* sess = session_;
     const QByteArray srcUtf8 = driveId_.toUtf8();
     const qulonglong fileId = hexFileId_;
-    const qulonglong offset = hexOffset_;
+    const qulonglong offset = offsetArg >= 0 ? static_cast<qulonglong>(offsetArg) : hexOffset_;
     const bool rawSource = hexRawSource_;
     const QByteArray nameUtf8 = templateName.toUtf8();
     auto* watcher = new QFutureWatcher<QString>(this);
@@ -1736,6 +1997,10 @@ void ScanController::decodeHexTemplateAsync(const QString& templateName)
         hexTemplateLoading_ = false;
         emit hexTemplateChanged();
     });
+    pendingHexTemplateFutures_.erase(
+        std::remove_if(pendingHexTemplateFutures_.begin(), pendingHexTemplateFutures_.end(),
+                       [](const QFuture<QString>& f) { return f.isFinished(); }),
+        pendingHexTemplateFutures_.end());
     const QFuture<QString> fut = QtConcurrent::run(
         [sess, srcUtf8, fileId, offset, rawSource, nameUtf8] {
             // Templates run past one sector rarely; 4 KiB covers every decoder.
@@ -1758,6 +2023,7 @@ void ScanController::decodeHexTemplateAsync(const QString& templateName)
             json.truncate(n);
             return QString::fromUtf8(json);
         });
+    pendingHexTemplateFutures_.append(fut);
     watcher->setFuture(fut);
 }
 
@@ -2356,4 +2622,357 @@ void ScanController::setErrorMessage(const QString& errorMessage)
     }
     errorMessage_ = errorMessage;
     emit errorMessageChanged();
+}
+
+#ifdef _WIN32
+namespace {
+
+class InMemoryAudioStream final : public IMFByteStream
+{
+public:
+    explicit InMemoryAudioStream(QByteArray data) : data_(std::move(data)) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override
+    {
+        if (riid == IID_IUnknown || riid == IID_IMFByteStream) {
+            *out = static_cast<IMFByteStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+    STDMETHODIMP GetCapabilities(DWORD* caps) override
+    {
+        *caps = MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE;
+        return S_OK;
+    }
+    STDMETHODIMP Read(BYTE* buf, ULONG len, ULONG* read) override
+    {
+        const uint64_t total = static_cast<uint64_t>(data_.size());
+        if (pos_ >= total) {
+            if (read) *read = 0;
+            return S_OK;
+        }
+        const ULONG take = static_cast<ULONG>((std::min)(static_cast<uint64_t>(len), total - pos_));
+        std::memcpy(buf, data_.constData() + pos_, take);
+        pos_ += take;
+        if (read) *read = take;
+        return S_OK;
+    }
+    STDMETHODIMP Write(const BYTE*, ULONG, ULONG*) override { return E_NOTIMPL; }
+    STDMETHODIMP Seek(MFBYTESTREAM_SEEK_ORIGIN origin, LONGLONG offset, DWORD, QWORD* cur) override
+    {
+        int64_t base = (origin == msoCurrent) ? static_cast<int64_t>(pos_) : 0;
+        if (origin != msoBegin && origin != msoCurrent) return E_INVALIDARG;
+        int64_t next = base + offset;
+        if (next < 0) next = 0;
+        pos_ = static_cast<uint64_t>(next);
+        if (cur) *cur = pos_;
+        return S_OK;
+    }
+    STDMETHODIMP IsEndOfStream(BOOL* end) override { *end = pos_ >= static_cast<uint64_t>(data_.size()); return S_OK; }
+    STDMETHODIMP GetLength(QWORD* len) override { *len = static_cast<QWORD>(data_.size()); return S_OK; }
+    STDMETHODIMP GetCurrentPosition(QWORD* pos) override { *pos = pos_; return S_OK; }
+    STDMETHODIMP SetCurrentPosition(QWORD pos) override { pos_ = pos; return S_OK; }
+    STDMETHODIMP SetLength(QWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP Flush() override { return S_OK; }
+    STDMETHODIMP Close() override { return S_OK; }
+    STDMETHODIMP BeginRead(BYTE*, ULONG, IMFAsyncCallback*, IUnknown*) override { return E_NOTIMPL; }
+    STDMETHODIMP EndRead(IMFAsyncResult*, ULONG*) override { return E_NOTIMPL; }
+    STDMETHODIMP BeginWrite(const BYTE*, ULONG, IMFAsyncCallback*, IUnknown*) override { return E_NOTIMPL; }
+    STDMETHODIMP EndWrite(IMFAsyncResult*, ULONG*) override { return E_NOTIMPL; }
+
+private:
+    QByteArray data_;
+    uint64_t pos_ = 0;
+    std::atomic<ULONG> refs_{1};
+};
+
+// Decodes audio strictly in memory via Media Foundation (MP3/WAV/M4A/AAC/WMA/FLAC)
+// and streams 16-bit PCM directly to WinMM waveOut — zero temporary files on disk.
+QString playAudioInMemory(const QByteArray& bytes, const std::shared_ptr<std::atomic<bool>>& stopFlag)
+{
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        return QStringLiteral("Audio subsystem initialization failed.");
+    }
+    const bool needCoUninit = SUCCEEDED(coHr);
+    const HRESULT mfHr = MFStartup(MF_VERSION);
+    if (FAILED(mfHr)) {
+        if (needCoUninit) CoUninitialize();
+        return QStringLiteral("Media Foundation initialization failed.");
+    }
+
+    QString err;
+    auto* stream = new (std::nothrow) InMemoryAudioStream(bytes);
+    IMFSourceReader* reader = nullptr;
+    if (!stream || FAILED(MFCreateSourceReaderFromByteStream(stream, nullptr, &reader)) || !reader) {
+        if (stream) stream->Release();
+        MFShutdown();
+        if (needCoUninit) CoUninitialize();
+        return QStringLiteral("This audio format cannot be decoded inline.");
+    }
+    stream->Release();
+
+    HWAVEOUT hWave = nullptr;
+    HANDLE doneEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    do {
+        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+
+        IMFMediaType* pcmType = nullptr;
+        if (FAILED(MFCreateMediaType(&pcmType)) || !pcmType) {
+            err = QStringLiteral("Could not configure audio decoder.");
+            break;
+        }
+        pcmType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        pcmType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        pcmType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        HRESULT hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcmType);
+        pcmType->Release();
+        if (FAILED(hr)) {
+            err = QStringLiteral("This audio format cannot be played inline.");
+            break;
+        }
+
+        IMFMediaType* actualType = nullptr;
+        if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &actualType)) || !actualType) {
+            err = QStringLiteral("Could not query decoded audio format.");
+            break;
+        }
+        WAVEFORMATEX* wfx = nullptr;
+        UINT32 wfxSize = 0;
+        hr = MFCreateWaveFormatExFromMFMediaType(actualType, &wfx, &wfxSize);
+        actualType->Release();
+        if (FAILED(hr) || !wfx) {
+            err = QStringLiteral("Unsupported audio stream parameters.");
+            break;
+        }
+
+        const MMRESULT mr = waveOutOpen(
+            &hWave, WAVE_MAPPER, wfx,
+            reinterpret_cast<DWORD_PTR>(doneEv), 0, CALLBACK_EVENT);
+        CoTaskMemFree(wfx);
+        if (mr != MMSYSERR_NOERROR || !hWave) {
+            err = QStringLiteral("Could not open system audio output device.");
+            break;
+        }
+
+        constexpr size_t kSlots = 4;
+        std::vector<uint8_t> slotBufs[kSlots];
+        WAVEHDR hdrs[kSlots]{};
+        bool inUse[kSlots]{};
+
+        auto waitForSlot = [&](size_t& outSlot) -> bool {
+            while (!stopFlag->load()) {
+                for (size_t i = 0; i < kSlots; ++i) {
+                    if (!inUse[i]) { outSlot = i; return true; }
+                    if ((hdrs[i].dwFlags & WHDR_DONE) != 0) {
+                        waveOutUnprepareHeader(hWave, &hdrs[i], sizeof(WAVEHDR));
+                        inUse[i] = false;
+                        outSlot = i;
+                        return true;
+                    }
+                }
+                WaitForSingleObject(doneEv, 20);
+            }
+            return false;
+        };
+
+        while (!stopFlag->load()) {
+            DWORD flags = 0;
+            IMFSample* sample = nullptr;
+            hr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &sample);
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+                if (sample) sample->Release();
+                break;
+            }
+            if (!sample) continue;
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE* p = nullptr;
+                DWORD len = 0;
+                if (SUCCEEDED(buf->Lock(&p, nullptr, &len)) && p && len > 0) {
+                    size_t slot = 0;
+                    if (waitForSlot(slot)) {
+                        slotBufs[slot].assign(p, p + len);
+                        std::memset(&hdrs[slot], 0, sizeof(WAVEHDR));
+                        hdrs[slot].lpData = reinterpret_cast<LPSTR>(slotBufs[slot].data());
+                        hdrs[slot].dwBufferLength = len;
+                        if (waveOutPrepareHeader(hWave, &hdrs[slot], sizeof(WAVEHDR)) == MMSYSERR_NOERROR &&
+                            waveOutWrite(hWave, &hdrs[slot], sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+                            inUse[slot] = true;
+                        }
+                    }
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            sample->Release();
+        }
+
+        if (stopFlag->load()) {
+            waveOutReset(hWave);
+        } else {
+            // Drain queued buffers cleanly so natural end-of-track resets audioPlaying_.
+            while (!stopFlag->load()) {
+                bool anyPending = false;
+                for (size_t i = 0; i < kSlots; ++i) {
+                    if (inUse[i] && (hdrs[i].dwFlags & WHDR_DONE) == 0) {
+                        anyPending = true;
+                        break;
+                    }
+                }
+                if (!anyPending) break;
+                WaitForSingleObject(doneEv, 25);
+            }
+            if (stopFlag->load()) waveOutReset(hWave);
+        }
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (inUse[i]) waveOutUnprepareHeader(hWave, &hdrs[i], sizeof(WAVEHDR));
+        }
+    } while (false);
+
+    if (hWave) waveOutClose(hWave);
+    if (doneEv) CloseHandle(doneEv);
+    reader->Release();
+    MFShutdown();
+    if (needCoUninit) CoUninitialize();
+    return err;
+}
+
+} // namespace
+#endif
+
+void ScanController::setHideKnownOs(bool hide)
+{
+    if (hideKnownOs_ == hide) return;
+    hideKnownOs_ = hide;
+    if (session_ != nullptr) {
+        bb_scan_set_hide_known_os(session_, hide ? 1 : 0);
+        resultsModel_.reload();
+    }
+    emit hideKnownOsChanged();
+}
+
+void ScanController::playAudioPreview(qulonglong fileId, const QString& ext)
+{
+    Q_UNUSED(ext);
+    stopAudioPreview();
+    if (session_ == nullptr || fileId == 0) {
+        audioError_ = tr("No active scan session.");
+        emit audioPreviewChanged();
+        return;
+    }
+#ifndef _WIN32
+    audioError_ = tr("Inline audio preview is only available on Windows.");
+    emit audioPreviewChanged();
+    return;
+#else
+    const int gen = ++audioGeneration_;
+    audioStop_ = std::make_shared<std::atomic<bool>>(false);
+    audioPlaying_ = true;
+    audioError_.clear();
+    emit audioPreviewChanged();
+
+    auto gate = previewGate_;
+    auto stopFlag = audioStop_;
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, gen] {
+        const QString err = watcher->result();
+        watcher->deleteLater();
+        if (gen != audioGeneration_) return;
+        audioPlaying_ = false;
+        audioError_ = err;
+        emit audioPreviewChanged();
+    });
+    audioFuture_ = QtConcurrent::run([gate, fileId, stopFlag]() -> QString {
+        if (!gate) return QStringLiteral("No active scan session.");
+        constexpr qsizetype kAudioCap = 16 * 1024 * 1024;
+        const QByteArray bytes = byteback::shell::readWholeFile(*gate, fileId, kAudioCap);
+        if (bytes.isEmpty()) return QStringLiteral("Could not read audio preview data.");
+        if (stopFlag->load()) return {};
+        return playAudioInMemory(bytes, stopFlag);
+    });
+    watcher->setFuture(audioFuture_);
+#endif
+}
+
+void ScanController::stopAudioPreview()
+{
+    ++audioGeneration_;
+    if (audioStop_) {
+        audioStop_->store(true);
+    }
+    if (audioFuture_.isRunning()) {
+        audioFuture_.waitForFinished();
+    }
+    if (audioPlaying_ || !audioError_.isEmpty()) {
+        audioPlaying_ = false;
+        audioError_.clear();
+        emit audioPreviewChanged();
+    }
+}
+
+void ScanController::mountVirtualDrive(const QString& driveLetter)
+{
+    if (!session_) {
+        virtualMountStatus_ = tr("Complete a scan before mounting a virtual drive.");
+        emit virtualMountChanged();
+        return;
+    }
+    if (state_ == Scanning || recoveryRunning_) {
+        virtualMountStatus_ = tr("Finish the active scan or recovery before mounting a virtual drive.");
+        emit virtualMountChanged();
+        return;
+    }
+    if (virtualMountBusy_) return;
+    virtualMountBusy_ = true;
+    virtualMountStatus_ = tr("Mounting virtual drive...");
+    emit virtualMountChanged();
+
+    bb_scan_session* sess = session_;
+    auto* watcher = new QFutureWatcher<QPair<bool, QString>>(this);
+    connect(watcher, &QFutureWatcher<QPair<bool, QString>>::finished, this, [this, watcher] {
+        const auto res = watcher->result();
+        watcher->deleteLater();
+        virtualMountBusy_ = false;
+        if (res.first) {
+            virtualMountStatus_ = tr("Mounted %1 (%2 files, read-only)")
+                                      .arg(virtualMount_.mountPoint())
+                                      .arg(virtualMount_.indexedFileCount());
+        } else {
+            virtualMountStatus_ = res.second;
+        }
+        emit virtualMountChanged();
+    });
+    mountFuture_ = QtConcurrent::run([this, sess, driveLetter]() -> QPair<bool, QString> {
+        QString err;
+        const bool ok = virtualMount_.mount(sess, driveLetter, err);
+        return {ok, err};
+    });
+    watcher->setFuture(mountFuture_);
+}
+
+void ScanController::unmountVirtualDrive()
+{
+    if (mountFuture_.isRunning()) {
+        mountFuture_.waitForFinished();
+    }
+    const bool wasMounted = virtualMount_.isMounted();
+    virtualMount_.unmount();
+    virtualMountBusy_ = false;
+    if (wasMounted || !virtualMountStatus_.isEmpty()) {
+        virtualMountStatus_.clear();
+        emit virtualMountChanged();
+    }
 }

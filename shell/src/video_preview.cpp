@@ -7,6 +7,7 @@
 // and only the ranges it touches are pulled through the read callback.
 
 #include <windows.h>
+#include <objbase.h>
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -127,15 +128,26 @@ private:
 };
 
 struct MfSession {
-    MfSession() { hr = MFStartup(MF_VERSION); }
+    MfSession()
+    {
+        coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        needCoUninit = SUCCEEDED(coHr);
+        if (SUCCEEDED(coHr) || coHr == RPC_E_CHANGED_MODE) {
+            hr = MFStartup(MF_VERSION);
+        }
+    }
     ~MfSession()
     {
         if (SUCCEEDED(hr)) MFShutdown();
+        if (needCoUninit) CoUninitialize();
     }
+    HRESULT coHr = E_FAIL;
+    bool needCoUninit = false;
     HRESULT hr = E_FAIL;
 };
 
-QImage decodeImpl(const VideoReadFn& readerFn, uint64_t totalLen, int maxEdge, int64_t* durationMsOut)
+QImage decodeImpl(const VideoReadFn& readerFn, uint64_t totalLen, int maxEdge,
+                  int64_t* durationMsOut, double seekFraction)
 {
     MfSession mf;
     if (FAILED(mf.hr)) return {};
@@ -171,13 +183,27 @@ QImage decodeImpl(const VideoReadFn& readerFn, uint64_t totalLen, int maxEdge, i
         // Duration in 100 ns ticks, when the demuxer knows it.
         PROPVARIANT pv;
         PropVariantInit(&pv);
+        uint64_t duration100ns = 0;
         if (SUCCEEDED(reader->GetPresentationAttribute(
                 static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv))) {
-            if (pv.vt == VT_UI8 && durationMsOut != nullptr) {
-                *durationMsOut = static_cast<int64_t>(pv.uhVal.QuadPart / 10000);
+            if (pv.vt == VT_UI8) {
+                duration100ns = pv.uhVal.QuadPart;
+                if (durationMsOut != nullptr) {
+                    *durationMsOut = static_cast<int64_t>(duration100ns / 10000);
+                }
             }
         }
         PropVariantClear(&pv);
+
+        if (seekFraction > 0.0 && duration100ns > 0) {
+            const double clamped = seekFraction > 0.95 ? 0.95 : seekFraction;
+            PROPVARIANT posPv;
+            PropVariantInit(&posPv);
+            posPv.vt = VT_I8;
+            posPv.hVal.QuadPart = static_cast<LONGLONG>(static_cast<double>(duration100ns) * clamped);
+            reader->SetCurrentPosition(GUID_NULL, posPv);
+            PropVariantClear(&posPv);
+        }
 
         // Read samples until a decodable frame arrives; corrupt heads and
         // mpeg-ts style leaders can eat a few samples before keyframes.
@@ -197,20 +223,38 @@ QImage decodeImpl(const VideoReadFn& readerFn, uint64_t totalLen, int maxEdge, i
                 if (SUCCEEDED(buffer->Lock(&data, nullptr, &dataLen))) {
                     IMFMediaType* cur = nullptr;
                     UINT32 w = 0, h = 0;
+                    INT32 defaultStride = 0;
+                    bool haveStride = false;
                     if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur != nullptr) {
                         MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
+                        UINT32 rawStride = 0;
+                        if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
+                            defaultStride = static_cast<INT32>(rawStride);
+                            haveStride = (defaultStride != 0);
+                        }
                         cur->Release();
                     }
-                    if (w > 0 && h > 0 && dataLen >= static_cast<DWORD>(w) * h * 4) {
+                    constexpr uint64_t kMaxVideoPixels = 64ull * 1024ull * 1024ull; // up to 8K
+                    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+                    const uint64_t rowBytes = static_cast<uint64_t>(w) * 4ull;
+                    const uint64_t absStride = haveStride ? static_cast<uint64_t>(std::llabs(static_cast<long long>(defaultStride))) : rowBytes;
+                    const uint64_t needBytes = absStride * static_cast<uint64_t>(h);
+                    if (w > 0 && h > 0 && w <= 16384 && h <= 16384 &&
+                        pixels <= kMaxVideoPixels && absStride >= rowBytes &&
+                        needBytes <= static_cast<uint64_t>(dataLen)) {
                         QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGB32);
-                        const int stride = static_cast<int>(w) * 4;
-                        for (UINT32 row = 0; row < h; ++row) {
-                            memcpy(img.scanLine(static_cast<int>(row)), data + row * stride, stride);
-                        }
-                        // RGB32 buffers arrive bottom-up on the desktop.
-                        out = img.mirrored(false, true);
-                        if ((std::max)(out.width(), out.height()) > maxEdge) {
-                            out = out.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                        if (!img.isNull()) {
+                            const bool bottomUp = haveStride ? (defaultStride < 0) : true;
+                            for (UINT32 row = 0; row < h; ++row) {
+                                const UINT32 dstRow = bottomUp ? (h - 1 - row) : row;
+                                std::memcpy(img.scanLine(static_cast<int>(dstRow)),
+                                            data + static_cast<size_t>(row) * static_cast<size_t>(absStride),
+                                            static_cast<size_t>(rowBytes));
+                            }
+                            out = std::move(img);
+                            if ((std::max)(out.width(), out.height()) > maxEdge) {
+                                out = out.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                            }
                         }
                     }
                     buffer->Unlock();
@@ -228,7 +272,7 @@ QImage decodeImpl(const VideoReadFn& readerFn, uint64_t totalLen, int maxEdge, i
 } // namespace
 
 QImage renderVideoFrame(const VideoReadFn& reader, uint64_t totalLen, int maxEdge,
-                        int64_t* durationMsOut)
+                        int64_t* durationMsOut, double seekFraction)
 {
     if (durationMsOut) *durationMsOut = 0;
     if (!reader || totalLen == 0) return {};
@@ -246,9 +290,9 @@ QImage renderVideoFrame(const VideoReadFn& reader, uint64_t totalLen, int maxEdg
         int64_t durationMs = 0;
     };
     auto state = std::make_shared<DecodeState>();
-    std::thread worker([state, reader, totalLen, maxEdge] {
+    std::thread worker([state, reader, totalLen, maxEdge, seekFraction] {
         int64_t durationMs = 0;
-        const QImage img = decodeImpl(reader, totalLen, maxEdge, &durationMs);
+        const QImage img = decodeImpl(reader, totalLen, maxEdge, &durationMs, seekFraction);
         {
             std::lock_guard lock(state->mutex);
             state->image = img;
@@ -277,7 +321,7 @@ QImage renderVideoFrame(const VideoReadFn& reader, uint64_t totalLen, int maxEdg
 
 namespace byteback::shell {
 
-QImage renderVideoFrame(const VideoReadFn&, uint64_t, int, int64_t* durationMsOut)
+QImage renderVideoFrame(const VideoReadFn&, uint64_t, int, int64_t* durationMsOut, double)
 {
     if (durationMsOut) *durationMsOut = 0;
     return {};

@@ -81,9 +81,24 @@ std::string sniffMime(const uint8_t* data, size_t size) {
     if (size >= 4 && data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S') {
         return "audio/ogg";
     }
+    if (size >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p') {
+        if (std::memcmp(data + 8, "heic", 4) == 0 || std::memcmp(data + 8, "heix", 4) == 0 ||
+            std::memcmp(data + 8, "hevc", 4) == 0 || std::memcmp(data + 8, "mif1", 4) == 0 ||
+            std::memcmp(data + 8, "msf1", 4) == 0) {
+            return "image/heic";
+        }
+        if (std::memcmp(data + 8, "avif", 4) == 0 || std::memcmp(data + 8, "avis", 4) == 0) {
+            return "image/avif";
+        }
+    }
     if (looksLikeBmp(data, size)) return "image/bmp";
     if (size >= 4 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F') {
         return "application/pdf";
+    }
+    if (size >= 4 &&
+        ((data[0] == 'I' && data[1] == 'I' && data[2] == 0x2A && data[3] == 0x00) ||
+         (data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2A))) {
+        return "image/tiff";
     }
     return {};
 }
@@ -116,7 +131,8 @@ std::string kindFromMime(const std::string& mime) {
 
 std::string kindFromExtension(const std::string& ext) {
     if (ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" ||
-        ext == "bmp" || ext == "ico" || ext == "tif" || ext == "tiff") {
+        ext == "bmp" || ext == "ico" || ext == "tif" || ext == "tiff" ||
+        ext == "heic" || ext == "heif" || ext == "avif") {
         return "image";
     }
     if (ext == "pdf") return "pdf";
@@ -680,22 +696,326 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
     }
 
     // Camera RAW / TIFF embedded JPEG thumbnail extraction (CR2, NEF, ARW, DNG, ORF, RW2, RAF, CR3).
-    if (out.kind != "image" && isRawCameraOrTiff(ext, out.data.data(), out.data.size())) {
+    // If no embedded JPEG exists in a TIFF/RAW container, preserve the raw container bytes as
+    // image/tiff so Windows WIC (with Raw Image Extension) can decode it directly.
+    if (isRawCameraOrTiff(ext, out.data.data(), out.data.size())) {
         std::vector<uint8_t> rawHead;
         const std::vector<uint8_t>* buf = &out.data;
         if (record.sizeBytes > out.data.size() &&
-            readRecordPrefix(reader, record, rawHead, 512 * 1024)) {
+            readRecordPrefix(reader, record, rawHead, 1024 * 1024)) {
             buf = &rawHead;
         }
         size_t off = 0, len = 0;
         if (findEmbeddedJpeg(buf->data(), buf->size(), off, len)) {
             applyEmbeddedJpegSlice(out, *buf, off, len);
+        } else if (out.kind != "image") {
+            out.kind = "image";
+            out.mime = "image/tiff";
+            if (maxBytes > out.data.size() && record.sizeBytes > out.data.size()) {
+                std::vector<uint8_t> fullRaw;
+                const size_t fullCap = std::min<size_t>(maxBytes, kImagePreviewMaxBytes);
+                if (readRecordPrefix(reader, record, fullRaw, fullCap) && fullRaw.size() > out.data.size()) {
+                    out.data = std::move(fullRaw);
+                }
+            }
         }
     }
 
     // Office Open XML / ODF document text extraction (DOCX, XLSX, PPTX, ODT/ODS/ODP).
     if (out.kind != "image" && out.kind != "text") {
         tryOfficeXmlTextPreview(reader, record, ext, out);
+    }
+
+    // Legacy OLE2 Compound Binary File (CFBF) FAT/MiniFAT stream reader (.doc, .xls, .ppt)
+    // with full Unicode UTF-16LE and Turkish CP1254/CP1252 text decoding.
+    if (out.kind != "image" && out.kind != "text" &&
+        (ext == "doc" || ext == "xls" || ext == "ppt") &&
+        out.data.size() >= 512 &&
+        out.data[0] == 0xD0 && out.data[1] == 0xCF && out.data[2] == 0x11 && out.data[3] == 0xE0 &&
+        out.data[4] == 0xA1 && out.data[5] == 0xB1 && out.data[6] == 0x1A && out.data[7] == 0xE1) {
+        std::vector<uint8_t> oleBuf;
+        const std::vector<uint8_t>* buf = &out.data;
+        if (record.sizeBytes > out.data.size() &&
+            readRecordPrefix(reader, record, oleBuf, 1024 * 1024)) {
+            buf = &oleBuf;
+        }
+        const uint8_t* p = buf->data();
+        const size_t n = buf->size();
+        auto rd16 = [](const uint8_t* q) -> uint16_t { return static_cast<uint16_t>(q[0] | (q[1] << 8)); };
+        const uint16_t secShift = rd16(p + 30);
+        const size_t secSize = (secShift == 9 || secShift == 12) ? (size_t{1} << secShift) : 512u;
+        const uint32_t dirStart = readLe32(p + 48);
+        const uint32_t miniCutoff = readLe32(p + 56);
+        const uint32_t miniFatStart = readLe32(p + 60);
+
+        // Build FAT table from DIFAT[0..108] in header.
+        std::vector<uint32_t> fat;
+        for (size_t di = 0; di < 109; ++di) {
+            const uint32_t fsec = readLe32(p + 76 + di * 4);
+            if (fsec >= 0xFFFFFFFCu) break;
+            const uint64_t off = (static_cast<uint64_t>(fsec) + 1ull) * secSize;
+            if (off + secSize > n) break;
+            for (size_t k = 0; k + 4 <= secSize; k += 4) {
+                fat.push_back(readLe32(p + off + k));
+            }
+        }
+        auto readFatChain = [&](uint32_t startSec, size_t maxLen) -> std::vector<uint8_t> {
+            std::vector<uint8_t> res;
+            uint32_t cur = startSec;
+            for (size_t hops = 0; hops < 4096 && cur < 0xFFFFFFFCu && res.size() < maxLen; ++hops) {
+                const uint64_t off = (static_cast<uint64_t>(cur) + 1ull) * secSize;
+                if (off + secSize > n) break;
+                const size_t take = std::min<size_t>(secSize, maxLen - res.size());
+                res.insert(res.end(), p + off, p + off + take);
+                if (cur >= fat.size()) break;
+                cur = fat[cur];
+            }
+            return res;
+        };
+
+        // Walk OLE2 directory stream to locate primary document payload stream + mini-stream.
+        std::vector<uint8_t> dirData = readFatChain(dirStart, 128 * 1024);
+        std::vector<uint8_t> miniStream;
+        std::vector<uint32_t> miniFat;
+        if (miniFatStart < 0xFFFFFFFCu) {
+            const auto mfRaw = readFatChain(miniFatStart, 64 * 1024);
+            for (size_t k = 0; k + 4 <= mfRaw.size(); k += 4) miniFat.push_back(readLe32(mfRaw.data() + k));
+        }
+
+        std::vector<uint8_t> targetStream;
+        for (size_t off = 0; off + 128 <= dirData.size(); off += 128) {
+            const uint8_t objType = dirData[off + 66];
+            const uint16_t nameLen = std::min<uint16_t>(rd16(dirData.data() + off + 64), 64);
+            std::string entryName;
+            for (uint16_t k = 0; k + 1 < nameLen; k += 2) {
+                const uint16_t ch = rd16(dirData.data() + off + k);
+                if (ch == 0) break;
+                if (ch < 128) entryName.push_back(static_cast<char>(ch));
+            }
+            const uint32_t stSec = readLe32(dirData.data() + off + 116);
+            const uint32_t stSize = readLe32(dirData.data() + off + 120);
+            if (objType == 5) { // Root Entry holds Mini-Stream container
+                miniStream = readFatChain(stSec, std::min<size_t>(stSize, 256 * 1024));
+                continue;
+            }
+            if (objType != 2) continue; // stream only
+            const bool isDocStream = (entryName == "WordDocument" || entryName == "Workbook" ||
+                                      entryName == "Book" || entryName == "PowerPoint Document");
+            if (!isDocStream || stSize == 0) continue;
+            const size_t wantSz = std::min<size_t>(stSize, 256 * 1024);
+            if (stSize < miniCutoff && !miniStream.empty() && !miniFat.empty()) {
+                uint32_t cur = stSec;
+                for (size_t hops = 0; hops < 4096 && cur < 0xFFFFFFFCu && targetStream.size() < wantSz; ++hops) {
+                    const size_t moff = static_cast<size_t>(cur) * 64u;
+                    if (moff + 64u > miniStream.size()) break;
+                    const size_t take = std::min<size_t>(64u, wantSz - targetStream.size());
+                    targetStream.insert(targetStream.end(), miniStream.begin() + moff, miniStream.begin() + moff + take);
+                    if (cur >= miniFat.size()) break;
+                    cur = miniFat[cur];
+                }
+            } else {
+                targetStream = readFatChain(stSec, wantSz);
+            }
+            if (!targetStream.empty()) break;
+        }
+
+        const uint8_t* sp = targetStream.empty() ? (p + std::min<size_t>(512, n)) : targetStream.data();
+        const size_t sn = targetStream.empty() ? (n > 512 ? n - 512 : 0) : targetStream.size();
+
+        auto appendUtf8 = [](std::string& dst, uint32_t cp) {
+            if (cp < 0x80u) {
+                dst.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800u) {
+                dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            } else {
+                dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+        };
+        auto cp1254ToUnicode = [](uint8_t b) -> uint32_t {
+            switch (b) {
+            case 0xD0: return 0x011E; // Ğ
+            case 0xDD: return 0x0130; // İ
+            case 0xDE: return 0x015E; // Ş
+            case 0xF0: return 0x011F; // ğ
+            case 0xFD: return 0x0131; // ı
+            case 0xFE: return 0x015F; // ş
+            default:   return b;      // Latin-1 subset (Ç, Ö, Ü, ç, ö, ü match Unicode directly)
+            }
+        };
+        auto isPrintableUnicode = [](uint16_t u) -> bool {
+            if (u == '\t' || u == '\r' || u == '\n') return true;
+            if (u >= 0x20 && u < 0x7F) return true;
+            if (u >= 0x00A0 && u <= 0x024F) return true; // Latin-1 + Latin Extended-A/B (Turkish/European)
+            return false;
+        };
+
+        std::string extracted;
+        extracted.reserve(4096);
+        // Pass 1: UTF-16LE Unicode runs (full BMP Latin/Turkish support).
+        for (size_t i = 0; i + 1 < sn && extracted.size() < 12288; ) {
+            const uint16_t u0 = rd16(sp + i);
+            if (isPrintableUnicode(u0) && u0 >= 0x20) {
+                std::string run;
+                size_t chars = 0;
+                size_t j = i;
+                while (j + 1 < sn && chars < 512) {
+                    const uint16_t u = rd16(sp + j);
+                    if (!isPrintableUnicode(u)) break;
+                    appendUtf8(run, u == '\r' ? '\n' : u);
+                    ++chars;
+                    j += 2;
+                }
+                if (chars >= 5 &&
+                    run.find("Root Entry") == std::string::npos &&
+                    run.find("WordDocument") == std::string::npos &&
+                    run.find("SummaryInformation") == std::string::npos) {
+                    if (!extracted.empty() && extracted.back() != '\n') extracted.push_back('\n');
+                    extracted += run;
+                }
+                i = (j > i) ? j : (i + 2);
+            } else {
+                ++i;
+            }
+        }
+        // Pass 2: Fallback CP1254/CP1252 single-byte runs for older 8-bit Word/Excel streams.
+        if (extracted.size() < 24) {
+            for (size_t i = 0; i < sn && extracted.size() < 12288; ) {
+                const uint8_t b0 = sp[i];
+                if ((b0 >= 0x20 && b0 < 0x7F) || b0 >= 0xC0) {
+                    std::string run;
+                    size_t chars = 0;
+                    size_t j = i;
+                    while (j < sn && chars < 512) {
+                        const uint8_t b = sp[j];
+                        if (b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b < 0x7F) || b >= 0xC0) {
+                            appendUtf8(run, b == '\r' ? '\n' : cp1254ToUnicode(b));
+                            ++chars;
+                            ++j;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (chars >= 8) {
+                        if (!extracted.empty() && extracted.back() != '\n') extracted.push_back('\n');
+                        extracted += run;
+                    }
+                    i = (j > i) ? j : (i + 1);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        if (extracted.size() >= 10) {
+            out.data.assign(extracted.begin(), extracted.end());
+            out.kind = "text";
+            out.mime = "text/plain";
+        }
+    }
+
+    // Archive content listing preview (ZIP, JAR, APK, EPUB, TAR, 7z).
+    if (out.kind != "image" && out.kind != "text" && !isOfficeZipExt(ext)) {
+        auto fmtBytes = [](uint64_t b) -> std::string {
+            if (b >= 1024ull * 1024ull) return std::to_string(b / (1024ull * 1024ull)) + " MB";
+            if (b >= 1024ull) return std::to_string(b / 1024ull) + " KB";
+            return std::to_string(b) + " B";
+        };
+        if (out.data.size() >= 30 && out.data[0] == 'P' && out.data[1] == 'K' &&
+            out.data[2] == 0x03 && out.data[3] == 0x04) {
+            std::vector<uint8_t> zbuf;
+            const std::vector<uint8_t>* buf = &out.data;
+            if (record.sizeBytes > out.data.size() && readRecordPrefix(reader, record, zbuf, 512 * 1024)) {
+                buf = &zbuf;
+            }
+            const uint8_t* d = buf->data();
+            const size_t sz = buf->size();
+            std::string listing;
+            size_t pos = 0;
+            int count = 0;
+            while (count < 150 && pos + 30 <= sz) {
+                if (d[pos] != 'P' || d[pos + 1] != 'K' || d[pos + 2] != 0x03 || d[pos + 3] != 0x04) break;
+                const uint16_t flags = static_cast<uint16_t>(d[pos + 6] | (d[pos + 7] << 8));
+                const uint32_t compSz = readLe32(d + pos + 18);
+                const uint32_t uncompSz = readLe32(d + pos + 22);
+                const uint16_t nameLen = static_cast<uint16_t>(d[pos + 26] | (d[pos + 27] << 8));
+                const uint16_t extraLen = static_cast<uint16_t>(d[pos + 28] | (d[pos + 29] << 8));
+                const size_t dataOff = pos + 30 + nameLen + extraLen;
+                if (dataOff > sz) break;
+                std::string fname(reinterpret_cast<const char*>(d + pos + 30), nameLen);
+                listing += "  " + fname + "  (" + fmtBytes(uncompSz) + ")\n";
+                ++count;
+                if ((flags & 0x08u) != 0 && compSz == 0) {
+                    size_t next = dataOff;
+                    bool foundNext = false;
+                    for (; next + 4 <= sz; ++next) {
+                        if (d[next] == 'P' && d[next + 1] == 'K' && d[next + 2] == 0x03 && d[next + 3] == 0x04) {
+                            foundNext = true; break;
+                        }
+                    }
+                    if (!foundNext) break;
+                    pos = next;
+                } else {
+                    if (compSz > sz - dataOff) break;
+                    pos = dataOff + compSz;
+                }
+            }
+            if (count > 0) {
+                const std::string header = "ZIP Archive (" + std::to_string(count) + " entries shown):\n" + listing;
+                out.data.assign(header.begin(), header.end());
+                out.kind = "text";
+                out.mime = "text/plain";
+            }
+        } else if (out.data.size() >= 512 && std::memcmp(out.data.data() + 257, "ustar", 5) == 0) {
+            std::vector<uint8_t> tbuf;
+            const std::vector<uint8_t>* buf = &out.data;
+            if (record.sizeBytes > out.data.size() && readRecordPrefix(reader, record, tbuf, 512 * 1024)) {
+                buf = &tbuf;
+            }
+            const uint8_t* d = buf->data();
+            const size_t sz = buf->size();
+            std::string listing;
+            size_t pos = 0;
+            int count = 0;
+            while (count < 150 && pos + 512 <= sz) {
+                if (d[pos] == 0) break;
+                size_t nlen = 0;
+                while (nlen < 100 && d[pos + nlen] != 0) ++nlen;
+                std::string fname(reinterpret_cast<const char*>(d + pos), nlen);
+                uint64_t fsz = 0;
+                for (size_t k = 124; k < 136 && d[pos + k] != 0; ++k) {
+                    if (d[pos + k] >= '0' && d[pos + k] <= '7') fsz = (fsz << 3) | static_cast<uint64_t>(d[pos + k] - '0');
+                }
+                listing += "  " + fname + "  (" + fmtBytes(fsz) + ")\n";
+                ++count;
+                const uint64_t step = 512ull + ((fsz + 511ull) & ~511ull);
+                if (step > sz - pos) break;
+                pos += static_cast<size_t>(step);
+            }
+            if (count > 0) {
+                const std::string header = "TAR Archive (" + std::to_string(count) + " entries shown):\n" + listing;
+                out.data.assign(header.begin(), header.end());
+                out.kind = "text";
+                out.mime = "text/plain";
+            }
+        } else if (out.data.size() >= 32 &&
+                   out.data[0] == 0x37 && out.data[1] == 0x7A && out.data[2] == 0xBC &&
+                   out.data[3] == 0xAF && out.data[4] == 0x27 && out.data[5] == 0x1C) {
+            const uint8_t maj = out.data[6], min = out.data[7];
+            uint64_t nextHdrOff = 0, nextHdrSz = 0;
+            for (int k = 0; k < 8; ++k) {
+                nextHdrOff |= static_cast<uint64_t>(out.data[12 + k]) << (8 * k);
+                nextHdrSz |= static_cast<uint64_t>(out.data[20 + k]) << (8 * k);
+            }
+            const std::string info = "7-Zip Archive v" + std::to_string(maj) + "." + std::to_string(min) +
+                                     "\nPacked streams: " + fmtBytes(nextHdrOff) +
+                                     "\nHeader metadata: " + fmtBytes(nextHdrSz) +
+                                     "\nTotal file size: " + fmtBytes(record.sizeBytes);
+            out.data.assign(info.begin(), info.end());
+            out.kind = "text";
+            out.mime = "text/plain";
+        }
     }
 
     tryVideoFramePreview(reader, record, out);

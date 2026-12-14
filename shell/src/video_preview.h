@@ -20,7 +20,7 @@ using VideoReadFn = std::function<int64_t(uint64_t offset, uint32_t len, uint8_t
 // when the container is unreadable, the codec is missing (HEVC without the
 // Windows codec pack), or the stream is corrupt.
 QImage renderVideoFrame(const VideoReadFn& reader, uint64_t totalLen, int maxEdge,
-                        int64_t* durationMsOut = nullptr);
+                        int64_t* durationMsOut = nullptr, double seekFraction = 0.0);
 
 } // namespace byteback::shell
 

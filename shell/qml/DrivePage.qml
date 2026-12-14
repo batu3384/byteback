@@ -59,6 +59,60 @@ Item {
         onAccepted: page.openImageLocalPath(page.scan.localPath(selectedFile))
     }
 
+    // Full-page drag-and-drop target so users can drop a disk image anywhere on the start screen.
+    DropArea {
+        id: pageDropArea
+        anchors.fill: parent
+        z: 50
+        onEntered: function(drag) {
+            drag.accepted = drag.hasUrls
+        }
+        onDropped: function(drop) {
+            if (drop.hasUrls && drop.urls.length > 0) {
+                var url = drop.urls[0]
+                if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.isLocalFile && !uiSettings.isLocalFile(url)) {
+                    page.sessionError = qsTr("Drop a single disk image file, not a folder.")
+                    return
+                }
+                page.sessionError = ""
+                page.openImageLocalPath(page.scan.localPath(url))
+            }
+        }
+    }
+
+    Rectangle {
+        visible: pageDropArea.containsDrag
+        anchors.fill: parent
+        anchors.margins: 12
+        z: 51
+        radius: Theme.radius.panel
+        color: page.tokens.accentSoft
+        opacity: 0.92
+        border.width: 2
+        border.color: page.tokens.accent
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 8
+
+            AppIcon {
+                anchors.horizontalCenter: parent.horizontalCenter
+                name: "disc"
+                size: 32
+                color: page.tokens.accent
+            }
+
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                font.pixelSize: 16
+                font.weight: Font.DemiBold
+                color: page.tokens.text
+                textFormat: Text.PlainText
+                text: qsTr("Drop disk image file to start configuring recovery.")
+            }
+        }
+    }
+
     Flickable {
         id: scroller
         anchors.fill: parent
@@ -82,43 +136,83 @@ Item {
                 tokens: page.tokens
             }
 
-            // Crisp Page Header + Secondary Actions
-            Item {
+            // Crisp Page Header + Secondary Actions (wraps cleanly at narrow widths)
+            Column {
                 width: parent.width
-                height: Math.max(headerTitles.implicitHeight, headerActions.implicitHeight)
+                spacing: 10
 
-                Column {
-                    id: headerTitles
-                    anchors.left: parent.left
-                    anchors.right: headerActions.left
-                    anchors.rightMargin: 16
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4
+                Item {
+                    width: parent.width
+                    height: parent.width >= 680
+                            ? Math.max(headerTitles.implicitHeight, headerActionsWide.implicitHeight)
+                            : headerTitles.implicitHeight
 
-                    Text {
-                        width: parent.width
-                        font.pixelSize: 22
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: -0.3
-                        color: page.tokens.text
-                        textFormat: Text.PlainText
-                        text: qsTr("Choose a drive")
+                    Column {
+                        id: headerTitles
+                        anchors.left: parent.left
+                        anchors.right: parent.width >= 680 ? headerActionsWide.left : parent.right
+                        anchors.rightMargin: parent.width >= 680 ? 16 : 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+
+                        Text {
+                            width: parent.width
+                            font.pixelSize: 22
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: -0.3
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Choose a drive")
+                        }
+
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.body
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Pick the drive or disk image that held the files you lost.")
+                        }
                     }
 
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.body
-                        color: page.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: qsTr("Pick the drive or disk image that held the files you lost.")
+                    Row {
+                        id: headerActionsWide
+                        visible: parent.width >= 680
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 8
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "disc"
+                            text: qsTr("Open disk image")
+                            onClicked: imageDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "globe"
+                            visible: page.isExpertMode
+                            text: qsTr("Connect to remote PC")
+                            onClicked: remoteConnectDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "ghost"
+                            iconName: "refresh"
+                            text: qsTr("Refresh")
+                            enabled: page.drives.enumerationComplete
+                            onClicked: page.drives.refresh()
+                        }
                     }
                 }
 
-                Row {
-                    id: headerActions
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
+                Flow {
+                    visible: parent.width < 680
+                    width: parent.width
                     spacing: 8
 
                     AppButton {
@@ -494,11 +588,15 @@ Item {
                                             font.pixelSize: Theme.fontSize.caption
                                             color: page.tokens.textMuted
                                             textFormat: Text.PlainText
-                                            text: isSystem
-                                                  ? qsTr("Windows drive · System")
-                                                  : isRemovable
-                                                    ? qsTr("Removable storage")
-                                                    : qsTr("Internal storage")
+                                            text: {
+                                                var base = isSystem
+                                                    ? qsTr("Windows drive · System")
+                                                    : isRemovable
+                                                      ? qsTr("Removable storage")
+                                                      : qsTr("Internal storage")
+                                                var vols = (typeof mountedVolumes !== "undefined" && mountedVolumes) ? mountedVolumes : ""
+                                                return vols.length > 0 ? (base + " · " + vols) : base
+                                            }
                                         }
                                     }
                                 }
@@ -969,6 +1067,15 @@ Item {
         id: remoteConnectDialog
         scan: page.scan
         tokens: page.tokens
+        onDriveSelected: function(driveId, label, isSsd) {
+            page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
+                driveId: driveId,
+                driveLabel: label,
+                isSsd: isSsd,
+                encryption: 0,
+                scan: page.scan
+            })
+        }
     }
 
     Popup {

@@ -118,6 +118,22 @@ void ResultsModel::toggleSelected(int row)
     emit selectionChanged();
 }
 
+void ResultsModel::selectRange(int fromRow, int toRow)
+{
+    if (rows_.isEmpty()) {
+        return;
+    }
+    const int lo = std::clamp(std::min(fromRow, toRow), 0, static_cast<int>(rows_.size()) - 1);
+    const int hi = std::clamp(std::max(fromRow, toRow), 0, static_cast<int>(rows_.size()) - 1);
+    for (int i = lo; i <= hi; ++i) {
+        const Row& r = rows_.at(i);
+        selected_.insert(r.fileId, r.name);
+    }
+    emit dataChanged(index(lo, 0), index(hi, 0), {SelectedRole});
+    selectedBytesCacheValid_ = false;
+    emit selectionChanged();
+}
+
 void ResultsModel::setPageSelected(bool selected)
 {
     for (const Row& r : rows_) {
@@ -492,9 +508,7 @@ qulonglong ResultsModel::selectedTotalBytes() const
     }
     selectedBytesCacheValid_ = true;
     selectedBytesCache_ = 0;
-    if (!bytesReader_ || selected_.isEmpty() || selected_.size() > 20000) {
-        // shortcut: over 20k ids the per-id sum can stall the UI; 0 reads as
-        // unknown and the view hides the size. Upgrade path: chunked async.
+    if (!bytesReader_ || selected_.isEmpty()) {
         return selectedBytesCache_;
     }
     std::vector<uint64_t> ids;
@@ -502,12 +516,19 @@ qulonglong ResultsModel::selectedTotalBytes() const
     for (auto it = selected_.constBegin(); it != selected_.constEnd(); ++it) {
         ids.push_back(it.key());
     }
-    uint64_t total = 0;
-    uint32_t generation = 0;
-    if (bytesReader_(ids.data(), static_cast<uint32_t>(ids.size()), &total, &generation) == 0 &&
-        generation == generation_) {
-        selectedBytesCache_ = total;
+    constexpr size_t kChunk = 5000;
+    uint64_t grandTotal = 0;
+    for (size_t off = 0; off < ids.size(); off += kChunk) {
+        const uint32_t take = static_cast<uint32_t>(std::min<size_t>(kChunk, ids.size() - off));
+        uint64_t partTotal = 0;
+        uint32_t generation = 0;
+        if (bytesReader_(ids.data() + off, take, &partTotal, &generation) != 0 ||
+            generation != generation_) {
+            return selectedBytesCache_;
+        }
+        grandTotal += partTotal;
     }
+    selectedBytesCache_ = grandTotal;
     return selectedBytesCache_;
 }
 
@@ -671,13 +692,33 @@ ResultsModel::Load ResultsModel::loadExtendedPage(int targetPage)
         }
 
         const uint32_t shown = std::min(count, kPageSize);
-        beginResetModel();
-        rows_.clear();
-        for (uint32_t i = 0; i < shown; ++i) {
-            rows_.push_back(rowFromEntryEx(exBuffer_[i]));
+        const bool nextFlag = count > kPageSize;
+        bool unchanged = (static_cast<uint32_t>(rows_.size()) == shown);
+        if (unchanged) {
+            for (uint32_t i = 0; i < shown; ++i) {
+                const Row& cur = rows_.at(static_cast<int>(i));
+                const bb_file_entry_ex& incoming = exBuffer_[i];
+                if (cur.fileId != incoming.base.file_id ||
+                    cur.sizeBytes != incoming.base.size_bytes ||
+                    cur.confidenceTier != incoming.base.confidence_tier ||
+                    cur.status != incoming.status) {
+                    unchanged = false;
+                    break;
+                }
+            }
         }
-        hasNext_ = count > kPageSize;
-        endResetModel();
+        if (unchanged) {
+            hasNext_ = nextFlag;
+        } else {
+            beginResetModel();
+            rows_.clear();
+            rows_.reserve(static_cast<qsizetype>(shown));
+            for (uint32_t i = 0; i < shown; ++i) {
+                rows_.push_back(rowFromEntryEx(exBuffer_[i]));
+            }
+            hasNext_ = nextFlag;
+            endResetModel();
+        }
         if (loadFailed_) {
             loadFailed_ = false;
             emit loadFailedChanged();

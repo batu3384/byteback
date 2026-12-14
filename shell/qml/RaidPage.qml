@@ -20,6 +20,22 @@ Item {
     property bool layoutChecked: false
     readonly property var report: layoutChecked ? page.tools.raidReport : ({})
     readonly property var stripePresets: [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+    readonly property bool hasRealMember: {
+        for (var i = 0; i < page.members.length; ++i) {
+            if (page.members[i] !== "missing") return true
+        }
+        return false
+    }
+
+    function openScanType(uri, label) {
+        page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
+            scan: page.scan,
+            driveId: uri,
+            driveLabel: label,
+            isSsd: 0,
+            encryption: 0
+        })
+    }
 
     function defaultOrderString(count) {
         var arr = []
@@ -51,7 +67,7 @@ Item {
 
     function applyReportToControls() {
         if (!page.report || page.report.valid !== true) return
-        if (page.report.levelIndex !== undefined && page.report.levelIndex >= 0 && page.report.levelIndex <= 6) {
+        if (page.report.levelIndex !== undefined && page.report.levelIndex >= 0 && page.report.levelIndex <= 9) {
             levelBox.currentIndex = page.report.levelIndex
         }
         if (page.report.stripeBytes !== undefined) {
@@ -80,7 +96,7 @@ Item {
             var v = kv[1].trim()
             if (k === "level") {
                 var lv = parseInt(v, 10)
-                if (!isNaN(lv) && lv >= 0 && lv <= 6) levelBox.currentIndex = lv
+                if (!isNaN(lv) && lv >= 0 && lv <= 9) levelBox.currentIndex = lv
             } else if (k === "stripe") {
                 var st = parseInt(v, 10)
                 var sidx = page.stripePresets.indexOf(st)
@@ -154,16 +170,17 @@ Item {
                 color: page.tokens.textMuted
                 textFormat: Text.PlainText
                 text: page.volumeMode === 0
-                      ? qsTr("Choose the images of every member disk (2 to 16, all the same size). Parity alone cannot verify the layout.")
+                      ? qsTr("Choose the images or drives of every member (2 to 64, auto-detect supports up to 16). Parity alone cannot verify the layout.")
                       : page.volumeMode === 3
                         ? qsTr("Choose the member disk images of the pool (1 to 64). Missing parity or mirror copies are rebuilt when possible.")
                         : page.volumeMode === 4
                           ? qsTr("Choose the member disk images in stripe order (2 to 32). Add missing disk slots for absent children — parity rebuilds them.")
-                          : qsTr("Choose one or more member disk images (1 to 16) belonging to the logical volume group.")
+                          : qsTr("Choose one or more member disk images (1 to 64) belonging to the logical volume group.")
             }
         }
 
-        Row {
+        Flow {
+            width: parent.width
             spacing: 8
 
             AppButton {
@@ -282,11 +299,38 @@ Item {
                             variant: "secondary"
                             iconName: "plus"
                             text: qsTr("Add missing disk slot")
-                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < (page.volumeMode === 4 ? 32 : 16)
+                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < (page.volumeMode === 4 ? 32 : 64)
                             onClicked: {
                                 var next = page.members.slice()
                                 next.push("missing")
                                 page.members = next
+                                page.layoutChecked = false
+                                orderField.text = page.defaultOrderString(next.length)
+                                page.syncManualFromControls()
+                                if (page.tools && page.tools.resetRaidPreview) page.tools.resetRaidPreview()
+                            }
+                        }
+
+                        AppField {
+                            id: physDriveField
+                            tokens: page.tokens
+                            width: 190
+                            enabled: !page.tools.raidSearching
+                            placeholderText: qsTr("Drive (e.g. PhysicalDrive2)")
+                            Accessible.name: qsTr("Physical drive path to add")
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "drive"
+                            text: qsTr("Add physical drive")
+                            enabled: !page.tools.raidSearching && physDriveField.text.trim().length > 0 && page.members.length < (page.volumeMode === 4 ? 32 : 64)
+                            onClicked: {
+                                var next = page.members.slice()
+                                next.push(physDriveField.text.trim())
+                                page.members = next
+                                physDriveField.text = ""
                                 page.layoutChecked = false
                                 orderField.text = page.defaultOrderString(next.length)
                                 page.syncManualFromControls()
@@ -320,11 +364,15 @@ Item {
                                 : page.volumeMode === 4 ? qsTr("Scan raidz pool")
                                 : page.volumeMode === 5 ? qsTr("Scan btrfs volume")
                                 : qsTr("Scan Windows LDM")
-                            enabled: page.members.length >= ((page.volumeMode === 4 || page.volumeMode === 5) ? 2 : 1) && page.members.length <= (page.volumeMode === 3 ? 64 : page.volumeMode === 4 ? 32 : 16)
+                            enabled: page.hasRealMember && page.members.length >= ((page.volumeMode === 4 || page.volumeMode === 5) ? 2 : 1) && page.members.length <= (page.volumeMode === 4 ? 32 : 64)
                             onClicked: {
                                 var prefix = page.volumeMode === 1 ? "lvm:" : page.volumeMode === 3 ? "ss:" : page.volumeMode === 4 ? "zfs:" : page.volumeMode === 5 ? "btrfs:" : "ldm:"
-                                page.scan.startScan(prefix + page.members.join("|"), true)
-                                page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
+                                var label = page.volumeMode === 1 ? qsTr("LVM2 volume")
+                                          : page.volumeMode === 3 ? qsTr("Storage Spaces pool")
+                                          : page.volumeMode === 4 ? qsTr("ZFS raidz pool")
+                                          : page.volumeMode === 5 ? qsTr("Btrfs multi-device")
+                                          : qsTr("Windows LDM volume")
+                                page.openScanType(prefix + page.members.join("|"), label)
                             }
                         }
 
@@ -510,7 +558,7 @@ Item {
                                 id: levelBox
                                 tokens: page.tokens
                                 width: 124
-                                model: ["RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E"]
+                                model: ["RAID 0", "RAID 1", "RAID 5", "RAID 6", "RAID 10", "JBOD", "RAID 1E", "RAID 50", "RAID 60", "RAID 5E"]
                                 currentIndex: 2
                                 Accessible.name: qsTr("RAID level")
                                 onActivated: page.syncManualFromControls()
@@ -690,12 +738,12 @@ Item {
                         highlighted: true
                         iconName: "play"
                         text: qsTr("Scan this RAID set")
-                        enabled: !page.tools.raidSearching && (manualLayout.text.trim().length > 0
+                        enabled: page.hasRealMember && !page.tools.raidSearching && (manualLayout.text.trim().length > 0
                             ? verifiedLayout.checked : page.report.valid === true && !page.report.manualRequired)
                         onClicked: {
                             var layout = manualLayout.text.trim()
-                            page.scan.startScan("raid:" + (layout.length > 0 ? layout + "|" : "") + page.members.join("|"), true)
-                            page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
+                            page.openScanType("raid:" + (layout.length > 0 ? layout + "|" : "") + page.members.join("|"),
+                                              qsTr("RAID set (%1 members)").arg(page.members.length))
                         }
                     }
                 }

@@ -391,3 +391,128 @@ TEST(PreviewReader, OoxmlDocxTextPreview) {
     const std::string text(preview.data.begin(), preview.data.end());
     EXPECT_NE(text.find("Hello Byteback DOCX"), std::string::npos) << text;
 }
+
+TEST(PreviewReader, Ole2CfbfFatStreamUnicodeTurkishText) {
+    // Minimal 4-sector (2048 B) OLE2 Compound Binary File (512-byte sectors):
+    // Header -> FAT at sector 0 -> Directory at sector 1 -> WordDocument at sector 2.
+    std::vector<uint8_t> doc(512 * 4, 0);
+    auto wr16 = [&](size_t off, uint16_t v) { doc[off] = v & 0xFF; doc[off + 1] = (v >> 8) & 0xFF; };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        doc[off] = v & 0xFF; doc[off + 1] = (v >> 8) & 0xFF;
+        doc[off + 2] = (v >> 16) & 0xFF; doc[off + 3] = (v >> 24) & 0xFF;
+    };
+    const uint8_t sig[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    std::memcpy(doc.data(), sig, 8);
+    wr16(24, 0x003E); // minor version
+    wr16(26, 0x0003); // major version 3 (512B sectors)
+    wr16(28, 0xFFFE); // byte order
+    wr16(30, 9);      // sector shift = 9 -> 512 bytes
+    wr16(32, 6);      // mini sector shift = 6 -> 64 bytes
+    wr32(44, 1);      // num FAT sectors
+    wr32(48, 1);      // first directory sector = 1
+    wr32(56, 4096);   // mini stream cutoff = 4096
+    wr32(60, 0xFFFFFFFEu); // no miniFAT
+    wr32(68, 0xFFFFFFFEu); // no DIFAT continuation
+    wr32(76, 0);      // DIFAT[0] = FAT sector 0
+    for (size_t i = 1; i < 109; ++i) wr32(76 + i * 4, 0xFFFFFFFFu);
+
+    // Sector 0 (offset 512): FAT table
+    const size_t fatOff = 512;
+    wr32(fatOff + 0 * 4, 0xFFFFFFFDu); // FATSECT
+    wr32(fatOff + 1 * 4, 0xFFFFFFFEu); // ENDOFCHAIN (Directory)
+    wr32(fatOff + 2 * 4, 0xFFFFFFFEu); // ENDOFCHAIN (WordDocument)
+
+    // Sector 1 (offset 1024): Directory entries (Root Entry + WordDocument)
+    const size_t dirOff = 1024;
+    const std::string rootName = "Root Entry";
+    for (size_t i = 0; i < rootName.size(); ++i) wr16(dirOff + i * 2, static_cast<uint8_t>(rootName[i]));
+    wr16(dirOff + 64, static_cast<uint16_t>((rootName.size() + 1) * 2));
+    doc[dirOff + 66] = 5; // Root Storage
+    wr32(dirOff + 116, 0xFFFFFFFEu);
+
+    const size_t wdDir = dirOff + 128;
+    const std::string wdName = "WordDocument";
+    for (size_t i = 0; i < wdName.size(); ++i) wr16(wdDir + i * 2, static_cast<uint8_t>(wdName[i]));
+    wr16(wdDir + 64, static_cast<uint16_t>((wdName.size() + 1) * 2));
+    doc[wdDir + 66] = 2; // Stream
+    wr32(wdDir + 116, 2); // Start sector = 2
+    wr32(wdDir + 120, 4096); // Size >= miniCutoff -> read from FAT chain
+
+    // Sector 2 (offset 1536): UTF-16LE Turkish text ("Merhaba Şehir İstanbul")
+    const std::vector<uint16_t> u16 = {
+        'M','e','r','h','a','b','a',' ',
+        0x015E,'e','h','i','r',' ',      // Şehir
+        0x0130,'s','t','a','n','b','u','l' // İstanbul
+    };
+    const size_t wdOff = 1536;
+    for (size_t i = 0; i < u16.size(); ++i) wr16(wdOff + 16 + i * 2, u16[i]);
+
+    DiskReader reader;
+    FileRecord rec;
+    rec.name = "rapor.doc";
+    rec.category = "Document";
+    rec.extension = "doc";
+    rec.sizeBytes = static_cast<int64_t>(doc.size());
+    rec.residentData = std::move(doc);
+
+    FilePreviewResult preview = readFilePreview(reader, rec);
+    EXPECT_TRUE(preview.success) << preview.error;
+    EXPECT_EQ(preview.kind, "text");
+    const std::string text(preview.data.begin(), preview.data.end());
+    EXPECT_NE(text.find("Merhaba \xC5\x9E""ehir \xC4\xB0stanbul"), std::string::npos) << text;
+}
+
+TEST(PreviewReader, ZipAndTarArchiveContentListing) {
+    // 1. ZIP listing
+    const std::string entryName = "docs/budget.csv";
+    const std::string payload = "a,b,c\n1,2,3\n";
+    std::vector<uint8_t> zip;
+    auto push16 = [&](uint16_t v) { zip.push_back(v & 0xFF); zip.push_back((v >> 8) & 0xFF); };
+    auto push32 = [&](uint32_t v) {
+        zip.push_back(v & 0xFF); zip.push_back((v >> 8) & 0xFF);
+        zip.push_back((v >> 16) & 0xFF); zip.push_back((v >> 24) & 0xFF);
+    };
+    push32(0x04034B50);
+    push16(20); push16(0); push16(0);
+    push16(0); push16(0); push32(0);
+    push32(static_cast<uint32_t>(payload.size()));
+    push32(static_cast<uint32_t>(payload.size()));
+    push16(static_cast<uint16_t>(entryName.size()));
+    push16(0);
+    zip.insert(zip.end(), entryName.begin(), entryName.end());
+    zip.insert(zip.end(), payload.begin(), payload.end());
+
+    DiskReader reader;
+    FileRecord zrec;
+    zrec.name = "archive.zip";
+    zrec.category = "Archive";
+    zrec.extension = "zip";
+    zrec.sizeBytes = static_cast<int64_t>(zip.size());
+    zrec.residentData = std::move(zip);
+
+    FilePreviewResult zprev = readFilePreview(reader, zrec);
+    EXPECT_TRUE(zprev.success) << zprev.error;
+    EXPECT_EQ(zprev.kind, "text");
+    const std::string ztext(zprev.data.begin(), zprev.data.end());
+    EXPECT_NE(ztext.find("docs/budget.csv"), std::string::npos) << ztext;
+
+    // 2. USTAR TAR listing
+    std::vector<uint8_t> tar(1024, 0);
+    const std::string tname = "logs/system.log";
+    std::memcpy(tar.data(), tname.data(), tname.size());
+    std::memcpy(tar.data() + 124, "00000000020", 11); // 16 bytes octal
+    std::memcpy(tar.data() + 257, "ustar", 5);
+
+    FileRecord trec;
+    trec.name = "backup.tar";
+    trec.category = "Archive";
+    trec.extension = "tar";
+    trec.sizeBytes = static_cast<int64_t>(tar.size());
+    trec.residentData = std::move(tar);
+
+    FilePreviewResult tprev = readFilePreview(reader, trec);
+    EXPECT_TRUE(tprev.success) << tprev.error;
+    EXPECT_EQ(tprev.kind, "text");
+    const std::string ttext(tprev.data.begin(), tprev.data.end());
+    EXPECT_NE(ttext.find("logs/system.log"), std::string::npos) << ttext;
+}

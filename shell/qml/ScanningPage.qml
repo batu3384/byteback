@@ -37,6 +37,20 @@ Item {
         return qsTr("Search stopped")
     }
 
+    function etaLabel() {
+        if (!page.isScanning || page.scan.bytesTotal <= 0 || page.scan.scanRateBytesPerSec <= 1024) {
+            return ""
+        }
+        if (page.scan.bytesScanned >= page.scan.bytesTotal) {
+            return ""
+        }
+        var remainingSecs = Math.round((page.scan.bytesTotal - page.scan.bytesScanned) / page.scan.scanRateBytesPerSec)
+        if (!isFinite(remainingSecs) || remainingSecs <= 0) {
+            return ""
+        }
+        return qsTr("~%1 left").arg(Format.formatDuration(remainingSecs))
+    }
+
     function statusColor() {
         if (page.scan.state === ScanController.Completed) return page.tokens.success
         if (page.scan.state === ScanController.Failed) return page.tokens.danger
@@ -166,6 +180,17 @@ Item {
                             color: page.tokens.text
                             textFormat: Text.PlainText
                             text: page.titleText(page.scan.language)
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: page.scan.sourceLabel && page.scan.sourceLabel.length > 0
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideMiddle
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: page.scan.sourceLabel || ""
                         }
 
                         Text {
@@ -397,7 +422,11 @@ Item {
                                     font.bold: true
                                     color: page.tokens.text
                                     textFormat: Text.PlainText
-                                    text: Format.formatDuration((page.elapsedTick * 0) + page.scan.scanElapsedSeconds)
+                                    text: {
+                                        var elapsed = Format.formatDuration((page.elapsedTick * 0) + page.scan.scanElapsedSeconds)
+                                        var eta = page.etaLabel()
+                                        return eta.length > 0 ? (elapsed + " · " + eta) : elapsed
+                                    }
                                 }
                             }
                         }

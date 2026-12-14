@@ -29,10 +29,10 @@ var light = {
     primaryHover: "#26262C",
     primaryPressed: "#0A0A0C",
     primaryFg: "#FFFFFF",
-    // Disciplined precision teal accent (status, active indicators, progress)
-    accent: "#0D9488",
-    accentHover: "#0F766E",
-    accentPressed: "#115E59",
+    // Disciplined precision teal accent (status, active indicators, progress — WCAG AA 5.1:1 on #FFF)
+    accent: "#0B7A70",
+    accentHover: "#09645C",
+    accentPressed: "#074F49",
     accentSoft: "#E6F6F4",
     accentBorder: "#99DBD4",
     onAccent: "#FFFFFF",
@@ -46,7 +46,7 @@ var light = {
     danger: "#B42318",
     dangerSurface: "#FDF0EF",
     dangerBorder: "#F3C1BC",
-    focus: "#0D9488",
+    focus: "#0B7A70",
     placeholder: "#F0F0F4",
     stepIdle: "#D4D4DC",
     scrim: "#5509090B"

@@ -48,6 +48,10 @@ void kindFollowsContainerAndSecretShape()
           "FileVault2 takes the user password as-is");
     check(unlockKindFor(BB_ENCRYPTION_VERACRYPT, QStringLiteral("password")) == BB_UNLOCK_VERACRYPT,
           "explicit VeraCrypt sources take a password");
+    check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("C:\\Keys\\usb.BEK")) == BB_UNLOCK_BITLOCKER_BEK,
+          "BitLocker accepts .BEK keyfile path");
+    check(unlockKindFor(BB_ENCRYPTION_BITLOCKER, QStringLiteral("__CLEARKEY__")) == BB_UNLOCK_BITLOCKER_CLEARKEY,
+          "BitLocker accepts clear-key sentinel");
     check(unlockKindFor(BB_ENCRYPTION_FILEVAULT2, QString()) == -1, "FileVault2 needs a secret");
 }
 

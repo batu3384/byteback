@@ -16,6 +16,8 @@ Popup {
     readonly property var remoteDrives: tools ? tools.remoteDrives : []
     readonly property string probeError: tools ? tools.remoteError : ""
 
+    signal driveSelected(string driveId, string label, int isSsd)
+
     anchors.centerIn: parent
     width: Math.min(parent.width - Theme.space.lg * 2, 460)
     modal: true
@@ -46,13 +48,7 @@ Popup {
 
     function openDrive(driveId, label, isSsd) {
         dlg.close()
-        dlg.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
-            driveId: driveId,
-            driveLabel: label,
-            isSsd: isSsd,
-            encryption: 0,
-            scan: dlg.scan
-        })
+        dlg.driveSelected(driveId, label, isSsd)
     }
 
     contentItem: Column {

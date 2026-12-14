@@ -23,7 +23,7 @@ Item {
 
     function redecodeTemplate() {
         if (page.scan && page.scan.decodeHexTemplateAsync) {
-            page.scan.decodeHexTemplateAsync(page.hexTemplate)
+            page.scan.decodeHexTemplateAsync(page.hexTemplate, page.currentOffset)
         }
     }
 
@@ -50,18 +50,20 @@ Item {
         }
     }
 
-    // TextEdit character span covering [fo, fo+len) file bytes in the dump.
+    // TextEdit character span covering [fo, fo+len) buffer-relative bytes in the dump.
     function selectFieldBytes(fo, len) {
-        var base = page.scan.hexOffset
-        var idx = fo - base
-        if (idx < 0 || idx >= page.scan.hexBytesRead) return
-        var row = Math.floor(idx / 16)
-        var col = idx % 16
-        var lineLen = 10 + 16 * 3 + 1 + 1 + 16 + 1 // prefix + hex + mid pad + space + ascii + newline
-        var lineStart = row * lineLen
-        var start = lineStart + 10 + col * 3 + (col >= 8 ? 1 : 0)
-        var span = Math.max(2, len * 3 - 1)
-        dumpText.select(start, Math.min(dumpText.length, start + span))
+        var idx = Math.floor(fo)
+        if (idx < 0 || idx >= page.scan.hexBytesRead || len <= 0) return
+        var nl = dumpText.text.indexOf("\n")
+        var lineLen = nl > 0 ? (nl + 1) : 78
+        var startRow = Math.floor(idx / 16)
+        var startCol = idx % 16
+        var endIdx = Math.min(page.scan.hexBytesRead - 1, idx + Math.max(1, Math.floor(len)) - 1)
+        var endRow = Math.floor(endIdx / 16)
+        var endCol = endIdx % 16
+        var start = startRow * lineLen + 10 + startCol * 3 + (startCol >= 8 ? 1 : 0)
+        var endPos = endRow * lineLen + 10 + endCol * 3 + (endCol >= 8 ? 1 : 0) + 2
+        dumpText.select(Math.min(dumpText.length, start), Math.min(dumpText.length, endPos))
     }
 
     function parseOffset(raw) {
@@ -434,14 +436,16 @@ Item {
                 model: [
                     "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
                     "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "XFS Superblock",
-                    "Btrfs Superblock", "APFS Container", "BitLocker FVE",
-                    "LUKS", "PE Executable", "ELF"
+                    "Btrfs Superblock", "APFS Container", "ReFS Boot", "ZFS Uberblock",
+                    "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB", "Windows LDM",
+                    "BitLocker FVE", "LUKS", "PE Executable", "ELF"
                 ]
                 property var values: [
                     "", "mbr", "gpt", "ntfs_boot", "mft_record",
                     "fat32_bpb", "exfat_boot", "ext4_superblock", "xfs_superblock",
-                    "btrfs_superblock", "apfs_nxsb", "bitlocker_fve",
-                    "luks", "pe", "elf"
+                    "btrfs_superblock", "apfs_nxsb", "refs_boot", "zfs_uberblock",
+                    "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb", "ldm_privhead",
+                    "bitlocker_fve", "luks", "pe", "elf"
                 ]
                 Accessible.name: qsTr("Structure template")
                 onActivated: function(idx) {

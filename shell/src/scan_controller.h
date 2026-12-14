@@ -5,12 +5,14 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -18,6 +20,7 @@
 #include "expert_tools.h"
 #include "recovery_model.h"
 #include "results_model.h"
+#include "virtual_mount_win.h"
 
 class QTemporaryDir;
 
@@ -48,6 +51,7 @@ class ScanController : public QObject
     Q_PROPERTY(int recoveryDone READ recoveryDone NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveryTotal READ recoveryTotal NOTIFY recoveryChanged)
     Q_PROPERTY(int recoveredCount READ recoveredCount NOTIFY recoveryChanged)
+    Q_PROPERTY(int skippedCount READ skippedCount NOTIFY recoveryChanged)
     Q_PROPERTY(QString recoveryError READ recoveryError NOTIFY recoveryChanged)
     Q_PROPERTY(QString recoveryFolder READ recoveryFolder NOTIFY recoveryChanged)
     Q_PROPERTY(RecoveryModel* recoveryResults READ recoveryResults CONSTANT)
@@ -57,6 +61,7 @@ class ScanController : public QObject
     Q_PROPERTY(bool driveInfoLoading READ driveInfoLoading NOTIFY driveInfoChanged)
     Q_PROPERTY(ExpertTools* tools READ tools CONSTANT)
     Q_PROPERTY(QString sourceId READ sourceId NOTIFY sourceIdChanged)
+    Q_PROPERTY(QString sourceLabel READ sourceLabel NOTIFY sourceIdChanged)
     Q_PROPERTY(QVariantList contentMatches READ contentMatches NOTIFY contentChanged)
     Q_PROPERTY(bool contentSearching READ contentSearching NOTIFY contentChanged)
     Q_PROPERTY(QString contentError READ contentError NOTIFY contentChanged)
@@ -65,6 +70,9 @@ class ScanController : public QObject
     Q_PROPERTY(QString language READ language NOTIFY languageChanged)
     Q_PROPERTY(bool isElevated READ isElevated CONSTANT)
     Q_PROPERTY(bool signaturesLoaded READ signaturesLoaded CONSTANT)
+    Q_PROPERTY(int activeSignatureCount READ activeSignatureCount NOTIFY signaturesChanged)
+    Q_PROPERTY(int uniqueSignatureFormats READ uniqueSignatureFormats NOTIFY signaturesChanged)
+    Q_PROPERTY(QString customSignaturePath READ customSignaturePath NOTIFY signaturesChanged)
     Q_PROPERTY(qulonglong bytesScanned READ bytesScanned NOTIFY progressChanged)
     Q_PROPERTY(qulonglong bytesTotal READ bytesTotal NOTIFY progressChanged)
     Q_PROPERTY(int scanElapsedSeconds READ scanElapsedSeconds NOTIFY progressChanged)
@@ -93,6 +101,15 @@ class ScanController : public QObject
     Q_PROPERTY(QVariantList timelineEvents READ timelineEvents NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(qulonglong scanBadSectorCount READ scanBadSectorCount NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(QVariantList scanBadSectorLbas READ scanBadSectorLbas NOTIFY forensicTelemetryChanged)
+    Q_PROPERTY(bool audioPlaying READ audioPlaying NOTIFY audioPreviewChanged)
+    Q_PROPERTY(QString audioError READ audioError NOTIFY audioPreviewChanged)
+    Q_PROPERTY(bool virtualMountActive READ virtualMountActive NOTIFY virtualMountChanged)
+    Q_PROPERTY(bool virtualMountAvailable READ virtualMountAvailable CONSTANT)
+    Q_PROPERTY(bool virtualMountBusy READ virtualMountBusy NOTIFY virtualMountChanged)
+    Q_PROPERTY(QString virtualMountPoint READ virtualMountPoint NOTIFY virtualMountChanged)
+    Q_PROPERTY(QString virtualMountStatus READ virtualMountStatus NOTIFY virtualMountChanged)
+    Q_PROPERTY(QStringList availableMountLetters READ availableMountLetters NOTIFY virtualMountChanged)
+    Q_PROPERTY(bool hideKnownOs READ hideKnownOs WRITE setHideKnownOs NOTIFY hideKnownOsChanged)
 
 public:
     enum State {
@@ -114,6 +131,11 @@ public:
 
     bool isElevated() const;
     bool signaturesLoaded() const;
+    int activeSignatureCount() const;
+    int uniqueSignatureFormats() const;
+    QString customSignaturePath() const;
+    Q_INVOKABLE QString loadCustomSignatures(const QUrl& fileUrl);
+    Q_INVOKABLE void clearCustomSignatures();
     qulonglong bytesScanned() const;
     qulonglong bytesTotal() const;
     int scanElapsedSeconds() const;
@@ -142,6 +164,21 @@ public:
     QVariantList timelineEvents() const;
     qulonglong scanBadSectorCount() const;
     QVariantList scanBadSectorLbas() const;
+    bool audioPlaying() const { return audioPlaying_; }
+    QString audioError() const { return audioError_; }
+    bool virtualMountActive() const { return virtualMount_.isMounted(); }
+    bool virtualMountAvailable() const { return byteback::shell::VirtualDriveMount::isRuntimeAvailable(); }
+    bool virtualMountBusy() const { return virtualMountBusy_; }
+    QString virtualMountPoint() const { return virtualMount_.mountPoint(); }
+    QString virtualMountStatus() const { return virtualMountStatus_; }
+    QStringList availableMountLetters() const { return byteback::shell::VirtualDriveMount::availableDriveLetters(); }
+    bool hideKnownOs() const { return hideKnownOs_; }
+    void setHideKnownOs(bool hide);
+
+    Q_INVOKABLE void playAudioPreview(qulonglong fileId, const QString& ext);
+    Q_INVOKABLE void stopAudioPreview();
+    Q_INVOKABLE void mountVirtualDrive(const QString& driveLetter = QStringLiteral("AUTO"));
+    Q_INVOKABLE void unmountVirtualDrive();
 
     State state() const;
     double progress() const;
@@ -159,6 +196,7 @@ public:
     int recoveryDone() const;
     int recoveryTotal() const;
     int recoveredCount() const;
+    int skippedCount() const;
     QString recoveryError() const;
     QString recoveryFolder() const;
     RecoveryModel* recoveryResults();
@@ -185,7 +223,7 @@ public:
     Q_INVOKABLE void loadHexPageAsync(qulonglong fileId, qulonglong offset, int pageSize = 512,
                                       bool rawSource = false);
     Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
-    Q_INVOKABLE void decodeHexTemplateAsync(const QString& templateName);
+    Q_INVOKABLE void decodeHexTemplateAsync(const QString& templateName, qint64 offset = -1);
     Q_INVOKABLE void updateDestSpace(const QString& folder);
     Q_INVOKABLE QString readTextPreview(qulonglong fileId);
     Q_INVOKABLE void loadTextPreviewAsync(qulonglong fileId);
@@ -231,15 +269,16 @@ public:
     Q_INVOKABLE void stopContentSearch();
     ExpertTools* tools();
     QString sourceId() const;
+    QString sourceLabel() const;
     QVariantList contentMatches() const;
     bool contentSearching() const;
     QString contentError() const;
 
 public slots:
-    // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS passphrase).
+    // secret unlocks an encrypted source (BitLocker password or recovery key, LUKS/FileVault2/VeraCrypt passphrase).
     void startScan(const QString& driveId, bool deep = true, const QString& secret = QString(),
                    qint64 partitionStartSector = -1, qulonglong partitionSizeSectors = 0,
-                   const QString& label = QString());
+                   const QString& label = QString(), int explicitEncryption = 0);
     void cancel();
     void pause();
     void resume();
@@ -267,6 +306,10 @@ signals:
     void selectedTotalBytesChanged();
     void destAvailableBytesChanged();
     void forensicTelemetryChanged();
+    void signaturesChanged();
+    void audioPreviewChanged();
+    void virtualMountChanged();
+    void hideKnownOsChanged();
 
 protected:
     // Protected rather than private so lifecycle tests can drive the state
@@ -299,6 +342,7 @@ private:
     static void recoveryResultCallback(const bb_recover_result* result, void* user);
     void setRecoveryProgress(int done, int total);
     void appendRecoveryResult(const QString& outcome, bool recovered);
+    void flushRecoveryBatch();
     void finishRecoveryIfDone();
 
 private slots:
@@ -330,10 +374,23 @@ private:
     int recoveryDone_ = 0;
     int recoveryTotal_ = 0;
     int recoveredCount_ = 0;
+    int skippedCount_ = 0;
     bool recoveryRunning_ = false;
     bool recoveryCancelled_ = false;
     QString recoveryError_;
     QString recoveryFolder_;
+    struct PendingRecoveryItem {
+        QString outcome;
+        bool recovered = false;
+        int outcomeKind = RecoveryModel::Failed;
+    };
+    QTimer recoveryFlushTimer_;
+    std::mutex recoveryMutex_;
+    QVector<PendingRecoveryItem> pendingRecoveryItems_;
+    int pendingRecoveryDone_ = 0;
+    int pendingRecoveryTotal_ = 0;
+    bool pendingRecoveryProgressDirty_ = false;
+    int recoveryGeneration_ = 0;
     QString driveId_;
     QVariantList partitions_;
     QString partitionError_;
@@ -350,6 +407,9 @@ private:
     int probedEncryption_ = 0;
     bool encryptionProbing_ = false;
     int encryptionProbeGeneration_ = 0;
+    QString probedEncDriveId_;
+    qulonglong probedEncOffset_ = 0;
+    bool probedEncValid_ = false;
     bool expertBusy_ = false;
     QString expertStatusText_;
     bool expertStatusError_ = false;
@@ -370,6 +430,7 @@ private:
     bool hexRawSource_ = false;
     int hexGeneration_ = 0;
     QVector<QFuture<QVariantMap>> pendingHexFutures_;
+    QVector<QFuture<QString>> pendingHexTemplateFutures_;
     QVector<QFuture<int>> pendingEncFutures_;
     QFuture<QString> textPreviewFuture_;
     QString textPreview_;
@@ -399,6 +460,7 @@ private:
     QString currentSessionLabel_;
     qint64 currentPartitionStart_ = -1;
     qulonglong currentPartitionSize_ = 0;
+    int currentEncryptionKind_ = 0;
     qint64 currentSessionCreatedAt_ = 0;
     QVariantList recentSessions_;
     QVariantMap interruptedSession_;
@@ -410,6 +472,21 @@ private:
     int sessionToken_ = 0;
     double progress_ = 0.0;
     int filesFound_ = 0;
+    QString customSignaturePath_;
+    int activeSignatureCount_ = 0;
+    int uniqueSignatureFormats_ = 0;
+    void refreshSignatureStats();
+    bool audioPlaying_ = false;
+    QString audioError_;
+    int audioGeneration_ = 0;
+    std::shared_ptr<std::atomic<bool>> audioStop_;
+    QFuture<QString> audioFuture_;
+    byteback::shell::VirtualDriveMount virtualMount_;
+    QString virtualMountStatus_;
+    bool virtualMountBusy_ = false;
+    QFuture<QPair<bool, QString>> mountFuture_;
+    QVector<QFuture<void>> pendingDriveInfoFutures_;
+    bool hideKnownOs_ = false;
     QString errorMessage_;
 };
 

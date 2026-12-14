@@ -119,7 +119,7 @@ set(signature_dir "${CMAKE_CURRENT_SOURCE_DIR}/../resources")
 add_custom_target(shell-signatures
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/resources"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${signature_dir}/signatures-extended.json" "${signature_dir}/signatures-supplement.json"
+    "${signature_dir}/signatures-extended.json" "${signature_dir}/signatures-supplement.json" "${signature_dir}/signatures-pro.json"
     "$<TARGET_FILE_DIR:byteback-shell>/resources"
   VERBATIM
 )
@@ -179,6 +179,10 @@ qt_add_qml_module(byteback-shell
     src/expert_tools.cpp
     src/unlock_policy.h
     src/unlock_policy.cpp
+    src/virtual_mount_win.h
+    src/virtual_mount_win.cpp
+    src/health_vault_service.h
+    src/health_vault_service.cpp
 )
 
 target_include_directories(byteback-shell PRIVATE
@@ -195,7 +199,7 @@ target_link_libraries(byteback-shell PRIVATE
 )
 if(WIN32)
   # WinRT (Windows.Data.Pdf) only exists on Windows; the POSIX pdf_preview is a stub.
-  target_link_libraries(byteback-shell PRIVATE dwmapi WindowsApp)
+  target_link_libraries(byteback-shell PRIVATE dwmapi WindowsApp winmm windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid)
 endif()
 
 add_executable(shell-scan-fixture-writer
@@ -218,6 +222,7 @@ add_executable(shell-scan-controller-lifecycle
   src/scan_controller.cpp
   src/pdf_preview.cpp
   src/file_reader.cpp
+  src/virtual_mount_win.cpp
 )
 target_include_directories(shell-scan-controller-lifecycle PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -232,7 +237,7 @@ target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   Qt6::Gui
 )
 if(WIN32)
-  target_link_libraries(shell-scan-controller-lifecycle PRIVATE WindowsApp)
+  target_link_libraries(shell-scan-controller-lifecycle PRIVATE WindowsApp winmm ole32 shell32 mfplat mfreadwrite mfuuid)
 endif()
 
 enable_testing()
@@ -372,6 +377,9 @@ target_link_libraries(shell-preview-decode PRIVATE
   Qt6::Core
   Qt6::Gui
 )
+if(WIN32)
+  target_link_libraries(shell-preview-decode PRIVATE windowscodecs ole32)
+endif()
 add_test(NAME shell_preview_decode
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-preview-decode>
 )
@@ -483,3 +491,30 @@ add_test(NAME shell_i18n
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-i18n> "${BYTEBACK_TR_QM}"
 )
 set_tests_properties(shell_i18n PROPERTIES TIMEOUT 30)
+
+add_executable(shell-health-vault
+  tests/health_vault_and_mount.cpp
+  src/health_vault_service.cpp
+  src/virtual_mount_win.cpp
+)
+target_include_directories(shell-health-vault PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/src
+)
+target_link_libraries(shell-health-vault PRIVATE
+  byteback-core
+  Qt6::Concurrent
+  Qt6::Core
+  Qt6::Gui
+)
+if(WIN32)
+  target_link_libraries(shell-health-vault PRIVATE shell32 ole32)
+endif()
+add_test(NAME shell_health_vault
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-health-vault>
+)
+set_tests_properties(shell_health_vault PROPERTIES
+  TIMEOUT 30
+  PASS_REGULAR_EXPRESSION "HEALTH_VAULT_AND_MOUNT_OK"
+)

@@ -10,7 +10,7 @@
 namespace byteback {
 
 constexpr size_t kPreviewMaxBytes = 64 * 1024;
-constexpr size_t kImagePreviewMaxBytes = 4 * 1024 * 1024;
+constexpr size_t kImagePreviewMaxBytes = 32 * 1024 * 1024;
 constexpr size_t kVideoHeadMaxBytes = 512 * 1024;
 
 struct FilePreviewResult {

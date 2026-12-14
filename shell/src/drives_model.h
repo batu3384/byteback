@@ -26,7 +26,8 @@ public:
         SizeBytesRole,
         IsRemovableRole,
         IsSystemRole,
-        IsSsdRole
+        IsSsdRole,
+        MountedVolumesRole
     };
 
     explicit DrivesModel(QObject* parent = nullptr);
@@ -55,6 +56,7 @@ private:
         bool isRemovable = false;
         bool isSystem = false;
         int isSsd = -1;
+        QString mountedVolumes;
     };
 
     struct EnumerationResult {

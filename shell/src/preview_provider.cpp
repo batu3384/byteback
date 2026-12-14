@@ -19,11 +19,11 @@ namespace byteback::shell {
 
 namespace {
 
-// Up to 4 MiB for full photo/RAW thumbnail previews (bb_read_preview requires >= 64 KiB).
-constexpr uint32_t kPreviewCapBytes = 4 * 1024 * 1024;
-// Grid thumbnails ask for 160 px; the selection pane asks for up to 1024 px.
+// Up to 32 MiB for full photo/HEIC/RAW previews (bb_read_preview requires >= 64 KiB).
+constexpr uint32_t kPreviewCapBytes = 32 * 1024 * 1024;
+// Grid thumbnails ask for 160 px; lightbox inspection asks for up to 2048 px.
 constexpr int kDefaultEdge = 160;
-constexpr int kMaxEdge = 1024;
+constexpr int kMaxEdge = 2048;
 const QString kNoPreview = QStringLiteral("No preview");
 
 class PreviewResponse : public QQuickImageResponse
@@ -105,8 +105,15 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
     }
     bool sizeOk = true;
     uint64_t videoSize = 0;
+    double seekFraction = 0.0;
     if (mode_ == 2) {
         videoSize = id.section(QLatin1Char('/'), 1, 1).toULongLong(&sizeOk);
+        const QString seekSeg = id.section(QLatin1Char('/'), 2, 2);
+        bool seekOk = false;
+        const int seekPct = seekSeg.toInt(&seekOk);
+        if (seekOk && seekPct > 0 && seekPct <= 95) {
+            seekFraction = static_cast<double>(seekPct) / 100.0;
+        }
     }
     const int requested = qMax(requestedSize.width(), requestedSize.height());
     const int maxEdge = requested > 0 ? qMin(requested, kMaxEdge) : kDefaultEdge;
@@ -122,7 +129,7 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
     // QPointer) is released on the GUI thread, never on a worker.
     pool_.start([job, key, fileId, idOk, page, pageOk, maxEdge, gate = gate_,
                  cache = cache_, completer = completer_, mode = mode_,
-                 videoSize, sizeOk]() mutable {
+                 videoSize, sizeOk, seekFraction]() mutable {
         QImage image;
         if (!idOk || !pageOk || !sizeOk) {
             job->error = kNoPreview;
@@ -159,7 +166,7 @@ QQuickImageResponse* PreviewImageProvider::requestImageResponse(const QString& i
                     }
                     return total;
                 };
-                image = renderVideoFrame(readFn, videoSize, maxEdge);
+                image = renderVideoFrame(readFn, videoSize, maxEdge, nullptr, seekFraction);
             } else {
                 const PreviewRead read = readPreview(*gate, fileId);
                 if (read.ok && read.image) {

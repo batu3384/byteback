@@ -127,6 +127,7 @@ public:
     // Selection survives page navigation. Ids die with their generation, so a
     // reset or a clear drops the selection too.
     Q_INVOKABLE void toggleSelected(int row);
+    Q_INVOKABLE void selectRange(int fromRow, int toRow);
     Q_INVOKABLE void selectFileId(qulonglong fileId, const QString& name);
     Q_INVOKABLE int indexOfFileId(qulonglong fileId) const;
     Q_INVOKABLE void setPageSelected(bool selected);

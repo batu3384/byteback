@@ -42,6 +42,16 @@ $platforms = Join-Path $stage 'platforms'
 New-Item -ItemType Directory -Force $platforms | Out-Null
 Copy-Item (Join-Path $qtRoot 'plugins/platforms/qoffscreen.dll') $platforms
 
+# Ensure WebP, TIFF, JPEG, GIF, ICO, and SVG image format plugins are bundled for preview decoding.
+$imgFmtDir = Join-Path $stage 'imageformats'
+New-Item -ItemType Directory -Force $imgFmtDir | Out-Null
+foreach ($imgDll in @('qjpeg.dll', 'qgif.dll', 'qico.dll', 'qsvg.dll', 'qtiff.dll', 'qwebp.dll')) {
+  $srcImg = Join-Path $qtRoot "plugins/imageformats/$imgDll"
+  if (Test-Path -LiteralPath $srcImg) {
+    Copy-Item -LiteralPath $srcImg $imgFmtDir -Force
+  }
+}
+
 # Preserve standard Qt Turkish dialog translations (Open/Cancel/Yes/No) alongside app translations.
 $qtTr = Join-Path $qtRoot 'translations/qtbase_tr.qm'
 if (Test-Path -LiteralPath $qtTr) {
@@ -70,7 +80,11 @@ Copy-Item (Join-Path $repo 'docs/INSTALL-WINDOWS.md') $stage
 $resources = Join-Path $stage 'resources'
 New-Item -ItemType Directory -Force $resources | Out-Null
 Copy-Item (Join-Path $repo 'resources/signatures-extended.json'), `
-          (Join-Path $repo 'resources/signatures-supplement.json') $resources
+          (Join-Path $repo 'resources/signatures-supplement.json'), `
+          (Join-Path $repo 'resources/signatures-pro.json') $resources
+$scriptsDir = Join-Path $stage 'scripts'
+New-Item -ItemType Directory -Force $scriptsDir | Out-Null
+Copy-Item (Join-Path $repo 'scripts/build-winpe-usb.ps1') $scriptsDir
 
 # Zip with a top-level folder so extraction never scatters DLLs into the target directory.
 $zip = Join-Path $dist "$name-portable.zip"

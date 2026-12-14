@@ -79,6 +79,26 @@ void undeterminedDriveNeedsAcknowledgement(QQmlEngine& engine, QObject& scan, in
     check(!flag(ack, "visible"), label);
 }
 
+void veraCryptManualToggleGatesStart(QQmlEngine& engine, QObject& scan)
+{
+    auto page = loadPage(engine, scan, 0);
+    if (!page) return;
+    QObject* toggle = page->findChild<QObject*>(QStringLiteral("veraCryptToggle"));
+    QObject* secret = page->findChild<QObject*>(QStringLiteral("secretField"));
+    QObject* quick = page->findChild<QObject*>(QStringLiteral("quickStart"));
+    QObject* deep = page->findChild<QObject*>(QStringLiteral("deepStart"));
+    check(toggle != nullptr && secret != nullptr, "veracrypt toggle and secretField exist");
+    if (!toggle || !secret) return;
+
+    check(flag(quick, "enabled") && flag(deep, "enabled"), "plain hdd starts before veracrypt toggle");
+    toggle->setProperty("checked", true);
+    QMetaObject::invokeMethod(toggle, "toggled");
+    check(!flag(quick, "enabled") && !flag(deep, "enabled"), "veracrypt toggle gates start until password entered");
+
+    secret->setProperty("text", QStringLiteral("my-vc-pass"));
+    check(flag(quick, "enabled") && flag(deep, "enabled"), "veracrypt password re-enables start");
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -89,6 +109,7 @@ int main(int argc, char* argv[])
     hddStartsImmediately(engine, scan);
     undeterminedDriveNeedsAcknowledgement(engine, scan, 1, "ssd gate: ssd");
     undeterminedDriveNeedsAcknowledgement(engine, scan, -1, "ssd gate: unknown");
+    veraCryptManualToggleGatesStart(engine, scan);
     if (failures != 0) {
         return 1;
     }

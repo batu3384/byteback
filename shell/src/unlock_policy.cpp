@@ -24,8 +24,15 @@ int unlockKindFor(int encryption, const QString& secret)
     if (encryption == BB_ENCRYPTION_VERACRYPT) {
         return BB_UNLOCK_VERACRYPT;
     }
-    return looksLikeRecoveryKey(secret.trimmed()) ? BB_UNLOCK_BITLOCKER_RECOVERY
-                                                  : BB_UNLOCK_BITLOCKER_PASSWORD;
+    const QString trimmed = secret.trimmed();
+    if (trimmed.compare(QStringLiteral("__CLEARKEY__"), Qt::CaseInsensitive) == 0) {
+        return BB_UNLOCK_BITLOCKER_CLEARKEY;
+    }
+    if (trimmed.endsWith(QStringLiteral(".bek"), Qt::CaseInsensitive)) {
+        return BB_UNLOCK_BITLOCKER_BEK;
+    }
+    return looksLikeRecoveryKey(trimmed) ? BB_UNLOCK_BITLOCKER_RECOVERY
+                                         : BB_UNLOCK_BITLOCKER_PASSWORD;
 }
 
 bool looksLikeRecoveryKey(const QString& secret)

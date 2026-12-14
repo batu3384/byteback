@@ -15,17 +15,25 @@ Item {
     )
     property bool listViewMode: false
     property bool folderSidebarOpen: true
+    property bool previewPaneOpen: true
     // Folders bulk-checked for recovery selection. Keys are folder paths; the
     // flag only mirrors checkbox actions, not per-file manual deselection.
     property var checkedFolders: ({})
     property bool filtersDrawerOpen: false
     property int currentRowIndex: -1
+    property int lastSelectedAnchor: -1
+    property int lastLiveCount: -1
     property var currentFileId: 0
     readonly property int generation: page.scan.resultsModel.generation
     readonly property var selectedRow: page.currentRowIndex >= 0 ? page.scan.resultsModel.rowAt(page.currentRowIndex) : ({})
     readonly property var counts: page.scan.resultsModel.categoryCounts
     readonly property bool scanActive: page.scan.state === ScanController.Scanning || page.scan.state === ScanController.Paused
-    readonly property bool showFolderSidebar: page.folderSidebarOpen && page.width >= 940 && page.scan.resultsModel.folders.length > 0
+    readonly property bool hasFolders: page.scan.resultsModel.folders.length > 0
+    readonly property bool folderOverlayMode: page.width < 940
+    readonly property bool showFolderSidebar: page.folderSidebarOpen && page.hasFolders
+    readonly property bool showInlineFolderSidebar: page.showFolderSidebar && !page.folderOverlayMode
+    readonly property bool showPreviewPane: page.previewPaneOpen
+    readonly property int totalPages: Math.max(1, Math.ceil(page.scan.resultsModel.filteredCount / Math.max(1, page.scan.resultsModel.pageSize)))
     property int prevScanState: page.scan.state
     property int savedSizeIndex: 0
     property int savedDateIndex: 0
@@ -82,6 +90,7 @@ Item {
         var e = (ext || "").toLowerCase()
         return e === "jpg" || e === "jpeg" || e === "png" || e === "gif" || e === "bmp" ||
                e === "webp" || e === "tif" || e === "tiff" ||
+               e === "heic" || e === "heif" || e === "avif" ||
                e === "cr2" || e === "nef" || e === "arw" || e === "dng" ||
                e === "orf" || e === "rw2" || e === "raf" || e === "cr3"
     }
@@ -107,6 +116,10 @@ Item {
         repeat: true
         running: page.visible && page.scan.state === ScanController.Scanning
         onTriggered: {
+            if (page.scan.filesFound === page.lastLiveCount) {
+                return
+            }
+            page.lastLiveCount = page.scan.filesFound
             var keepId = page.currentFileId
             page.scan.resultsModel.refreshLive()
             if (keepId > 0) {
@@ -171,10 +184,19 @@ Item {
         target: page.scan.resultsModel
         function onPageChanged() {
             page.selectRow(-1)
+            page.lastSelectedAnchor = -1
+        }
+        function onSelectionChanged() {
+            if (page.scan.resultsModel.selectedCount === 0 && Object.keys(page.checkedFolders).length > 0) {
+                page.checkedFolders = ({})
+            }
         }
         function onFilterChanged() {
             if (!searchDebounce.running && searchBox.text !== page.scan.resultsModel.searchQuery) {
                 searchBox.text = page.scan.resultsModel.searchQuery
+            }
+            if (!extensionDebounce.running && extensionBox.text !== page.scan.resultsModel.extensionFilter) {
+                extensionBox.text = page.scan.resultsModel.extensionFilter
             }
             statusCombo.currentIndex = page.statusComboIndex()
             sortCombo.currentIndex = page.sortComboIndex()
@@ -300,13 +322,61 @@ Item {
             }
 
             AppButton {
-                visible: page.scan.resultsModel.folders.length > 0 && page.width >= 940
+                visible: page.hasFolders
                 tokens: page.tokens
                 variant: page.folderSidebarOpen ? "pill" : "secondary"
                 checked: page.folderSidebarOpen
                 iconName: "folder"
                 text: qsTr("Folders")
                 onClicked: page.folderSidebarOpen = !page.folderSidebarOpen
+            }
+
+            AppButton {
+                tokens: page.tokens
+                variant: page.previewPaneOpen ? "pill" : "secondary"
+                checked: page.previewPaneOpen
+                iconName: "eye"
+                text: qsTr("Preview")
+                onClicked: page.previewPaneOpen = !page.previewPaneOpen
+            }
+
+            AppCombo {
+                id: mountLetterCombo
+                visible: page.scan && page.scan.mountVirtualDrive !== undefined && !page.scan.virtualMountActive
+                tokens: page.tokens
+                compact: true
+                width: 72
+                model: (page.scan && page.scan.availableMountLetters && page.scan.availableMountLetters.length > 0)
+                       ? page.scan.availableMountLetters : ["Z:"]
+                Accessible.name: qsTr("Drive letter for virtual mount")
+            }
+
+            AppButton {
+                visible: page.scan && page.scan.mountVirtualDrive !== undefined
+                tokens: page.tokens
+                variant: (page.scan && page.scan.virtualMountActive) ? "primary" : "secondary"
+                iconName: "drive"
+                enabled: !page.scanActive && !(page.scan && page.scan.virtualMountBusy)
+                text: (page.scan && page.scan.virtualMountActive)
+                      ? qsTr("Unmount %1").arg(page.scan.virtualMountPoint)
+                      : ((page.scan && page.scan.virtualMountBusy) ? qsTr("Mounting…") : qsTr("Mount as drive"))
+                onClicked: {
+                    if (!page.scan) return
+                    if (page.scan.virtualMountActive) page.scan.unmountVirtualDrive()
+                    else page.scan.mountVirtualDrive(mountLetterCombo.currentText || "AUTO")
+                }
+            }
+
+            Text {
+                visible: page.scan && page.scan.virtualMountStatus && page.scan.virtualMountStatus.length > 0
+                height: 36
+                verticalAlignment: Text.AlignVCenter
+                width: Math.min(320, parent.width)
+                elide: Text.ElideRight
+                font.pixelSize: Theme.fontSize.caption
+                color: (page.scan && page.scan.virtualMountActive) ? page.tokens.success : page.tokens.warning
+                textFormat: Text.PlainText
+                text: (page.scan && page.scan.virtualMountStatus) ? page.scan.virtualMountStatus : ""
             }
 
             // Segmented Grid / List Switch
@@ -614,6 +684,13 @@ Item {
                     }
                 }
 
+                AppCheck {
+                    tokens: page.tokens
+                    checked: page.scan && page.scan.hideKnownOs === true
+                    text: qsTr("Hide known system files")
+                    onToggled: if (page.scan) page.scan.hideKnownOs = checked
+                }
+
                 AppButton {
                     tokens: page.tokens
                     compact: true
@@ -626,6 +703,7 @@ Item {
                              page.scan.resultsModel.folderPrefix.length > 0
                     onClicked: {
                         searchDebounce.stop()
+                        extensionDebounce.stop()
                         page.savedSizeIndex = 0
                         page.savedDateIndex = 0
                         sizeCombo.currentIndex = 0
@@ -667,21 +745,22 @@ Item {
         }
     }
 
-    // Left Pane: Explorer Folder Tree
+    // Left Pane: Explorer Folder Tree (inline when wide, overlay drawer when narrow)
     Rectangle {
         id: folderSidebar
         visible: page.showFolderSidebar
+        z: page.folderOverlayMode ? 20 : 0
         anchors.left: parent.left
         anchors.top: heading.bottom
         anchors.bottom: footerBar.top
         anchors.leftMargin: Theme.space.lg
         anchors.topMargin: 12
         anchors.bottomMargin: 12
-        width: visible ? Math.min(220, Math.max(180, parent.width * 0.2)) : 0
+        width: visible ? (page.folderOverlayMode ? Math.min(240, parent.width - 48) : Math.min(220, Math.max(180, parent.width * 0.2))) : 0
         radius: Theme.radius.panel
         color: page.tokens.surface
         border.width: 1
-        border.color: page.tokens.border
+        border.color: page.folderOverlayMode ? page.tokens.borderStrong : page.tokens.border
         clip: true
 
         Column {
@@ -854,12 +933,12 @@ Item {
     GridView {
         id: grid
         visible: !page.listViewMode
-        anchors.left: page.showFolderSidebar ? folderSidebar.right : parent.left
-        anchors.right: pane.left
+        anchors.left: page.showInlineFolderSidebar ? folderSidebar.right : parent.left
+        anchors.right: page.showPreviewPane ? pane.left : parent.right
         anchors.top: heading.bottom
         anchors.bottom: footerBar.top
-        anchors.leftMargin: page.showFolderSidebar ? 12 : Theme.space.lg
-        anchors.rightMargin: 12
+        anchors.leftMargin: page.showInlineFolderSidebar ? 12 : Theme.space.lg
+        anchors.rightMargin: page.showPreviewPane ? 12 : Theme.space.lg
         anchors.topMargin: 12
         anchors.bottomMargin: 12
         clip: true
@@ -998,8 +1077,12 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: {
+                onClicked: function(mouse) {
                     tileCard.forceActiveFocus()
+                    if ((mouse.modifiers & Qt.ShiftModifier) && page.lastSelectedAnchor >= 0) {
+                        page.scan.resultsModel.selectRange(page.lastSelectedAnchor, index)
+                    }
+                    page.lastSelectedAnchor = index
                     page.selectRow(index)
                 }
             }
@@ -1011,7 +1094,10 @@ Item {
                 anchors.right: parent.right
                 anchors.margins: 10
                 Accessible.name: qsTr("Select %1").arg(name)
-                onToggled: page.scan.resultsModel.toggleSelected(index)
+                onToggled: {
+                    page.lastSelectedAnchor = index
+                    page.scan.resultsModel.toggleSelected(index)
+                }
                 Binding {
                     target: tileCheck
                     property: "checked"
@@ -1057,8 +1143,12 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: {
+                onClicked: function(mouse) {
                     listCard.forceActiveFocus()
+                    if ((mouse.modifiers & Qt.ShiftModifier) && page.lastSelectedAnchor >= 0) {
+                        page.scan.resultsModel.selectRange(page.lastSelectedAnchor, index)
+                    }
+                    page.lastSelectedAnchor = index
                     page.selectRow(index)
                 }
             }
@@ -1074,7 +1164,10 @@ Item {
                     tokens: page.tokens
                     anchors.verticalCenter: parent.verticalCenter
                     Accessible.name: qsTr("Select %1").arg(name)
-                    onToggled: page.scan.resultsModel.toggleSelected(index)
+                    onToggled: {
+                        page.lastSelectedAnchor = index
+                        page.scan.resultsModel.toggleSelected(index)
+                    }
                     Binding {
                         target: listCheck
                         property: "checked"
@@ -1149,13 +1242,14 @@ Item {
     // Right Pane: Preview & Inspector
     PreviewPane {
         id: pane
+        visible: page.showPreviewPane
         anchors.top: heading.bottom
         anchors.right: parent.right
         anchors.bottom: footerBar.top
         anchors.rightMargin: Theme.space.lg
         anchors.topMargin: 12
         anchors.bottomMargin: 12
-        width: Math.min(316, Math.max(240, parent.width * 0.27))
+        width: visible ? Math.min(316, Math.max(240, parent.width * 0.27)) : 0
         row: page.selectedRow
         generation: page.generation
         scan: page.scan
@@ -1229,7 +1323,7 @@ Item {
                 font.weight: Font.Medium
                 color: page.tokens.textMuted
                 textFormat: Text.PlainText
-                text: qsTr("Page %1").arg(page.scan.resultsModel.pageIndex + 1)
+                text: qsTr("Page %1 of %2").arg(page.scan.resultsModel.pageIndex + 1).arg(page.totalPages)
             }
 
             AppButton {
@@ -1257,7 +1351,7 @@ Item {
                 text: qsTr("Resume search")
                 onClicked: {
                     if (page.scan.resumeOpenedSession()) {
-                        page.StackView.view.push(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
+                        page.StackView.view.replace(Qt.resolvedUrl("ScanningPage.qml"), {scan: page.scan})
                     }
                 }
             }

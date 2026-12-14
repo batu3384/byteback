@@ -7,16 +7,31 @@
 #include <QVector>
 
 // One line per requested file, in request order: the name, a plain outcome,
-// and whether the file was recovered.
+// and its status kind (0 = failed, 1 = recovered, 2 = skipped).
 class RecoveryModel : public QAbstractListModel
 {
     Q_OBJECT
 
 public:
+    enum OutcomeKind {
+        Failed = 0,
+        Recovered = 1,
+        Skipped = 2
+    };
+    Q_ENUM(OutcomeKind)
+
     enum Roles {
         NameRole = Qt::UserRole + 1,
         OutcomeRole,
-        RecoveredRole
+        RecoveredRole,
+        OutcomeKindRole
+    };
+
+    struct Entry {
+        QString name;
+        QString outcome;
+        bool recovered = false;
+        int outcomeKind = Failed;
     };
 
     explicit RecoveryModel(QObject* parent = nullptr);
@@ -25,15 +40,11 @@ public:
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    void append(const QString& name, const QString& outcome, bool recovered);
+    void append(const QString& name, const QString& outcome, bool recovered, int outcomeKind = -1);
+    void appendBatch(const QVector<Entry>& batch);
     void clear();
 
 private:
-    struct Entry {
-        QString name;
-        QString outcome;
-        bool recovered = false;
-    };
     QVector<Entry> entries_;
 };
 
