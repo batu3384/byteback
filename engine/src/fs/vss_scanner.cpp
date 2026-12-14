@@ -2,8 +2,10 @@
 #include "fs/partition_scanner.h"
 #include "fs/volume_identity.h"
 #include "byteback_fs.h"
+#include <algorithm>
 #include <ctime>
 #include <cstring>
+#include <set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -40,7 +42,46 @@ std::vector<VssSnapshotInfo> enumerateVssSnapshots() {
     std::vector<VssSnapshotInfo> out;
 #ifdef _WIN32
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
-    for (int i = 1; i <= 64; ++i) {
+    std::set<int> indices;
+
+    // Dynamically enumerate all registered HarddiskVolumeShadowCopy<N> DOS devices
+    // (handles systems with shadow copy numbers well above 64).
+    std::vector<wchar_t> dosBuf(65536, L'\0');
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD chars = QueryDosDeviceW(nullptr, dosBuf.data(), static_cast<DWORD>(dosBuf.size()));
+        if (chars == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            dosBuf.resize(dosBuf.size() * 2, L'\0');
+            continue;
+        }
+        if (chars > 0) {
+            static constexpr wchar_t kPrefix[] = L"HarddiskVolumeShadowCopy";
+            constexpr size_t kPrefixLen = 24;
+            const wchar_t* p = dosBuf.data();
+            const wchar_t* end = dosBuf.data() + chars;
+            while (p < end && *p != L'\0') {
+                const size_t len = std::wcslen(p);
+                if (len > kPrefixLen && std::wcsncmp(p, kPrefix, kPrefixLen) == 0) {
+                    int idx = 0;
+                    bool allDigits = true;
+                    for (size_t k = kPrefixLen; k < len; ++k) {
+                        if (p[k] < L'0' || p[k] > L'9') { allDigits = false; break; }
+                        if (idx > 100000) { allDigits = false; break; }
+                        idx = idx * 10 + static_cast<int>(p[k] - L'0');
+                    }
+                    if (allDigits && idx > 0) indices.insert(idx);
+                }
+                p += len + 1;
+            }
+        }
+        break;
+    }
+
+    // Fallback probe for 1..64 if QueryDosDeviceW returned none (e.g. restricted token).
+    if (indices.empty()) {
+        for (int i = 1; i <= 64; ++i) indices.insert(i);
+    }
+
+    for (int i : indices) {
         std::string path = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy" + std::to_string(i);
         std::wstring wpath(path.begin(), path.end());
         HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
@@ -229,7 +270,7 @@ std::string vssDevicePathFromRecord(const FileRecord& rec) {
     while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
         idx = idx * 10 + (p[i] - '0');
         ++i;
-        if (idx > 256) return {};
+        if (idx > 1000000) return {};
     }
     if (idx <= 0) return {};
     return "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy" + std::to_string(idx);

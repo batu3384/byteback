@@ -33,6 +33,7 @@
 #include "search/content_search.h"
 #include "fs/luks.h"
 #include "fs/veracrypt.h"
+#include "fs/vss_raw.h"
 #include "../../third_party/sqlite3.h"
 
 #include <algorithm>
@@ -473,6 +474,18 @@ int runReadOnlyQuery(bb_scan_session* s, const char* fnName, uint32_t* generatio
             return -1;
         }
         sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
+        sqlite3_create_function(
+            s->queryDb, "bb_is_nsrl_md5", 1, SQLITE_UTF8, nullptr,
+            [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+                if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
+                    sqlite3_result_int(ctx, 0);
+                    return;
+                }
+                const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+                const bool hit = txt && byteback::api::isNsrlKnownMd5(txt);
+                sqlite3_result_int(ctx, hit ? 1 : 0);
+            },
+            nullptr, nullptr);
     }
     for (int attempt = 0; attempt < 3; ++attempt) {
         const uint32_t before = s->resultsGeneration.load();
@@ -1040,6 +1053,38 @@ constexpr const char kRemotePrefix[] = "remote://";
 constexpr const char kSsPrefix[] = "ss:";
 constexpr const char kZfsPrefix[] = "zfs:";
 constexpr const char kBtrfsPrefix[] = "btrfs:";
+constexpr const char kRawVssPrefix[] = "rawvss:";
+constexpr const char kLiveVssPrefix[] = "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy";
+
+bool isLiveVssPath(const std::string& sourceId) {
+    constexpr size_t n = sizeof(kLiveVssPrefix) - 1;
+    if (sourceId.size() <= n || !startsWithNoCase(sourceId, kLiveVssPrefix)) return false;
+    for (size_t i = n; i < sourceId.size(); ++i) {
+        if (sourceId[i] < '0' || sourceId[i] > '9') return false;
+    }
+    return true;
+}
+
+class LiveVolumeAdapter final : public byteback::VirtualVolume {
+public:
+    LiveVolumeAdapter(std::shared_ptr<byteback::DiskReader> r, std::string key)
+        : reader_(std::move(r)), key_(std::move(key)) {}
+    std::vector<uint8_t> read(size_t offset, size_t len) const override {
+        if (!reader_ || len == 0) return {};
+        std::vector<uint8_t> out(len, 0);
+        const auto rr = reader_->readBytes(static_cast<uint64_t>(offset),
+                                           static_cast<uint32_t>(std::min<size_t>(len, UINT32_MAX)),
+                                           out.data());
+        if (!rr.success) return {};
+        out.resize(rr.bytesRead);
+        return out;
+    }
+    uint64_t capacity() const override { return reader_ ? reader_->getDiskSize() : 0; }
+    std::string resumeKey() const override { return key_; }
+private:
+    std::shared_ptr<byteback::DiskReader> reader_;
+    std::string key_;
+};
 // Paired remote agents: host:port -> pairing token, process memory only.
 // Registered by bb_remote_probe on a successful handshake; never persisted.
 std::mutex g_remotePairMu;
@@ -1069,7 +1114,9 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kLdmPrefix) ||
            startsWithNoCase(sourceId, kSsPrefix) ||
            startsWithNoCase(sourceId, kZfsPrefix) ||
-           startsWithNoCase(sourceId, kBtrfsPrefix);
+           startsWithNoCase(sourceId, kBtrfsPrefix) ||
+           startsWithNoCase(sourceId, kRawVssPrefix) ||
+           isLiveVssPath(sourceId);
 }
 
 bool resolveSource(const std::string& sourceId, std::string& drivePath,
@@ -1261,6 +1308,67 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
         auto vol = byteback::openRemoteVolume(uri.host, uri.port, uri.diskIndex, token, openErr);
         if (!vol) err = "remote open failed: " + openErr;
         return vol;
+    }
+    if (isLiveVssPath(sourceId)) {
+        auto r = std::make_shared<byteback::DiskReader>();
+        if (!r->openVolumePath(sourceId)) {
+            err = "cannot open live VSS snapshot: " + sourceId;
+            return nullptr;
+        }
+        return std::make_shared<LiveVolumeAdapter>(std::move(r), sourceId);
+    }
+    if (startsWithNoCase(sourceId, kRawVssPrefix)) {
+        // Format: "rawvss:<volOff>:<storeGuidHex>|<baseSourceId>"
+        const std::string rest = sourceId.substr(sizeof(kRawVssPrefix) - 1);
+        const size_t bar = rest.find('|');
+        const size_t colon = rest.find(':');
+        if (bar == std::string::npos || colon == std::string::npos || colon >= bar) {
+            err = "malformed rawvss source id (want rawvss:<volOff>:<guid>|<source>)";
+            return nullptr;
+        }
+        uint64_t volOff = 0;
+        const std::string offStr = rest.substr(0, colon);
+        const auto parsed = std::from_chars(offStr.data(), offStr.data() + offStr.size(), volOff);
+        if (parsed.ec != std::errc{} || parsed.ptr != offStr.data() + offStr.size()) {
+            err = "invalid rawvss volume offset";
+            return nullptr;
+        }
+        const std::string wantGuid = rest.substr(colon + 1, bar - colon - 1);
+        const std::string baseSource = rest.substr(bar + 1);
+        auto baseReader = std::make_shared<byteback::DiskReader>();
+        bool opened = false;
+        if (isRaidSourceId(baseSource)) {
+            std::string subErr;
+            auto subVol = assembleRaidSet(baseSource, subErr);
+            if (subVol) {
+                baseReader->setRaidBackend(std::move(subVol));
+                opened = true;
+            }
+        } else {
+            byteback::ScanTarget target;
+            std::string drivePath;
+            int driveIndex = 0;
+            if (resolveSource(baseSource, drivePath, target, driveIndex)) {
+                opened = !target.imagePath.empty() ? baseReader->attachEvidenceImage(target.imagePath)
+                                                   : baseReader->openDrive(driveIndex);
+            }
+        }
+        if (!opened) {
+            err = "cannot open rawvss base source: " + baseSource;
+            return nullptr;
+        }
+        const auto snaps = byteback::discoverRawVssSnapshots(*baseReader, volOff);
+        for (const auto& sn : snaps) {
+            if (sn.storeGuidHex == wantGuid) {
+                const uint64_t volSz = sn.volumeSizeBytes > 0
+                    ? sn.volumeSizeBytes
+                    : (baseReader->getDiskSize() > volOff ? baseReader->getDiskSize() - volOff : 0);
+                return std::make_shared<byteback::VssRawSnapshotVolume>(
+                    std::move(baseReader), volOff, volSz, sn.blockOverlay);
+            }
+        }
+        err = "rawvss snapshot guid not found: " + wantGuid;
+        return nullptr;
     }
     const bool isLvm = startsWithNoCase(sourceId, kLvmPrefix);
     const bool isLdm = startsWithNoCase(sourceId, kLdmPrefix);
@@ -2175,6 +2283,18 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
             return -1;
         }
         sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
+        sqlite3_create_function(
+            s->queryDb, "bb_is_nsrl_md5", 1, SQLITE_UTF8, nullptr,
+            [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+                if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
+                    sqlite3_result_int(ctx, 0);
+                    return;
+                }
+                const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+                const bool hit = txt && byteback::api::isNsrlKnownMd5(txt);
+                sqlite3_result_int(ctx, hit ? 1 : 0);
+            },
+            nullptr, nullptr);
     }
     // The generation is read before and after the page. RESET clears rows
     // before it bumps, so a page whose generation holds across the read
@@ -2212,6 +2332,9 @@ int bb_query_files_ex(bb_scan_session* s, const bb_file_filter* filter,
             "source, status, created_at, modified_at "
             "FROM files WHERE scan_id = ?";
         appendExFilterSql(sql, filter);
+        if (s->hideKnownOs.load() && byteback::api::hasNsrlLoaded()) {
+            sql += " AND (content_hash = '' OR bb_is_nsrl_md5(content_hash) = 0)";
+        }
         sql += " ORDER BY ";
         sql += whitelistedOrderSql(filter ? filter->order_by : nullptr);
         sql += " LIMIT ? OFFSET ?;";
@@ -2274,6 +2397,9 @@ int bb_count_files_ex(bb_scan_session* s, const bb_file_filter* filter,
     return runReadOnlyQuery(s, "bb_count_files_ex", generation, [&](sqlite3* db, int64_t scanId) {
         std::string sql = "SELECT COUNT(*) FROM files WHERE scan_id = ?";
         appendExFilterSql(sql, filter);
+        if (s->hideKnownOs.load() && byteback::api::hasNsrlLoaded()) {
+            sql += " AND (content_hash = '' OR bb_is_nsrl_md5(content_hash) = 0)";
+        }
         sql += ";";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -2294,6 +2420,15 @@ int bb_count_files_ex(bb_scan_session* s, const bb_file_filter* filter,
         sqlite3_finalize(stmt);
         return true;
     });
+}
+
+int bb_scan_set_hide_known_os(bb_scan_session* session, int hide) {
+    if (!session) {
+        setError("bb_scan_set_hide_known_os: null session");
+        return -1;
+    }
+    session->hideKnownOs.store(hide != 0);
+    return 0;
 }
 
 int bb_query_category_counts(bb_scan_session* s, bb_category_counts* out, uint32_t* generation) {

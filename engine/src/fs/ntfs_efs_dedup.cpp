@@ -87,6 +87,23 @@ void parseEfsFieldArray(const uint8_t* base, size_t totalLen, uint32_t arrayOff,
     }
 }
 
+void scrubBytes(void* p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
+std::string bytesToHex16(const uint8_t* p) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out(32, '0');
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t b = p[i];
+        out[static_cast<size_t>(i * 2)] = kHex[b >> 4];
+        out[static_cast<size_t>(i * 2 + 1)] = kHex[b & 0xFu];
+    }
+    return out;
+}
+
 std::mutex g_efsMutex;
 std::vector<uint8_t> g_efsPfxBytes;
 std::string g_efsPfxPassword;
@@ -95,42 +112,102 @@ std::string g_efsPfxPassword;
 
 DedupReparseInfo parseDedupReparsePoint(const uint8_t* data, size_t len) {
     DedupReparseInfo info;
-    if (!data || len < 40) return info;
+    if (!data || len < 24) return info;
     const uint32_t tag = rdLe32(data);
     if (tag != kReparseTagDedup) return info;
     const uint16_t dataLen = rdLe16(data + 4);
-    if (dataLen < 32 || 8u + dataLen > len) return info;
+    if (dataLen < 16 || 8u + dataLen > len) return info;
 
     const uint8_t* body = data + 8;
+    // Real Windows Server 2012/2016/2019/2022 IO_REPARSE_TAG_DEDUP TLV format:
+    //   +0 u16 version (0x0102 = v2, 0x0103 = v3), +2 u16 flags,
+    //   +4 u32 dataLen/headerSize, +8 u32 tlvCount (or magic/reserved),
+    //   followed by [u16 type, u16 reserved, u32 entryLen, payload...] TLV entries.
+    const uint16_t ver16 = rdLe16(body + 0);
+    if ((ver16 == 0x0102u || ver16 == 0x0103u) && dataLen >= 20) {
+        info.version = ver16;
+        info.flags = rdLe16(body + 2);
+        const uint32_t tlvStart = rdLe32(body + 4);
+        const uint32_t tlvCount = rdLe32(body + 8);
+        size_t pos = (tlvStart >= 12 && tlvStart < dataLen) ? static_cast<size_t>(tlvStart) : 12u;
+        uint32_t parsed = 0;
+        while (pos + 8 <= dataLen && parsed < std::min<uint32_t>(tlvCount ? tlvCount : 64u, 64u)) {
+            const uint16_t tType = rdLe16(body + pos);
+            const uint32_t tLen = rdLe32(body + pos + 4);
+            if (tLen < 8 || pos + tLen > dataLen) break;
+            const uint8_t* tv = body + pos + 8;
+            const size_t tvLen = tLen - 8u;
+            if (tType == 0x0001u && tvLen >= 16) {
+                info.volumeIdHex = bytesToHex16(tv);
+            } else if (tType == 0x0002u && tvLen >= 20) {
+                info.containerId = rdLe64(tv + 0);
+                info.streamMapOffset = rdLe64(tv + 8);
+                info.streamMapLength = rdLe32(tv + 16);
+            } else if (tType == 0x0003u && tvLen >= 8) {
+                info.logicalFileSize = rdLe64(tv);
+            } else if (tType == 0x0004u && tvLen >= 16) {
+                info.inlineStreamMap.assign(tv, tv + tvLen);
+            }
+            pos += tLen;
+            ++parsed;
+        }
+        info.valid = (info.containerId != 0 || info.streamMapLength != 0 || !info.inlineStreamMap.empty());
+        return info;
+    }
+
+    // Legacy fixed v1..v4 struct layout (kept for compatibility).
+    if (dataLen < 32) return info;
     info.version = rdLe32(body + 0);
     info.flags = rdLe32(body + 4);
-    // Dedup reparse v1/v2 carries container/stream map locator fields
     info.containerId = rdLe64(body + 8);
     info.streamMapOffset = rdLe64(body + 16);
     info.streamMapLength = rdLe32(body + 24);
     if (dataLen >= 48) {
-        static const char* kHex = "0123456789abcdef";
-        info.volumeIdHex.resize(32);
-        for (int i = 0; i < 16; ++i) {
-            const uint8_t b = body[32 + i];
-            info.volumeIdHex[static_cast<size_t>(i * 2)] = kHex[b >> 4];
-            info.volumeIdHex[static_cast<size_t>(i * 2 + 1)] = kHex[b & 0xF];
-        }
+        info.volumeIdHex = bytesToHex16(body + 32);
     }
     info.valid = (info.version >= 1u && info.version <= 4u);
     return info;
 }
 
+DedupContainerHeader parseDedupContainerHeader(const uint8_t* data, size_t len) {
+    DedupContainerHeader hdr;
+    // Windows Server Dedup chunk-store container (.ccc) header page: "BCHP" (64-byte header).
+    if (!data || len < 64) return hdr;
+    if (std::memcmp(data, "BCHP", 4) != 0) return hdr;
+    hdr.version = rdLe32(data + 4);
+    hdr.containerId = rdLe64(data + 8);
+    hdr.dataOffset = rdLe64(data + 16);
+    hdr.entryCount = rdLe32(data + 24);
+    hdr.valid = (hdr.version >= 1u && hdr.version <= 4u && hdr.dataOffset >= 64u);
+    return hdr;
+}
+
 bool parseDedupStreamMap(const uint8_t* data, size_t len, std::vector<DedupChunkRef>& out) {
     out.clear();
-    if (!data || len < 32) return false;
-    // Dedup stream-map header: u32 magic ("DDSM" / 0x4D534444 or version), u32 entryCount,
-    // followed by 32-byte chunk descriptors (u64 containerId, u64 offset, u32 compSz, u32 uncompSz, u32 flags, u32 res).
-    const uint32_t count = rdLe32(data + 4);
-    if (count == 0 || count > 65536u || 16u + static_cast<size_t>(count) * 32u > len) return false;
+    if (!data || len < 24) return false;
+    // Real Windows Server Dedup stream-map header ("STMP") or legacy "DDSM":
+    //   "STMP": +0 magic(4), +4 version(u32), +8 entryCount(u32), +12 headerSize(u32, >=16),
+    //           followed by 32-byte chunk descriptors (containerId, offset, compSz, uncompSz, flags, crc).
+    //   "DDSM": +0 magic(4), +4 entryCount(u32), +8 reserved(8), followed by 32-byte descriptors.
+    size_t entriesOff = 16u;
+    uint32_t count = 0;
+    if (std::memcmp(data, "STMP", 4) == 0) {
+        const uint32_t hdrSz = rdLe32(data + 12);
+        count = rdLe32(data + 8);
+        entriesOff = (hdrSz >= 16u) ? static_cast<size_t>(hdrSz) : 16u;
+    } else if (std::memcmp(data, "DDSM", 4) == 0 || rdLe32(data + 0) <= 4u) {
+        count = rdLe32(data + 4);
+        entriesOff = 16u;
+    } else {
+        return false;
+    }
+    if (count == 0 || count > 65536u || entriesOff > len ||
+        static_cast<size_t>(count) * 32u > len - entriesOff) {
+        return false;
+    }
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t* e = data + 16u + static_cast<size_t>(i) * 32u;
+        const uint8_t* e = data + entriesOff + static_cast<size_t>(i) * 32u;
         DedupChunkRef ref;
         ref.containerId = rdLe64(e + 0);
         ref.offsetInContainer = rdLe64(e + 8);
@@ -186,6 +263,23 @@ bool encryptEfsAes256Stream(const uint8_t fek[32], uint64_t startByteOffset,
     return cryptEfsAes256StreamImpl(fek, startByteOffset, in, out, len, true);
 }
 
+bool decryptEfsAes256File(const uint8_t fek[32], const uint8_t* cipherBytes, size_t cipherLen,
+                          uint64_t realSize, std::vector<uint8_t>& plainOut) {
+    plainOut.clear();
+    if (!fek || !cipherBytes) return false;
+    if (realSize == 0) return true;
+    const size_t alignedNeed = static_cast<size_t>(((realSize + 15ull) / 16ull) * 16ull);
+    if (cipherLen < alignedNeed) return false;
+    plainOut.resize(alignedNeed, 0);
+    if (!decryptEfsAes256Stream(fek, 0, cipherBytes, plainOut.data(), alignedNeed)) {
+        scrubBytes(plainOut.data(), plainOut.size());
+        plainOut.clear();
+        return false;
+    }
+    plainOut.resize(static_cast<size_t>(realSize));
+    return true;
+}
+
 bool setGlobalEfsPfx(const std::string& pfxPath, const std::string& password) {
     if (pfxPath.empty()) {
         clearGlobalEfsPfx();
@@ -210,12 +304,21 @@ bool setGlobalEfsPfx(const std::string& pfxPath, const std::string& password) {
             MultiByteToWideChar(CP_UTF8, 0, password.c_str(), -1, wpwd.data(), wl);
         }
     }
-    HCERTSTORE store = PFXImportCertStore(&blob, wpwd.empty() ? L"" : wpwd.c_str(),
+    HCERTSTORE store = PFXImportCertStore(&blob, wpwd.empty() ? nullptr : wpwd.c_str(),
                                           CRYPT_EXPORTABLE | PKCS12_NO_PERSIST_KEY);
-    if (!store) return false;
+    if (!store && wpwd.empty()) {
+        store = PFXImportCertStore(&blob, L"", CRYPT_EXPORTABLE | PKCS12_NO_PERSIST_KEY);
+    }
+    if (!wpwd.empty()) scrubBytes(wpwd.data(), wpwd.size() * sizeof(wchar_t));
+    if (!store) {
+        scrubBytes(bytes.data(), bytes.size());
+        return false;
+    }
     CertCloseStore(store, 0);
 #endif
     std::lock_guard<std::mutex> lk(g_efsMutex);
+    scrubBytes(g_efsPfxBytes.data(), g_efsPfxBytes.size());
+    if (!g_efsPfxPassword.empty()) scrubBytes(&g_efsPfxPassword[0], g_efsPfxPassword.size());
     g_efsPfxBytes = std::move(bytes);
     g_efsPfxPassword = password;
     return true;
@@ -223,11 +326,9 @@ bool setGlobalEfsPfx(const std::string& pfxPath, const std::string& password) {
 
 void clearGlobalEfsPfx() {
     std::lock_guard<std::mutex> lk(g_efsMutex);
-    volatile uint8_t* p = g_efsPfxBytes.data();
-    for (size_t i = 0; i < g_efsPfxBytes.size(); ++i) p[i] = 0;
+    scrubBytes(g_efsPfxBytes.data(), g_efsPfxBytes.size());
     g_efsPfxBytes.clear();
-    volatile char* q = g_efsPfxPassword.empty() ? nullptr : &g_efsPfxPassword[0];
-    for (size_t i = 0; i < g_efsPfxPassword.size(); ++i) q[i] = 0;
+    if (!g_efsPfxPassword.empty()) scrubBytes(&g_efsPfxPassword[0], g_efsPfxPassword.size());
     g_efsPfxPassword.clear();
 }
 
@@ -259,50 +360,95 @@ bool unwrapEfsFekWithGlobalPfx(const EfsMetadata& meta, std::vector<uint8_t>& fe
             MultiByteToWideChar(CP_UTF8, 0, pwd.c_str(), -1, wpwd.data(), wl);
         }
     }
-    HCERTSTORE store = PFXImportCertStore(&blob, wpwd.empty() ? L"" : wpwd.c_str(),
+    HCERTSTORE store = PFXImportCertStore(&blob, wpwd.empty() ? nullptr : wpwd.c_str(),
                                           CRYPT_EXPORTABLE | PKCS12_NO_PERSIST_KEY);
+    if (!store && wpwd.empty()) {
+        store = PFXImportCertStore(&blob, L"", CRYPT_EXPORTABLE | PKCS12_NO_PERSIST_KEY);
+    }
+    if (!wpwd.empty()) scrubBytes(wpwd.data(), wpwd.size() * sizeof(wchar_t));
+    if (!pwd.empty()) scrubBytes(&pwd[0], pwd.size());
+    scrubBytes(pfx.data(), pfx.size());
     if (!store) return false;
+
+    auto certMatchesThumbprint = [](PCCERT_CONTEXT cert, const std::vector<uint8_t>& want) -> bool {
+        if (want.size() != 20) return false;
+        uint8_t sha1[20]{};
+        DWORD cb = sizeof(sha1);
+        if (!CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID, sha1, &cb) || cb != 20) {
+            return false;
+        }
+        return std::memcmp(sha1, want.data(), 20) == 0;
+    };
+
+    auto tryCertWithEntry = [&](PCCERT_CONTEXT cert, const EfsDdfEntry& entry) -> bool {
+        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE keyHandle = 0;
+        DWORD keySpec = 0;
+        BOOL callerFree = FALSE;
+        if (!CryptAcquireCertificatePrivateKey(
+                cert, CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+                nullptr, &keyHandle, &keySpec, &callerFree)) {
+            return false;
+        }
+        std::vector<uint8_t> plain(entry.encryptedFek.size());
+        DWORD outLen = static_cast<DWORD>(plain.size());
+        bool ok = false;
+        if (keySpec == CERT_NCRYPT_KEY_SPEC) {
+            // Windows EFS RSA blobs are little-endian; NCrypt expects big-endian
+            std::vector<uint8_t> be(entry.encryptedFek.rbegin(), entry.encryptedFek.rend());
+            if (NCryptDecrypt(keyHandle, be.data(), static_cast<DWORD>(be.size()),
+                              nullptr, plain.data(), static_cast<DWORD>(plain.size()),
+                              &outLen, NCRYPT_PAD_PKCS1_FLAG) == ERROR_SUCCESS) {
+                ok = true;
+            }
+            scrubBytes(be.data(), be.size());
+            if (callerFree) NCryptFreeObject(keyHandle);
+        } else {
+            // Legacy CryptoAPI: keyHandle is an HCRYPTPROV, not an HCRYPTKEY.
+            HCRYPTKEY hUserKey = 0;
+            const DWORD resolvedSpec = (keySpec == AT_SIGNATURE || keySpec == AT_KEYEXCHANGE)
+                                           ? keySpec
+                                           : AT_KEYEXCHANGE;
+            if (CryptGetUserKey(static_cast<HCRYPTPROV>(keyHandle), resolvedSpec, &hUserKey)) {
+                std::memcpy(plain.data(), entry.encryptedFek.data(), entry.encryptedFek.size());
+                if (CryptDecrypt(hUserKey, 0, TRUE, 0, plain.data(), &outLen)) {
+                    ok = true;
+                }
+                CryptDestroyKey(hUserKey);
+            }
+            if (callerFree) CryptReleaseContext(static_cast<HCRYPTPROV>(keyHandle), 0);
+        }
+        if (ok && outLen >= 32) {
+            // EFS_KEY_DATA: keyLen(u32) + entropy(u32) + algId(u32) + reserved(u32) + keyBytes
+            if (outLen >= 16 + 32 && rdLe32(plain.data()) == 32u) {
+                fekOut.assign(plain.begin() + 16, plain.begin() + 48);
+            } else {
+                fekOut.assign(plain.begin(), plain.begin() + 32);
+            }
+            scrubBytes(plain.data(), plain.size());
+            return true;
+        }
+        scrubBytes(plain.data(), plain.size());
+        return false;
+    };
 
     auto tryEntries = [&](const std::vector<EfsDdfEntry>& entries) -> bool {
         for (const auto& entry : entries) {
             if (entry.encryptedFek.empty()) continue;
+            // Pass 1: try matching SHA-1 thumbprint certificate first.
+            if (entry.certThumbprintSha1.size() == 20) {
+                PCCERT_CONTEXT cert = nullptr;
+                while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
+                    if (certMatchesThumbprint(cert, entry.certThumbprintSha1) &&
+                        tryCertWithEntry(cert, entry)) {
+                        CertFreeCertificateContext(cert);
+                        return true;
+                    }
+                }
+            }
+            // Pass 2: fallback to any remaining private-key certificate in store.
             PCCERT_CONTEXT cert = nullptr;
             while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
-                HCRYPTPROV_OR_NCRYPT_KEY_HANDLE keyHandle = 0;
-                DWORD keySpec = 0;
-                BOOL callerFree = FALSE;
-                if (!CryptAcquireCertificatePrivateKey(
-                        cert, CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
-                        nullptr, &keyHandle, &keySpec, &callerFree)) {
-                    continue;
-                }
-                std::vector<uint8_t> plain(entry.encryptedFek.size());
-                DWORD outLen = static_cast<DWORD>(plain.size());
-                bool ok = false;
-                if (keySpec == CERT_NCRYPT_KEY_SPEC) {
-                    // Windows EFS RSA blobs are little-endian; NCrypt expects big-endian
-                    std::vector<uint8_t> be(entry.encryptedFek.rbegin(), entry.encryptedFek.rend());
-                    if (NCryptDecrypt(keyHandle, be.data(), static_cast<DWORD>(be.size()),
-                                      nullptr, plain.data(), static_cast<DWORD>(plain.size()),
-                                      &outLen, NCRYPT_PAD_PKCS1_FLAG) == ERROR_SUCCESS) {
-                        ok = true;
-                    }
-                    if (callerFree) NCryptFreeObject(keyHandle);
-                } else {
-                    std::memcpy(plain.data(), entry.encryptedFek.data(), entry.encryptedFek.size());
-                    if (CryptDecrypt(static_cast<HCRYPTKEY>(keyHandle), 0, TRUE, 0,
-                                     plain.data(), &outLen)) {
-                        ok = true;
-                    }
-                    if (callerFree) CryptReleaseContext(keyHandle, 0);
-                }
-                if (ok && outLen >= 32) {
-                    // EFS_KEY_DATA: keyLen(u32) + entropy(u32) + algId(u32) + reserved(u32) + keyBytes
-                    if (outLen >= 16 + 32 && rdLe32(plain.data()) == 32u) {
-                        fekOut.assign(plain.begin() + 16, plain.begin() + 48);
-                    } else {
-                        fekOut.assign(plain.begin(), plain.begin() + 32);
-                    }
+                if (tryCertWithEntry(cert, entry)) {
                     CertFreeCertificateContext(cert);
                     return true;
                 }
@@ -315,6 +461,8 @@ bool unwrapEfsFekWithGlobalPfx(const EfsMetadata& meta, std::vector<uint8_t>& fe
     CertCloseStore(store, 0);
     return ok;
 #else
+    if (!pwd.empty()) scrubBytes(&pwd[0], pwd.size());
+    scrubBytes(pfx.data(), pfx.size());
     return false;
 #endif
 }

@@ -72,7 +72,9 @@ typedef enum {
   BB_UNLOCK_LUKS1              = 3, // LUKS1 passphrase, for a container at the start of the source
   BB_UNLOCK_FILEVAULT2_PASSWORD = 4, // FileVault2 user password or personal recovery key
   BB_UNLOCK_LUKS2              = 5, // LUKS2 passphrase, for a container at the start of the source
-  BB_UNLOCK_VERACRYPT          = 6  // VeraCrypt password (explicit kind; no reliable magic exists)
+  BB_UNLOCK_VERACRYPT          = 6, // VeraCrypt password (explicit kind; no reliable magic exists)
+  BB_UNLOCK_BITLOCKER_BEK      = 7, // BitLocker external startup key (.BEK file path)
+  BB_UNLOCK_BITLOCKER_CLEARKEY = 8  // BitLocker suspended / clear-key protector (no secret required)
 } bb_unlock_kind;
 
 typedef struct {
@@ -594,6 +596,27 @@ int bb_image_map_summary(bb_image_job* job, uint8_t* buckets_out, uint32_t bucke
  */
 int bb_ewf_verify(const char* ewf_path, char* md5_out, size_t md5_cap, int* out_verified);
 
+#define BB_SMART_MAX_ATTRIBUTES 30
+
+typedef enum {
+  BB_DRIVE_HEALTH_UNKNOWN = 0,
+  BB_DRIVE_HEALTH_OK      = 1,
+  BB_DRIVE_HEALTH_WARNING = 2,
+  BB_DRIVE_HEALTH_FAILING = 3
+} bb_drive_health_verdict;
+
+typedef struct {
+  uint8_t  id;
+  uint8_t  value;           // normalized current value
+  uint8_t  worst;           // normalized worst value
+  uint8_t  threshold;       // 0 when the drive reports no threshold
+  uint16_t flags;           // raw ATA status flags; bit 0 is pre-failure/advisory
+  uint8_t  is_prefailure;   // 1 pre-failure, 0 advisory (flags bit 0)
+  uint8_t  reserved;        // always 0
+  uint64_t raw_value;       // low 48 bits of the vendor raw value, little-endian
+  char     name[64];        // common name or Unknown_Attribute
+} bb_smart_attribute_info;
+
 typedef struct {
   int  valid;              // 1 when the drive reported SMART data
   char model[128];
@@ -605,11 +628,23 @@ typedef struct {
   int  is_ssd;             // 1 solid state, 0 rotational, -1 unknown
   int  is_nvme;
   int  percentage_used;    // NVMe endurance used in percent; -1 when not reported
+  bb_drive_health_verdict verdict; // threshold + NVMe critical-warning verdict
+  int  available_spare;            // NVMe spare percent; -1 when not reported
+  int  available_spare_threshold;  // NVMe spare threshold percent; -1 when not reported
+  int  critical_warning;           // NVMe bitmap: bit0 spare low, bit1 temperature, bit2 reliability,
+                                   // bit3 media readonly, bit4 volatile backup, bit5 persistent memory
+  uint64_t unsafe_shutdowns;       // NVMe; 0 for ATA/unknown
+  uint64_t media_errors;           // NVMe media/data integrity errors; 0 for ATA/unknown
+  uint64_t total_bytes_written;    // NVMe data units written; ATA host-write estimate when reported
+  uint32_t attribute_count;        // entries valid in attributes; ATA only
+  uint32_t reserved;               // always 0
+  bb_smart_attribute_info attributes[BB_SMART_MAX_ATTRIBUTES];
 } bb_drive_health_info;
 
 /*
- * SMART health of a physical drive. Images and non-Windows builds fail with a
- * negative error. Returns 0 when the query ran (read out->valid).
+ * SMART health of a physical drive. Images fail with a negative error.
+ * Returns 0 when the query ran (read out->valid); unsupported transport,
+ * missing permission, or a platform without a SMART interface yields valid=0.
  */
 int bb_drive_health(const char* source_id, bb_drive_health_info* out);
 
@@ -784,6 +819,90 @@ int bb_audit_verify(bb_scan_session*, bb_audit_result* out);
  * failure; a failed update leaves the previous configuration unchanged.
  */
 int bb_set_resource_dir(const char* directory);
+
+/*
+ * Load or clear an optional user-supplied custom signature overlay JSON file
+ * (same schema as resources/signatures-*.json). Pass NULL or "" to clear.
+ * Returns 0 on success, -1 on failure (previous overlay stays unchanged).
+ */
+int bb_set_signature_overlay(const char* json_path);
+
+/*
+ * Report signature catalog counts for the current process configuration.
+ * Any output pointer may be NULL. Returns 0 on success, -1 on failure.
+ */
+int bb_signature_stats(uint32_t* total_out, uint32_t* active_out, uint32_t* unique_ext_out);
+
+/*
+ * Standalone corrupt photo/video repair tool (JPEG with optional camera donor
+ * reference, PNG truncated IDAT/IEND, TIFF/RAW IFD repair, moovless MP4/MOV/
+ * BRAW/INSV rebuild with optional reference clip from the same camera).
+ * reference_path may be NULL or "". Writes repaired file to output_path.
+ * Returns 0 on success (repaired), 1 if file is already intact / no repair needed,
+ * -1 on failure (see bb_last_error()).
+ */
+int bb_repair_media_file(const char* corrupt_path, const char* reference_path,
+                         const char* output_path, char* summary_out, size_t summary_cap);
+
+typedef struct {
+  int      index;             // 1-based live shadow index or raw sequence number
+  int      is_offline_raw;    // 0 = live Windows VSS device, 1 = offline raw VSS store
+  int64_t  created_at;        // Unix epoch seconds (0 if unknown)
+  uint64_t size_bytes;        // volume size in bytes
+  char     id[128];           // GUID hex or shadow identifier
+  char     device_path[256];  // \\?\GLOBALROOT\... or "rawvss:<offset>:<guid>"
+} bb_vss_snapshot_info;
+
+/*
+ * List Volume Shadow Copy snapshots for `source_id` (NULL or "" enumerates
+ * live host snapshots; a drive or image path enumerates both matching live
+ * snapshots and offline raw on-disk VSS snapshots inside NTFS partitions).
+ * Returns 0 on success, -1 on failure.
+ */
+int bb_list_vss_snapshots(const char* source_id, bb_vss_snapshot_info* out,
+                          uint32_t max_count, uint32_t* count);
+
+/*
+ * Load (or clear with NULL/"") a user .PFX/.P12 certificate for NTFS EFS
+ * ($EFS 0x100) file decryption on Windows. Returns 0 on success, -1 on failure.
+ */
+int bb_set_efs_pfx(const char* pfx_path, const char* password);
+
+/*
+ * Load (or clear with NULL/"") a NIST NSRL RDS known-good MD5 hash set
+ * (.txt, .csv, or .sqlite) to filter out known OS/application files.
+ * Returns 0 on success, -1 on failure.
+ */
+int bb_set_nsrl_db(const char* nsrl_path, uint64_t* count_out);
+
+/*
+ * Query whether an MD5 hex digest exists in the loaded NSRL hash database.
+ * Returns 1 if known-good, 0 if not present or no DB loaded, -1 on bad input.
+ */
+int bb_nsrl_check_md5(const char* md5_hex);
+
+/*
+ * Toggle hiding known-good NSRL OS files from bb_query_files_ex and
+ * bb_count_files_ex for this scan session (1 = hide, 0 = show).
+ */
+int bb_scan_set_hide_known_os(bb_scan_session* session, int hide);
+
+/*
+ * Generate a safe, non-destructive JSON partition table repair plan for
+ * `source_id` by comparing live partition entries with lost-partition scan
+ * candidates. Never modifies the source disk. Returns 0 on success, -1 on error.
+ */
+int bb_repair_partition_table_preview(const char* source_id,
+                                      char* plan_json_out, size_t plan_cap);
+
+/*
+ * Sector-for-sector disk-to-disk clone from `source_id` to a different
+ * physical drive `target_drive_id` (e.g. "\\.\PhysicalDrive2"). Refuses
+ * if target == source, target is the Windows system disk, or target is smaller
+ * than source. Returns an image job handle (poll/destroy with bb_image_*).
+ */
+bb_image_job* bb_clone_disk_raw(const char* source_id, const char* target_drive_id,
+                                int read_timeout_ms, bb_image_progress_cb cb, void* user);
 
 // error strings
 /*

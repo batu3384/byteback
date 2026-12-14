@@ -6,6 +6,8 @@
 #include "fs/ntfs_path_rebuild.h"
 #include "fs/ntfs_recycle.h"
 #include "fs/ntfs_thumbcache.h"
+#include "fs/ntfs_wof.h"
+#include "fs/ntfs_efs_dedup.h"
 #include "fs/unallocated_map.h"
 #include <iostream>
 #include <cstring>
@@ -353,9 +355,23 @@ struct ParsedMftRecord {
     std::vector<ParsedMftAds> eaEntries;
     std::vector<FileRecord::DataRun> eaRuns;
     bool dataEfs = false;
+    ntfs::WofReparseInfo wofInfo;
+    ntfs::DedupReparseInfo dedupInfo;
+    std::vector<uint8_t> efsMetaBytes;
+    std::vector<FileRecord::DataRun> efsMetaRuns;
     std::string objectIdGuid;
     std::string volumeName;
 };
+
+static std::string toHexBytes(const uint8_t* p, size_t n) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out(n * 2, '0');
+    for (size_t i = 0; i < n; ++i) {
+        out[i * 2] = kHex[p[i] >> 4];
+        out[i * 2 + 1] = kHex[p[i] & 0xFu];
+    }
+    return out;
+}
 
 static std::string guidStringFromBytes(const uint8_t* p, size_t n) {
     if (!p || n < 16) return {};
@@ -586,6 +602,10 @@ void parseMftRecord(uint8_t* rec, uint32_t recordSize, uint32_t sectorSize,
                 const size_t valLen = resAttr->valueLength;
                 if (valLen > 0 && valOff + valLen <= recordSize) {
                     out.reparsePrintName = reparsePrintNameFromValue(rec + valOff, valLen);
+                    const auto wof = ntfs::parseWofReparsePoint(rec + valOff, valLen);
+                    if (wof.valid) out.wofInfo = wof;
+                    const auto ded = ntfs::parseDedupReparsePoint(rec + valOff, valLen);
+                    if (ded.valid) out.dedupInfo = ded;
                 }
             }
         }
@@ -728,6 +748,37 @@ void parseMftRecord(uint8_t* rec, uint32_t recordSize, uint32_t sectorSize,
                         finalEndSector = dataRuns.empty() ? 0
                             : (dataRuns.back().startSector == UINT64_MAX ? 0 : dataRuns.back().startSector + dataRuns.back().sectorCount);
                     }
+                }
+            }
+        }
+
+        if (attr->type == ntfs::ATTR_LOGGED_UTILITY_STREAM &&
+            attrNameEquals(rec, recordSize, attrOffset, attr, "$EFS")) {
+            out.dataEfs = true;
+            if (attr->nonResidentFlag == 0) {
+                if (attrOffset + sizeof(NTFS_AttributeHeader) + sizeof(NTFS_ResidentAttributeHeader) <=
+                    recordSize) {
+                    const auto* resAttr = reinterpret_cast<const NTFS_ResidentAttributeHeader*>(
+                        rec + attrOffset + sizeof(NTFS_AttributeHeader));
+                    const size_t valOff = static_cast<size_t>(attrOffset) + resAttr->valueOffset;
+                    const size_t valLen = resAttr->valueLength;
+                    if (valLen > 0 && valLen <= 16384 && valOff + valLen <= recordSize) {
+                        out.efsMetaBytes.assign(rec + valOff, rec + valOff + valLen);
+                    }
+                }
+            } else if (attrOffset + sizeof(NTFS_AttributeHeader) + sizeof(NTFS_NonResidentHeader) <=
+                       recordSize) {
+                auto* nonRes = reinterpret_cast<NTFS_NonResidentHeader*>(
+                    rec + attrOffset + sizeof(NTFS_AttributeHeader));
+                size_t currentRunPos = attrOffset + nonRes->dataRunOffset;
+                const size_t attrLimit = std::min<size_t>(attrOffset + attr->length, recordSize);
+                int64_t previousLcn = 0;
+                FileRecord::DataRun run;
+                bool sparse = false;
+                while (out.efsMetaRuns.size() < 8 &&
+                       decodeNextNtfsRun(rec, attrLimit, currentRunPos, previousLcn,
+                                         volumeStartSector, sectorsPerCluster, run, sparse)) {
+                    if (!sparse && run.sectorCount > 0) out.efsMetaRuns.push_back(run);
                 }
             }
         }
@@ -1399,10 +1450,70 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         // render a folder tree; they carry no recoverable $DATA payload.
         fr.category = isDirectory ? "Folder" : categoryForName(fr.name);
         fr.source = parsed.dataEfs ? "ntfs_efs"
-            : (parsed.reparsePrintName.empty() ? "ntfs_mft" : "ntfs_reparse");
+            : (parsed.wofInfo.valid ? "ntfs_wof"
+            : (parsed.dedupInfo.valid ? "ntfs_dedup"
+            : (parsed.reparsePrintName.empty() ? "ntfs_mft" : "ntfs_reparse")));
         fr.compressed = parsed.dataCompressed;
         fr.compressionUnitBytes = parsed.compressionUnitBytes;
         fr.residentData = parsed.residentBytes;
+        if (parsed.wofInfo.valid) {
+            // Wire WOF CompactOS WofCompressedData ADS payload onto the main FileRecord
+            // so RecoveryEngine transparently decompresses XPRESS4K/8K/16K/LZX on recovery.
+            for (const auto& ads : parsed.adsEntries) {
+                if (ads.streamName == "WofCompressedData") {
+                    fr.runs = ads.runs;
+                    fr.residentData = ads.residentData;
+                    if (!ads.runs.empty()) {
+                        fr.startSector = ads.startSector;
+                        fr.endSector = ads.runs.back().startSector == UINT64_MAX
+                            ? ads.startSector
+                            : ads.runs.back().startSector + ads.runs.back().sectorCount;
+                    }
+                    const uint64_t compSz = ads.size > 0 ? ads.size
+                        : static_cast<uint64_t>(ads.residentData.size());
+                    fr.reconstructJson =
+                        "{\"ntfs_wof\":" + std::to_string(static_cast<uint32_t>(parsed.wofInfo.algorithm)) +
+                        ",\"uncompressedSize\":" + std::to_string(fr.sizeBytes) +
+                        ",\"compressedSize\":" + std::to_string(compSz) + "}";
+                    break;
+                }
+            }
+        } else if (parsed.dataEfs) {
+            std::vector<uint8_t> efsBuf = parsed.efsMetaBytes;
+            if (efsBuf.empty() && !parsed.efsMetaRuns.empty()) {
+                for (const auto& r : parsed.efsMetaRuns) {
+                    if (efsBuf.size() >= 16384u) break;
+                    const uint64_t want = std::min<uint64_t>(
+                        r.sectorCount * static_cast<uint64_t>(sectorSize),
+                        16384u - efsBuf.size());
+                    if (want == 0) break;
+                    const size_t base = efsBuf.size();
+                    efsBuf.resize(base + static_cast<size_t>(want));
+                    if (!reader.readBytes(r.startSector * sectorSize, static_cast<uint32_t>(want),
+                                          efsBuf.data() + base).success) {
+                        efsBuf.resize(base);
+                        break;
+                    }
+                }
+            }
+            if (!efsBuf.empty() && efsBuf.size() <= 16384u) {
+                fr.reconstructJson = "{\"ntfs_efs\":\"" + toHexBytes(efsBuf.data(), efsBuf.size()) + "\"}";
+            }
+        } else if (parsed.dedupInfo.valid) {
+            if (fr.sizeBytes == 0 && parsed.dedupInfo.logicalFileSize > 0) {
+                fr.sizeBytes = parsed.dedupInfo.logicalFileSize;
+            }
+            std::string json = "{\"ntfs_dedup\":{\"containerId\":" +
+                std::to_string(parsed.dedupInfo.containerId) +
+                ",\"streamMapOff\":" + std::to_string(parsed.dedupInfo.streamMapOffset) +
+                ",\"streamMapLen\":" + std::to_string(parsed.dedupInfo.streamMapLength);
+            if (!parsed.dedupInfo.inlineStreamMap.empty() && parsed.dedupInfo.inlineStreamMap.size() <= 8192u) {
+                json += ",\"inlineHex\":\"" +
+                    toHexBytes(parsed.dedupInfo.inlineStreamMap.data(), parsed.dedupInfo.inlineStreamMap.size()) + "\"";
+            }
+            json += "}}";
+            fr.reconstructJson = std::move(json);
+        }
         if (fr.residentData.empty() && !parsed.reparsePrintName.empty()) {
             fr.residentData.assign(parsed.reparsePrintName.begin(), parsed.reparsePrintName.end());
             if (fr.sizeBytes == 0) fr.sizeBytes = fr.residentData.size();

@@ -719,7 +719,7 @@ int bb_list_vss_snapshots(const char* source_id, bb_vss_snapshot_info* out,
                     dst.size_bytes = rs.volumeSizeBytes;
                     copyText(dst.id, sizeof(dst.id), rs.storeGuidHex);
                     copyText(dst.device_path, sizeof(dst.device_path),
-                             "rawvss:" + std::to_string(voff) + ":" + rs.storeGuidHex);
+                             "rawvss:" + std::to_string(voff) + ":" + rs.storeGuidHex + "|" + std::string(source_id));
                 }
             }
         }
@@ -764,6 +764,21 @@ int bb_nsrl_check_md5(const char* md5_hex) {
     std::lock_guard<std::mutex> lk(g_nsrlMutex);
     return g_nsrlLookup.contains(md5_hex) ? 1 : 0;
 }
+
+namespace byteback::api {
+
+bool hasNsrlLoaded() {
+    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    return g_nsrlLookup.size() > 0;
+}
+
+bool isNsrlKnownMd5(const std::string& md5Hex) {
+    if (md5Hex.size() != 32) return false;
+    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    return g_nsrlLookup.contains(md5Hex);
+}
+
+} // namespace byteback::api
 
 int bb_repair_partition_table_preview(const char* source_id,
                                       char* plan_json_out, size_t plan_cap) {

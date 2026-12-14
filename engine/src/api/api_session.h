@@ -208,6 +208,7 @@ struct bb_scan_session {
     // path takes no lifecycle lock.
     std::mutex queryMu;
     sqlite3* queryDb = nullptr;
+    std::atomic<bool> hideKnownOs{false};
 
     ~bb_scan_session() {
         if (!unlockSecret.empty()) {
@@ -242,5 +243,9 @@ bool resolveScanSource(const bb_scan_session& session, std::string& drivePath, b
                        int& driveIndex);
 bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
                                 std::string& err);
+
+// Process-wide NSRL lookup helpers exported from api_expert.cpp.
+bool hasNsrlLoaded();
+bool isNsrlKnownMd5(const std::string& md5Hex);
 
 } // namespace byteback::api

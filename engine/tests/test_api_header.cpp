@@ -116,6 +116,7 @@ using bb_list_vss_snapshots_fn = int (*)(const char*, bb_vss_snapshot_info*, uin
 using bb_set_efs_pfx_fn = int (*)(const char*, const char*);
 using bb_set_nsrl_db_fn = int (*)(const char*, uint64_t*);
 using bb_nsrl_check_md5_fn = int (*)(const char*);
+using bb_scan_set_hide_known_os_fn = int (*)(bb_scan_session*, int);
 using bb_repair_partition_table_preview_fn = int (*)(const char*, char*, size_t);
 using bb_clone_disk_raw_fn = bb_image_job* (*)(const char*, const char*, int, bb_image_progress_cb, void*);
 BB_ASSERT_EXACT_SIGNATURE(bb_set_signature_overlay, bb_set_signature_overlay_fn);
@@ -125,6 +126,7 @@ BB_ASSERT_EXACT_SIGNATURE(bb_list_vss_snapshots, bb_list_vss_snapshots_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_set_efs_pfx, bb_set_efs_pfx_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_set_nsrl_db, bb_set_nsrl_db_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_nsrl_check_md5, bb_nsrl_check_md5_fn);
+BB_ASSERT_EXACT_SIGNATURE(bb_scan_set_hide_known_os, bb_scan_set_hide_known_os_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_repair_partition_table_preview, bb_repair_partition_table_preview_fn);
 BB_ASSERT_EXACT_SIGNATURE(bb_clone_disk_raw, bb_clone_disk_raw_fn);
 

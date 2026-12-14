@@ -27,6 +27,8 @@ private:
     bool ensureDb(const std::string& sqlitePath);
 
     void* db_ = nullptr; // sqlite3*
+    std::string tableName_ = "nsrl";
+    bool caseInsensitive_ = false;
     std::string lastPath_;
 };
 
