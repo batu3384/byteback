@@ -3,6 +3,8 @@
 // privileges or real disks are needed.
 
 #include "agent/agent_server.h"
+#include "agent/net_sock.h"
+#include "agent/remote_protocol.h"
 #include "byteback_api.h"
 #include "scan_coordinator.h"
 #include "byteback_io.h"
@@ -393,4 +395,281 @@ TEST(RemoteAgent, FacadeScanWithoutPairingFailsCleanly) {
     std::filesystem::remove(dbPath + "-wal");
     std::filesystem::remove(dbPath + "-shm");
     std::filesystem::remove(dbPath + ".audit.log");
+}
+
+TEST(RemoteAgent, PairingTokenRejectsShortTokens) {
+    std::vector<uint8_t> decoded;
+    // 64-bit (16 hex chars) tokens must be rejected (minimum is 128-bit / 32 hex chars).
+    EXPECT_FALSE(remote::decodePairingToken("0123456789abcdef", decoded));
+    EXPECT_FALSE(remote::decodePairingToken("0123-4567-89ab-cdef", decoded));
+    // 120-bit (30 hex chars) and odd-length tokens must be rejected.
+    EXPECT_FALSE(remote::decodePairingToken(std::string(30, 'a'), decoded));
+    EXPECT_FALSE(remote::decodePairingToken(std::string(33, 'a'), decoded));
+    EXPECT_FALSE(remote::decodePairingToken("", decoded));
+    // 128-bit (32 hex chars) and 256-bit (64 hex chars) tokens must be accepted.
+    ASSERT_TRUE(remote::decodePairingToken("01234567-89abcdef-01234567-89abcdef", decoded));
+    EXPECT_EQ(decoded.size(), 16u);
+    ASSERT_TRUE(remote::decodePairingToken(std::string(64, 'f'), decoded));
+    EXPECT_EQ(decoded.size(), 32u);
+}
+
+TEST(RemoteAgent, RemoteSourceRejectsShortAndOversizedReadBlockResponses) {
+    auto runBadReplyCase = [](size_t badReplyLen) {
+        std::vector<uint8_t> psk;
+        std::string token;
+        ASSERT_TRUE(remote::generatePairingToken(psk, token));
+
+        uint16_t port = 0;
+        std::string err;
+        const remote::SockHandle listener = remote::tcpListen("127.0.0.1", port, err);
+        ASSERT_NE(listener, remote::kInvalidSock) << err;
+
+        std::atomic<bool> stopServer{false};
+        std::thread serverThread([&]() {
+            while (!stopServer.load()) {
+                std::string peer;
+                const remote::SockHandle c = remote::tcpAccept(listener, peer);
+                if (c == remote::kInvalidSock) break;
+                remote::tcpSetTimeouts(c, 2000, 2000);
+                std::string terr;
+                auto ch = remote::TlsChannel::serverHandshake(c, psk, terr);
+                if (ch) {
+                    while (!stopServer.load()) {
+                        uint8_t op = 0;
+                        std::vector<uint8_t> req;
+                        if (!ch->readMessage(op, req)) break;
+                        if (op == remote::kOpOpenReadOnly) {
+                            std::vector<uint8_t> resp;
+                            remote::putBe64(resp, 4096u);
+                            if (!ch->writeMessage(remote::kOpOpenReadOnly, resp)) break;
+                        } else if (op == remote::kOpReadBlock) {
+                            std::vector<uint8_t> bad(badReplyLen, 0xAB);
+                            if (!ch->writeMessage(remote::kOpReadBlock, bad)) break;
+                        } else {
+                            break;
+                        }
+                    }
+                    ch->shutdown();
+                }
+                remote::closeSock(c);
+            }
+        });
+        struct ServerCleanup {
+            std::atomic<bool>& stop;
+            remote::SockHandle listener;
+            std::thread& thread;
+            ~ServerCleanup() {
+                stop.store(true);
+                remote::closeListen(listener);
+                if (thread.joinable()) thread.join();
+            }
+        } cleanup{stopServer, listener, serverThread};
+
+        auto src = openRemoteByteSource("127.0.0.1", port, 0, token, err);
+        ASSERT_TRUE(src) << err;
+        ASSERT_EQ(src->size(), 4096u);
+
+        std::vector<uint8_t> buf(256, 0);
+        EXPECT_FALSE(src->read(2048, buf.data(), buf.size()))
+            << "mismatched READ_BLOCK payload (" << badReplyLen << " bytes) must be rejected";
+        EXPECT_FALSE(src->lastError().empty());
+        // Verify bad response was not inserted into cache_.
+        EXPECT_FALSE(src->read(0, buf.data(), 16));
+
+        src.reset();
+    };
+
+    runBadReplyCase(0);
+    runBadReplyCase(16);
+    runBadReplyCase(4112);
+}
+
+TEST(RemoteAgent, SilentClientDoesNotStarveOtherClients) {
+    LoopbackAgent agent;
+    ASSERT_TRUE(agent.start(makeImage()));
+    const auto img = makeImage();
+
+    // 1. Open a raw TCP connection and send nothing (stalled in TLS handshake).
+    std::string err;
+    remote::SockHandle silent = remote::tcpConnect("127.0.0.1", agent.port, err);
+    ASSERT_NE(silent, remote::kInvalidSock) << err;
+
+    // 2. Open an authenticated session and keep it idle.
+    auto idleSrc = openRemoteByteSource("127.0.0.1", agent.port, 0, agent.token, err);
+    ASSERT_TRUE(idleSrc) << err;
+    uint8_t head[10]{};
+    ASSERT_TRUE(idleSrc->read(0, head, sizeof(head))) << idleSrc->lastError();
+
+    // 3. While both the silent TCP peer and idle session are connected, probe
+    //    and another client read must still succeed promptly.
+    const auto start = std::chrono::steady_clock::now();
+    const int n = bb_remote_probe("127.0.0.1", agent.port, agent.token.c_str(),
+                                  [](const bb_drive_info*, void*) {}, nullptr);
+    EXPECT_EQ(n, 1);
+
+    auto src2 = openRemoteByteSource("127.0.0.1", agent.port, 0, agent.token, err);
+    ASSERT_TRUE(src2) << err;
+    uint8_t tail[10]{};
+    ASSERT_TRUE(src2->read(img.size() - 11, tail, sizeof(tail))) << src2->lastError();
+    EXPECT_EQ(0, std::memcmp(tail, "REMOTETAIL", 10));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+    EXPECT_LT(elapsedMs, 4000) << "concurrent probe/read must not wait for silent client timeout";
+
+    // 4. Stopping the server while the silent socket is still open must return
+    //    promptly without hanging or UAF.
+    src2.reset();
+    idleSrc.reset();
+    const auto stopStart = std::chrono::steady_clock::now();
+    agent.stop();
+    const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stopStart)
+                            .count();
+    EXPECT_LT(stopMs, 3000) << "server stop() must unblock stalled handshake immediately";
+    remote::closeSock(silent);
+}
+
+TEST(RemoteAgent, AuthThrottleBlocksAfterRepeatedFailuresEvenOnReset) {
+    LoopbackAgent agent;
+    ASSERT_TRUE(agent.start(std::vector<uint8_t>(4096, 0x11)));
+
+    // Fail 5 handshakes: mix immediate disconnect/garbage writes (where
+    // getpeername() after failure would return "") and wrong-token handshakes.
+    for (int i = 0; i < 3; ++i) {
+        std::string err;
+        remote::SockHandle s = remote::tcpConnect("127.0.0.1", agent.port, err);
+        ASSERT_NE(s, remote::kInvalidSock) << err;
+        const uint8_t junk[4] = {'N', 'O', 'P', 'E'};
+        remote::writeExact(s, junk, sizeof(junk));
+        remote::closeSock(s);
+    }
+    for (int i = 0; i < 2; ++i) {
+        std::vector<uint8_t> wrongPsk;
+        std::string wrongToken;
+        ASSERT_TRUE(remote::generatePairingToken(wrongPsk, wrongToken));
+        std::string err;
+        auto src = openRemoteByteSource("127.0.0.1", agent.port, 0, wrongToken, err);
+        EXPECT_EQ(src, nullptr);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (agent.server->rejectedHandshakes() < remote::AuthThrottle::kMaxFailuresPerMinute &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_GE(agent.server->rejectedHandshakes(), remote::AuthThrottle::kMaxFailuresPerMinute);
+
+    // Next connection from the same peer must be rejected by AuthThrottle even
+    // when presenting the valid pairing token.
+    std::string err;
+    auto blocked = openRemoteByteSource("127.0.0.1", agent.port, 0, agent.token, err);
+    EXPECT_EQ(blocked, nullptr) << "throttled peer must be denied before TLS handshake";
+    agent.stop();
+    EXPECT_GE(agent.server->throttledConnections(), 1u);
+}
+
+TEST(RemoteAgent, AuthThrottleCapsTrackedPeers) {
+    remote::AuthThrottle throttle;
+    // Allow checks on unseen peers must not allocate entries.
+    for (int i = 0; i < 256; ++i) {
+        EXPECT_TRUE(throttle.allow("2001:db8:1::" + std::to_string(i)));
+    }
+    EXPECT_EQ(throttle.trackedPeerCount(), 0u);
+
+    // Block the oldest peer first.
+    const std::string oldest = "2001:db8::0";
+    for (size_t k = 0; k < remote::AuthThrottle::kMaxFailuresPerMinute; ++k) {
+        throttle.noteFailure(oldest);
+    }
+    EXPECT_FALSE(throttle.allow(oldest));
+
+    // Flood beyond kMaxPeers distinct IPv6 addresses.
+    const size_t total = remote::AuthThrottle::kMaxPeers + 500u;
+    for (size_t i = 1; i <= total; ++i) {
+        throttle.noteFailure("2001:db8::" + std::to_string(i));
+    }
+    EXPECT_LE(throttle.trackedPeerCount(), remote::AuthThrottle::kMaxPeers);
+    EXPECT_EQ(throttle.trackedPeerCount(), remote::AuthThrottle::kMaxPeers);
+
+    // Oldest peer was evicted; newest peer can still be locked out.
+    EXPECT_TRUE(throttle.allow(oldest));
+    const std::string newest = "2001:db8::" + std::to_string(total);
+    for (size_t k = 0; k < remote::AuthThrottle::kMaxFailuresPerMinute; ++k) {
+        throttle.noteFailure(newest);
+    }
+    EXPECT_FALSE(throttle.allow(newest));
+}
+
+TEST(RemoteAgent, ProtocolValidatesOversizedDriveListAndSmartBlob) {
+    // Oversized DriveEntry fields must be clamped so u16 length prefixes match
+    // emitted bytes and decodeDriveList never sees corrupted framing.
+    remote::DriveEntry d;
+    d.index = 7;
+    d.sizeBytes = 123456;
+    d.model.assign(70000, 'M');
+    d.serial.assign(70000, 'S');
+    d.ssd = true;
+    d.removable = false;
+
+    std::vector<uint8_t> encoded;
+    remote::encodeDriveList(encoded, {d});
+    EXPECT_LE(encoded.size() + 1u, static_cast<size_t>(remote::kMaxMessageBytes));
+    remote::Cursor cur{encoded.data(), encoded.size(), 0};
+    std::vector<remote::DriveEntry> decoded;
+    ASSERT_TRUE(remote::decodeDriveList(cur, decoded));
+    ASSERT_EQ(decoded.size(), 1u);
+    EXPECT_EQ(decoded[0].index, 7u);
+    EXPECT_EQ(decoded[0].sizeBytes, 123456u);
+    EXPECT_EQ(decoded[0].model.size(), 0xFFFFu);
+    EXPECT_EQ(decoded[0].serial.size(), 0xFFFFu);
+    EXPECT_TRUE(decoded[0].ssd);
+    EXPECT_EQ(cur.pos, cur.n);
+
+    // Server must reject SMART blobs larger than uint16_t max instead of
+    // truncating the 16-bit length field.
+    class OversizedSmartBackend final : public remote::AgentBackend {
+    public:
+        std::vector<remote::DriveEntry> listDrives() override { return {}; }
+        bool openReadOnly(uint32_t, uint64_t& sizeOut, std::string&) override {
+            sizeOut = 4096;
+            return true;
+        }
+        bool readBlock(uint32_t, uint64_t, uint32_t len, std::vector<uint8_t>& out,
+                       std::string&) override {
+            out.assign(len, 0);
+            return true;
+        }
+        bool getSmart(uint32_t, std::vector<uint8_t>& out, std::string&) override {
+            out.assign(70000, 0x5A);
+            return true;
+        }
+    };
+
+    std::vector<uint8_t> psk;
+    std::string token;
+    ASSERT_TRUE(remote::generatePairingToken(psk, token));
+    OversizedSmartBackend backend;
+    remote::AgentServer server(backend, psk);
+    uint16_t port = 0;
+    std::string err;
+    ASSERT_TRUE(server.start("127.0.0.1", port, err)) << err;
+
+    remote::SockHandle sock = remote::tcpConnect("127.0.0.1", port, err);
+    ASSERT_NE(sock, remote::kInvalidSock) << err;
+    auto ch = remote::TlsChannel::clientHandshake(sock, psk, err);
+    ASSERT_TRUE(ch) << err;
+
+    std::vector<uint8_t> req;
+    remote::putBe32(req, 0);
+    ASSERT_TRUE(ch->writeMessage(remote::kOpGetSmart, req));
+    uint8_t rop = 0;
+    std::vector<uint8_t> resp;
+    ASSERT_TRUE(ch->readMessage(rop, resp));
+    EXPECT_EQ(rop, remote::kOpError);
+
+    ch->shutdown();
+    ch.reset();
+    remote::closeSock(sock);
+    server.stop();
 }

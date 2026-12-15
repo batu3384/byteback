@@ -51,7 +51,8 @@ private:
 };
 
 // Decode the user-facing pairing token text (hex, case-insensitive, spaces
-// and dashes ignored) into PSK bytes. False on malformed input.
+// and dashes ignored) into PSK bytes. Requires at least 128 bits (32 hex chars).
+// Returns false on malformed or too-short input.
 bool decodePairingToken(const std::string& text, std::vector<uint8_t>& pskOut);
 
 // Generate a fresh random pairing token: raw PSK bytes + printable hex text.

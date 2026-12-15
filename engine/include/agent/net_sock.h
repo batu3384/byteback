@@ -25,6 +25,11 @@ SockHandle tcpAccept(SockHandle listener, std::string& peerOut);
 
 SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, int timeoutMs = 8000);
 
+// Apply blocking receive/send timeouts in milliseconds via SO_RCVTIMEO /
+// SO_SNDTIMEO. A negative value leaves that direction unchanged; 0 disables
+// the timeout. Returns false if the socket is invalid or setsockopt fails.
+bool tcpSetTimeouts(SockHandle s, int recvMs, int sendMs);
+
 // Exact-count IO. readExact returns false on EOF/error before len bytes.
 bool readExact(SockHandle s, uint8_t* buf, size_t len);
 bool writeExact(SockHandle s, const uint8_t* buf, size_t len);

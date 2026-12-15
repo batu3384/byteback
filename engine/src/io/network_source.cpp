@@ -1,8 +1,10 @@
 #include "io/network_source.h"
+#include "recovery/path_util.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -41,7 +43,87 @@ std::string wideToUtf8Net(const wchar_t* ws) {
 }
 #endif
 
+std::vector<NetworkSourceInfo> discoverNetworkImagesInDirectoryImpl(
+    const std::string& scanDirPath,
+    const std::string& idBasePath,
+    const std::string& labelPrefix,
+    bool joinWithBackslash) {
+    namespace fs = std::filesystem;
+    std::vector<NetworkSourceInfo> out;
+    if (scanDirPath.empty()) return out;
+
+    std::error_code ec;
+    const fs::path scanRoot = utf8Path(scanDirPath);
+    if (!fs::exists(scanRoot, ec) || ec || !fs::is_directory(scanRoot, ec) || ec) {
+        return out;
+    }
+
+    constexpr size_t kMaxTopLevelEntries = 256u;
+    size_t seen = 0;
+    fs::directory_iterator it(scanRoot, fs::directory_options::skip_permission_denied, ec);
+    const fs::directory_iterator end;
+    while (!ec && it != end && seen < kMaxTopLevelEntries) {
+        ++seen;
+        std::error_code entryEc;
+        const fs::directory_entry& entry = *it;
+        // Use symlink_status so symlinks and directories are never emitted as scannable disk images.
+        const fs::file_status st = entry.symlink_status(entryEc);
+        if (!entryEc && fs::is_regular_file(st)) {
+            const std::string filename = pathToUtf8(entry.path().filename());
+            if (isScannableNetworkImageExtension(filename)) {
+                std::error_code szEc;
+                const uint64_t sz = entry.file_size(szEc);
+                if (!szEc) {
+                    NetworkSourceInfo info;
+                    if (joinWithBackslash) {
+                        std::string base = idBasePath;
+                        while (!base.empty() && (base.back() == '\\' || base.back() == '/')) {
+                            base.pop_back();
+                        }
+                        info.id = base.empty() ? filename : (base + "\\" + filename);
+                    } else {
+                        info.id = pathToUtf8(entry.path());
+                    }
+                    info.protocol = "SMB";
+                    info.displayName = labelPrefix.empty() ? filename : (labelPrefix + " " + filename);
+                    info.sizeBytes = sz;
+                    out.push_back(std::move(info));
+                }
+            }
+        }
+        it.increment(ec);
+    }
+    return out;
+}
+
 } // namespace
+
+bool isScannableNetworkImageExtension(const std::string& filename) {
+    if (filename.empty()) return false;
+    const size_t sep = filename.find_last_of("/\\");
+    const size_t dot = filename.rfind('.');
+    if (dot == std::string::npos) return false;
+    if (sep != std::string::npos && dot <= sep + 1u) return false;
+    if (sep == std::string::npos && dot == 0u) return false;
+
+    std::string ext = filename.substr(dot);
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    static const char* const kAllowedExts[] = {
+        ".dd", ".raw", ".img", ".e01", ".ex01", ".aff4",
+        ".vhd", ".vhdx", ".vmdk", ".vdi", ".qcow2", ".dmg", ".iso"
+    };
+    for (const char* allowed : kAllowedExts) {
+        if (ext == allowed) return true;
+    }
+    return false;
+}
+
+std::vector<NetworkSourceInfo> discoverNetworkImagesInDirectory(
+    const std::string& dirPath, const std::string& labelPrefix) {
+    return discoverNetworkImagesInDirectoryImpl(dirPath, dirPath, labelPrefix, false);
+}
 
 std::string normalizeNetworkImageUri(const std::string& uri) {
     if (!startsWithNoCaseNet(uri, "smb://")) return uri;
@@ -96,7 +178,8 @@ std::vector<NetworkSourceInfo> discoverNetworkSources() {
         CloseHandle(h);
     }
 
-    // 2) Mapped SMB / CIFS network shares (DRIVE_REMOTE)
+    // 2) Mapped SMB / CIFS network shares (DRIVE_REMOTE): emit ONLY top-level
+    //    scannable disk image files, never bare share directories.
     const DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if ((mask & (1u << i)) == 0) continue;
@@ -109,15 +192,14 @@ std::vector<NetworkSourceInfo> discoverNetworkSources() {
         if (WNetGetConnectionW(local, remoteBuf, &remoteLen) == NO_ERROR) {
             unc = wideToUtf8Net(remoteBuf);
         }
-        NetworkSourceInfo info;
-        info.id = unc.empty() ? wideToUtf8Net(local) : unc;
-        info.protocol = "SMB";
-        info.displayName = "SMB (" + wideToUtf8Net(local) + ") " + unc;
-        ULARGE_INTEGER totalBytes{};
-        if (GetDiskFreeSpaceExW(root, nullptr, &totalBytes, nullptr)) {
-            info.sizeBytes = totalBytes.QuadPart;
+        const std::string localUtf8 = wideToUtf8Net(local);
+        const std::string rootUtf8 = wideToUtf8Net(root);
+        const std::string idBase = unc.empty() ? localUtf8 : unc;
+        auto imgs = discoverNetworkImagesInDirectoryImpl(
+            rootUtf8, idBase, "SMB (" + localUtf8 + ")", true);
+        for (auto& img : imgs) {
+            out.push_back(std::move(img));
         }
-        out.push_back(std::move(info));
     }
 #endif
     return out;

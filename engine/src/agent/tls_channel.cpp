@@ -34,9 +34,8 @@ struct MbedTlsGlobal {
     }
 };
 
-// mbedTLS keeps one DRBG per process here; the agent serves one connection at
-// a time and clients are single-threaded per source, but TLS handshakes draw
-// randomness from any thread, so guard it.
+// mbedTLS keeps one DRBG per process here; concurrent agent sessions and
+// clients draw randomness from multiple threads, so guard it.
 std::mutex g_mbedMutex;
 MbedTlsGlobal& global() {
     static MbedTlsGlobal g;
@@ -86,6 +85,10 @@ struct TlsChannel::Impl {
 std::unique_ptr<TlsChannel> TlsChannel::handshakeImpl(SockHandle sock,
                                                         const std::vector<uint8_t>& psk,
                                                         bool server, std::string& err) {
+    if (psk.size() < 16) {
+        err = "TLS PSK too short (minimum 128 bits)";
+        return nullptr;
+    }
     if (!global().ready) {
         err = "TLS entropy init failed";
         return nullptr;
@@ -189,6 +192,7 @@ bool TlsChannel::readMessage(uint8_t& opcode, std::vector<uint8_t>& payload) {
 }
 
 bool TlsChannel::writeMessage(uint8_t opcode, const std::vector<uint8_t>& payload) {
+    if (payload.size() > static_cast<size_t>(kMaxMessageBytes) - 1u) return false;
     std::vector<uint8_t> framed;
     encodeMessage(framed, opcode, payload);
     return writeExact(framed.data(), framed.size());
@@ -201,10 +205,11 @@ void TlsChannel::shutdown() {
 bool decodePairingToken(const std::string& text, std::vector<uint8_t>& pskOut) {
     std::string hex;
     for (char c : text) {
-        if (c == ' ' || c == '-' || c == '\t') continue;
+        if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
         hex.push_back(c);
     }
-    if (hex.size() < 16 || (hex.size() % 2) != 0) return false;
+    // Enforce at least 128-bit (16 bytes / 32 hex chars) PSK strength.
+    if (hex.size() < 32 || (hex.size() % 2) != 0) return false;
     std::vector<uint8_t> out;
     for (size_t i = 0; i < hex.size(); i += 2) {
         auto nib = [](char c) -> int {

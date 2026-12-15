@@ -1,5 +1,8 @@
 #include "agent/remote_protocol.h"
 
+#include <algorithm>
+#include <cstddef>
+
 namespace byteback {
 namespace remote {
 
@@ -71,14 +74,36 @@ bool Cursor::str(size_t len, std::string& out) {
 }
 
 void encodeDriveList(std::vector<uint8_t>& payload, const std::vector<DriveEntry>& drives) {
-    putBe16(payload, static_cast<uint16_t>(drives.size()));
-    for (const auto& d : drives) {
+    constexpr size_t kMaxU16 = 0xFFFFu;
+    const size_t maxPayload = static_cast<size_t>(kMaxMessageBytes) - 1u;
+    if (payload.size() + 2u > maxPayload) return;
+
+    size_t used = payload.size() + 2u; // u16 entry count
+    size_t count = 0;
+    const size_t maxEntries = std::min<size_t>(drives.size(), kMaxU16);
+    for (size_t i = 0; i < maxEntries; ++i) {
+        const size_t modelLen = std::min<size_t>(drives[i].model.size(), kMaxU16);
+        const size_t serialLen = std::min<size_t>(drives[i].serial.size(), kMaxU16);
+        // u32 index + u64 sizeBytes + u16 modelLen + model + u16 serialLen + serial + u8 flags
+        const size_t entryBytes = 17u + modelLen + serialLen;
+        if (entryBytes > maxPayload - used) break;
+        used += entryBytes;
+        ++count;
+    }
+
+    putBe16(payload, static_cast<uint16_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = drives[i];
+        const size_t modelLen = std::min<size_t>(d.model.size(), kMaxU16);
+        const size_t serialLen = std::min<size_t>(d.serial.size(), kMaxU16);
         putBe32(payload, d.index);
         putBe64(payload, d.sizeBytes);
-        putBe16(payload, static_cast<uint16_t>(d.model.size()));
-        payload.insert(payload.end(), d.model.begin(), d.model.end());
-        putBe16(payload, static_cast<uint16_t>(d.serial.size()));
-        payload.insert(payload.end(), d.serial.begin(), d.serial.end());
+        putBe16(payload, static_cast<uint16_t>(modelLen));
+        payload.insert(payload.end(), d.model.begin(),
+                       d.model.begin() + static_cast<std::ptrdiff_t>(modelLen));
+        putBe16(payload, static_cast<uint16_t>(serialLen));
+        payload.insert(payload.end(), d.serial.begin(),
+                       d.serial.begin() + static_cast<std::ptrdiff_t>(serialLen));
         uint8_t flags = 0;
         if (d.ssd) flags |= 1;
         if (d.removable) flags |= 2;

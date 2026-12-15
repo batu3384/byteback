@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -145,7 +146,7 @@ SockHandle tcpListen(const std::string& bindAddr, uint16_t& port, std::string& e
         closeFd(s);
         return kInvalidSock;
     }
-    if (listen(s, 4) != 0) {
+    if (listen(s, 16) != 0) {
         err = "listen() failed";
         closeFd(s);
         return kInvalidSock;
@@ -170,8 +171,10 @@ SockHandle tcpAccept(SockHandle listener, std::string& peerOut) {
     SOCKET c = accept(toNative(listener), reinterpret_cast<sockaddr*>(&ss), &slen);
     if (c == INVALID_SOCK) return kInvalidSock;
     applyNoSigpipe(c);
+    const SockHandle h = fromNative(c);
+    tcpSetTimeouts(h, 5000, 5000);
     peerOut = addrToString(ss);
-    return fromNative(c);
+    return h;
 }
 
 SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, int timeoutMs) {
@@ -254,7 +257,50 @@ SockHandle tcpConnect(const std::string& host, uint16_t port, std::string& err, 
 #else
     fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
 #endif
-    return fromNative(s);
+    const SockHandle h = fromNative(s);
+    const int ioMs = timeoutMs > 0 ? timeoutMs : 15000;
+    tcpSetTimeouts(h, ioMs, ioMs);
+    return h;
+}
+
+bool tcpSetTimeouts(SockHandle s, int recvMs, int sendMs) {
+    if (s == kInvalidSock) return false;
+    bool ok = true;
+    const SOCKET native = toNative(s);
+#ifdef _WIN32
+    if (recvMs >= 0) {
+        DWORD tv = static_cast<DWORD>(recvMs);
+        if (setsockopt(native, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&tv), sizeof(tv)) != 0) {
+            ok = false;
+        }
+    }
+    if (sendMs >= 0) {
+        DWORD tv = static_cast<DWORD>(sendMs);
+        if (setsockopt(native, SOL_SOCKET, SO_SNDTIMEO,
+                       reinterpret_cast<const char*>(&tv), sizeof(tv)) != 0) {
+            ok = false;
+        }
+    }
+#else
+    if (recvMs >= 0) {
+        timeval tv{};
+        tv.tv_sec = recvMs / 1000;
+        tv.tv_usec = (recvMs % 1000) * 1000;
+        if (setsockopt(native, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            ok = false;
+        }
+    }
+    if (sendMs >= 0) {
+        timeval tv{};
+        tv.tv_sec = sendMs / 1000;
+        tv.tv_usec = (sendMs % 1000) * 1000;
+        if (setsockopt(native, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            ok = false;
+        }
+    }
+#endif
+    return ok;
 }
 
 bool readExact(SockHandle s, uint8_t* buf, size_t len) {
@@ -300,7 +346,11 @@ int sockRecv(SockHandle s, uint8_t* buf, size_t len) {
 #ifdef _WIN32
     return recv(static_cast<SOCKET>(s), reinterpret_cast<char*>(buf), static_cast<int>(len), 0);
 #else
-    return static_cast<int>(recv(static_cast<int>(s), buf, len, 0));
+    ssize_t rc = 0;
+    do {
+        rc = recv(static_cast<int>(s), buf, len, 0);
+    } while (rc < 0 && errno == EINTR);
+    return static_cast<int>(rc);
 #endif
 }
 
@@ -308,7 +358,11 @@ int sockSend(SockHandle s, const uint8_t* buf, size_t len) {
 #ifdef _WIN32
     return send(static_cast<SOCKET>(s), reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
 #else
-    return static_cast<int>(send(static_cast<int>(s), buf, len, kSendFlags));
+    ssize_t rc = 0;
+    do {
+        rc = send(static_cast<int>(s), buf, len, kSendFlags);
+    } while (rc < 0 && errno == EINTR);
+    return static_cast<int>(rc);
 #endif
 }
 

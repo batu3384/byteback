@@ -4,7 +4,9 @@
 #include "agent/net_sock.h"
 #include "agent/tls_channel.h"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <list>
 #include <mutex>
@@ -28,12 +30,14 @@ public:
         drop();
         sock_ = remote::tcpConnect(host, port, err);
         if (sock_ == remote::kInvalidSock) return false;
+        remote::tcpSetTimeouts(sock_, 5000, 5000);
         ch_ = remote::TlsChannel::clientHandshake(sock_, psk, err);
         if (!ch_) {
             remote::closeSock(sock_);
             sock_ = remote::kInvalidSock;
             return false;
         }
+        remote::tcpSetTimeouts(sock_, 15000, 15000);
         return true;
     }
 
@@ -95,9 +99,13 @@ public:
             const uint64_t pos = offset + done;
             const uint64_t blockIdx = pos / kBlockBytes;
             const size_t inBlock = static_cast<size_t>(pos % kBlockBytes);
-            const size_t chunk = std::min(len - done, kBlockBytes - inBlock);
+            const size_t chunk = std::min<size_t>(len - done, kBlockBytes - inBlock);
             const std::vector<uint8_t>* block = fetchBlock(blockIdx);
             if (!block) return false;
+            if (inBlock > block->size() || chunk > block->size() - inBlock) {
+                lastErr_ = "remote block cache entry truncated";
+                return false;
+            }
             std::memcpy(buf + done, block->data() + inBlock, chunk);
             done += chunk;
         }
@@ -171,22 +179,38 @@ private:
             it->second.second = lru_.begin();
             return &it->second.first;
         }
+        if (blockIdx > std::numeric_limits<uint64_t>::max() / kBlockBytes) {
+            lastErr_ = "remote block index overflow";
+            return nullptr;
+        }
         const uint64_t off = blockIdx * kBlockBytes;
-        const uint32_t len = static_cast<uint32_t>(
-            std::min<uint64_t>(kBlockBytes, size_ - std::min<uint64_t>(off, size_)));
+        if (off >= size_) {
+            lastErr_ = "remote block offset out of range";
+            return nullptr;
+        }
+        const uint32_t len = static_cast<uint32_t>(std::min<uint64_t>(kBlockBytes, size_ - off));
+        if (len == 0) {
+            lastErr_ = "remote block length is zero";
+            return nullptr;
+        }
         std::vector<uint8_t> req;
         remote::putBe32(req, diskIndex_);
         remote::putBe64(req, off);
         remote::putBe32(req, len);
         std::vector<uint8_t> resp;
         if (!rpcWithReconnect(remote::kOpReadBlock, req, resp)) return nullptr;
+        if (resp.size() != static_cast<size_t>(len)) {
+            lastErr_ = "remote read block size mismatch (expected " + std::to_string(len) +
+                       ", got " + std::to_string(resp.size()) + ")";
+            return nullptr;
+        }
         if (lru_.size() >= kBlockCacheCount) {
             cache_.erase(lru_.back());
             lru_.pop_back();
         }
         lru_.push_front(blockIdx);
-        cache_.emplace(blockIdx, std::make_pair(std::move(resp), lru_.begin()));
-        return &cache_.find(blockIdx)->second.first;
+        auto inserted = cache_.emplace(blockIdx, std::make_pair(std::move(resp), lru_.begin()));
+        return &inserted.first->second.first;
     }
 
     std::string host_;

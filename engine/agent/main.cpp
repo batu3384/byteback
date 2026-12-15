@@ -15,13 +15,15 @@
 #include "byteback_smart.h"
 
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
-#include <map>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -37,11 +39,26 @@ namespace {
 
 using namespace byteback;
 
-// Physical drive backend: enumerates with DiskReader, keeps one open
-// DiskReader per index, sector-aligns reads underneath the byte-granular
+// Physical drive backend: enumerates with DiskReader, keeps a bounded LRU of
+// open DiskReader handles, and sector-aligns reads underneath the byte-granular
 // protocol.
 class PhysicalBackend final : public remote::AgentBackend {
 public:
+    static constexpr size_t kMaxCachedReaders = 8;
+
+    ~PhysicalBackend() override {
+        closeAll();
+    }
+
+    void closeAll() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& kv : readers_) {
+            if (kv.second.reader) kv.second.reader->closeDrive();
+        }
+        readers_.clear();
+        lru_.clear();
+    }
+
     std::vector<remote::DriveEntry> listDrives() override {
         std::lock_guard<std::mutex> lock(mutex_);
         DiskReader probe;
@@ -88,7 +105,7 @@ public:
         std::vector<uint8_t> scratch(static_cast<size_t>(alignedLen64));
         ReadResult res = r->readSectors(alignedStart, static_cast<uint32_t>(alignedLen64),
                                         scratch.data());
-        if (!res.success || res.bytesRead < skip + len) {
+        if (!res.success || res.bytesRead < static_cast<uint64_t>(skip) + len) {
             err = res.error.empty() ? "disk read failed" : res.error;
             return false;
         }
@@ -114,37 +131,74 @@ public:
     }
 
 private:
+    struct ReaderEntry {
+        std::unique_ptr<DiskReader> reader;
+        std::list<uint32_t>::iterator lruIt;
+    };
+
+    // Caller must hold mutex_.
     DiskReader* readerFor(uint32_t index, std::string& err) {
         auto it = readers_.find(index);
-        if (it != readers_.end()) return it->second.get();
+        if (it != readers_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second.lruIt);
+            return it->second.reader.get();
+        }
         auto r = std::make_unique<DiskReader>();
         if (!r->openDrive(static_cast<int>(index))) {
             err = "cannot open disk " + std::to_string(index) +
                   " read-only (agent needs admin/root for raw disks)";
             return nullptr;
         }
+        while (readers_.size() >= kMaxCachedReaders && !lru_.empty()) {
+            const uint32_t victim = lru_.back();
+            lru_.pop_back();
+            auto vit = readers_.find(victim);
+            if (vit != readers_.end()) {
+                if (vit->second.reader) vit->second.reader->closeDrive();
+                readers_.erase(vit);
+            }
+        }
+        lru_.push_front(index);
         DiskReader* raw = r.get();
-        readers_.emplace(index, std::move(r));
+        readers_.emplace(index, ReaderEntry{std::move(r), lru_.begin()});
         return raw;
     }
 
     std::mutex mutex_;
-    std::map<uint32_t, std::unique_ptr<DiskReader>> readers_;
+    std::list<uint32_t> lru_;
+    std::unordered_map<uint32_t, ReaderEntry> readers_;
 };
 
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string bindAddr = "0.0.0.0";
+    std::string bindAddr = "127.0.0.1";
     uint16_t port = 0; // ephemeral by default: one less thing to collide
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+        if (std::strcmp(argv[i], "--bind") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "--bind requires an address argument\n");
+                return 2;
+            }
             bindAddr = argv[++i];
-        } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            port = static_cast<uint16_t>(std::stoul(argv[++i]));
+        } else if (std::strcmp(argv[i], "--port") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--port requires a port number (1-65535)\n");
+                return 2;
+            }
+            const char* arg = argv[++i];
+            const char* end = arg + std::strlen(arg);
+            unsigned int parsed = 0;
+            const auto res = std::from_chars(arg, end, parsed);
+            if (res.ec != std::errc{} || res.ptr != end || parsed < 1u || parsed > 65535u) {
+                std::fprintf(stderr, "invalid --port value (expected 1..65535): %s\n", arg);
+                return 2;
+            }
+            port = static_cast<uint16_t>(parsed);
         } else if (std::strcmp(argv[i], "--help") == 0) {
             std::printf("byteback-agent [--bind <addr>] [--port <port>]\n"
-                        "Serves local disks READ-ONLY over TLS 1.3 PSK.\n");
+                        "Serves local disks READ-ONLY over TLS 1.3 PSK.\n"
+                        "Defaults to --bind 127.0.0.1 (pass a LAN IP or 0.0.0.0 for LAN access).\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -183,5 +237,7 @@ int main(int argc, char** argv) {
         sleep(1);
 #endif
     }
+    server.stop();
+    backend.closeAll();
     return 0;
 }
