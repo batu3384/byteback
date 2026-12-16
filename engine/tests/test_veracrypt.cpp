@@ -1,4 +1,6 @@
+#include "crypto/byteback_aes.h"
 #include "crypto/byteback_blake2s.h"
+#include "crypto/veracrypt_ciphers.h"
 #include "fs/veracrypt.h"
 #include "byteback_fs.h"
 #include "byteback_io.h"
@@ -254,4 +256,156 @@ TEST(VeraCryptPhaseB, UnlocksSystemMbrSector62AndPipeInPassword) {
         ASSERT_TRUE(unlocked.success) << unlocked.error;
         EXPECT_EQ(unlocked.pimUsed, 2u);
     }
+}
+
+TEST(VeraCryptCiphers, Twofish256OfficialEcbTblKatVectors) {
+    // Official Schneier et al. Twofish-256 ECB KAT chain (ecb_tbl.txt I=1..4):
+    // I=1: KEY=00..00, PT=00..00 -> CT=57FF739D4DC92C1BD7FC01700CC8216F
+    // I=2: KEY=00..00, PT=CT_1   -> CT=D43BB7556EA32E46F2A282B7D45B4E0D
+    // I=3: KEY=CT_1||0, PT=CT_2  -> CT=90AFE91BB288544F2C32DC239B2635E6
+    // I=4: KEY=CT_2||CT_1, PT=CT_3 -> CT=6CB4561C40BF0A9705931CB6D408E7FA
+    const char* kExpected[4] = {
+        "57ff739d4dc92c1bd7fc01700cc8216f",
+        "d43bb7556ea32e46f2a282b7d45b4e0d",
+        "90afe91bb288544f2c32dc239b2635e6",
+        "6cb4561c40bf0a9705931cb6d408e7fa",
+    };
+    uint8_t key[32]{};
+    uint8_t pt[16]{};
+    for (int i = 0; i < 4; ++i) {
+        uint8_t ct[16]{}, back[16]{};
+        crypto::twofish256EncryptBlock(key, pt, ct);
+        EXPECT_EQ(toHex(ct, 16), kExpected[i]) << "Twofish-256 ecb_tbl I=" << (i + 1);
+        crypto::twofish256DecryptBlock(key, ct, back);
+        EXPECT_EQ(std::memcmp(back, pt, 16), 0) << "Twofish-256 decrypt I=" << (i + 1);
+        // Advance ecb_tbl chain: KEY_{i+1} = PT_i || KEY_i[0..15], PT_{i+1} = CT_i
+        uint8_t nextKey[32]{};
+        std::memcpy(nextKey, pt, 16);
+        std::memcpy(nextKey + 16, key, 16);
+        std::memcpy(key, nextKey, 32);
+        std::memcpy(pt, ct, 16);
+    }
+}
+
+TEST(VeraCryptCiphers, Serpent256OfficialNessieKatVector) {
+    // Official NESSIE / VeraCrypt Serpent-256 Set 1 Vector 0:
+    // KEY = 800000...00 (32 bytes LE), PT = 00...00 (16 bytes) -> CT = A223AA1288463C0E2BE38EBD825616C0
+    uint8_t key[32]{};
+    key[0] = 0x80u;
+    uint8_t pt[16]{};
+    uint8_t ct[16]{}, back[16]{};
+    crypto::serpent256EncryptBlock(key, pt, ct);
+    EXPECT_EQ(toHex(ct, 16), "a223aa1288463c0e2be38ebd825616c0");
+    crypto::serpent256DecryptBlock(key, ct, back);
+    EXPECT_EQ(std::memcmp(back, pt, 16), 0);
+
+    // Additional non-zero key & plaintext roundtrip covering all 32 rounds and S-boxes.
+    uint8_t key2[32], pt2[16];
+    for (int i = 0; i < 32; ++i) key2[i] = static_cast<uint8_t>(0x13u + i * 7u);
+    for (int i = 0; i < 16; ++i) pt2[i] = static_cast<uint8_t>(0xF1u ^ (i * 11u));
+    crypto::serpent256EncryptBlock(key2, pt2, ct);
+    EXPECT_NE(std::memcmp(ct, pt2, 16), 0);
+    crypto::serpent256DecryptBlock(key2, ct, back);
+    EXPECT_EQ(std::memcmp(back, pt2, 16), 0);
+}
+
+TEST(VeraCryptCiphers, CascadeOrderMatchesOfficialVeraCryptSpec) {
+    // Verify official VeraCrypt Common/Crypto.c cascade ordering:
+    // A-B-C encrypts E(P) = A(B(C(P))) where innermost stage uses key+0 (tweak key+half+0),
+    // middle uses key+32 (tweak key+half+32), outermost uses key+64 (tweak key+half+64).
+    uint8_t key192[192];
+    for (size_t i = 0; i < sizeof(key192); ++i) key192[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    uint8_t tweak[16]{};
+    tweak[0] = 0x42u;
+    tweak[1] = 0x07u;
+    std::vector<uint8_t> pt(512);
+    for (size_t i = 0; i < pt.size(); ++i) pt[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+
+    auto runStage = [&](int kind, const uint8_t* k1, const uint8_t* k2,
+                        const uint8_t* in, uint8_t* out, size_t len, uint32_t blk, bool enc) {
+        uint8_t pair[64];
+        std::memcpy(pair, k1, 32);
+        std::memcpy(pair + 32, k2, 32);
+        if (kind == 0) ASSERT_TRUE(crypto::xtsAes256CryptAtBlock(pair, tweak, blk, in, out, len, enc));
+        else if (kind == 1) crypto::xtsSerpent256CryptAtBlock(pair, tweak, blk, in, out, len, enc);
+        else if (kind == 2) crypto::xtsTwofish256CryptAtBlock(pair, tweak, blk, in, out, len, enc);
+        else crypto::xtsCamellia256CryptAtBlock(pair, tweak, blk, in, out, len, enc);
+    };
+
+    struct CascadeSpec {
+        crypto::VeraCryptCipher cipher;
+        int count;
+        int stages[3]; // 0=AES, 1=Serpent, 2=Twofish, 3=Camellia (innermost first)
+    };
+    const CascadeSpec specs[] = {
+        {crypto::VeraCryptCipher::AesTwofish,        2, {2, 0, -1}},
+        {crypto::VeraCryptCipher::SerpentAes,        2, {0, 1, -1}},
+        {crypto::VeraCryptCipher::TwofishSerpent,    2, {1, 2, -1}},
+        {crypto::VeraCryptCipher::CamelliaSerpent,   2, {1, 3, -1}},
+        {crypto::VeraCryptCipher::AesTwofishSerpent, 3, {1, 2, 0}},
+        {crypto::VeraCryptCipher::SerpentTwofishAes, 3, {0, 2, 1}},
+    };
+
+    for (const auto& sp : specs) {
+        const size_t keyBytes = static_cast<size_t>(sp.count) * 64u;
+        const size_t half = static_cast<size_t>(sp.count) * 32u;
+
+        // Manual official composition: stage[0](k0) -> stage[1](k1) [-> stage[2](k2)]
+        std::vector<uint8_t> expected = pt;
+        for (int s = 0; s < sp.count; ++s) {
+            runStage(sp.stages[s], key192 + s * 32u, key192 + half + s * 32u,
+                     expected.data(), expected.data(), expected.size(), 3u, true);
+        }
+
+        // One-shot veraCryptXtsCryptAtBlock must match byte-for-byte.
+        std::vector<uint8_t> got(pt.size(), 0);
+        ASSERT_TRUE(crypto::veraCryptXtsCryptAtBlock(sp.cipher, key192, keyBytes, tweak, 3u,
+                                                     pt.data(), got.data(), pt.size(), true));
+        EXPECT_EQ(got, expected);
+
+        // Precomputed persistent VeraCryptXtsSchedule must also match byte-for-byte.
+        crypto::VeraCryptXtsSchedule sched;
+        ASSERT_TRUE(sched.init(sp.cipher, key192, keyBytes));
+        std::vector<uint8_t> gotSched(pt.size(), 0);
+        ASSERT_TRUE(sched.cryptAtBlock(tweak, 3u, pt.data(), gotSched.data(), pt.size(), true));
+        EXPECT_EQ(gotSched, expected);
+
+        std::vector<uint8_t> decSched(pt.size(), 0);
+        ASSERT_TRUE(sched.cryptAtBlock(tweak, 3u, gotSched.data(), decSched.data(), pt.size(), false));
+        EXPECT_EQ(decSched, pt);
+    }
+
+    // Negative check: AesTwofishSerpent must NOT match the buggy reversed Serpent(Twofish(AES(P))).
+    std::vector<uint8_t> reversed = pt;
+    runStage(0, key192 + 64, key192 + 96 + 64, reversed.data(), reversed.data(), reversed.size(), 0, true);
+    runStage(2, key192 + 32, key192 + 96 + 32, reversed.data(), reversed.data(), reversed.size(), 0, true);
+    runStage(1, key192 + 0,  key192 + 96 + 0,  reversed.data(), reversed.data(), reversed.size(), 0, true);
+    std::vector<uint8_t> actual(pt.size(), 0);
+    ASSERT_TRUE(crypto::veraCryptXtsCryptAtBlock(crypto::VeraCryptCipher::AesTwofishSerpent,
+                                                 key192, 192, tweak, 0,
+                                                 pt.data(), actual.data(), pt.size(), true));
+    EXPECT_NE(actual, reversed);
+}
+
+TEST(VeraCryptPhaseB, UnlocksSystemMbrBlake2sAndCascade) {
+    std::vector<uint8_t> payload(4096);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 23u + 5u) & 0xFFu);
+
+    auto img = wrapVeraCrypt(payload, "sys-cascade", VeraCryptPrf::Blake2s, false, 2, {},
+                             crypto::VeraCryptCipher::AesTwofish, true);
+    ASSERT_FALSE(img.empty());
+    DiskReader reader;
+    reader.attachMemoryVolume(img, 512);
+    VeraCryptUnlockOptions opts;
+    opts.pim = 2;
+    opts.trySystemPartition = true;
+    opts.tryCascades = true;
+    auto unlocked = unlockVeraCryptWithOptions(reader, "sys-cascade", opts, 0);
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_TRUE(unlocked.systemEncryption);
+    EXPECT_EQ(unlocked.cipher, crypto::VeraCryptCipher::AesTwofish);
+    ASSERT_TRUE(applyVeraCryptMasterKey(reader, unlocked));
+    std::vector<uint8_t> out(payload.size(), 0);
+    ASSERT_TRUE(reader.readBytes(unlocked.payloadOffsetBytes, static_cast<uint32_t>(out.size()), out.data()).success);
+    EXPECT_EQ(out, payload);
 }

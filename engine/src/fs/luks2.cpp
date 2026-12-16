@@ -4,6 +4,7 @@
 #include "crypto/byteback_argon2.h"
 #include "crypto/byteback_sha256.h"
 #include "luks_internal.h"
+#include "argon2/include/argon2.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -11,10 +12,28 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace byteback {
+namespace luksdetail {
+
+enum class LuksHash : uint8_t {
+    Sha1 = 1,
+    Sha256 = 2,
+    Sha512 = 3,
+};
+
+bool parseLuksHashName(const std::string& name, LuksHash& out);
+size_t luksHashDigestSize(LuksHash h);
+void luksHashBuffer(LuksHash h, const uint8_t* data, size_t len, uint8_t* out);
+void luksPbkdf2(LuksHash h, const uint8_t* pass, size_t passLen,
+                const uint8_t* salt, size_t saltLen, uint32_t iter, uint8_t* out, size_t outLen);
+void afMergeHash(LuksHash h, const uint8_t* src, uint8_t* dst, size_t block, unsigned stripes);
+
+} // namespace luksdetail
+
 namespace {
 
 constexpr char kMagic[6] = {'L', 'U', 'K', 'S', '\xba', '\xbe'};
@@ -42,10 +61,10 @@ void wrBe64(uint8_t* p, uint64_t v) {
     }
 }
 
-bool cstrField(const uint8_t* p, size_t n, const char* want) {
-    const size_t w = std::strlen(want);
-    if (w >= n) return false;
-    return std::memcmp(p, want, w) == 0 && p[w] == 0;
+std::string readCstrField(const uint8_t* p, size_t n) {
+    size_t len = 0;
+    while (len < n && p[len] != 0) ++len;
+    return std::string(reinterpret_cast<const char*>(p), len);
 }
 
 struct JsonValue {
@@ -358,8 +377,9 @@ struct KeyslotInfo {
     uint64_t areaOffset = 0;
     uint64_t areaSize = 0;
     uint32_t areaKeyBytes = 0;
+    luksdetail::LuksHash afHash = luksdetail::LuksHash::Sha256;
     std::string kdfType;
-    std::string kdfHash;
+    luksdetail::LuksHash kdfHash = luksdetail::LuksHash::Sha256;
     uint32_t iterations = 0;
     uint32_t time = 0;
     uint32_t memoryKiB = 0;
@@ -367,17 +387,32 @@ struct KeyslotInfo {
     std::vector<uint8_t> salt;
 };
 
-bool parseKeyslot(const std::string& name, const JsonValue& obj, KeyslotInfo& out) {
+struct SegmentInfo {
+    uint64_t offset = 0;
+    uint64_t sizeBytes = 0; // 0 = "dynamic"
+    uint32_t sectorSize = 512;
+    bool ivLargeSectors = false;
+};
+
+enum class KdfStatus : uint8_t {
+    Ok = 0,
+    MemoryAllocationError = 1,
+    Failed = 2,
+};
+
+bool parseKeyslot(const std::string& name, const JsonValue& obj, KeyslotInfo& out,
+                  uint32_t* exceededMemoryKiBOut = nullptr) {
     std::string type;
     if (!stringValue(member(obj, "type"), type) || type != "luks2") return false;
     if (!u32Value(member(obj, "key_size"), out.keyBytes) || !validXtsKeySize(out.keyBytes)) return false;
 
     const JsonValue* af = member(obj, "af");
-    std::string afType, afHash;
+    std::string afType, afHashStr;
     uint32_t stripes = 0;
     if (!af || !stringValue(member(*af, "type"), afType) || afType != "luks1" ||
         !u32Value(member(*af, "stripes"), stripes) || stripes != kLuks2Stripes ||
-        !stringValue(member(*af, "hash"), afHash) || afHash != "sha256")
+        !stringValue(member(*af, "hash"), afHashStr) ||
+        !luksdetail::parseLuksHashName(afHashStr, out.afHash))
         return false;
 
     const JsonValue* area = member(obj, "area");
@@ -397,16 +432,21 @@ bool parseKeyslot(const std::string& name, const JsonValue& obj, KeyslotInfo& ou
         return false;
 
     if (out.kdfType == "pbkdf2") {
-        if (!stringValue(member(*kdf, "hash"), out.kdfHash) || out.kdfHash != "sha256" ||
+        std::string kdfHashStr;
+        if (!stringValue(member(*kdf, "hash"), kdfHashStr) ||
+            !luksdetail::parseLuksHashName(kdfHashStr, out.kdfHash) ||
             !u32Value(member(*kdf, "iterations"), out.iterations) ||
             out.iterations == 0 || out.iterations > kMaxPbkdf2Iterations)
             return false;
     } else if (out.kdfType == "argon2i" || out.kdfType == "argon2id") {
         if (!u32Value(member(*kdf, "time"), out.time) || out.time == 0 || out.time > kMaxArgonTime ||
             !u32Value(member(*kdf, "memory"), out.memoryKiB) || out.memoryKiB == 0 ||
-            out.memoryKiB > kMaxArgonMemoryKiB ||
             !u32Value(member(*kdf, "cpus"), out.cpus) || out.cpus == 0 || out.cpus > kMaxArgonCpus)
             return false;
+        if (out.memoryKiB > kMaxArgonMemoryKiB) {
+            if (exceededMemoryKiBOut) *exceededMemoryKiBOut = out.memoryKiB;
+            return false;
+        }
     } else {
         return false;
     }
@@ -415,41 +455,79 @@ bool parseKeyslot(const std::string& name, const JsonValue& obj, KeyslotInfo& ou
     return true;
 }
 
-bool deriveKeyslotKey(const KeyslotInfo& slot, const std::string& password, std::vector<uint8_t>& out) {
+KdfStatus deriveKeyslotKey(const KeyslotInfo& slot, const std::string& password, std::vector<uint8_t>& out) {
     out.assign(slot.areaKeyBytes, 0);
     const uint8_t* pwd = reinterpret_cast<const uint8_t*>(password.data());
     if (slot.kdfType == "pbkdf2") {
-        crypto::pbkdf2HmacSha256(pwd, password.size(), slot.salt.data(), slot.salt.size(),
-                                 slot.iterations, out.data(), out.size());
-        return true;
+        luksdetail::luksPbkdf2(slot.kdfHash, pwd, password.size(),
+                               slot.salt.data(), slot.salt.size(),
+                               slot.iterations, out.data(), out.size());
+        return KdfStatus::Ok;
     }
-    return crypto::argon2Kdf(pwd, password.size(), slot.salt.data(), slot.salt.size(),
-                             slot.time, slot.memoryKiB, slot.cpus,
-                             out.data(), out.size(), slot.kdfType == "argon2id");
+    if (password.size() > UINT32_MAX || slot.salt.size() > UINT32_MAX || out.size() > UINT32_MAX) {
+        return KdfStatus::Failed;
+    }
+    argon2_context ctx{};
+    ctx.out = out.data();
+    ctx.outlen = static_cast<uint32_t>(out.size());
+    ctx.pwd = const_cast<uint8_t*>(pwd);
+    ctx.pwdlen = static_cast<uint32_t>(password.size());
+    ctx.salt = const_cast<uint8_t*>(slot.salt.data());
+    ctx.saltlen = static_cast<uint32_t>(slot.salt.size());
+    ctx.t_cost = slot.time;
+    ctx.m_cost = slot.memoryKiB;
+    ctx.lanes = slot.cpus;
+    const uint32_t hwThreads = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::thread::hardware_concurrency()));
+    ctx.threads = std::min<uint32_t>(slot.cpus, hwThreads);
+    ctx.version = ARGON2_VERSION_NUMBER;
+    ctx.allocate_cbk = nullptr;
+    ctx.free_cbk = nullptr;
+    ctx.flags = ARGON2_DEFAULT_FLAGS;
+    const int rc = argon2_ctx(&ctx, slot.kdfType == "argon2id" ? Argon2_id : Argon2_i);
+    volatile uint8_t* vp = reinterpret_cast<volatile uint8_t*>(&ctx);
+    for (size_t i = 0; i < sizeof(ctx); ++i) vp[i] = 0;
+    if (rc == ARGON2_OK) return KdfStatus::Ok;
+    if (rc == ARGON2_MEMORY_ALLOCATION_ERROR || rc == ARGON2_MEMORY_TOO_MUCH) {
+        return KdfStatus::MemoryAllocationError;
+    }
+    return KdfStatus::Failed;
 }
 
-bool decryptKeyslot(DiskReader& reader, uint64_t volumeOffsetBytes, const KeyslotInfo& slot,
-                    const std::string& password, std::vector<uint8_t>& volumeKey) {
+KdfStatus decryptKeyslot(DiskReader& reader, uint64_t volumeOffsetBytes, const KeyslotInfo& slot,
+                         const std::string& password, std::vector<uint8_t>& volumeKey) {
     const uint64_t afLen = afBytes(slot.keyBytes);
-    if (slot.areaSize < afLen || afLen > UINT32_MAX) return false;
-    if (slot.areaOffset > UINT64_MAX - volumeOffsetBytes) return false;
+    if (slot.areaSize < afLen || afLen > UINT32_MAX) return KdfStatus::Failed;
+    if (slot.areaOffset > UINT64_MAX - volumeOffsetBytes) return KdfStatus::Failed;
 
     std::vector<uint8_t> areaKey;
-    if (!deriveKeyslotKey(slot, password, areaKey)) return false;
+    const KdfStatus kdfSt = deriveKeyslotKey(slot, password, areaKey);
+    if (kdfSt != KdfStatus::Ok) {
+        scrub(areaKey);
+        return kdfSt;
+    }
 
     std::vector<uint8_t> af(static_cast<size_t>(afLen), 0);
     const uint64_t absoluteArea = volumeOffsetBytes + slot.areaOffset;
     bool ok = readComplete(reader.readBytes(absoluteArea, static_cast<uint32_t>(af.size()), af.data()),
                            static_cast<uint32_t>(af.size()));
     if (ok) {
-        for (uint64_t i = 0; i < afLen / 512; ++i)
-            luksdetail::xtsSector(areaKey.data(), areaKey.size(), i, af.data() + i * 512, false);
-        volumeKey.assign(slot.keyBytes, 0);
-        luksdetail::afMerge(af.data(), volumeKey.data(), slot.keyBytes, kLuks2Stripes);
+        crypto::AesXtsSchedule sched;
+        if (!sched.init(areaKey.data(), areaKey.size(), true)) {
+            ok = false;
+        } else {
+            for (uint64_t i = 0; i < afLen / 512; ++i) {
+                uint8_t tweak[16]{};
+                for (int b = 0; b < 8; ++b) tweak[b] = static_cast<uint8_t>(i >> (8 * b));
+                sched.cryptAtBlock(tweak, 0, af.data() + i * 512, af.data() + i * 512, 512, false);
+            }
+            volumeKey.assign(slot.keyBytes, 0);
+            luksdetail::afMergeHash(slot.afHash, af.data(), volumeKey.data(), slot.keyBytes, kLuks2Stripes);
+        }
     }
     scrub(areaKey);
     scrub(af);
-    return ok;
+    return ok ? KdfStatus::Ok : KdfStatus::Failed;
 }
 
 bool digestMatches(const JsonValue& digests, const std::string& keyslotName,
@@ -457,10 +535,12 @@ bool digestMatches(const JsonValue& digests, const std::string& keyslotName,
     if (digests.type != JsonValue::Type::Object) return false;
     for (const auto& digestEntry : digests.object) {
         const JsonValue& d = digestEntry.second;
-        std::string type, hash, salt64, digest64;
+        std::string type, hashStr, salt64, digest64;
+        luksdetail::LuksHash digHash = luksdetail::LuksHash::Sha256;
         uint32_t iterations = 0;
         if (!stringValue(member(d, "type"), type) || type != "pbkdf2" ||
-            !stringValue(member(d, "hash"), hash) || hash != "sha256" ||
+            !stringValue(member(d, "hash"), hashStr) ||
+            !luksdetail::parseLuksHashName(hashStr, digHash) ||
             !arrayHasString(member(d, "keyslots"), keyslotName) ||
             !u32Value(member(d, "iterations"), iterations) || iterations == 0 ||
             iterations > kMaxPbkdf2Iterations ||
@@ -478,8 +558,9 @@ bool digestMatches(const JsonValue& digests, const std::string& keyslotName,
             salt.empty() || expected.empty() || expected.size() > 64)
             continue;
         std::vector<uint8_t> actual(expected.size(), 0);
-        crypto::pbkdf2HmacSha256(candidate.data(), candidate.size(), salt.data(), salt.size(),
-                                 iterations, actual.data(), actual.size());
+        luksdetail::luksPbkdf2(digHash, candidate.data(), candidate.size(),
+                               salt.data(), salt.size(),
+                               iterations, actual.data(), actual.size());
         uint8_t diff = 0;
         for (size_t i = 0; i < expected.size(); ++i)
             diff |= static_cast<uint8_t>(actual[i] ^ expected[i]);
@@ -492,8 +573,46 @@ bool digestMatches(const JsonValue& digests, const std::string& keyslotName,
     return false;
 }
 
-bool parseSegment(const JsonValue& segments, const std::string& name, uint64_t& offset,
-                  uint32_t& sectorSize) {
+bool parseSegmentObject(const JsonValue& segment, SegmentInfo& out) {
+    out = SegmentInfo{};
+    std::string type, encryption;
+    uint64_t ivTweak = 0;
+    if (!stringValue(member(segment, "type"), type) || type != "crypt" ||
+        !u64Value(member(segment, "offset"), out.offset) ||
+        !stringValue(member(segment, "encryption"), encryption) || encryption != "aes-xts-plain64" ||
+        !u32Value(member(segment, "sector_size"), out.sectorSize) ||
+        (out.sectorSize != 512 && out.sectorSize != 1024 && out.sectorSize != 2048 && out.sectorSize != 4096) ||
+        !u64Value(member(segment, "iv_tweak"), ivTweak) || ivTweak != 0)
+        return false;
+
+    const JsonValue* flags = member(segment, "flags");
+    if (flags) {
+        if (flags->type != JsonValue::Type::Array) return false;
+        out.ivLargeSectors = arrayHasString(flags, "iv-large-sectors") ||
+                             arrayHasString(flags, "iv_large_sectors");
+        if (out.ivLargeSectors && out.sectorSize == 512u) {
+            out.sectorSize = 4096u;
+        }
+    }
+
+    const JsonValue* sizeVal = member(segment, "size");
+    if (sizeVal) {
+        std::string sizeStr;
+        if (stringValue(sizeVal, sizeStr) && sizeStr == "dynamic") {
+            out.sizeBytes = 0;
+        } else {
+            uint64_t numericSize = 0;
+            if (!u64Value(sizeVal, numericSize) || numericSize == 0 ||
+                (numericSize % out.sectorSize) != 0) {
+                return false;
+            }
+            out.sizeBytes = numericSize;
+        }
+    }
+    return true;
+}
+
+bool parseSegment(const JsonValue& segments, const std::string& name, SegmentInfo& out) {
     const JsonValue* segment = nullptr;
     if (segments.type == JsonValue::Type::Object) {
         for (const auto& kv : segments.object) {
@@ -501,16 +620,7 @@ bool parseSegment(const JsonValue& segments, const std::string& name, uint64_t& 
         }
     }
     if (!segment) return false;
-    std::string type, encryption, ivTweakText;
-    uint64_t ivTweak = 0;
-    if (!stringValue(member(*segment, "type"), type) || type != "crypt" ||
-        !u64Value(member(*segment, "offset"), offset) ||
-        !stringValue(member(*segment, "encryption"), encryption) || encryption != "aes-xts-plain64" ||
-        !u32Value(member(*segment, "sector_size"), sectorSize) ||
-        (sectorSize != 512 && sectorSize != 1024 && sectorSize != 2048 && sectorSize != 4096) ||
-        !u64Value(member(*segment, "iv_tweak"), ivTweak) || ivTweak != 0)
-        return false;
-    return true;
+    return parseSegmentObject(*segment, out);
 }
 
 bool extractJsonText(const std::vector<uint8_t>& header, std::string& json) {
@@ -527,63 +637,70 @@ bool extractJsonText(const std::vector<uint8_t>& header, std::string& json) {
     return true;
 }
 
-bool validHeaderChecksum(const std::vector<uint8_t>& header) {
+bool validHeaderChecksum(const std::vector<uint8_t>& header, luksdetail::LuksHash csumHash) {
     if (header.size() < kMinHeaderBytes) return false;
-    std::vector<uint8_t> binary(header.begin(), header.begin() + kBinHeaderBytes);
-    std::memset(binary.data() + kCsumOffset, 0, kCsumBytes);
-    crypto::Sha256 sha;
-    sha.update(binary.data(), binary.size());
-    sha.update(header.data() + kBinHeaderBytes, header.size() - static_cast<size_t>(kBinHeaderBytes));
-    uint8_t actual[32];
-    sha.final(actual);
-    const bool ok = std::memcmp(actual, header.data() + kCsumOffset, sizeof(actual)) == 0;
+    std::vector<uint8_t> buf(header.begin(), header.end());
+    std::memset(buf.data() + kCsumOffset, 0, kCsumBytes);
+    uint8_t actual[64]{};
+    const size_t digLen = luksdetail::luksHashDigestSize(csumHash);
+    luksdetail::luksHashBuffer(csumHash, buf.data(), buf.size(), actual);
+    const bool ok = std::memcmp(actual, header.data() + kCsumOffset, digLen) == 0;
     volatile uint8_t* p = actual;
     for (size_t i = 0; i < sizeof(actual); ++i) p[i] = 0;
     return ok;
 }
 
-LuksUnlockResult unlockLuks2At(DiskReader& reader, const std::string& passwordUtf8,
-                               uint64_t volumeOffsetBytes) {
-    LuksUnlockResult result;
+bool readAndParseLuks2Json(DiskReader& reader, uint64_t volumeOffsetBytes,
+                           JsonValue& rootOut, std::string& errorOut) {
     std::vector<uint8_t> binary(kBinHeaderBytes, 0);
     if (!readComplete(reader.readBytes(volumeOffsetBytes, static_cast<uint32_t>(binary.size()), binary.data()),
                       static_cast<uint32_t>(binary.size())) ||
         !looksLikeLuks2(binary.data(), binary.size())) {
-        result.error = "not LUKS2";
-        return result;
+        errorOut = "not LUKS2";
+        return false;
     }
 
     const uint64_t hdrSize = rdBe64(binary.data() + 8);
     const uint64_t hdrOffset = rdBe64(binary.data() + 256);
     if (hdrSize < kMinHeaderBytes || hdrSize > kMaxHeaderBytes || hdrSize % 4096 != 0 ||
         hdrOffset != 0 || hdrSize > UINT32_MAX) {
-        result.error = "invalid LUKS2 header";
-        return result;
+        errorOut = "invalid LUKS2 header";
+        return false;
     }
-    if (!cstrField(binary.data() + 72, 32, "sha256")) {
-        result.error = "unsupported LUKS2 header checksum";
-        return result;
+    luksdetail::LuksHash csumHash = luksdetail::LuksHash::Sha256;
+    if (!luksdetail::parseLuksHashName(readCstrField(binary.data() + 72, 32), csumHash)) {
+        errorOut = "unsupported LUKS2 header checksum";
+        return false;
     }
 
     std::vector<uint8_t> header(static_cast<size_t>(hdrSize), 0);
     if (!readComplete(reader.readBytes(volumeOffsetBytes, static_cast<uint32_t>(header.size()), header.data()),
                       static_cast<uint32_t>(header.size()))) {
-        result.error = "cannot read LUKS2 header";
-        return result;
+        errorOut = "cannot read LUKS2 header";
+        return false;
     }
-    if (!validHeaderChecksum(header)) {
-        result.error = "LUKS2 header checksum mismatch";
-        return result;
+    if (!validHeaderChecksum(header, csumHash)) {
+        errorOut = "LUKS2 header checksum mismatch";
+        return false;
     }
 
     std::string jsonText;
     if (!extractJsonText(header, jsonText)) {
-        result.error = "invalid LUKS2 JSON area";
-        return result;
+        errorOut = "invalid LUKS2 JSON area";
+        return false;
     }
+    if (!JsonParser(jsonText).parse(rootOut) || rootOut.type != JsonValue::Type::Object) {
+        errorOut = "invalid LUKS2 JSON metadata";
+        return false;
+    }
+    return true;
+}
+
+LuksUnlockResult unlockLuks2At(DiskReader& reader, const std::string& passwordUtf8,
+                               uint64_t volumeOffsetBytes) {
+    LuksUnlockResult result;
     JsonValue root;
-    if (!JsonParser(jsonText).parse(root) || root.type != JsonValue::Type::Object) {
-        result.error = "invalid LUKS2 JSON metadata";
+    if (!readAndParseLuks2Json(reader, volumeOffsetBytes, root, result.error)) {
         return result;
     }
     const JsonValue* keyslots = member(root, "keyslots");
@@ -594,36 +711,112 @@ LuksUnlockResult unlockLuks2At(DiskReader& reader, const std::string& passwordUt
         return result;
     }
 
+    bool sawArgon2MemErr = false;
+    uint32_t failedMemKiB = 0;
+
     for (const auto& entry : keyslots->object) {
         KeyslotInfo slot;
-        if (!parseKeyslot(entry.first, entry.second, slot)) continue;
+        uint32_t exceededMem = 0;
+        if (!parseKeyslot(entry.first, entry.second, slot, &exceededMem)) {
+            if (exceededMem > 0) {
+                sawArgon2MemErr = true;
+                failedMemKiB = exceededMem;
+            }
+            continue;
+        }
         std::vector<uint8_t> candidate;
-        if (!decryptKeyslot(reader, volumeOffsetBytes, slot, passwordUtf8, candidate)) continue;
+        const KdfStatus st = decryptKeyslot(reader, volumeOffsetBytes, slot, passwordUtf8, candidate);
+        if (st != KdfStatus::Ok) {
+            if (st == KdfStatus::MemoryAllocationError) {
+                sawArgon2MemErr = true;
+                failedMemKiB = slot.memoryKiB;
+            }
+            continue;
+        }
         std::string segmentName;
         const bool matched = digestMatches(*digests, slot.name, candidate, segmentName);
         if (!matched) {
             scrub(candidate);
             continue;
         }
-        uint64_t segmentOffset = 0;
-        uint32_t sectorSize = 0;
-        if (!parseSegment(*segments, segmentName, segmentOffset, sectorSize) ||
-            segmentOffset > UINT64_MAX - volumeOffsetBytes) {
+        SegmentInfo seg;
+        if (!parseSegment(*segments, segmentName, seg) ||
+            seg.offset > UINT64_MAX - volumeOffsetBytes) {
             scrub(candidate);
             continue;
         }
         result.success = true;
         result.masterKey = std::move(candidate);
-        result.payloadOffsetBytes = volumeOffsetBytes + segmentOffset;
-        result.sectorSize = sectorSize;
+        result.payloadOffsetBytes = volumeOffsetBytes + seg.offset;
+        result.sectorSize = seg.sectorSize;
         return result;
     }
 
-    result.error = "LUKS2 passphrase did not open a supported keyslot";
+    if (sawArgon2MemErr) {
+        result.error = "LUKS2 Argon2 key derivation failed: insufficient memory to allocate " +
+                       std::to_string(failedMemKiB) + " KiB (ARGON2_MEMORY_ALLOCATION_ERROR)";
+    } else {
+        result.error = "LUKS2 passphrase did not open a supported keyslot";
+    }
     return result;
 }
 
 } // namespace
+
+namespace luksdetail {
+
+bool inspectLuks2LayoutOnReader(DiskReader& reader, uint64_t payloadOffsetBytes,
+                                uint32_t& unitBytesOut, uint32_t& tweakUnitBytesOut,
+                                uint64_t& endBytesOut) {
+    auto checkAt = [&](uint64_t volOff, uint64_t partEnd) -> bool {
+        JsonValue root;
+        std::string err;
+        if (!readAndParseLuks2Json(reader, volOff, root, err)) return false;
+        const JsonValue* segments = member(root, "segments");
+        if (!segments || segments->type != JsonValue::Type::Object) return false;
+        for (const auto& kv : segments->object) {
+            SegmentInfo seg;
+            if (!parseSegmentObject(kv.second, seg)) continue;
+            if (seg.offset > UINT64_MAX - volOff) continue;
+            if (volOff + seg.offset != payloadOffsetBytes) continue;
+
+            unitBytesOut = seg.sectorSize;
+            tweakUnitBytesOut = seg.ivLargeSectors ? seg.sectorSize : 512u;
+            uint64_t end = 0;
+            if (seg.sizeBytes > 0 && payloadOffsetBytes <= UINT64_MAX - seg.sizeBytes) {
+                end = payloadOffsetBytes + seg.sizeBytes;
+            }
+            if (partEnd > payloadOffsetBytes) {
+                end = (end > 0) ? std::min<uint64_t>(end, partEnd) : partEnd;
+            }
+            endBytesOut = end;
+            return true;
+        }
+        return false;
+    };
+
+    if (checkAt(0, 0)) return true;
+
+    PartitionScanner ps(&reader);
+    auto gpt = ps.parseGPT();
+    auto mbr = ps.parseMBR();
+    auto apm = ps.parseAPM();
+    const auto& parts = !gpt.empty() ? gpt : (!mbr.empty() ? mbr : apm);
+    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    for (const auto& p : parts) {
+        if (p.startSector == 0 || p.sizeInSectors == 0) continue;
+        const uint64_t startBytes = static_cast<uint64_t>(p.startSector) * ss;
+        if (startBytes > payloadOffsetBytes) continue;
+        const uint64_t partEnd =
+            (p.sizeInSectors <= (UINT64_MAX - startBytes) / ss)
+                ? (startBytes + static_cast<uint64_t>(p.sizeInSectors) * ss)
+                : 0;
+        if (checkAt(startBytes, partEnd)) return true;
+    }
+    return false;
+}
+
+} // namespace luksdetail
 
 bool looksLikeLuks2(const uint8_t* p, size_t n) {
     return p && n >= 8 && std::memcmp(p, kMagic, 6) == 0 && luksdetail::rdBe16(p + 6) == 2;
@@ -741,8 +934,8 @@ std::vector<uint8_t> wrapLuks2(const std::vector<uint8_t>& payload, const std::s
     for (uint64_t off = 0; off < payloadBytes; off += sectorSize) {
         std::vector<uint8_t> unit(sectorSize, 0);
         if (off < payload.size()) {
-            const size_t n = std::min(static_cast<size_t>(sectorSize),
-                                      payload.size() - static_cast<size_t>(off));
+            const size_t n = std::min<size_t>(static_cast<size_t>(sectorSize),
+                                              payload.size() - static_cast<size_t>(off));
             std::memcpy(unit.data(), payload.data() + off, n);
         }
         uint8_t tweak[16] = {};

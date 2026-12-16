@@ -121,8 +121,12 @@ void final(Blake2sCtx& ctx, uint8_t out[32]) {
     std::memset(ctx.buf + ctx.bufLen, 0, sizeof(ctx.buf) - ctx.bufLen);
     compress(ctx, ctx.buf, true);
     for (unsigned i = 0; i < 8; ++i) store32le(out + i * 4, ctx.h[i]);
-    volatile uint8_t* p = ctx.buf;
+    volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(ctx.h);
+    for (size_t i = 0; i < sizeof(ctx.h); ++i) p[i] = 0;
+    p = ctx.buf;
     for (size_t i = 0; i < sizeof(ctx.buf); ++i) p[i] = 0;
+    ctx.bufLen = 0;
+    ctx.count = 0;
 }
 
 } // namespace
@@ -192,7 +196,7 @@ void pbkdf2HmacBlake2s256(const uint8_t* pass, size_t passLen,
             hmacBlake2s256(pass, passLen, u, sizeof(u), u);
             for (size_t k = 0; k < sizeof(t); ++k) t[k] = static_cast<uint8_t>(t[k] ^ u[k]);
         }
-        const size_t n = std::min(outLen - produced, sizeof(t));
+        const size_t n = std::min<size_t>(outLen - produced, sizeof(t));
         std::memcpy(out + produced, t, n);
         produced += n;
         ++blockIndex;

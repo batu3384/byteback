@@ -8,7 +8,37 @@
 
 namespace byteback {
 
+namespace crypto {
+
+struct XtsCipherContext {
+    DiskReader::DiskCipherMode mode = DiskReader::DiskCipherMode::Xts;
+    uint8_t keyLen = 0;
+    bool luksEssiv = false;
+    uint8_t keySnapshot[192]{};
+
+    AesXtsSchedule aesXts;
+    BitLockerCbcSchedule blCbc;
+    LuksCbcEssivSchedule luksEssivSched;
+    VeraCryptXtsSchedule vcXts;
+
+    ~XtsCipherContext() {
+        volatile uint8_t* p = keySnapshot;
+        for (size_t i = 0; i < sizeof(keySnapshot); ++i) p[i] = 0;
+    }
+
+    bool matches(DiskReader::DiskCipherMode m, const uint8_t* k, uint8_t len, bool essiv) const {
+        return mode == m && keyLen == len && luksEssiv == essiv &&
+               std::memcmp(keySnapshot, k, len) == 0;
+    }
+};
+
+using XtsKeyCache = XtsCipherContext;
+
+} // namespace crypto
+
 namespace {
+
+constexpr uint32_t kLuksEssivSha256TweakMarker = 32u;
 
 bool mapVeraCryptMode(DiskReader::DiskCipherMode mode, crypto::VeraCryptCipher& out) {
     switch (mode) {
@@ -26,6 +56,26 @@ bool mapVeraCryptMode(DiskReader::DiskCipherMode mode, crypto::VeraCryptCipher& 
 }
 
 } // namespace
+
+void DiskReader::setXtsDecryptEnd(uint64_t endBytes) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    xtsEndBytes_ = endBytes;
+}
+
+void DiskReader::setXtsBounds(uint64_t startBytes, uint64_t endBytes) {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    xtsFromBytes_ = startBytes;
+    xtsEndBytes_ = endBytes;
+}
+
+void DiskReader::setXtsRange(uint64_t startBytes, uint64_t endBytes) {
+    setXtsBounds(startBytes, endBytes);
+}
+
+uint64_t DiskReader::xtsDecryptEndBytes() const {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    return xtsEndBytes_;
+}
 
 void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer) {
     if (!buffer || sizeBytes == 0) return;
@@ -48,6 +98,8 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
 
     if (xtsKeyLen_ != 16 && xtsKeyLen_ != 32 && xtsKeyLen_ != 64 &&
         xtsKeyLen_ != 128 && xtsKeyLen_ != 192) {
+        xtsCtx_.reset();
+        xtsEndBytes_ = 0;
         applyOverlay();
         return;
     }
@@ -65,16 +117,48 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
                              cipherMode_ == DiskCipherMode::WdJMicron538 ||
                              cipherMode_ == DiskCipherMode::WdSymwave6316 ||
                              cipherMode_ == DiskCipherMode::WdOxford943);
-    const bool isBitLockerCbc = (cipherMode_ == DiskCipherMode::BitLockerAes128Cbc ||
-                                 cipherMode_ == DiskCipherMode::BitLockerAes256Cbc ||
-                                 cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant ||
-                                 cipherMode_ == DiskCipherMode::BitLockerAes256CbcElephant);
+    const bool isLuksEssiv =
+        (cipherMode_ == DiskCipherMode::BitLockerAes128Cbc ||
+         cipherMode_ == DiskCipherMode::BitLockerAes256Cbc) &&
+        xtsTweakUnitBytes_ == kLuksEssivSha256TweakMarker;
+    const bool isBitLockerCbc =
+        !isLuksEssiv &&
+        (cipherMode_ == DiskCipherMode::BitLockerAes128Cbc ||
+         cipherMode_ == DiskCipherMode::BitLockerAes256Cbc ||
+         cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant ||
+         cipherMode_ == DiskCipherMode::BitLockerAes256CbcElephant);
     const bool withElephant = (cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant ||
                                cipherMode_ == DiskCipherMode::BitLockerAes256CbcElephant);
     const size_t cbcAesKeyBytes = (cipherMode_ == DiskCipherMode::BitLockerAes128Cbc ||
                                    cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant)
                                       ? 16u : 32u;
 
+    if (!isWdBridge && (!xtsCtx_ || !xtsCtx_->matches(cipherMode_, xtsKey_, xtsKeyLen_, isLuksEssiv))) {
+        auto ctx = std::make_shared<crypto::XtsCipherContext>();
+        ctx->mode = cipherMode_;
+        ctx->keyLen = xtsKeyLen_;
+        ctx->luksEssiv = isLuksEssiv;
+        std::memcpy(ctx->keySnapshot, xtsKey_, xtsKeyLen_);
+        bool ok = false;
+        if (isLuksEssiv) {
+            ok = ctx->luksEssivSched.init(xtsKey_, xtsKeyLen_);
+        } else if (isBitLockerCbc) {
+            ok = ctx->blCbc.init(xtsKey_, xtsKeyLen_, cbcAesKeyBytes, withElephant);
+        } else if (isVeraCryptCustom) {
+            ok = ctx->vcXts.init(vcCipher, xtsKey_, xtsKeyLen_);
+        } else if (xtsKeyLen_ == 32 || xtsKeyLen_ == 64) {
+            ok = ctx->aesXts.init(xtsKey_, xtsKeyLen_, true);
+        }
+        if (ok) {
+            xtsCtx_ = std::move(ctx);
+        } else {
+            xtsCtx_.reset();
+            applyOverlay();
+            return;
+        }
+    }
+
+    const bool hasEndBound = (xtsEndBytes_ > xtsFromBytes_);
     uint32_t pos = 0;
     while (pos < sizeBytes) {
         const uint64_t abs = offsetBytes + pos;
@@ -83,13 +167,20 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
             pos += static_cast<uint32_t>(skip64);
             continue;
         }
+        if (hasEndBound && abs >= xtsEndBytes_) {
+            break;
+        }
 
+        const uint64_t remaining = hasEndBound
+            ? std::min<uint64_t>(static_cast<uint64_t>(sizeBytes - pos), xtsEndBytes_ - abs)
+            : static_cast<uint64_t>(sizeBytes - pos);
         const uint64_t rel = abs - xtsFromBytes_;
         const uint64_t unitOff64 = rel % unitBytes;
+
         if (isWdBridge) {
-            if (unitOff64 != 0 || sizeBytes - pos < unitBytes) {
+            if (unitOff64 != 0 || remaining < unitBytes) {
                 const uint32_t skip = static_cast<uint32_t>(
-                    std::min<uint64_t>(unitBytes - unitOff64, sizeBytes - pos));
+                    std::min<uint64_t>(unitBytes - unitOff64, remaining));
                 pos += skip;
                 continue;
             }
@@ -102,16 +193,26 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
             pos += unitBytes;
             continue;
         }
-        if (isBitLockerCbc) {
-            // BitLocker AES-CBC / Elephant transforms full sector units.
-            if (unitOff64 != 0 || sizeBytes - pos < unitBytes) {
+        if (isLuksEssiv) {
+            if (unitOff64 != 0 || remaining < unitBytes) {
                 const uint32_t skip = static_cast<uint32_t>(
-                    std::min<uint64_t>(unitBytes - unitOff64, sizeBytes - pos));
+                    std::min<uint64_t>(unitBytes - unitOff64, remaining));
                 pos += skip;
                 continue;
             }
-            crypto::bitlockerCbcSectorCrypt(xtsKey_, xtsKeyLen_, cbcAesKeyBytes, withElephant,
-                                            rel, buffer + pos, buffer + pos, unitBytes, false);
+            xtsCtx_->luksEssivSched.cryptSector(rel / unitBytes, buffer + pos, buffer + pos, unitBytes, false);
+            pos += unitBytes;
+            continue;
+        }
+        if (isBitLockerCbc) {
+            // BitLocker AES-CBC / Elephant transforms full sector units.
+            if (unitOff64 != 0 || remaining < unitBytes) {
+                const uint32_t skip = static_cast<uint32_t>(
+                    std::min<uint64_t>(unitBytes - unitOff64, remaining));
+                pos += skip;
+                continue;
+            }
+            xtsCtx_->blCbc.cryptSector(rel, buffer + pos, buffer + pos, unitBytes, false);
             pos += unitBytes;
             continue;
         }
@@ -119,12 +220,12 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
         if (!isVeraCryptCustom && xtsKeyLen_ != 32 && xtsKeyLen_ != 64) break;
         if (unitOff64 % 16 != 0) {
             const uint32_t skip = static_cast<uint32_t>(
-                std::min<uint64_t>(16 - (unitOff64 % 16), sizeBytes - pos));
+                std::min<uint64_t>(16 - (unitOff64 % 16), remaining));
             pos += skip;
             continue;
         }
 
-        uint64_t chunk64 = std::min<uint64_t>(unitBytes - unitOff64, sizeBytes - pos);
+        uint64_t chunk64 = std::min<uint64_t>(unitBytes - unitOff64, remaining);
         chunk64 -= chunk64 % 16;
         if (chunk64 == 0) break;
         const uint32_t chunk = static_cast<uint32_t>(chunk64);
@@ -135,14 +236,9 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
         uint8_t tweak[16] = {};
         for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(tweakNumber >> (8 * i));
         if (isVeraCryptCustom) {
-            crypto::veraCryptXtsCryptAtBlock(vcCipher, xtsKey_, xtsKeyLen_, tweak, cipherBlock,
-                                             buffer + pos, buffer + pos, chunk, false);
-        } else if (xtsKeyLen_ == 32) {
-            crypto::xtsAes128CryptAtBlock(xtsKey_, tweak, cipherBlock,
-                                          buffer + pos, buffer + pos, chunk, false);
+            xtsCtx_->vcXts.cryptAtBlock(tweak, cipherBlock, buffer + pos, buffer + pos, chunk, false);
         } else {
-            crypto::xtsAes256CryptAtBlock(xtsKey_, tweak, cipherBlock,
-                                          buffer + pos, buffer + pos, chunk, false);
+            xtsCtx_->aesXts.cryptAtBlock(tweak, cipherBlock, buffer + pos, buffer + pos, chunk, false);
         }
         pos += chunk;
     }

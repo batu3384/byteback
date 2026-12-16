@@ -35,5 +35,100 @@ bool bitlockerCbcSectorCrypt(const uint8_t* fvek, size_t fvekBytes, size_t aesKe
                              bool withElephant, uint64_t volumeSectorByteOffset,
                              const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt);
 
+// LUKS1 AES-CBC with ESSIV:SHA-256 (dm-crypt cbc-essiv:sha256).
+// keyBytes must be 16 (AES-128-CBC) or 32 (AES-256-CBC).
+bool luksCbcEssivSha256SectorCrypt(const uint8_t* key, size_t keyBytes, uint64_t sectorNumber,
+                                   const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt);
+
+// Pre-expanded AES-128/256 key schedule (software + optional AES-NI round keys).
+// All methods after init() are const and thread-safe; destructor scrubs key material.
+class AesKeySchedule {
+public:
+    AesKeySchedule() = default;
+    ~AesKeySchedule() { clear(); }
+    AesKeySchedule(const AesKeySchedule&) = delete;
+    AesKeySchedule& operator=(const AesKeySchedule&) = delete;
+
+    bool init(const uint8_t* key, size_t keyBytes, bool needDecrypt = true);
+    void clear();
+    bool valid() const { return rounds_ == 10 || rounds_ == 14; }
+    int rounds() const { return rounds_; }
+
+    void encryptBlock(const uint8_t in[16], uint8_t out[16]) const;
+    void decryptBlock(const uint8_t in[16], uint8_t out[16]) const;
+    bool cbcCrypt(const uint8_t iv[16], const uint8_t* in, uint8_t* out,
+                  size_t len, bool encrypt) const;
+
+private:
+    friend class AesXtsSchedule;
+    uint8_t rk_[240]{};
+    alignas(16) uint8_t encNi_[15 * 16]{};
+    alignas(16) uint8_t decNi_[15 * 16]{};
+    int rounds_ = 0;
+    bool hasNi_ = false;
+    bool hasDec_ = false;
+};
+
+// Pre-expanded AES-128/256 XTS schedule (primary data key + secondary tweak key).
+class AesXtsSchedule {
+public:
+    AesXtsSchedule() = default;
+    ~AesXtsSchedule() { clear(); }
+    AesXtsSchedule(const AesXtsSchedule&) = delete;
+    AesXtsSchedule& operator=(const AesXtsSchedule&) = delete;
+
+    bool init(const uint8_t* key, size_t keyBytes, bool needDecrypt = true);
+    void clear();
+    bool valid() const { return dataKey_.valid() && tweakKey_.valid(); }
+
+    bool cryptAtBlock(const uint8_t tweak[16], uint32_t startCipherBlock,
+                      const uint8_t* in, uint8_t* out, size_t len, bool encrypt) const;
+
+private:
+    AesKeySchedule dataKey_;
+    AesKeySchedule tweakKey_;
+};
+
+// Pre-expanded BitLocker AES-CBC / AES-CBC-Elephant schedule.
+class BitLockerCbcSchedule {
+public:
+    BitLockerCbcSchedule() = default;
+    ~BitLockerCbcSchedule() { clear(); }
+    BitLockerCbcSchedule(const BitLockerCbcSchedule&) = delete;
+    BitLockerCbcSchedule& operator=(const BitLockerCbcSchedule&) = delete;
+
+    bool init(const uint8_t* fvek, size_t fvekBytes, size_t aesKeyBytes, bool withElephant);
+    void clear();
+    bool valid() const { return dataKey_.valid() && (!withElephant_ || tweakKey_.valid()); }
+
+    bool cryptSector(uint64_t volumeSectorByteOffset, const uint8_t* in, uint8_t* out,
+                     size_t sectorBytes, bool encrypt) const;
+
+private:
+    AesKeySchedule dataKey_;
+    AesKeySchedule tweakKey_;
+    bool withElephant_ = false;
+};
+
+// Pre-expanded LUKS1 AES-CBC + ESSIV:SHA-256 schedule.
+class LuksCbcEssivSchedule {
+public:
+    LuksCbcEssivSchedule() = default;
+    ~LuksCbcEssivSchedule() { clear(); }
+    LuksCbcEssivSchedule(const LuksCbcEssivSchedule&) = delete;
+    LuksCbcEssivSchedule& operator=(const LuksCbcEssivSchedule&) = delete;
+
+    bool init(const uint8_t* key, size_t keyBytes);
+    void clear();
+    bool valid() const { return dataKey_.valid() && essivKey_.valid(); }
+
+    bool cryptSector(uint64_t sectorNumber, const uint8_t* in, uint8_t* out,
+                     size_t sectorBytes, bool encrypt) const;
+
+private:
+    AesKeySchedule dataKey_;
+    AesKeySchedule essivKey_;
+};
+
 } // namespace crypto
 } // namespace byteback

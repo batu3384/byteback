@@ -2,10 +2,20 @@
 
 #include "argon2/include/argon2.h"
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace byteback {
 namespace crypto {
+namespace {
+
+void scrubMem(void* p, size_t n) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
+} // namespace
 
 bool argon2KdfEx(const uint8_t* password, size_t passwordLen,
                  const uint8_t* salt, size_t saltLen,
@@ -30,13 +40,15 @@ bool argon2KdfEx(const uint8_t* password, size_t passwordLen,
     ctx.t_cost = timeCost;
     ctx.m_cost = memoryKiB;
     ctx.lanes = parallelism;
-    ctx.threads = parallelism;
+    const uint32_t hwThreads = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::thread::hardware_concurrency()));
+    ctx.threads = std::min<uint32_t>(parallelism, hwThreads);
     ctx.version = ARGON2_VERSION_NUMBER;
     ctx.allocate_cbk = nullptr;
     ctx.free_cbk = nullptr;
     ctx.flags = ARGON2_DEFAULT_FLAGS;
     const int rc = argon2_ctx(&ctx, argon2id ? Argon2_id : Argon2_i);
-    std::memset(&ctx, 0, sizeof(ctx));
+    scrubMem(&ctx, sizeof(ctx));
     return rc == ARGON2_OK;
 }
 

@@ -37,46 +37,404 @@ inline uint32_t rotr32(uint32_t x, unsigned n) {
 }
 
 // ============================================================================
-// Serpent-256 (Anderson, Biham, Knudsen — AES finalist standard bit-slice)
+// Serpent-256 (Anderson, Biham, Knudsen — 32-bit bit-sliced boolean S-boxes)
 // ============================================================================
 
-// Canonical Serpent S-boxes and inverse S-boxes (official Anderson/Biham/Knudsen spec)
-constexpr uint8_t kSerpentSbox[8][16] = {
-    { 3, 8,15, 1,10, 6, 5,11,14,13, 4, 2, 7, 0, 9,12},
-    {15,12, 2, 7, 9, 0, 5,10, 1,11,14, 8, 6,13, 3, 4},
-    { 8, 6, 7, 9, 3,12,10,15,13, 1,14, 4, 0,11, 5, 2},
-    { 0,15,11, 8,12, 9, 6, 3,13, 1, 2, 4,10, 7, 5,14},
-    { 1,15, 8, 3,12, 0,11, 6, 2, 5, 4,10, 9,14, 7,13},
-    {15, 5, 2,11, 4,10, 9,12, 0, 3,14, 8,13, 6, 7, 1},
-    { 7, 2,12, 5, 8, 4, 6,11,14, 9, 1,15,13, 3,10, 0},
-    { 1,13,15, 0,14, 8, 2,11, 7, 4,12,10, 9, 3, 5, 6}
-};
-
-constexpr uint8_t kSerpentInvSbox[8][16] = {
-    {13, 3,11, 0,10, 6, 5,12, 1,14, 4, 7,15, 9, 8, 2},
-    { 5, 8, 2,14,15, 6,12, 3,11, 4, 7, 9, 1,13,10, 0},
-    {12, 9,15, 4,11,14, 1, 2, 0, 3, 6,13, 5, 8,10, 7},
-    { 0, 9,10, 7,11,14, 6,13, 3, 5,12, 2, 4, 8,15, 1},
-    { 5, 0, 8, 3,10, 9, 7,14, 2,12,11, 6, 4,15,13, 1},
-    { 8,15, 2, 9, 4, 1,13,14,11, 6, 5, 3, 7,12,10, 0},
-    {15,10, 1,13, 5, 3, 6, 0, 4, 9,14, 7, 2,12, 8,11},
-    { 3, 0, 6,13, 9,14,15, 8, 5,12,11, 7,10, 1, 4, 2}
-};
-
-inline void applySerpentSbox(int box, uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3, bool inv) {
-    const uint8_t* sb = inv ? kSerpentInvSbox[box & 7] : kSerpentSbox[box & 7];
-    uint32_t o0 = 0, o1 = 0, o2 = 0, o3 = 0;
-    for (int bit = 0; bit < 32; ++bit) {
-        const unsigned idx = ((x0 >> bit) & 1u) | (((x1 >> bit) & 1u) << 1) |
-                             (((x2 >> bit) & 1u) << 2) | (((x3 >> bit) & 1u) << 3);
-        const uint8_t v = sb[idx];
-        o0 |= static_cast<uint32_t>(v & 1u) << bit;
-        o1 |= static_cast<uint32_t>((v >> 1) & 1u) << bit;
-        o2 |= static_cast<uint32_t>((v >> 2) & 1u) << bit;
-        o3 |= static_cast<uint32_t>((v >> 3) & 1u) << bit;
+inline void applySerpentSboxFwd(int box, uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
+    switch (box & 7) {
+        case 0: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t1 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t1 ^ t6;
+            const uint32_t t10 = t8 ^ t9;
+            const uint32_t t11 = t0 ^ t10;
+            const uint32_t t12 = t11 ^ x3;
+            const uint32_t t13 = t3 ^ t7;
+            const uint32_t t14 = t13 ^ x0;
+            const uint32_t o0 = ~t12 ^ t14 ^ x2;
+            const uint32_t o1 = ~t10 ^ t14 ^ t4;
+            const uint32_t o2 = t12 ^ t4 ^ x1;
+            const uint32_t o3 = t2 ^ x0 ^ x1 ^ x2 ^ x3;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 1: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x3;
+            const uint32_t t7 = t1 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t7 ^ t8;
+            const uint32_t t10 = t2 ^ t9;
+            const uint32_t t11 = t10 ^ x1;
+            const uint32_t t12 = t0 ^ x2;
+            const uint32_t t13 = t1 ^ t6;
+            const uint32_t t14 = t12 ^ x3;
+            const uint32_t o0 = ~t11 ^ t3 ^ t5 ^ x0;
+            const uint32_t o1 = ~t13 ^ t14 ^ t4 ^ t9 ^ x0;
+            const uint32_t o2 = ~t14 ^ x1;
+            const uint32_t o3 = ~t11 ^ t13 ^ x3;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 2: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = x1 ^ x2;
+            const uint32_t t10 = t3 ^ t5;
+            const uint32_t t11 = t10 ^ t7;
+            const uint32_t t12 = t11 ^ t8;
+            const uint32_t t13 = t12 ^ x0;
+            const uint32_t t14 = t6 ^ t9;
+            const uint32_t o0 = t1 ^ t9 ^ x3;
+            const uint32_t o1 = t13 ^ t14 ^ t2;
+            const uint32_t o2 = t13 ^ t4 ^ x1 ^ x3;
+            const uint32_t o3 = ~t14 ^ t4 ^ x0;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 3: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = t5 ^ t8;
+            const uint32_t t11 = t10 ^ x0;
+            const uint32_t t12 = t11 ^ x1;
+            const uint32_t t13 = t12 ^ t2;
+            const uint32_t t14 = t0 ^ t6;
+            const uint32_t t15 = t14 ^ x2;
+            const uint32_t t16 = t15 ^ x3;
+            const uint32_t o0 = t13 ^ t3 ^ t9 ^ x3;
+            const uint32_t o1 = t1 ^ t13 ^ t7;
+            const uint32_t o2 = t16 ^ t4 ^ t7 ^ x0;
+            const uint32_t o3 = t1 ^ t12 ^ t16;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 4: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = t4 ^ x2;
+            const uint32_t t11 = t3 ^ x0;
+            const uint32_t t12 = t0 ^ t10;
+            const uint32_t t13 = t2 ^ x1;
+            const uint32_t t14 = t11 ^ t5;
+            const uint32_t t15 = t14 ^ t9;
+            const uint32_t o0 = ~t12 ^ t13 ^ x3;
+            const uint32_t o1 = t1 ^ t15 ^ t4 ^ t8 ^ x3;
+            const uint32_t o2 = t12 ^ t15 ^ t6 ^ t7;
+            const uint32_t o3 = t10 ^ t11 ^ t13 ^ t7;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 5: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = x1 ^ x3;
+            const uint32_t t11 = t0 ^ t4;
+            const uint32_t t12 = t10 ^ t2;
+            const uint32_t t13 = t11 ^ x2;
+            const uint32_t t14 = t5 ^ t7;
+            const uint32_t o0 = ~t12 ^ t13;
+            const uint32_t o1 = ~t13 ^ t14 ^ x0 ^ x3;
+            const uint32_t o2 = ~t1 ^ t10 ^ t14 ^ t8 ^ t9;
+            const uint32_t o3 = ~t12 ^ t6 ^ t8 ^ x0 ^ x2;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 6: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t6 ^ t8;
+            const uint32_t t10 = t9 ^ x2;
+            const uint32_t t11 = t1 ^ t10;
+            const uint32_t t12 = t11 ^ x1;
+            const uint32_t t13 = t12 ^ x3;
+            const uint32_t t14 = t3 ^ t7;
+            const uint32_t t15 = t14 ^ x0;
+            const uint32_t t16 = t0 ^ t5;
+            const uint32_t o0 = ~t13 ^ t15;
+            const uint32_t o1 = ~t2 ^ x1 ^ x2;
+            const uint32_t o2 = ~t10 ^ t15 ^ t16 ^ t4;
+            const uint32_t o3 = t13 ^ t16;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        default: { // case 7
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = t2 ^ x2;
+            const uint32_t t11 = t10 ^ x1;
+            const uint32_t t12 = t0 ^ t8;
+            const uint32_t t13 = t4 ^ t9;
+            const uint32_t t14 = t1 ^ t11;
+            const uint32_t t15 = t7 ^ x3;
+            const uint32_t t16 = t6 ^ x0;
+            const uint32_t o0 = ~t10 ^ t12 ^ t13 ^ t5;
+            const uint32_t o1 = t12 ^ t14 ^ t15 ^ t3;
+            const uint32_t o2 = t11 ^ t13 ^ t15 ^ t16;
+            const uint32_t o3 = t14 ^ t16;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
     }
-    x0 = o0; x1 = o1; x2 = o2; x3 = o3;
 }
+
+inline void applySerpentSboxInv(int box, uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
+    switch (box & 7) {
+        case 0: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x3;
+            const uint32_t t7 = t1 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t7 ^ t8;
+            const uint32_t t10 = t0 ^ x2;
+            const uint32_t t11 = t3 ^ t5;
+            const uint32_t t12 = t11 ^ t6;
+            const uint32_t t13 = t12 ^ t9;
+            const uint32_t t14 = x0 ^ x1;
+            const uint32_t o0 = ~t10 ^ t13 ^ t2 ^ t4;
+            const uint32_t o1 = t1 ^ t14 ^ t4 ^ t9 ^ x2;
+            const uint32_t o2 = ~t10 ^ t14 ^ x3;
+            const uint32_t o3 = ~t13 ^ x0 ^ x3;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 1: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t1 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t6 ^ t7;
+            const uint32_t t10 = t9 ^ x1;
+            const uint32_t t11 = t10 ^ t4;
+            const uint32_t t12 = t11 ^ t8;
+            const uint32_t t13 = x2 ^ x3;
+            const uint32_t o0 = ~t0 ^ t12 ^ x0;
+            const uint32_t o1 = t12 ^ t13 ^ t2;
+            const uint32_t o2 = ~t1 ^ t10 ^ t3 ^ x0 ^ x3;
+            const uint32_t o3 = t13 ^ t4 ^ x0;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 2: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t0 ^ t8;
+            const uint32_t t10 = t4 ^ x0;
+            const uint32_t t11 = t10 ^ x2;
+            const uint32_t t12 = t2 ^ t7;
+            const uint32_t t13 = t12 ^ t9;
+            const uint32_t o0 = t11 ^ t3 ^ x1;
+            const uint32_t o1 = t13 ^ t5 ^ x1 ^ x2;
+            const uint32_t o2 = ~t11 ^ t13 ^ x3;
+            const uint32_t o3 = ~t3 ^ t6 ^ t9 ^ x3;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 3: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = t2 ^ t3;
+            const uint32_t t11 = t10 ^ t4;
+            const uint32_t t12 = t9 ^ x2;
+            const uint32_t t13 = t12 ^ x3;
+            const uint32_t t14 = t6 ^ x1;
+            const uint32_t t15 = t1 ^ t5;
+            const uint32_t t16 = t15 ^ t7;
+            const uint32_t o0 = t11 ^ t13 ^ x0;
+            const uint32_t o1 = t10 ^ t13 ^ t14 ^ t8;
+            const uint32_t o2 = t0 ^ t11 ^ t16 ^ t8;
+            const uint32_t o3 = t14 ^ t16 ^ t2 ^ x0 ^ x2;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 4: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t2 ^ x2;
+            const uint32_t t10 = t7 ^ x1;
+            const uint32_t t11 = t10 ^ t5;
+            const uint32_t t12 = t11 ^ t9;
+            const uint32_t t13 = t8 ^ x3;
+            const uint32_t t14 = t0 ^ t1;
+            const uint32_t o0 = ~t12 ^ t13 ^ x0;
+            const uint32_t o1 = t13 ^ t14 ^ t9;
+            const uint32_t o2 = ~t10 ^ t14 ^ t4 ^ t6 ^ x0 ^ x2 ^ x3;
+            const uint32_t o3 = t0 ^ t12;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 5: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t7 ^ x0;
+            const uint32_t t10 = t3 ^ t9;
+            const uint32_t t11 = t10 ^ x3;
+            const uint32_t t12 = t2 ^ t6;
+            const uint32_t t13 = t12 ^ x1;
+            const uint32_t t14 = t0 ^ x2;
+            const uint32_t o0 = t11;
+            const uint32_t o1 = t1 ^ t11 ^ t13;
+            const uint32_t o2 = t14 ^ t4 ^ t8 ^ t9;
+            const uint32_t o3 = ~t13 ^ t14;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        case 6: {
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t3 & x3;
+            const uint32_t t9 = t3 ^ t7;
+            const uint32_t t10 = t8 ^ t9;
+            const uint32_t t11 = t0 ^ t10;
+            const uint32_t t12 = t1 ^ x3;
+            const uint32_t t13 = t11 ^ t6;
+            const uint32_t t14 = x1 ^ x2;
+            const uint32_t o0 = ~t12 ^ t13 ^ x0;
+            const uint32_t o1 = ~t12 ^ t14;
+            const uint32_t o2 = ~t10 ^ t4 ^ t5 ^ x0 ^ x1;
+            const uint32_t o3 = ~t13 ^ t14 ^ t2 ^ t5 ^ x3;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+        default: { // case 7
+            const uint32_t t0 = x0 & x1;
+            const uint32_t t1 = x0 & x2;
+            const uint32_t t2 = x0 & x3;
+            const uint32_t t3 = x1 & x2;
+            const uint32_t t4 = x1 & x3;
+            const uint32_t t5 = x2 & x3;
+            const uint32_t t6 = t0 & x2;
+            const uint32_t t7 = t0 & x3;
+            const uint32_t t8 = t1 & x3;
+            const uint32_t t9 = t3 & x3;
+            const uint32_t t10 = t3 ^ t4;
+            const uint32_t t11 = t10 ^ t9;
+            const uint32_t t12 = t11 ^ x0;
+            const uint32_t t13 = t5 ^ t7;
+            const uint32_t t14 = t13 ^ x1;
+            const uint32_t t15 = t2 ^ x2;
+            const uint32_t t16 = t8 ^ x3;
+            const uint32_t o0 = ~t12 ^ t14;
+            const uint32_t o1 = ~t12 ^ t15 ^ t16;
+            const uint32_t o2 = t1 ^ t14 ^ t16;
+            const uint32_t o3 = t0 ^ t15 ^ t4 ^ t6 ^ t7;
+            x0 = o0; x1 = o1; x2 = o2; x3 = o3;
+            break;
+        }
+    }
+}
+
+struct SerpentKey256 {
+    uint32_t subkeys[33][4]{};
+};
+
+struct SerpentXtsKey256 {
+    SerpentKey256 dataKey;
+    SerpentKey256 tweakKey;
+    ~SerpentXtsKey256() {
+        scrubLocal(&dataKey, sizeof(dataKey));
+        scrubLocal(&tweakKey, sizeof(tweakKey));
+    }
+};
 
 inline void serpentLinearTransform(uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
     x0 = rotl32(x0, 13);
@@ -104,7 +462,7 @@ inline void serpentInvLinearTransform(uint32_t& x0, uint32_t& x1, uint32_t& x2, 
     x0 = rotr32(x0, 13);
 }
 
-void serpentKeySchedule256(const uint8_t key[32], uint32_t subkeys[33][4]) {
+void serpentKeySchedule256(const uint8_t key[32], SerpentKey256& out) {
     uint32_t w[140]{};
     for (int i = 0; i < 8; ++i) w[i] = rdLe32(key + i * 4);
     constexpr uint32_t kPhi = 0x9E3779B9u;
@@ -117,13 +475,55 @@ void serpentKeySchedule256(const uint8_t key[32], uint32_t subkeys[33][4]) {
         uint32_t c = w[8 + 4 * r + 2];
         uint32_t d = w[8 + 4 * r + 3];
         const int sbox = (35 - r) & 7; // S3, S2, S1, S0, S7, S6, S5, S4, ...
-        applySerpentSbox(sbox, a, b, c, d, false);
-        subkeys[r][0] = a;
-        subkeys[r][1] = b;
-        subkeys[r][2] = c;
-        subkeys[r][3] = d;
+        applySerpentSboxFwd(sbox, a, b, c, d);
+        out.subkeys[r][0] = a;
+        out.subkeys[r][1] = b;
+        out.subkeys[r][2] = c;
+        out.subkeys[r][3] = d;
     }
     scrubLocal(w, sizeof(w));
+}
+
+void serpentEncryptBlockScheduled(const SerpentKey256& ks, const uint8_t in[16], uint8_t out[16]) {
+    uint32_t x0 = rdLe32(in + 0);
+    uint32_t x1 = rdLe32(in + 4);
+    uint32_t x2 = rdLe32(in + 8);
+    uint32_t x3 = rdLe32(in + 12);
+    for (int r = 0; r < 31; ++r) {
+        x0 ^= ks.subkeys[r][0]; x1 ^= ks.subkeys[r][1];
+        x2 ^= ks.subkeys[r][2]; x3 ^= ks.subkeys[r][3];
+        applySerpentSboxFwd(r & 7, x0, x1, x2, x3);
+        serpentLinearTransform(x0, x1, x2, x3);
+    }
+    x0 ^= ks.subkeys[31][0]; x1 ^= ks.subkeys[31][1];
+    x2 ^= ks.subkeys[31][2]; x3 ^= ks.subkeys[31][3];
+    applySerpentSboxFwd(7, x0, x1, x2, x3);
+    x0 ^= ks.subkeys[32][0]; x1 ^= ks.subkeys[32][1];
+    x2 ^= ks.subkeys[32][2]; x3 ^= ks.subkeys[32][3];
+    wrLe32(out + 0, x0);
+    wrLe32(out + 4, x1);
+    wrLe32(out + 8, x2);
+    wrLe32(out + 12, x3);
+}
+
+void serpentDecryptBlockScheduled(const SerpentKey256& ks, const uint8_t in[16], uint8_t out[16]) {
+    uint32_t x0 = rdLe32(in + 0) ^ ks.subkeys[32][0];
+    uint32_t x1 = rdLe32(in + 4) ^ ks.subkeys[32][1];
+    uint32_t x2 = rdLe32(in + 8) ^ ks.subkeys[32][2];
+    uint32_t x3 = rdLe32(in + 12) ^ ks.subkeys[32][3];
+    applySerpentSboxInv(7, x0, x1, x2, x3);
+    x0 ^= ks.subkeys[31][0]; x1 ^= ks.subkeys[31][1];
+    x2 ^= ks.subkeys[31][2]; x3 ^= ks.subkeys[31][3];
+    for (int r = 30; r >= 0; --r) {
+        serpentInvLinearTransform(x0, x1, x2, x3);
+        applySerpentSboxInv(r & 7, x0, x1, x2, x3);
+        x0 ^= ks.subkeys[r][0]; x1 ^= ks.subkeys[r][1];
+        x2 ^= ks.subkeys[r][2]; x3 ^= ks.subkeys[r][3];
+    }
+    wrLe32(out + 0, x0);
+    wrLe32(out + 4, x1);
+    wrLe32(out + 8, x2);
+    wrLe32(out + 12, x3);
 }
 
 // ============================================================================
@@ -170,24 +570,38 @@ inline uint8_t tfGfMul(uint8_t a, uint8_t b, uint16_t poly) {
     return r;
 }
 
-// MDS matrix multiplication over GF(2^8) with primitive polynomial 0x169
-inline uint32_t tfMdsMul(uint8_t y0, uint8_t y1, uint8_t y2, uint8_t y3) {
-    constexpr uint16_t kMdsPoly = 0x169u;
-    constexpr uint8_t kMds[4][4] = {
-        {0x01, 0xEF, 0x5B, 0x5B},
-        {0x5B, 0xEF, 0xEF, 0x01},
-        {0xEF, 0x5B, 0x01, 0xEF},
-        {0xEF, 0x01, 0xEF, 0x5B}
-    };
-    uint8_t y[4] = {y0, y1, y2, y3};
-    uint8_t z[4]{};
-    for (int r = 0; r < 4; ++r) {
-        uint8_t acc = 0;
-        for (int c = 0; c < 4; ++c) acc ^= tfGfMul(kMds[r][c], y[c], kMdsPoly);
-        z[r] = acc;
+// Precomputed static q0/q1 permutation tables and GF(2^8)/0x169 MDS column tables.
+struct TwofishStaticTables {
+    uint8_t q0[256]{};
+    uint8_t q1[256]{};
+    uint32_t mds[4][256]{};
+
+    TwofishStaticTables() {
+        constexpr uint16_t kMdsPoly = 0x169u;
+        constexpr uint8_t kMds[4][4] = {
+            {0x01, 0xEF, 0x5B, 0x5B},
+            {0x5B, 0xEF, 0xEF, 0x01},
+            {0xEF, 0x5B, 0x01, 0xEF},
+            {0xEF, 0x01, 0xEF, 0x5B}
+        };
+        for (int x = 0; x < 256; ++x) {
+            const uint8_t bx = static_cast<uint8_t>(x);
+            q0[x] = tfQ(kTfQ0T, bx);
+            q1[x] = tfQ(kTfQ1T, bx);
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t z0 = tfGfMul(kMds[0][c], bx, kMdsPoly);
+                const uint32_t z1 = tfGfMul(kMds[1][c], bx, kMdsPoly);
+                const uint32_t z2 = tfGfMul(kMds[2][c], bx, kMdsPoly);
+                const uint32_t z3 = tfGfMul(kMds[3][c], bx, kMdsPoly);
+                mds[c][x] = z0 | (z1 << 8) | (z2 << 16) | (z3 << 24);
+            }
+        }
     }
-    return static_cast<uint32_t>(z[0]) | (static_cast<uint32_t>(z[1]) << 8) |
-           (static_cast<uint32_t>(z[2]) << 16) | (static_cast<uint32_t>(z[3]) << 24);
+};
+
+const TwofishStaticTables& tfStaticTables() {
+    static const TwofishStaticTables tbl;
+    return tbl;
 }
 
 // RS matrix multiplication over GF(2^8) with primitive polynomial 0x14D
@@ -210,51 +624,62 @@ inline uint32_t tfRsMul(const uint8_t m[8]) {
 }
 
 inline uint32_t tfH256(uint32_t x, const uint32_t L[4]) {
+    const auto& tbl = tfStaticTables();
     uint8_t y0 = static_cast<uint8_t>(x);
     uint8_t y1 = static_cast<uint8_t>(x >> 8);
     uint8_t y2 = static_cast<uint8_t>(x >> 16);
     uint8_t y3 = static_cast<uint8_t>(x >> 24);
 
-    // k = 4 (256-bit key): stage 3 -> 2 -> 1 -> 0
-    y0 = tfQ(kTfQ1T, y0) ^ static_cast<uint8_t>(L[3]);
-    y1 = tfQ(kTfQ0T, y1) ^ static_cast<uint8_t>(L[3] >> 8);
-    y2 = tfQ(kTfQ0T, y2) ^ static_cast<uint8_t>(L[3] >> 16);
-    y3 = tfQ(kTfQ1T, y3) ^ static_cast<uint8_t>(L[3] >> 24);
+    // k = 4 (256-bit key): official Schneier et al. Section 4.3.5 q-order:
+    // L[3]: q1, q0, q0, q1 | L[2]: q1, q1, q0, q0 | L[1]: q0, q1, q0, q1 | L[0]: q0, q0, q1, q1 | final: q1, q0, q1, q0
+    y0 = tbl.q1[y0] ^ static_cast<uint8_t>(L[3]);
+    y1 = tbl.q0[y1] ^ static_cast<uint8_t>(L[3] >> 8);
+    y2 = tbl.q0[y2] ^ static_cast<uint8_t>(L[3] >> 16);
+    y3 = tbl.q1[y3] ^ static_cast<uint8_t>(L[3] >> 24);
 
-    y0 = tfQ(kTfQ1T, y0) ^ static_cast<uint8_t>(L[2]);
-    y1 = tfQ(kTfQ1T, y1) ^ static_cast<uint8_t>(L[2] >> 8);
-    y2 = tfQ(kTfQ0T, y2) ^ static_cast<uint8_t>(L[2] >> 16);
-    y3 = tfQ(kTfQ0T, y3) ^ static_cast<uint8_t>(L[2] >> 24);
+    y0 = tbl.q1[y0] ^ static_cast<uint8_t>(L[2]);
+    y1 = tbl.q1[y1] ^ static_cast<uint8_t>(L[2] >> 8);
+    y2 = tbl.q0[y2] ^ static_cast<uint8_t>(L[2] >> 16);
+    y3 = tbl.q0[y3] ^ static_cast<uint8_t>(L[2] >> 24);
 
-    y0 = tfQ(kTfQ0T, y0) ^ static_cast<uint8_t>(L[1]);
-    y1 = tfQ(kTfQ1T, y1) ^ static_cast<uint8_t>(L[1] >> 8);
-    y2 = tfQ(kTfQ0T, y2) ^ static_cast<uint8_t>(L[1] >> 16);
-    y3 = tfQ(kTfQ1T, y3) ^ static_cast<uint8_t>(L[1] >> 24);
+    y0 = tbl.q0[y0] ^ static_cast<uint8_t>(L[1]);
+    y1 = tbl.q1[y1] ^ static_cast<uint8_t>(L[1] >> 8);
+    y2 = tbl.q0[y2] ^ static_cast<uint8_t>(L[1] >> 16);
+    y3 = tbl.q1[y3] ^ static_cast<uint8_t>(L[1] >> 24);
 
-    y0 = tfQ(kTfQ0T, y0) ^ static_cast<uint8_t>(L[0]);
-    y1 = tfQ(kTfQ0T, y1) ^ static_cast<uint8_t>(L[0] >> 8);
-    y2 = tfQ(kTfQ1T, y2) ^ static_cast<uint8_t>(L[0] >> 16);
-    y3 = tfQ(kTfQ1T, y3) ^ static_cast<uint8_t>(L[0] >> 24);
+    y0 = tbl.q0[y0] ^ static_cast<uint8_t>(L[0]);
+    y1 = tbl.q0[y1] ^ static_cast<uint8_t>(L[0] >> 8);
+    y2 = tbl.q1[y2] ^ static_cast<uint8_t>(L[0] >> 16);
+    y3 = tbl.q1[y3] ^ static_cast<uint8_t>(L[0] >> 24);
 
-    y0 = tfQ(kTfQ1T, y0);
-    y1 = tfQ(kTfQ0T, y1);
-    y2 = tfQ(kTfQ1T, y2);
-    y3 = tfQ(kTfQ0T, y3);
-
-    return tfMdsMul(y0, y1, y2, y3);
+    return tbl.mds[0][tbl.q1[y0]] ^
+           tbl.mds[1][tbl.q0[y1]] ^
+           tbl.mds[2][tbl.q1[y2]] ^
+           tbl.mds[3][tbl.q0[y3]];
 }
 
 struct TwofishKey256 {
     uint32_t K[40]{};
-    uint32_t S[4]{};
+    // Precomputed 4x256 key-dependent MDS-multiplied S-box tables (QF0..QF3).
+    uint32_t qf[4][256]{};
+};
+
+struct TwofishXtsKey256 {
+    TwofishKey256 dataKey;
+    TwofishKey256 tweakKey;
+    ~TwofishXtsKey256() {
+        scrubLocal(&dataKey, sizeof(dataKey));
+        scrubLocal(&tweakKey, sizeof(tweakKey));
+    }
 };
 
 void twofishInit256(const uint8_t key[32], TwofishKey256& ctx) {
-    uint32_t Me[4]{}, Mo[4]{};
+    const auto& tbl = tfStaticTables();
+    uint32_t Me[4]{}, Mo[4]{}, S[4]{};
     for (int i = 0; i < 4; ++i) {
         Me[i] = rdLe32(key + i * 8);
         Mo[i] = rdLe32(key + i * 8 + 4);
-        ctx.S[3 - i] = tfRsMul(key + i * 8);
+        S[3 - i] = tfRsMul(key + i * 8);
     }
     constexpr uint32_t kRho = 0x01010101u;
     for (int i = 0; i < 20; ++i) {
@@ -263,42 +688,192 @@ void twofishInit256(const uint8_t key[32], TwofishKey256& ctx) {
         ctx.K[2 * i] = A + B;
         ctx.K[2 * i + 1] = rotl32(A + 2u * B, 9);
     }
+
+    const uint8_t s3_0 = static_cast<uint8_t>(S[3]);
+    const uint8_t s3_1 = static_cast<uint8_t>(S[3] >> 8);
+    const uint8_t s3_2 = static_cast<uint8_t>(S[3] >> 16);
+    const uint8_t s3_3 = static_cast<uint8_t>(S[3] >> 24);
+    const uint8_t s2_0 = static_cast<uint8_t>(S[2]);
+    const uint8_t s2_1 = static_cast<uint8_t>(S[2] >> 8);
+    const uint8_t s2_2 = static_cast<uint8_t>(S[2] >> 16);
+    const uint8_t s2_3 = static_cast<uint8_t>(S[2] >> 24);
+    const uint8_t s1_0 = static_cast<uint8_t>(S[1]);
+    const uint8_t s1_1 = static_cast<uint8_t>(S[1] >> 8);
+    const uint8_t s1_2 = static_cast<uint8_t>(S[1] >> 16);
+    const uint8_t s1_3 = static_cast<uint8_t>(S[1] >> 24);
+    const uint8_t s0_0 = static_cast<uint8_t>(S[0]);
+    const uint8_t s0_1 = static_cast<uint8_t>(S[0] >> 8);
+    const uint8_t s0_2 = static_cast<uint8_t>(S[0] >> 16);
+    const uint8_t s0_3 = static_cast<uint8_t>(S[0] >> 24);
+
+    for (int b = 0; b < 256; ++b) {
+        ctx.qf[0][b] = tbl.mds[0][tbl.q1[tbl.q0[tbl.q0[tbl.q1[tbl.q1[b] ^ s3_0] ^ s2_0] ^ s1_0] ^ s0_0]];
+        ctx.qf[1][b] = tbl.mds[1][tbl.q0[tbl.q0[tbl.q1[tbl.q1[tbl.q0[b] ^ s3_1] ^ s2_1] ^ s1_1] ^ s0_1]];
+        ctx.qf[2][b] = tbl.mds[2][tbl.q1[tbl.q1[tbl.q0[tbl.q0[tbl.q0[b] ^ s3_2] ^ s2_2] ^ s1_2] ^ s0_2]];
+        ctx.qf[3][b] = tbl.mds[3][tbl.q0[tbl.q1[tbl.q1[tbl.q0[tbl.q1[b] ^ s3_3] ^ s2_3] ^ s1_3] ^ s0_3]];
+    }
+
     scrubLocal(Me, sizeof(Me));
     scrubLocal(Mo, sizeof(Mo));
+    scrubLocal(S, sizeof(S));
 }
 
+inline uint32_t tfG(const TwofishKey256& ctx, uint32_t x) {
+    return ctx.qf[0][x & 0xFFu] ^
+           ctx.qf[1][(x >> 8) & 0xFFu] ^
+           ctx.qf[2][(x >> 16) & 0xFFu] ^
+           ctx.qf[3][(x >> 24) & 0xFFu];
+}
+
+inline uint32_t tfGRol8(const TwofishKey256& ctx, uint32_t x) {
+    return ctx.qf[0][(x >> 24) & 0xFFu] ^
+           ctx.qf[1][x & 0xFFu] ^
+           ctx.qf[2][(x >> 8) & 0xFFu] ^
+           ctx.qf[3][(x >> 16) & 0xFFu];
+}
+
+void twofishEncryptBlockScheduled(const TwofishKey256& ctx, const uint8_t in[16], uint8_t out[16]) {
+    uint32_t R0 = rdLe32(in + 0) ^ ctx.K[0];
+    uint32_t R1 = rdLe32(in + 4) ^ ctx.K[1];
+    uint32_t R2 = rdLe32(in + 8) ^ ctx.K[2];
+    uint32_t R3 = rdLe32(in + 12) ^ ctx.K[3];
+    for (int r = 0; r < 16; ++r) {
+        const uint32_t t0 = tfG(ctx, R0);
+        const uint32_t t1 = tfGRol8(ctx, R1);
+        const uint32_t f0 = t0 + t1 + ctx.K[2 * r + 8];
+        const uint32_t f1 = t0 + 2u * t1 + ctx.K[2 * r + 9];
+        const uint32_t n2 = rotr32(R2 ^ f0, 1);
+        const uint32_t n3 = rotl32(R3, 1) ^ f1;
+        R2 = R0;
+        R3 = R1;
+        R0 = n2;
+        R1 = n3;
+    }
+    wrLe32(out + 0, R2 ^ ctx.K[4]);
+    wrLe32(out + 4, R3 ^ ctx.K[5]);
+    wrLe32(out + 8, R0 ^ ctx.K[6]);
+    wrLe32(out + 12, R1 ^ ctx.K[7]);
+}
+
+void twofishDecryptBlockScheduled(const TwofishKey256& ctx, const uint8_t in[16], uint8_t out[16]) {
+    uint32_t R2 = rdLe32(in + 0) ^ ctx.K[4];
+    uint32_t R3 = rdLe32(in + 4) ^ ctx.K[5];
+    uint32_t R0 = rdLe32(in + 8) ^ ctx.K[6];
+    uint32_t R1 = rdLe32(in + 12) ^ ctx.K[7];
+    for (int r = 15; r >= 0; --r) {
+        const uint32_t t0 = tfG(ctx, R2);
+        const uint32_t t1 = tfGRol8(ctx, R3);
+        const uint32_t f0 = t0 + t1 + ctx.K[2 * r + 8];
+        const uint32_t f1 = t0 + 2u * t1 + ctx.K[2 * r + 9];
+        const uint32_t prev2 = rotl32(R0, 1) ^ f0;
+        const uint32_t prev3 = rotr32(R1 ^ f1, 1);
+        R0 = R2;
+        R1 = R3;
+        R2 = prev2;
+        R3 = prev3;
+    }
+    wrLe32(out + 0, R0 ^ ctx.K[0]);
+    wrLe32(out + 4, R1 ^ ctx.K[1]);
+    wrLe32(out + 8, R2 ^ ctx.K[2]);
+    wrLe32(out + 12, R3 ^ ctx.K[3]);
+}
+
+struct CamelliaXtsKey256 {
+    mbedtls_camellia_context encData{};
+    mbedtls_camellia_context decData{};
+    mbedtls_camellia_context encTweak{};
+    bool initialized = false;
+
+    CamelliaXtsKey256() {
+        mbedtls_camellia_init(&encData);
+        mbedtls_camellia_init(&decData);
+        mbedtls_camellia_init(&encTweak);
+    }
+    ~CamelliaXtsKey256() { clear(); }
+    CamelliaXtsKey256(const CamelliaXtsKey256&) = delete;
+    CamelliaXtsKey256& operator=(const CamelliaXtsKey256&) = delete;
+
+    bool init(const uint8_t dataKey[32], const uint8_t tweakKey[32]) {
+        clear();
+        mbedtls_camellia_init(&encData);
+        mbedtls_camellia_init(&decData);
+        mbedtls_camellia_init(&encTweak);
+        if (mbedtls_camellia_setkey_enc(&encData, dataKey, 256) != 0 ||
+            mbedtls_camellia_setkey_dec(&decData, dataKey, 256) != 0 ||
+            mbedtls_camellia_setkey_enc(&encTweak, tweakKey, 256) != 0) {
+            clear();
+            return false;
+        }
+        initialized = true;
+        return true;
+    }
+    void clear() {
+        mbedtls_camellia_free(&encData);
+        mbedtls_camellia_free(&decData);
+        mbedtls_camellia_free(&encTweak);
+        initialized = false;
+    }
+};
+
 // ============================================================================
-// XTS-GF(2^128) helper for arbitrary 128-bit block cipher
+// XTS-GF(2^128) helper for arbitrary pre-scheduled 128-bit block cipher
 // ============================================================================
 
 inline void xtsMulAlpha(uint8_t t[16]) {
-    uint8_t carry = 0;
-    for (int i = 0; i < 16; ++i) {
-        const uint8_t next = static_cast<uint8_t>(t[i] >> 7);
-        t[i] = static_cast<uint8_t>((t[i] << 1) | carry);
-        carry = next;
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 8; ++i) {
+        lo |= static_cast<uint64_t>(t[i]) << (8 * i);
+        hi |= static_cast<uint64_t>(t[8 + i]) << (8 * i);
     }
-    if (carry) t[0] ^= 0x87u;
+    const uint64_t carryLo = lo >> 63;
+    const uint64_t carryHi = hi >> 63;
+    lo = (lo << 1) ^ (carryHi ? 0x87ULL : 0ULL);
+    hi = (hi << 1) | carryLo;
+    for (int i = 0; i < 8; ++i) {
+        t[i] = static_cast<uint8_t>(lo >> (8 * i));
+        t[8 + i] = static_cast<uint8_t>(hi >> (8 * i));
+    }
 }
 
-template <typename EncBlockFn, typename CryptBlockFn>
-void xtsGenericCryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
-                            uint32_t cipherBlock, const uint8_t* in, uint8_t* out,
-                            size_t len, EncBlockFn encTweak, CryptBlockFn cryptData) {
-    if (!key || !tweak || !in || !out || len == 0 || (len % 16) != 0) return;
+template <typename EncTweakFn, typename CryptDataFn>
+void xtsScheduledCryptAtBlock(const uint8_t tweak[16], uint32_t cipherBlock,
+                              const uint8_t* in, uint8_t* out, size_t len,
+                              EncTweakFn encTweak, CryptDataFn cryptData) {
+    if (!tweak || !in || !out || len == 0 || (len % 16) != 0) return;
     uint8_t T[16]{};
-    encTweak(key + 32, tweak, T);
+    encTweak(tweak, T);
     for (uint32_t b = 0; b < cipherBlock; ++b) xtsMulAlpha(T);
 
     uint8_t tmp[16]{};
     for (size_t off = 0; off < len; off += 16) {
         for (int i = 0; i < 16; ++i) tmp[i] = static_cast<uint8_t>(in[off + i] ^ T[i]);
-        cryptData(key, tmp, tmp);
+        cryptData(tmp, tmp);
         for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(tmp[i] ^ T[i]);
         xtsMulAlpha(T);
     }
     scrubLocal(T, sizeof(T));
     scrubLocal(tmp, sizeof(tmp));
+}
+
+// Official VeraCrypt Common/Crypto.c EncryptionAlgorithms[] stage ordering
+// (0=AES, 1=Serpent, 2=Twofish, 3=Camellia):
+// A-B-C encrypts E(P) = A(B(C(P))) where innermost stage uses key+0,
+// middle uses key+32, outermost uses key+(count-1)*32.
+int veraCryptCascadeStages(VeraCryptCipher cipher, int stages[3]) {
+    switch (cipher) {
+        case VeraCryptCipher::Aes:               stages[0] = 0; return 1;
+        case VeraCryptCipher::Serpent:           stages[0] = 1; return 1;
+        case VeraCryptCipher::Twofish:           stages[0] = 2; return 1;
+        case VeraCryptCipher::Camellia:          stages[0] = 3; return 1;
+        case VeraCryptCipher::AesTwofish:        stages[0] = 2; stages[1] = 0; return 2;
+        case VeraCryptCipher::SerpentAes:        stages[0] = 0; stages[1] = 1; return 2;
+        case VeraCryptCipher::TwofishSerpent:    stages[0] = 1; stages[1] = 2; return 2;
+        case VeraCryptCipher::CamelliaSerpent:   stages[0] = 1; stages[1] = 3; return 2;
+        case VeraCryptCipher::AesTwofishSerpent: stages[0] = 1; stages[1] = 2; stages[2] = 0; return 3;
+        case VeraCryptCipher::SerpentTwofishAes: stages[0] = 0; stages[1] = 2; stages[2] = 1; return 3;
+    }
+    stages[0] = 0;
+    return 1;
 }
 
 // ============================================================================
@@ -488,122 +1063,70 @@ void hmacWhirlpool(const uint8_t* key, size_t keyLen,
 } // namespace
 
 void serpent256EncryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
-    uint32_t subkeys[33][4];
-    serpentKeySchedule256(key, subkeys);
-    uint32_t x0 = rdLe32(in + 0);
-    uint32_t x1 = rdLe32(in + 4);
-    uint32_t x2 = rdLe32(in + 8);
-    uint32_t x3 = rdLe32(in + 12);
-    for (int r = 0; r < 31; ++r) {
-        x0 ^= subkeys[r][0]; x1 ^= subkeys[r][1]; x2 ^= subkeys[r][2]; x3 ^= subkeys[r][3];
-        applySerpentSbox(r & 7, x0, x1, x2, x3, false);
-        serpentLinearTransform(x0, x1, x2, x3);
-    }
-    x0 ^= subkeys[31][0]; x1 ^= subkeys[31][1]; x2 ^= subkeys[31][2]; x3 ^= subkeys[31][3];
-    applySerpentSbox(7, x0, x1, x2, x3, false);
-    x0 ^= subkeys[32][0]; x1 ^= subkeys[32][1]; x2 ^= subkeys[32][2]; x3 ^= subkeys[32][3];
-    wrLe32(out + 0, x0);
-    wrLe32(out + 4, x1);
-    wrLe32(out + 8, x2);
-    wrLe32(out + 12, x3);
-    scrubLocal(subkeys, sizeof(subkeys));
+    SerpentKey256 ks;
+    serpentKeySchedule256(key, ks);
+    serpentEncryptBlockScheduled(ks, in, out);
+    scrubLocal(&ks, sizeof(ks));
 }
 
 void serpent256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
-    uint32_t subkeys[33][4];
-    serpentKeySchedule256(key, subkeys);
-    uint32_t x0 = rdLe32(in + 0) ^ subkeys[32][0];
-    uint32_t x1 = rdLe32(in + 4) ^ subkeys[32][1];
-    uint32_t x2 = rdLe32(in + 8) ^ subkeys[32][2];
-    uint32_t x3 = rdLe32(in + 12) ^ subkeys[32][3];
-    applySerpentSbox(7, x0, x1, x2, x3, true);
-    x0 ^= subkeys[31][0]; x1 ^= subkeys[31][1]; x2 ^= subkeys[31][2]; x3 ^= subkeys[31][3];
-    for (int r = 30; r >= 0; --r) {
-        serpentInvLinearTransform(x0, x1, x2, x3);
-        applySerpentSbox(r & 7, x0, x1, x2, x3, true);
-        x0 ^= subkeys[r][0]; x1 ^= subkeys[r][1]; x2 ^= subkeys[r][2]; x3 ^= subkeys[r][3];
-    }
-    wrLe32(out + 0, x0);
-    wrLe32(out + 4, x1);
-    wrLe32(out + 8, x2);
-    wrLe32(out + 12, x3);
-    scrubLocal(subkeys, sizeof(subkeys));
+    SerpentKey256 ks;
+    serpentKeySchedule256(key, ks);
+    serpentDecryptBlockScheduled(ks, in, out);
+    scrubLocal(&ks, sizeof(ks));
 }
 
 void twofish256EncryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
     TwofishKey256 ctx;
     twofishInit256(key, ctx);
-    uint32_t R0 = rdLe32(in + 0) ^ ctx.K[0];
-    uint32_t R1 = rdLe32(in + 4) ^ ctx.K[1];
-    uint32_t R2 = rdLe32(in + 8) ^ ctx.K[2];
-    uint32_t R3 = rdLe32(in + 12) ^ ctx.K[3];
-    for (int r = 0; r < 16; ++r) {
-        const uint32_t t0 = tfH256(R0, ctx.S);
-        const uint32_t t1 = tfH256(rotl32(R1, 8), ctx.S);
-        const uint32_t f0 = t0 + t1 + ctx.K[2 * r + 8];
-        const uint32_t f1 = t0 + 2u * t1 + ctx.K[2 * r + 9];
-        const uint32_t n2 = rotr32(R2 ^ f0, 1);
-        const uint32_t n3 = rotl32(R3, 1) ^ f1;
-        R2 = R0;
-        R3 = R1;
-        R0 = n2;
-        R1 = n3;
-    }
-    // Undo last swap + output whitening
-    wrLe32(out + 0, R2 ^ ctx.K[4]);
-    wrLe32(out + 4, R3 ^ ctx.K[5]);
-    wrLe32(out + 8, R0 ^ ctx.K[6]);
-    wrLe32(out + 12, R1 ^ ctx.K[7]);
+    twofishEncryptBlockScheduled(ctx, in, out);
     scrubLocal(&ctx, sizeof(ctx));
 }
 
 void twofish256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out[16]) {
     TwofishKey256 ctx;
     twofishInit256(key, ctx);
-    uint32_t R2 = rdLe32(in + 0) ^ ctx.K[4];
-    uint32_t R3 = rdLe32(in + 4) ^ ctx.K[5];
-    uint32_t R0 = rdLe32(in + 8) ^ ctx.K[6];
-    uint32_t R1 = rdLe32(in + 12) ^ ctx.K[7];
-    for (int r = 15; r >= 0; --r) {
-        const uint32_t t0 = tfH256(R2, ctx.S);
-        const uint32_t t1 = tfH256(rotl32(R3, 8), ctx.S);
-        const uint32_t f0 = t0 + t1 + ctx.K[2 * r + 8];
-        const uint32_t f1 = t0 + 2u * t1 + ctx.K[2 * r + 9];
-        const uint32_t prev2 = rotl32(R0, 1) ^ f0;
-        const uint32_t prev3 = rotr32(R1 ^ f1, 1);
-        R0 = R2;
-        R1 = R3;
-        R2 = prev2;
-        R3 = prev3;
-    }
-    wrLe32(out + 0, R0 ^ ctx.K[0]);
-    wrLe32(out + 4, R1 ^ ctx.K[1]);
-    wrLe32(out + 8, R2 ^ ctx.K[2]);
-    wrLe32(out + 12, R3 ^ ctx.K[3]);
+    twofishDecryptBlockScheduled(ctx, in, out);
     scrubLocal(&ctx, sizeof(ctx));
 }
 
 void xtsSerpent256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
                                uint32_t cipherBlock, const uint8_t* in, uint8_t* out,
                                size_t len, bool encrypt) {
+    if (!key || !tweak || !in || !out || len == 0 || (len % 16) != 0) return;
+    SerpentXtsKey256 ks;
+    serpentKeySchedule256(key, ks.dataKey);
+    serpentKeySchedule256(key + 32, ks.tweakKey);
     if (encrypt) {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               serpent256EncryptBlock, serpent256EncryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.tweakKey, src, dst); },
+            [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.dataKey, src, dst); });
     } else {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               serpent256EncryptBlock, serpent256DecryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.tweakKey, src, dst); },
+            [&](const uint8_t src[16], uint8_t dst[16]) { serpentDecryptBlockScheduled(ks.dataKey, src, dst); });
     }
 }
 
 void xtsTwofish256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
                                uint32_t cipherBlock, const uint8_t* in, uint8_t* out,
                                size_t len, bool encrypt) {
+    if (!key || !tweak || !in || !out || len == 0 || (len % 16) != 0) return;
+    TwofishXtsKey256 ks;
+    twofishInit256(key, ks.dataKey);
+    twofishInit256(key + 32, ks.tweakKey);
     if (encrypt) {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               twofish256EncryptBlock, twofish256EncryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.tweakKey, src, dst); },
+            [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.dataKey, src, dst); });
     } else {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               twofish256EncryptBlock, twofish256DecryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.tweakKey, src, dst); },
+            [&](const uint8_t src[16], uint8_t dst[16]) { twofishDecryptBlockScheduled(ks.dataKey, src, dst); });
     }
 }
 
@@ -626,13 +1149,187 @@ void camellia256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_
 void xtsCamellia256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
                                 uint32_t cipherBlock, const uint8_t* in, uint8_t* out,
                                 size_t len, bool encrypt) {
+    if (!key || !tweak || !in || !out || len == 0 || (len % 16) != 0) return;
+    CamelliaXtsKey256 ks;
+    if (!ks.init(key, key + 32)) return;
     if (encrypt) {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               camellia256EncryptBlock, camellia256EncryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) {
+                mbedtls_camellia_crypt_ecb(&ks.encTweak, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+            },
+            [&](const uint8_t src[16], uint8_t dst[16]) {
+                mbedtls_camellia_crypt_ecb(&ks.encData, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+            });
     } else {
-        xtsGenericCryptAtBlock(key, tweak, cipherBlock, in, out, len,
-                               camellia256EncryptBlock, camellia256DecryptBlock);
+        xtsScheduledCryptAtBlock(
+            tweak, cipherBlock, in, out, len,
+            [&](const uint8_t src[16], uint8_t dst[16]) {
+                mbedtls_camellia_crypt_ecb(&ks.encTweak, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+            },
+            [&](const uint8_t src[16], uint8_t dst[16]) {
+                mbedtls_camellia_crypt_ecb(&ks.decData, MBEDTLS_CAMELLIA_DECRYPT, src, dst);
+            });
     }
+}
+
+struct VeraCryptXtsSchedule::Impl {
+    int count = 0;
+    int stages[3]{};
+    std::unique_ptr<AesXtsSchedule> aes[3];
+    std::unique_ptr<SerpentXtsKey256> serpent[3];
+    std::unique_ptr<TwofishXtsKey256> twofish[3];
+    std::unique_ptr<CamelliaXtsKey256> camellia[3];
+
+    void clear() {
+        for (int i = 0; i < 3; ++i) {
+            aes[i].reset();
+            serpent[i].reset();
+            twofish[i].reset();
+            camellia[i].reset();
+            stages[i] = 0;
+        }
+        count = 0;
+    }
+
+    ~Impl() { clear(); }
+};
+
+VeraCryptXtsSchedule::VeraCryptXtsSchedule() = default;
+VeraCryptXtsSchedule::~VeraCryptXtsSchedule() = default;
+VeraCryptXtsSchedule::VeraCryptXtsSchedule(VeraCryptXtsSchedule&&) noexcept = default;
+VeraCryptXtsSchedule& VeraCryptXtsSchedule::operator=(VeraCryptXtsSchedule&&) noexcept = default;
+
+bool VeraCryptXtsSchedule::init(VeraCryptCipher cipher, const uint8_t* key, size_t keyLen) {
+    clear();
+    const size_t need = veraCryptKeyBytes(cipher);
+    if (!key || keyLen < need) return false;
+
+    auto next = std::make_unique<Impl>();
+    next->count = veraCryptCascadeStages(cipher, next->stages);
+    const size_t half = static_cast<size_t>(next->count) * 32u;
+
+    for (int s = 0; s < next->count; ++s) {
+        const size_t keyOff = static_cast<size_t>(s) * 32u;
+        const uint8_t* k1 = key + keyOff;
+        const uint8_t* k2 = key + half + keyOff;
+        const int kind = next->stages[s];
+        if (kind == 0) {
+            uint8_t pair[64];
+            std::memcpy(pair, k1, 32);
+            std::memcpy(pair + 32, k2, 32);
+            auto sched = std::make_unique<AesXtsSchedule>();
+            const bool ok = sched->init(pair, 64, true);
+            scrubLocal(pair, sizeof(pair));
+            if (!ok) return false;
+            next->aes[s] = std::move(sched);
+        } else if (kind == 1) {
+            auto ks = std::make_unique<SerpentXtsKey256>();
+            serpentKeySchedule256(k1, ks->dataKey);
+            serpentKeySchedule256(k2, ks->tweakKey);
+            next->serpent[s] = std::move(ks);
+        } else if (kind == 2) {
+            auto ks = std::make_unique<TwofishXtsKey256>();
+            twofishInit256(k1, ks->dataKey);
+            twofishInit256(k2, ks->tweakKey);
+            next->twofish[s] = std::move(ks);
+        } else {
+            auto ks = std::make_unique<CamelliaXtsKey256>();
+            if (!ks->init(k1, k2)) return false;
+            next->camellia[s] = std::move(ks);
+        }
+    }
+    impl_ = std::move(next);
+    return true;
+}
+
+void VeraCryptXtsSchedule::clear() {
+    if (impl_) {
+        impl_->clear();
+        impl_.reset();
+    }
+}
+
+bool VeraCryptXtsSchedule::valid() const {
+    return impl_ && impl_->count > 0;
+}
+
+bool VeraCryptXtsSchedule::cryptAtBlock(const uint8_t tweak[16], uint32_t cipherBlock,
+                                        const uint8_t* in, uint8_t* out, size_t len, bool encrypt) const {
+    if (!valid() || !tweak || !in || !out || len == 0 || (len % 16) != 0) return false;
+    if (in != out) std::memcpy(out, in, len);
+
+    auto runStage = [&](int s, bool enc) -> bool {
+        const int kind = impl_->stages[s];
+        if (kind == 0) {
+            return impl_->aes[s] && impl_->aes[s]->cryptAtBlock(tweak, cipherBlock, out, out, len, enc);
+        }
+        if (kind == 1) {
+            if (!impl_->serpent[s]) return false;
+            const auto& ks = *impl_->serpent[s];
+            if (enc) {
+                xtsScheduledCryptAtBlock(
+                    tweak, cipherBlock, out, out, len,
+                    [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.tweakKey, src, dst); },
+                    [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.dataKey, src, dst); });
+            } else {
+                xtsScheduledCryptAtBlock(
+                    tweak, cipherBlock, out, out, len,
+                    [&](const uint8_t src[16], uint8_t dst[16]) { serpentEncryptBlockScheduled(ks.tweakKey, src, dst); },
+                    [&](const uint8_t src[16], uint8_t dst[16]) { serpentDecryptBlockScheduled(ks.dataKey, src, dst); });
+            }
+            return true;
+        }
+        if (kind == 2) {
+            if (!impl_->twofish[s]) return false;
+            const auto& ks = *impl_->twofish[s];
+            if (enc) {
+                xtsScheduledCryptAtBlock(
+                    tweak, cipherBlock, out, out, len,
+                    [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.tweakKey, src, dst); },
+                    [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.dataKey, src, dst); });
+            } else {
+                xtsScheduledCryptAtBlock(
+                    tweak, cipherBlock, out, out, len,
+                    [&](const uint8_t src[16], uint8_t dst[16]) { twofishEncryptBlockScheduled(ks.tweakKey, src, dst); },
+                    [&](const uint8_t src[16], uint8_t dst[16]) { twofishDecryptBlockScheduled(ks.dataKey, src, dst); });
+            }
+            return true;
+        }
+        if (!impl_->camellia[s]) return false;
+        auto& ks = *impl_->camellia[s];
+        if (enc) {
+            xtsScheduledCryptAtBlock(
+                tweak, cipherBlock, out, out, len,
+                [&](const uint8_t src[16], uint8_t dst[16]) {
+                    mbedtls_camellia_crypt_ecb(&ks.encTweak, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+                },
+                [&](const uint8_t src[16], uint8_t dst[16]) {
+                    mbedtls_camellia_crypt_ecb(&ks.encData, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+                });
+        } else {
+            xtsScheduledCryptAtBlock(
+                tweak, cipherBlock, out, out, len,
+                [&](const uint8_t src[16], uint8_t dst[16]) {
+                    mbedtls_camellia_crypt_ecb(&ks.encTweak, MBEDTLS_CAMELLIA_ENCRYPT, src, dst);
+                },
+                [&](const uint8_t src[16], uint8_t dst[16]) {
+                    mbedtls_camellia_crypt_ecb(&ks.decData, MBEDTLS_CAMELLIA_DECRYPT, src, dst);
+                });
+        }
+        return true;
+    };
+
+    if (encrypt) {
+        for (int s = 0; s < impl_->count; ++s) {
+            if (!runStage(s, true)) return false;
+        }
+    } else {
+        for (int s = impl_->count - 1; s >= 0; --s) {
+            if (!runStage(s, false)) return false;
+        }
+    }
+    return true;
 }
 
 bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t keyLen,
@@ -658,35 +1355,20 @@ bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t
         scrubLocal(pair, sizeof(pair));
     };
 
-    // VeraCrypt cipher-cascade ordering (0=AES, 1=Serpent, 2=Twofish, 3=Camellia):
-    // Each cascade specifies stages in encrypt order (innermost first); decrypt runs reverse.
     int stages[3]{};
-    int count = 1;
-    switch (cipher) {
-        case VeraCryptCipher::Aes:               stages[0] = 0; count = 1; break;
-        case VeraCryptCipher::Serpent:           stages[0] = 1; count = 1; break;
-        case VeraCryptCipher::Twofish:           stages[0] = 2; count = 1; break;
-        case VeraCryptCipher::Camellia:          stages[0] = 3; count = 1; break;
-        case VeraCryptCipher::AesTwofish:        stages[0] = 0; stages[1] = 2; count = 2; break;
-        case VeraCryptCipher::SerpentAes:        stages[0] = 1; stages[1] = 0; count = 2; break;
-        case VeraCryptCipher::TwofishSerpent:    stages[0] = 2; stages[1] = 1; count = 2; break;
-        case VeraCryptCipher::CamelliaSerpent:   stages[0] = 3; stages[1] = 1; count = 2; break;
-        case VeraCryptCipher::AesTwofishSerpent: stages[0] = 0; stages[1] = 2; stages[2] = 1; count = 3; break;
-        case VeraCryptCipher::SerpentTwofishAes: stages[0] = 1; stages[1] = 2; stages[2] = 0; count = 3; break;
-    }
-
+    const int count = veraCryptCascadeStages(cipher, stages);
     const size_t half = static_cast<size_t>(count) * 32u;
     if (in != out) std::memcpy(out, in, len);
     if (encrypt) {
         for (int s = 0; s < count; ++s) {
-            // VeraCrypt key layout: primary keys for stages are stored in reverse-encrypt order
-            // (outermost stage at offset 0), matching VeraCrypt VolumeHeader.c / Crypto.c.
-            const size_t keyOff = static_cast<size_t>(count - 1 - s) * 32u;
+            // Official VeraCrypt Common/Crypto.c (EAInit):
+            // innermost stage (s=0) uses key+0, middle uses key+32, outermost uses key+(count-1)*32.
+            const size_t keyOff = static_cast<size_t>(s) * 32u;
             runSingle(stages[s], key + keyOff, key + half + keyOff, out, out, true);
         }
     } else {
         for (int s = count - 1; s >= 0; --s) {
-            const size_t keyOff = static_cast<size_t>(count - 1 - s) * 32u;
+            const size_t keyOff = static_cast<size_t>(s) * 32u;
             runSingle(stages[s], key + keyOff, key + half + keyOff, out, out, false);
         }
     }

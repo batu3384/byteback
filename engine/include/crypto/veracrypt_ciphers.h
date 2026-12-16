@@ -2,22 +2,25 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace byteback {
 namespace crypto {
 
 // VeraCrypt cipher suite identifiers (single ciphers and 2-/3-cipher XTS cascades).
+// Matches official VeraCrypt Common/Crypto.c: A-B-C encrypts E(P) = A(B(C(P))),
+// with innermost stage keyed at key+0, middle at key+32, outermost at key+(count-1)*32.
 enum class VeraCryptCipher : uint8_t {
     Aes = 0,               // 64-byte XTS key (32 data + 32 tweak)
     Serpent = 1,           // 64-byte XTS key
     Twofish = 2,           // 64-byte XTS key
-    AesTwofish = 3,        // 128-byte XTS key (encrypt: Twofish(AES(x)))
-    SerpentAes = 4,        // 128-byte XTS key (encrypt: AES(Serpent(x)))
-    TwofishSerpent = 5,    // 128-byte XTS key (encrypt: Serpent(Twofish(x)))
-    AesTwofishSerpent = 6, // 192-byte XTS key (encrypt: Serpent(Twofish(AES(x))))
-    SerpentTwofishAes = 7, // 192-byte XTS key (encrypt: AES(Twofish(Serpent(x))))
+    AesTwofish = 3,        // 128-byte XTS key (encrypt: AES(Twofish(x)))
+    SerpentAes = 4,        // 128-byte XTS key (encrypt: Serpent(AES(x)))
+    TwofishSerpent = 5,    // 128-byte XTS key (encrypt: Twofish(Serpent(x)))
+    AesTwofishSerpent = 6, // 192-byte XTS key (encrypt: AES(Twofish(Serpent(x))))
+    SerpentTwofishAes = 7, // 192-byte XTS key (encrypt: Serpent(Twofish(AES(x))))
     Camellia = 8,          // 64-byte XTS key (RFC 3713 Camellia-256)
-    CamelliaSerpent = 9,   // 128-byte XTS key (encrypt: Serpent(Camellia(x)))
+    CamelliaSerpent = 9,   // 128-byte XTS key (encrypt: Camellia(Serpent(x)))
 };
 
 // Required XTS key length (primary + secondary keys) in bytes for a VeraCrypt cipher suite.
@@ -71,6 +74,29 @@ void xtsCamellia256CryptAtBlock(const uint8_t key[64], const uint8_t tweak[16],
 bool veraCryptXtsCryptAtBlock(VeraCryptCipher cipher, const uint8_t* key, size_t keyLen,
                               const uint8_t tweak[16], uint32_t cipherBlock,
                               const uint8_t* in, uint8_t* out, size_t len, bool encrypt);
+
+// Pre-expanded persistent VeraCrypt XTS cipher/cascade schedule (avoids per-block and
+// per-sector key expansion across AES, Serpent, Twofish, Camellia, and 2-/3-cipher cascades).
+// Destructor scrubs all expanded key schedules.
+class VeraCryptXtsSchedule {
+public:
+    VeraCryptXtsSchedule();
+    ~VeraCryptXtsSchedule();
+    VeraCryptXtsSchedule(const VeraCryptXtsSchedule&) = delete;
+    VeraCryptXtsSchedule& operator=(const VeraCryptXtsSchedule&) = delete;
+    VeraCryptXtsSchedule(VeraCryptXtsSchedule&&) noexcept;
+    VeraCryptXtsSchedule& operator=(VeraCryptXtsSchedule&&) noexcept;
+
+    bool init(VeraCryptCipher cipher, const uint8_t* key, size_t keyLen);
+    void clear();
+    bool valid() const;
+    bool cryptAtBlock(const uint8_t tweak[16], uint32_t cipherBlock,
+                      const uint8_t* in, uint8_t* out, size_t len, bool encrypt) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Whirlpool-512 (ISO/IEC 10118-3) and PBKDF2-HMAC-Whirlpool for VeraCrypt header KDF.
 void whirlpool512(const uint8_t* data, size_t len, uint8_t out[64]);

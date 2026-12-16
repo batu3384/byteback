@@ -685,3 +685,266 @@ TEST(BitLockerRaidDetect, DetectsBitLockerInsideRaid0Source) {
     std::filesystem::remove(p1, ec);
     EXPECT_EQ(kind, BB_ENCRYPTION_BITLOCKER);
 }
+
+TEST(BitLockerCbcElephant, Ferguson0x80SectorKeyReferenceVector) {
+    // Independently verify Niels Ferguson (2006) / dm-crypt crypt_iv_elephant / libbde / dislocker
+    // sector-key derivation: e0 = LE64(byteOffset) || 0^64, e1 = e0 with e1[15] = 0x80.
+    uint8_t fvek[64];
+    for (size_t i = 0; i < 64; ++i) fvek[i] = static_cast<uint8_t>(0x10u + i * 3u);
+    std::vector<uint8_t> plain(512);
+    for (size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<uint8_t>(0xA5u ^ (i & 0xFFu));
+
+    const uint64_t sectorOffset = 4096ull;
+    std::vector<uint8_t> got(512, 0);
+    ASSERT_TRUE(crypto::bitlockerCbcSectorCrypt(
+        fvek, sizeof(fvek), 32, true, sectorOffset, plain.data(), got.data(), plain.size(), true));
+
+    auto refEncrypt = [&](uint8_t e1Byte15) {
+        uint8_t e0[16]{};
+        for (int i = 0; i < 8; ++i) e0[i] = static_cast<uint8_t>(sectorOffset >> (8 * i));
+        uint8_t e1[16]{};
+        std::memcpy(e1, e0, 16);
+        e1[15] = e1Byte15;
+
+        uint8_t iv[16]{};
+        crypto::aes256EncryptBlock(fvek, e0, iv);
+        uint8_t ks[32]{};
+        crypto::aes256EncryptBlock(fvek + 32, e0, ks);
+        crypto::aes256EncryptBlock(fvek + 32, e1, ks + 16);
+
+        std::vector<uint8_t> buf = plain;
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] ^= ks[i & 31u];
+        crypto::bitlockerElephantDiffuse(buf.data(), buf.size(), true);
+        EXPECT_TRUE(crypto::aesCbcCrypt(fvek, 32, iv, buf.data(), buf.data(), buf.size(), true));
+        return buf;
+    };
+
+    const auto expected0x80 = refEncrypt(0x80u);
+    const auto legacyBug0x1F = refEncrypt(0x1Fu);
+    EXPECT_EQ(got, expected0x80);
+    EXPECT_NE(got, legacyBug0x1F);
+
+    std::vector<uint8_t> back(512, 0);
+    ASSERT_TRUE(crypto::bitlockerCbcSectorCrypt(
+        fvek, sizeof(fvek), 32, true, sectorOffset, got.data(), back.data(), got.size(), false));
+    EXPECT_EQ(back, plain);
+}
+
+TEST(BitLockerPassword, PortableUtf8TurkishAndSurrogatePairKdf) {
+    // Verify portable RFC 3629 UTF-8 -> UTF-16LE encoding across ASCII, 2-byte Turkish
+    // diacritics (U+011F..U+00C7), 3-byte Euro sign (U+20AC), and 4-byte surrogate pair (U+1F510).
+    const std::string utf8Pwd =
+        "A"
+        "\xC4\x9F\xC3\xBC\xC5\x9F\xC4\xB1\xC3\xB6\xC3\xA7"
+        "\xC4\x9E\xC3\x9C\xC5\x9E\xC4\xB0\xC3\x96\xC3\x87"
+        "\xE2\x82\xAC"
+        "\xF0\x9F\x94\x90";
+    const uint16_t expectedCodeUnits[] = {
+        0x0041u,
+        0x011Fu, 0x00FCu, 0x015Fu, 0x0131u, 0x00F6u, 0x00E7u,
+        0x011Eu, 0x00DCu, 0x015Eu, 0x0130u, 0x00D6u, 0x00C7u,
+        0x20ACu,
+        0xD83Du, 0xDD10u,
+    };
+    std::vector<uint8_t> utf16le;
+    for (uint16_t u : expectedCodeUnits) {
+        utf16le.push_back(static_cast<uint8_t>(u & 0xFFu));
+        utf16le.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    }
+
+    const uint8_t salt[16] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10
+    };
+    uint8_t got[32]{};
+    deriveBitLockerPasswordKey(utf8Pwd, salt, got);
+
+    uint8_t initHash[32]{};
+    crypto::sha256(utf16le.data(), utf16le.size(), initHash);
+    crypto::sha256(initHash, sizeof(initHash), initHash);
+    struct StretchBlock {
+        uint8_t lastSha256[32];
+        uint8_t initialSha256[32];
+        uint8_t salt[16];
+        uint64_t count;
+    } blk{};
+    std::memcpy(blk.initialSha256, initHash, 32);
+    std::memcpy(blk.salt, salt, 16);
+    for (uint64_t it = 0; it < 0x100000ull; ++it) {
+        blk.count = it;
+        crypto::sha256(reinterpret_cast<const uint8_t*>(&blk), sizeof(blk), blk.lastSha256);
+    }
+    EXPECT_EQ(std::memcmp(got, blk.lastSha256, 32), 0);
+}
+
+TEST(BitLocker4Kn, RawImage512ReaderUnlocks4096ByteBpbVolume) {
+    // Raw .dd image reports 512-byte sectors on DiskReader, while BitLocker boot BPB
+    // declares 4096 bytes/sector (4Kn). Both entry 0x0007 and volume XTS units use 4096B.
+    uint8_t vmk[32], fvek[64], nonce[12];
+    for (int i = 0; i < 32; ++i) vmk[i] = static_cast<uint8_t>(0x41 + i);
+    for (int i = 0; i < 64; ++i) fvek[i] = static_cast<uint8_t>(0x81 + i);
+    for (int i = 0; i < 12; ++i) nonce[i] = static_cast<uint8_t>(0x09 + i);
+
+    auto putLe16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto putLe32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto putLe64 = [](std::vector<uint8_t>& b, uint64_t v) {
+        for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto makeKeyDatum = [&](const uint8_t* k, size_t klen, uint32_t method) {
+        std::vector<uint8_t> d;
+        putLe16(d, static_cast<uint16_t>(12 + klen));
+        putLe16(d, 0);
+        putLe16(d, 0x0001);
+        putLe16(d, 0);
+        putLe32(d, method);
+        d.insert(d.end(), k, k + klen);
+        return d;
+    };
+
+    auto vmkDatum = makeKeyDatum(vmk, 32, 0x0000);
+    auto fvekDatum = makeKeyDatum(fvek, 64, 0x8005); // AES-256-XTS
+
+    std::vector<uint8_t> clearEntry;
+    putLe16(clearEntry, static_cast<uint16_t>(8 + 28 + vmkDatum.size()));
+    putLe16(clearEntry, 0x0002);
+    putLe16(clearEntry, 0x0008);
+    putLe16(clearEntry, 0);
+    clearEntry.insert(clearEntry.end(), 26, 0);
+    putLe16(clearEntry, 0x0000);
+    clearEntry.insert(clearEntry.end(), vmkDatum.begin(), vmkDatum.end());
+
+    std::vector<uint8_t> ctAndTag(fvekDatum.size() + 16);
+    ASSERT_TRUE(crypto::aesCcmEncrypt(vmk, nonce, fvekDatum.data(), fvekDatum.size(),
+                                      ctAndTag.data(), ctAndTag.size()));
+    std::vector<uint8_t> fvekEntry;
+    putLe16(fvekEntry, static_cast<uint16_t>(8 + 12 + 16 + fvekDatum.size()));
+    putLe16(fvekEntry, 0x0003);
+    putLe16(fvekEntry, 0x0005);
+    putLe16(fvekEntry, 0);
+    fvekEntry.insert(fvekEntry.end(), nonce, nonce + 12);
+    fvekEntry.insert(fvekEntry.end(), ctAndTag.begin() + static_cast<ptrdiff_t>(fvekDatum.size()), ctAndTag.end());
+    fvekEntry.insert(fvekEntry.end(), ctAndTag.begin(), ctAndTag.begin() + static_cast<ptrdiff_t>(fvekDatum.size()));
+
+    const uint64_t hdrOff = 96 * 1024;
+    const uint64_t hdrSize = 8192; // two 4Kn sectors
+    std::vector<uint8_t> hdrEntry;
+    putLe16(hdrEntry, static_cast<uint16_t>(8 + 16));
+    putLe16(hdrEntry, 0x0007);
+    putLe16(hdrEntry, 0x0006);
+    putLe16(hdrEntry, 0);
+    putLe64(hdrEntry, hdrOff);
+    putLe64(hdrEntry, hdrSize);
+
+    std::vector<uint8_t> disk(160 * 1024, 0);
+    std::memcpy(disk.data() + 3, "-FVE-FS-", 8);
+    // BPB bytesPerSector = 4096 at offset 0x0B..0x0C
+    disk[0x0B] = 0x00;
+    disk[0x0C] = 0x10;
+    const uint64_t metaOff = 65536;
+    for (int i = 0; i < 8; ++i) disk[0xB0 + i] = static_cast<uint8_t>((metaOff >> (8 * i)) & 0xFF);
+    uint8_t* m = disk.data() + metaOff;
+    std::memcpy(m, "-FVE-FS-", 8);
+    m[64 + 8] = 48;
+    m[64 + 0x24] = 0x05; m[64 + 0x25] = 0x80; // 0x8005 AES-256-XTS
+    size_t pos = 64 + 48;
+    std::memcpy(m + pos, clearEntry.data(), clearEntry.size()); pos += clearEntry.size();
+    std::memcpy(m + pos, fvekEntry.data(), fvekEntry.size()); pos += fvekEntry.size();
+    std::memcpy(m + pos, hdrEntry.data(), hdrEntry.size());
+
+    // Encrypt relocated NTFS boot sectors in 4096-byte XTS data units (tweak = relOff / 4096).
+    std::vector<uint8_t> origBoot(static_cast<size_t>(hdrSize), 0x33);
+    std::memcpy(origBoot.data() + 3, "NTFS    ", 8);
+    origBoot[0x0B] = 0x00; origBoot[0x0C] = 0x10;
+    for (uint64_t off = 0; off < hdrSize; off += 4096) {
+        uint8_t tweak[16]{};
+        const uint64_t unit = (hdrOff + off) / 4096;
+        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(unit >> (8 * i));
+        ASSERT_TRUE(crypto::xtsAes256Crypt(fvek, tweak, origBoot.data() + off,
+                                           disk.data() + hdrOff + off, 4096, true));
+    }
+
+    // Encrypt two 4Kn data sectors at 128 KiB.
+    const uint64_t dataOff = 128 * 1024;
+    std::vector<uint8_t> plainData(8192);
+    for (size_t i = 0; i < plainData.size(); ++i) plainData[i] = static_cast<uint8_t>((i * 19u + 3u) & 0xFFu);
+    for (uint64_t off = 0; off < plainData.size(); off += 4096) {
+        uint8_t tweak[16]{};
+        const uint64_t unit = (dataOff + off) / 4096;
+        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(unit >> (8 * i));
+        ASSERT_TRUE(crypto::xtsAes256Crypt(fvek, tweak, plainData.data() + off,
+                                           disk.data() + dataOff + off, 4096, true));
+    }
+
+    DiskReader reader;
+    reader.attachMemoryVolume(disk, 512); // Raw image reports 512B sector size!
+    auto unlocked = unlockBitLockerWithClearKey(reader, 0);
+    ASSERT_TRUE(unlocked.success) << unlocked.error;
+    EXPECT_EQ(unlocked.volumeHeaderOverlay, origBoot);
+
+    ASSERT_TRUE(applyBitLockerFvek(reader, unlocked, 0));
+    std::vector<uint8_t> out(plainData.size(), 0);
+    ASSERT_TRUE(reader.readSectors(dataOff, static_cast<uint32_t>(out.size()), out.data()).success);
+    EXPECT_EQ(out, plainData);
+
+    // Sub-unit 512-byte read inside the second half of a 4Kn sector must also decrypt accurately.
+    std::vector<uint8_t> subOut(512, 0);
+    ASSERT_TRUE(reader.readSectors(dataOff + 1536, 512, subOut.data()).success);
+    EXPECT_EQ(std::memcmp(subOut.data(), plainData.data() + 1536, 512), 0);
+}
+
+TEST(DiskReaderXts, UpperBoundIsolatesAdjacentUnencryptedPartition) {
+    // Disk layout:
+    //   [0..4096)      : unencrypted MBR/gap (pattern 0x11)
+    //   [4096..12288)  : AES-256-XTS encrypted Partition 1 (plaintext pattern 0x55 + offset)
+    //   [12288..20480) : unencrypted Partition 2 (pattern 0xCC, must NOT be decrypted!)
+    uint8_t key[64];
+    for (int i = 0; i < 64; ++i) key[i] = static_cast<uint8_t>(0x20 + i);
+
+    std::vector<uint8_t> img(20480, 0x11);
+    std::vector<uint8_t> part1Plain(8192);
+    for (size_t i = 0; i < part1Plain.size(); ++i) part1Plain[i] = static_cast<uint8_t>(0x55u ^ (i & 0xFFu));
+    for (uint64_t off = 0; off < part1Plain.size(); off += 512) {
+        uint8_t tweak[16]{};
+        const uint64_t unit = off / 512;
+        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(unit >> (8 * i));
+        ASSERT_TRUE(crypto::xtsAes256Crypt(key, tweak, part1Plain.data() + off,
+                                           img.data() + 4096 + off, 512, true));
+    }
+    std::fill(img.begin() + 12288, img.end(), static_cast<uint8_t>(0xCC));
+    std::memcpy(img.data() + 12288 + 3, "NTFS    ", 8);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(img, 512);
+    ASSERT_TRUE(reader.setXtsFvek(key, sizeof(key)));
+    reader.setXtsUnitBytes(512);
+    reader.setXtsTweakUnitBytes(512);
+    reader.setXtsBounds(4096, 12288);
+    EXPECT_EQ(reader.xtsDecryptFromBytes(), 4096u);
+    EXPECT_EQ(reader.xtsDecryptEndBytes(), 12288u);
+
+    auto verifyReader = [&](DiskReader& r) {
+        std::vector<uint8_t> full(20480, 0);
+        ASSERT_TRUE(r.readSectors(0, static_cast<uint32_t>(full.size()), full.data()).success);
+        for (size_t i = 0; i < 4096; ++i) EXPECT_EQ(full[i], 0x11u) << "pre-partition byte " << i;
+        EXPECT_EQ(std::memcmp(full.data() + 4096, part1Plain.data(), part1Plain.size()), 0);
+        EXPECT_EQ(std::memcmp(full.data() + 12288, img.data() + 12288, 8192), 0)
+            << "adjacent unencrypted partition past xtsEndBytes_ must remain untouched";
+    };
+
+    verifyReader(reader);
+    auto cloned = reader.clone();
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_EQ(cloned->xtsDecryptEndBytes(), 12288u);
+    verifyReader(*cloned);
+
+    // Clearing the FVEK must invalidate cached context and return raw bytes.
+    reader.clearXtsFvek();
+    std::vector<uint8_t> raw(512, 0);
+    ASSERT_TRUE(reader.readSectors(4096, 512, raw.data()).success);
+    EXPECT_EQ(std::memcmp(raw.data(), img.data() + 4096, 512), 0);
+}

@@ -1,4 +1,5 @@
 #include "crypto/byteback_aes.h"
+#include "crypto/byteback_sha256.h"
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -247,34 +248,170 @@ void buildAesNiSchedule(const uint8_t* rkBytes, int rounds, __m128i* encRk, __m1
 }
 #endif
 
-// Expand data & tweak keys ONCE per call (not once per 16-byte block) and use
-// AES-NI when the CPU supports it.
-bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int rounds,
-                          const uint8_t tweak[16], const uint8_t* in, uint8_t* out,
-                          size_t len, bool encrypt, uint32_t startCipherBlock) {
-    if (!dataKey || !tweakKey || !tweak || !in || !out) return false;
+} // namespace
+
+bool AesKeySchedule::init(const uint8_t* key, size_t keyBytes, bool needDecrypt) {
+    clear();
+    if (!key || (keyBytes != 16 && keyBytes != 32)) return false;
+    rounds_ = (keyBytes == 16) ? 10 : 14;
+    if (rounds_ == 10) expandKey(key, rk_);
+    else expandKey256(key, rk_);
+    hasDec_ = needDecrypt;
+#if BB_HAVE_AESNI
+    if (cpuHasAesNi()) {
+        __m128i encRk[15];
+        __m128i decRk[15];
+        buildAesNiSchedule(rk_, rounds_, encRk, needDecrypt ? decRk : nullptr);
+        for (int r = 0; r <= rounds_; ++r) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(encNi_ + r * 16), encRk[r]);
+            if (needDecrypt) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(decNi_ + r * 16), decRk[r]);
+            }
+        }
+        hasNi_ = true;
+        scrubBytes(encRk, sizeof(encRk));
+        scrubBytes(decRk, sizeof(decRk));
+    }
+#endif
+    return true;
+}
+
+void AesKeySchedule::clear() {
+    scrubBytes(rk_, sizeof(rk_));
+    scrubBytes(encNi_, sizeof(encNi_));
+    scrubBytes(decNi_, sizeof(decNi_));
+    rounds_ = 0;
+    hasNi_ = false;
+    hasDec_ = false;
+}
+
+void AesKeySchedule::encryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+    if (!valid() || !in || !out) return;
+#if BB_HAVE_AESNI
+    if (hasNi_) {
+        __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        m = _mm_xor_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(encNi_)));
+        for (int r = 1; r < rounds_; ++r) {
+            m = _mm_aesenc_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(encNi_ + r * 16)));
+        }
+        m = _mm_aesenclast_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(encNi_ + rounds_ * 16)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
+        return;
+    }
+#endif
+    aesBlockCrypt(rk_, rounds_, in, out, false);
+}
+
+void AesKeySchedule::decryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+    if (!valid() || !in || !out) return;
+#if BB_HAVE_AESNI
+    if (hasNi_ && hasDec_) {
+        __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        m = _mm_xor_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(decNi_)));
+        for (int r = 1; r < rounds_; ++r) {
+            m = _mm_aesdec_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(decNi_ + r * 16)));
+        }
+        m = _mm_aesdeclast_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(decNi_ + rounds_ * 16)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), m);
+        return;
+    }
+#endif
+    aesBlockCrypt(rk_, rounds_, in, out, true);
+}
+
+bool AesKeySchedule::cbcCrypt(const uint8_t iv[16], const uint8_t* in, uint8_t* out,
+                              size_t len, bool encrypt) const {
+    if (!valid() || !iv || !in || !out) return false;
     if (len == 0) return true;
     if (len % 16 != 0) return false;
 
-    uint8_t dataRk[240];
-    uint8_t tweakRk[240];
-    if (rounds == 10) {
-        expandKey(dataKey, dataRk);
-        expandKey(tweakKey, tweakRk);
-    } else {
-        expandKey256(dataKey, dataRk);
-        expandKey256(tweakKey, tweakRk);
-    }
-
 #if BB_HAVE_AESNI
-    if (cpuHasAesNi()) {
-        __m128i encDataRk[15];
-        __m128i decDataRk[15];
-        __m128i encTweakRk[15];
-        buildAesNiSchedule(dataRk, rounds, encDataRk, encrypt ? nullptr : decDataRk);
-        buildAesNiSchedule(tweakRk, rounds, encTweakRk, nullptr);
+    if (hasNi_ && (encrypt || hasDec_)) {
+        __m128i rk[15];
+        const uint8_t* srcRk = encrypt ? encNi_ : decNi_;
+        for (int r = 0; r <= rounds_; ++r) {
+            rk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRk + r * 16));
+        }
+        __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
+        if (encrypt) {
+            for (size_t off = 0; off < len; off += 16) {
+                __m128i blk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+                prev = aesNiEncryptBlock(rk, rounds_, _mm_xor_si128(blk, prev));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), prev);
+            }
+        } else {
+            for (size_t off = 0; off < len; off += 16) {
+                __m128i ct = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+                __m128i dec = aesNiDecryptBlock(rk, rounds_, ct);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), _mm_xor_si128(dec, prev));
+                prev = ct;
+            }
+        }
+        scrubBytes(rk, sizeof(rk));
+        return true;
+    }
+#endif
 
-        __m128i tv = aesNiEncryptBlock(encTweakRk, rounds,
+    uint8_t prev[16];
+    std::memcpy(prev, iv, 16);
+    if (encrypt) {
+        for (size_t off = 0; off < len; off += 16) {
+            uint8_t x[16];
+            for (int i = 0; i < 16; ++i) x[i] = static_cast<uint8_t>(in[off + i] ^ prev[i]);
+            aesBlockCrypt(rk_, rounds_, x, out + off, false);
+            std::memcpy(prev, out + off, 16);
+            scrubBytes(x, sizeof(x));
+        }
+    } else {
+        for (size_t off = 0; off < len; off += 16) {
+            uint8_t ct[16];
+            std::memcpy(ct, in + off, 16);
+            uint8_t dec[16];
+            aesBlockCrypt(rk_, rounds_, ct, dec, true);
+            for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
+            std::memcpy(prev, ct, 16);
+            scrubBytes(dec, sizeof(dec));
+            scrubBytes(ct, sizeof(ct));
+        }
+    }
+    scrubBytes(prev, sizeof(prev));
+    return true;
+}
+
+bool AesXtsSchedule::init(const uint8_t* key, size_t keyBytes, bool needDecrypt) {
+    clear();
+    if (!key || (keyBytes != 32 && keyBytes != 64)) return false;
+    const size_t half = keyBytes / 2u;
+    if (!dataKey_.init(key, half, needDecrypt) || !tweakKey_.init(key + half, half, false)) {
+        clear();
+        return false;
+    }
+    return true;
+}
+
+void AesXtsSchedule::clear() {
+    dataKey_.clear();
+    tweakKey_.clear();
+}
+
+bool AesXtsSchedule::cryptAtBlock(const uint8_t tweak[16], uint32_t startCipherBlock,
+                                  const uint8_t* in, uint8_t* out, size_t len, bool encrypt) const {
+    if (!valid() || !tweak || !in || !out) return false;
+    if (len == 0) return true;
+    if (len % 16 != 0) return false;
+
+    const int rounds = dataKey_.rounds_;
+#if BB_HAVE_AESNI
+    if (dataKey_.hasNi_ && tweakKey_.hasNi_ && (encrypt || dataKey_.hasDec_)) {
+        __m128i dataRk[15];
+        __m128i tweakRk[15];
+        const uint8_t* srcDataRk = encrypt ? dataKey_.encNi_ : dataKey_.decNi_;
+        for (int r = 0; r <= rounds; ++r) {
+            dataRk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcDataRk + r * 16));
+            tweakRk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweakKey_.encNi_ + r * 16));
+        }
+
+        __m128i tv = aesNiEncryptBlock(tweakRk, rounds,
                                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweak)));
         uint8_t t[16];
         _mm_storeu_si128(reinterpret_cast<__m128i*>(t), tv);
@@ -284,15 +421,12 @@ bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int r
             const __m128i curT = _mm_loadu_si128(reinterpret_cast<const __m128i*>(t));
             const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
             const __m128i x = _mm_xor_si128(src, curT);
-            const __m128i y = encrypt ? aesNiEncryptBlock(encDataRk, rounds, x)
-                                      : aesNiDecryptBlock(decDataRk, rounds, x);
+            const __m128i y = encrypt ? aesNiEncryptBlock(dataRk, rounds, x)
+                                      : aesNiDecryptBlock(dataRk, rounds, x);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), _mm_xor_si128(y, curT));
             xtsGfMul(t);
         }
         scrubBytes(t, sizeof(t));
-        scrubBytes(encDataRk, sizeof(encDataRk));
-        scrubBytes(decDataRk, sizeof(decDataRk));
-        scrubBytes(encTweakRk, sizeof(encTweakRk));
         scrubBytes(dataRk, sizeof(dataRk));
         scrubBytes(tweakRk, sizeof(tweakRk));
         return true;
@@ -300,25 +434,132 @@ bool xtsAesCryptScheduled(const uint8_t* dataKey, const uint8_t* tweakKey, int r
 #endif
 
     uint8_t t[16];
-    aesBlockCrypt(tweakRk, rounds, tweak, t, false);
+    aesBlockCrypt(tweakKey_.rk_, rounds, tweak, t, false);
     for (uint32_t i = 0; i < startCipherBlock; ++i) xtsGfMul(t);
     for (size_t off = 0; off < len; off += 16) {
         uint8_t block[16];
         for (int i = 0; i < 16; ++i) block[i] = static_cast<uint8_t>(in[off + i] ^ t[i]);
         uint8_t xf[16];
-        aesBlockCrypt(dataRk, rounds, block, xf, !encrypt);
+        aesBlockCrypt(dataKey_.rk_, rounds, block, xf, !encrypt);
         for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(xf[i] ^ t[i]);
         scrubBytes(block, sizeof(block));
         scrubBytes(xf, sizeof(xf));
         xtsGfMul(t);
     }
     scrubBytes(t, sizeof(t));
-    scrubBytes(dataRk, sizeof(dataRk));
-    scrubBytes(tweakRk, sizeof(tweakRk));
     return true;
 }
 
-} // namespace
+bool BitLockerCbcSchedule::init(const uint8_t* fvek, size_t fvekBytes,
+                                size_t aesKeyBytes, bool withElephant) {
+    clear();
+    if (!fvek || (aesKeyBytes != 16 && aesKeyBytes != 32) || fvekBytes < aesKeyBytes) return false;
+    if (!dataKey_.init(fvek, aesKeyBytes, true)) return false;
+    withElephant_ = withElephant;
+    if (withElephant) {
+        const uint8_t* tweakKey = nullptr;
+        if (fvekBytes >= 64) {
+            // Windows BitLocker 64-byte FVEK datum layout: [32B K_enc][32B K_tweak].
+            tweakKey = fvek + 32;
+        } else if (fvekBytes >= 32 && aesKeyBytes == 16) {
+            tweakKey = fvek + 16;
+        } else {
+            clear();
+            return false;
+        }
+        if (!tweakKey_.init(tweakKey, aesKeyBytes, false)) {
+            clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+void BitLockerCbcSchedule::clear() {
+    dataKey_.clear();
+    tweakKey_.clear();
+    withElephant_ = false;
+}
+
+bool BitLockerCbcSchedule::cryptSector(uint64_t volumeSectorByteOffset,
+                                       const uint8_t* in, uint8_t* out,
+                                       size_t sectorBytes, bool encrypt) const {
+    if (!valid() || !in || !out || sectorBytes < 32 || (sectorBytes % 16) != 0) return false;
+
+    uint8_t offsetBlock[16]{};
+    for (int i = 0; i < 8; ++i) {
+        offsetBlock[i] = static_cast<uint8_t>(volumeSectorByteOffset >> (8 * i));
+    }
+
+    // BitLocker CBC IV = AES_Encrypt(K_enc, LE64(volumeSectorByteOffset) || 0^64)
+    uint8_t iv[16]{};
+    dataKey_.encryptBlock(offsetBlock, iv);
+
+    uint8_t sectorKey[32]{};
+    if (withElephant_) {
+        // Ferguson (2006) / Linux dm-crypt crypt_iv_elephant / libbde / dislocker:
+        // e0 = LE64(byteOffset) || 0^64, e1 = e0 with e1[15] = 0x80 (bit 127 set).
+        uint8_t e1[16]{};
+        std::memcpy(e1, offsetBlock, 16);
+        e1[15] = 0x80u;
+        tweakKey_.encryptBlock(offsetBlock, sectorKey);
+        tweakKey_.encryptBlock(e1, sectorKey + 16);
+    }
+
+    bool ok = false;
+    if (encrypt) {
+        if (in != out) std::memcpy(out, in, sectorBytes);
+        if (withElephant_) {
+            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
+            bitlockerElephantDiffuse(out, sectorBytes, true);
+        }
+        ok = dataKey_.cbcCrypt(iv, out, out, sectorBytes, true);
+    } else {
+        ok = dataKey_.cbcCrypt(iv, in, out, sectorBytes, false);
+        if (ok && withElephant_) {
+            bitlockerElephantDiffuse(out, sectorBytes, false);
+            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
+        }
+    }
+
+    scrubBytes(iv, sizeof(iv));
+    scrubBytes(sectorKey, sizeof(sectorKey));
+    return ok;
+}
+
+bool LuksCbcEssivSchedule::init(const uint8_t* key, size_t keyBytes) {
+    clear();
+    if (!key || (keyBytes != 16 && keyBytes != 32)) return false;
+    if (!dataKey_.init(key, keyBytes, true)) return false;
+    uint8_t essivHash[32]{};
+    sha256(key, keyBytes, essivHash);
+    const bool ok = essivKey_.init(essivHash, sizeof(essivHash), false);
+    scrubBytes(essivHash, sizeof(essivHash));
+    if (!ok) {
+        clear();
+        return false;
+    }
+    return true;
+}
+
+void LuksCbcEssivSchedule::clear() {
+    dataKey_.clear();
+    essivKey_.clear();
+}
+
+bool LuksCbcEssivSchedule::cryptSector(uint64_t sectorNumber, const uint8_t* in, uint8_t* out,
+                                       size_t sectorBytes, bool encrypt) const {
+    if (!valid() || !in || !out || sectorBytes == 0 || (sectorBytes % 16) != 0) return false;
+    uint8_t plainIv[16]{};
+    for (int i = 0; i < 8; ++i) {
+        plainIv[i] = static_cast<uint8_t>(sectorNumber >> (8 * i));
+    }
+    uint8_t iv[16]{};
+    essivKey_.encryptBlock(plainIv, iv);
+    const bool ok = dataKey_.cbcCrypt(iv, in, out, sectorBytes, encrypt);
+    scrubBytes(iv, sizeof(iv));
+    return ok;
+}
 
 void aes128EncryptBlock(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
     uint8_t rk[176];
@@ -350,92 +591,37 @@ void aes256DecryptBlock(const uint8_t key[32], const uint8_t in[16], uint8_t out
 
 bool xtsAes128Crypt(const uint8_t key32[32], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    if (!key32) return false;
-    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt, 0);
+    AesXtsSchedule sched;
+    if (!sched.init(key32, 32, !encrypt)) return false;
+    return sched.cryptAtBlock(tweak, 0, in, out, len, encrypt);
 }
 
 bool xtsAes256Crypt(const uint8_t key64[64], const uint8_t tweak[16],
                     const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    if (!key64) return false;
-    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt, 0);
+    AesXtsSchedule sched;
+    if (!sched.init(key64, 64, !encrypt)) return false;
+    return sched.cryptAtBlock(tweak, 0, in, out, len, encrypt);
 }
 
 bool xtsAes128CryptAtBlock(const uint8_t key32[32], const uint8_t tweak[16], uint32_t startCipherBlock,
                            const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    if (!key32) return false;
-    return xtsAesCryptScheduled(key32, key32 + 16, 10, tweak, in, out, len, encrypt, startCipherBlock);
+    AesXtsSchedule sched;
+    if (!sched.init(key32, 32, !encrypt)) return false;
+    return sched.cryptAtBlock(tweak, startCipherBlock, in, out, len, encrypt);
 }
 
 bool xtsAes256CryptAtBlock(const uint8_t key64[64], const uint8_t tweak[16], uint32_t startCipherBlock,
                            const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    if (!key64) return false;
-    return xtsAesCryptScheduled(key64, key64 + 32, 14, tweak, in, out, len, encrypt, startCipherBlock);
+    AesXtsSchedule sched;
+    if (!sched.init(key64, 64, !encrypt)) return false;
+    return sched.cryptAtBlock(tweak, startCipherBlock, in, out, len, encrypt);
 }
 
 bool aesCbcCrypt(const uint8_t* key, size_t keyBytes, const uint8_t iv[16],
                  const uint8_t* in, uint8_t* out, size_t len, bool encrypt) {
-    if (!key || !iv || !in || !out) return false;
-    if (keyBytes != 16 && keyBytes != 32) return false;
-    if (len == 0) return true;
-    if (len % 16 != 0) return false;
-
-    const int rounds = (keyBytes == 16) ? 10 : 14;
-    uint8_t rk[240];
-    if (rounds == 10) expandKey(key, rk);
-    else expandKey256(key, rk);
-
-#if BB_HAVE_AESNI
-    if (cpuHasAesNi()) {
-        __m128i encRk[15];
-        __m128i decRk[15];
-        buildAesNiSchedule(rk, rounds, encRk, encrypt ? nullptr : decRk);
-        __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
-        if (encrypt) {
-            for (size_t off = 0; off < len; off += 16) {
-                __m128i blk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
-                prev = aesNiEncryptBlock(encRk, rounds, _mm_xor_si128(blk, prev));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), prev);
-            }
-        } else {
-            for (size_t off = 0; off < len; off += 16) {
-                __m128i ct = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
-                __m128i dec = aesNiDecryptBlock(decRk, rounds, ct);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off), _mm_xor_si128(dec, prev));
-                prev = ct;
-            }
-        }
-        scrubBytes(encRk, sizeof(encRk));
-        scrubBytes(decRk, sizeof(decRk));
-        scrubBytes(rk, sizeof(rk));
-        return true;
-    }
-#endif
-
-    uint8_t prev[16];
-    std::memcpy(prev, iv, 16);
-    if (encrypt) {
-        for (size_t off = 0; off < len; off += 16) {
-            uint8_t x[16];
-            for (int i = 0; i < 16; ++i) x[i] = static_cast<uint8_t>(in[off + i] ^ prev[i]);
-            aesBlockCrypt(rk, rounds, x, out + off, false);
-            std::memcpy(prev, out + off, 16);
-            scrubBytes(x, sizeof(x));
-        }
-    } else {
-        for (size_t off = 0; off < len; off += 16) {
-            uint8_t ct[16];
-            std::memcpy(ct, in + off, 16);
-            uint8_t dec[16];
-            aesBlockCrypt(rk, rounds, ct, dec, true);
-            for (int i = 0; i < 16; ++i) out[off + i] = static_cast<uint8_t>(dec[i] ^ prev[i]);
-            std::memcpy(prev, ct, 16);
-            scrubBytes(dec, sizeof(dec));
-            scrubBytes(ct, sizeof(ct));
-        }
-    }
-    scrubBytes(prev, sizeof(prev));
-    scrubBytes(rk, sizeof(rk));
-    return true;
+    AesKeySchedule sched;
+    if (!sched.init(key, keyBytes, !encrypt)) return false;
+    return sched.cbcCrypt(iv, in, out, len, encrypt);
 }
 
 void bitlockerElephantDiffuse(uint8_t* sector, size_t sectorBytes, bool encrypt) {
@@ -512,65 +698,16 @@ void bitlockerElephantDiffuse(uint8_t* sector, size_t sectorBytes, bool encrypt)
 bool bitlockerCbcSectorCrypt(const uint8_t* fvek, size_t fvekBytes, size_t aesKeyBytes,
                              bool withElephant, uint64_t volumeSectorByteOffset,
                              const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) {
-    if (!fvek || !in || !out) return false;
-    if (aesKeyBytes != 16 && aesKeyBytes != 32) return false;
-    if (fvekBytes < aesKeyBytes || sectorBytes < 32 || (sectorBytes % 16) != 0) return false;
+    BitLockerCbcSchedule sched;
+    if (!sched.init(fvek, fvekBytes, aesKeyBytes, withElephant)) return false;
+    return sched.cryptSector(volumeSectorByteOffset, in, out, sectorBytes, encrypt);
+}
 
-    uint8_t offsetBlock[16]{};
-    for (int i = 0; i < 8; ++i) {
-        offsetBlock[i] = static_cast<uint8_t>(volumeSectorByteOffset >> (8 * i));
-    }
-
-    // BitLocker CBC IV = AES_Encrypt(K_enc, LE64(volumeSectorByteOffset) || 0^64)
-    uint8_t iv[16]{};
-    if (aesKeyBytes == 16) aes128EncryptBlock(fvek, offsetBlock, iv);
-    else aes256EncryptBlock(fvek, offsetBlock, iv);
-
-    uint8_t sectorKey[32]{};
-    if (withElephant) {
-        const uint8_t* tweakKey = nullptr;
-        const size_t tweakKeyLen = aesKeyBytes;
-        if (fvekBytes >= 64) {
-            // Windows BitLocker 64-byte FVEK datum layout: [32B K_enc (first 16B used for AES-128)] [32B K_tweak (first 16B used for AES-128)].
-            tweakKey = fvek + 32;
-        } else if (fvekBytes >= 32 && aesKeyBytes == 16) {
-            tweakKey = fvek + 16;
-        } else {
-            scrubBytes(iv, sizeof(iv));
-            return false;
-        }
-        uint8_t e1[16]{};
-        std::memcpy(e1, offsetBlock, 16);
-        e1[15] = 0x1Fu;
-        if (tweakKeyLen == 32) {
-            aes256EncryptBlock(tweakKey, offsetBlock, sectorKey);
-            aes256EncryptBlock(tweakKey, e1, sectorKey + 16);
-        } else {
-            aes128EncryptBlock(tweakKey, offsetBlock, sectorKey);
-            aes128EncryptBlock(tweakKey, e1, sectorKey + 16);
-        }
-    }
-
-    bool ok = false;
-    if (encrypt) {
-        if (in != out) std::memcpy(out, in, sectorBytes);
-        if (withElephant) {
-            // Ferguson 2006 / libbde / dm-crypt: repeat 32-byte sectorKey across the full sector.
-            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
-            bitlockerElephantDiffuse(out, sectorBytes, true);
-        }
-        ok = aesCbcCrypt(fvek, aesKeyBytes, iv, out, out, sectorBytes, true);
-    } else {
-        ok = aesCbcCrypt(fvek, aesKeyBytes, iv, in, out, sectorBytes, false);
-        if (ok && withElephant) {
-            bitlockerElephantDiffuse(out, sectorBytes, false);
-            for (size_t i = 0; i < sectorBytes; ++i) out[i] ^= sectorKey[i & 31u];
-        }
-    }
-
-    scrubBytes(iv, sizeof(iv));
-    scrubBytes(sectorKey, sizeof(sectorKey));
-    return ok;
+bool luksCbcEssivSha256SectorCrypt(const uint8_t* key, size_t keyBytes, uint64_t sectorNumber,
+                                   const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) {
+    LuksCbcEssivSchedule sched;
+    if (!sched.init(key, keyBytes)) return false;
+    return sched.cryptSector(sectorNumber, in, out, sectorBytes, encrypt);
 }
 
 } // namespace crypto

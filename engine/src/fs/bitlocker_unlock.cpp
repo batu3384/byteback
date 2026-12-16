@@ -1,5 +1,6 @@
 #include "fs/bitlocker_unlock.h"
 #include "fs/bitlocker_fve.h"
+#include "fs/partition_scanner.h"
 #include "crypto/byteback_aes.h"
 #include "crypto/byteback_sha256.h"
 #include "crypto/byteback_aes_ccm.h"
@@ -7,12 +8,6 @@
 #include <fstream>
 #include <functional>
 #include <cstring>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace byteback {
 
@@ -76,32 +71,155 @@ void scrubMemory(void* p, size_t n) {
     for (size_t i = 0; i < n; ++i) vp[i] = 0;
 }
 
+// Portable RFC 3629 UTF-8 -> UTF-16LE encoder (handles 1/2/3/4-byte sequences,
+// including non-ASCII BMP characters such as Turkish diacritics and UTF-16 surrogate pairs).
 void utf8ToUtf16Le(const std::string& passwordUtf8, std::vector<uint8_t>& wide) {
     wide.clear();
     if (passwordUtf8.empty()) return;
-#ifdef _WIN32
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, passwordUtf8.c_str(), -1, nullptr, 0);
-    if (wlen <= 0) return;
-    std::vector<wchar_t> buf(static_cast<size_t>(wlen));
-    if (MultiByteToWideChar(CP_UTF8, 0, passwordUtf8.c_str(), -1, buf.data(), wlen) <= 0) {
-        scrubMemory(buf.data(), buf.size() * sizeof(wchar_t));
-        return;
-    }
-    wide.reserve((buf.size() > 0 ? buf.size() - 1 : 0) * 2);
-    for (size_t i = 0; i + 1 < buf.size(); ++i) {
-        const wchar_t wc = buf[i];
-        wide.push_back(static_cast<uint8_t>(wc & 0xFF));
-        wide.push_back(static_cast<uint8_t>((wc >> 8) & 0xFF));
-    }
-    scrubMemory(buf.data(), buf.size() * sizeof(wchar_t));
-#else
-    // ponytail: non-Windows builds use ASCII-only stretch; upgrade path = ICU/iconv.
     wide.reserve(passwordUtf8.size() * 2);
-    for (unsigned char c : passwordUtf8) {
-        wide.push_back(c);
-        wide.push_back(0);
+
+    auto emit16 = [&](uint16_t u) {
+        wide.push_back(static_cast<uint8_t>(u & 0xFFu));
+        wide.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    };
+
+    const size_t n = passwordUtf8.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t b0 = static_cast<uint8_t>(passwordUtf8[i]);
+        uint32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+            const uint8_t b1 = static_cast<uint8_t>(passwordUtf8[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) |
+                                   static_cast<uint32_t>(b1 & 0x3Fu);
+                if (v >= 0x80u) {
+                    cp = v;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+            const uint8_t b1 = static_cast<uint8_t>(passwordUtf8[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(passwordUtf8[i + 2]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
+                                   ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) |
+                                   static_cast<uint32_t>(b2 & 0x3Fu);
+                if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) {
+                    cp = v;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            const uint8_t b1 = static_cast<uint8_t>(passwordUtf8[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(passwordUtf8[i + 2]);
+            const uint8_t b3 = static_cast<uint8_t>(passwordUtf8[i + 3]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
+                                   ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                                   ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) |
+                                   static_cast<uint32_t>(b3 & 0x3Fu);
+                if (v >= 0x10000u && v <= 0x10FFFFu) {
+                    cp = v;
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+
+        if (cp <= 0xFFFFu) {
+            emit16(static_cast<uint16_t>(cp));
+        } else {
+            const uint32_t u = cp - 0x10000u;
+            emit16(static_cast<uint16_t>(0xD800u | (u >> 10)));
+            emit16(static_cast<uint16_t>(0xDC00u | (u & 0x3FFu)));
+        }
     }
-#endif
+}
+
+uint32_t detectBitLockerSectorBytes(DiskReader& reader, uint64_t volumeOffsetBytes) {
+    const uint32_t fallback = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    uint8_t boot[512]{};
+    if (readComplete(reader.readBytes(volumeOffsetBytes, sizeof(boot), boot), sizeof(boot)) &&
+        std::memcmp(boot + 3, "-FVE-FS-", 8) == 0) {
+        const uint16_t bpbSs = le16(boot + 0x0B);
+        if (bpbSs == 512u || bpbSs == 4096u) {
+            return static_cast<uint32_t>(bpbSs);
+        }
+    }
+    return fallback;
+}
+
+uint64_t detectBitLockerEndBytes(DiskReader& reader, uint64_t volumeOffsetBytes, uint32_t cryptoSs) {
+    const uint32_t readerSs = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    const uint64_t diskSize = reader.getDiskSize();
+
+    // 1. If the BitLocker volume lives inside a GPT/MBR/APM partition, honor exact partition bounds.
+    if (volumeOffsetBytes > 0) {
+        PartitionScanner ps(&reader);
+        auto gpt = ps.parseGPT();
+        auto mbr = ps.parseMBR();
+        auto apm = ps.parseAPM();
+        const auto& parts = !gpt.empty() ? gpt : (!mbr.empty() ? mbr : apm);
+        for (const auto& p : parts) {
+            if (p.startSector == 0 || p.sizeInSectors == 0) continue;
+            const uint64_t startBytes = static_cast<uint64_t>(p.startSector) * readerSs;
+            if (startBytes == volumeOffsetBytes) {
+                if (p.sizeInSectors <= (UINT64_MAX - volumeOffsetBytes) / readerSs) {
+                    return volumeOffsetBytes + static_cast<uint64_t>(p.sizeInSectors) * readerSs;
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise inspect BitLocker FVE metadata encrypted_volume_size (header+0x10) or BPB total sectors.
+    uint8_t boot[512]{};
+    if (!readComplete(reader.readBytes(volumeOffsetBytes, sizeof(boot), boot), sizeof(boot)) ||
+        std::memcmp(boot + 3, "-FVE-FS-", 8) != 0) {
+        return 0;
+    }
+
+    for (size_t off : {size_t{0xB0}, size_t{0xB8}, size_t{0xC0}, size_t{0xA0}}) {
+        const uint64_t metaOff = le64(boot + off);
+        if (metaOff == 0 || metaOff > UINT64_MAX - volumeOffsetBytes) continue;
+        uint8_t hdr64[64]{};
+        if (readComplete(reader.readBytes(volumeOffsetBytes + metaOff, sizeof(hdr64), hdr64), sizeof(hdr64)) &&
+            std::memcmp(hdr64, "-FVE-FS-", 8) == 0) {
+            const uint64_t encVolSize = le64(hdr64 + 0x10);
+            if (encVolSize >= cryptoSs && (encVolSize % cryptoSs) == 0 &&
+                encVolSize <= UINT64_MAX - volumeOffsetBytes &&
+                (diskSize == 0 || volumeOffsetBytes + encVolSize <= diskSize)) {
+                return volumeOffsetBytes + encVolSize;
+            }
+            break;
+        }
+    }
+
+    uint64_t totalSecs = le64(boot + 0x28);
+    if (totalSecs == 0) totalSecs = le32(boot + 0x20);
+    if (totalSecs > 0 && cryptoSs > 0 && totalSecs <= (UINT64_MAX - volumeOffsetBytes) / cryptoSs) {
+        const uint64_t volBytes = totalSecs * cryptoSs;
+        if (diskSize == 0 || volumeOffsetBytes + volBytes <= diskSize) {
+            return volumeOffsetBytes + volBytes;
+        }
+    }
+    return 0;
 }
 
 void stretchRecoveryPassword(const std::string& passwordUtf8, uint8_t out[32]) {
@@ -477,13 +595,15 @@ bool finishUnwrapFvek(DiskReader& reader, uint64_t volumeOffsetBytes,
 
     // Extract and decrypt relocated NTFS/volume boot sectors (FVE entry 0x0007)
     // so DiskReader serves the real boot sector at volume offset 0 instead of -FVE-FS-.
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    // Honor BPB bytesPerSector (4096 on 4Kn raw images even when reader sector size is 512).
+    const uint32_t ss = detectBitLockerSectorBytes(reader, volumeOffsetBytes);
     if (hdrBlockOffset > 0 && hdrBlockSize >= ss && hdrBlockSize <= 65536u &&
         (hdrBlockOffset % ss) == 0 && (hdrBlockSize % ss) == 0 &&
         hdrBlockOffset <= UINT64_MAX - volumeOffsetBytes) {
         std::vector<uint8_t> raw(static_cast<size_t>(hdrBlockSize), 0);
-        if (reader.readSectors(volumeOffsetBytes + hdrBlockOffset,
-                               static_cast<uint32_t>(raw.size()), raw.data()).success) {
+        if (readComplete(reader.readBytes(volumeOffsetBytes + hdrBlockOffset,
+                                          static_cast<uint32_t>(raw.size()), raw.data()),
+                         raw.size())) {
             const DiskReader::DiskCipherMode mode =
                 mapBitLockerCipherMode(result.encryptionMethod, result.fvek.size());
             const bool isCbc = (mode == DiskReader::DiskCipherMode::BitLockerAes128Cbc ||
@@ -851,13 +971,16 @@ BitLockerUnlockResult unlockBitLockerWithClearKey(DiskReader& reader, uint64_t v
 bool applyBitLockerFvek(DiskReader& reader, const BitLockerUnlockResult& unlocked,
                         uint64_t volumeOffsetBytes) {
     if (!unlocked.success || unlocked.fvek.empty()) return false;
+    // Probe BPB sector size (4Kn support on 512B raw images) and partition/volume upper bound
+    // BEFORE activating transparent decryption or boot-sector overlay.
+    const uint32_t ss = detectBitLockerSectorBytes(reader, volumeOffsetBytes);
+    const uint64_t endBytes = detectBitLockerEndBytes(reader, volumeOffsetBytes, ss);
     const DiskReader::DiskCipherMode mode =
         mapBitLockerCipherMode(unlocked.encryptionMethod, unlocked.fvek.size());
     if (!reader.setBitLockerFvek(unlocked.fvek.data(), unlocked.fvek.size(), mode)) {
         return false;
     }
-    reader.setXtsDecryptFrom(volumeOffsetBytes);
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    reader.setXtsBounds(volumeOffsetBytes, endBytes);
     reader.setXtsUnitBytes(ss);
     reader.setXtsTweakUnitBytes(ss);
     if (!unlocked.volumeHeaderOverlay.empty()) {

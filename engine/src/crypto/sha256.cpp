@@ -58,6 +58,11 @@ std::string digestToHex(const uint8_t digest[32]) {
     return out;
 }
 
+void scrubCryptoBuf(void* p, size_t len) {
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < len; ++i) vp[i] = 0;
+}
+
 } // namespace
 
 Sha256::Sha256()
@@ -109,12 +114,19 @@ void Sha256::final(uint8_t out[32]) {
         out[i * 4 + 2] = static_cast<uint8_t>(state_[i] >> 8);
         out[i * 4 + 3] = static_cast<uint8_t>(state_[i]);
     }
+    scrubCryptoBuf(pad, sizeof(pad));
+    scrubCryptoBuf(buf_, sizeof(buf_));
+    scrubCryptoBuf(state_, sizeof(state_));
+    bufLen_ = 0;
+    totalBytes_ = 0;
 }
 
 std::string Sha256::finalHex() {
     uint8_t digest[32];
     final(digest);
-    return digestToHex(digest);
+    std::string hex = digestToHex(digest);
+    scrubCryptoBuf(digest, sizeof(digest));
+    return hex;
 }
 
 void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
@@ -127,11 +139,6 @@ std::string sha256Hex(const uint8_t* data, size_t len) {
     Sha256 ctx;
     ctx.update(data, len);
     return ctx.finalHex();
-}
-
-static void scrubCryptoBuf(void* p, size_t len) {
-    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
-    for (size_t i = 0; i < len; ++i) vp[i] = 0;
 }
 
 void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t dataLen, uint8_t out[32]) {

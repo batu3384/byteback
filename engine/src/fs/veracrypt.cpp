@@ -92,8 +92,9 @@ uint32_t vcIterationCount(VeraCryptPrf prf, uint32_t pim, bool systemEnc) {
     if (pim > kMaxPim) pim = kMaxPim;
     if (systemEnc) {
         if (pim > 0) return pim * 2048u;
-        // VeraCrypt EFI SHA-512 system encryption uses 500,000; MBR SHA-256/BLAKE2s use 200,000.
-        return prf == VeraCryptPrf::Sha512 ? 500000u : 200000u;
+        // VeraCrypt EFI SHA-512 / Whirlpool system encryption uses 500,000;
+        // MBR/EFI SHA-256 / BLAKE2s system encryption uses 200,000.
+        return (prf == VeraCryptPrf::Sha512 || prf == VeraCryptPrf::Whirlpool) ? 500000u : 200000u;
     }
     return pim == 0 ? kIterations : (15000u + pim * 1000u);
 }
@@ -107,8 +108,8 @@ bool deriveHeaderKey(const std::vector<uint8_t>& effectivePwd, const uint8_t sal
         return mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA512, pwd, pwdLen,
                                              salt, kSaltBytes, iterations, outLen, out) == 0;
     case VeraCryptPrf::Sha256:
-        crypto::pbkdf2HmacSha256(pwd, pwdLen, salt, kSaltBytes, iterations, out, outLen);
-        return true;
+        return mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, pwd, pwdLen,
+                                             salt, kSaltBytes, iterations, outLen, out) == 0;
     case VeraCryptPrf::Blake2s:
         crypto::pbkdf2HmacBlake2s256(pwd, pwdLen, salt, kSaltBytes, iterations, out, outLen);
         return true;
@@ -413,6 +414,17 @@ VeraCryptUnlockResult unlockVeraCryptWithOptions(DiskReader& reader, const std::
         if (!dup) candidates.push_back(hc);
     }
 
+    auto needsSystemProbe = [&](const HeaderCandidate& cand, VeraCryptPrf prf) -> bool {
+        if (!opts.trySystemPartition || (cand.offset != 0 && !cand.systemOnly)) return false;
+        // When candidate at offset 0 was already probed in non-system mode with the exact
+        // same iteration count, skip redundant PBKDF2 (header flags already flag systemEnc).
+        if (!cand.systemOnly &&
+            vcIterationCount(prf, opts.pim, true) == vcIterationCount(prf, opts.pim, false)) {
+            return false;
+        }
+        return true;
+    };
+
     constexpr VeraCryptPrf kFastPrfs[] = {VeraCryptPrf::Sha512, VeraCryptPrf::Sha256, VeraCryptPrf::Blake2s};
     // Pass 1: single ciphers (64-byte derived key = 1/3 the PBKDF2 cost of 192-byte cascades).
     for (const HeaderCandidate& cand : candidates) {
@@ -424,19 +436,24 @@ VeraCryptUnlockResult unlockVeraCryptWithOptions(DiskReader& reader, const std::
                 }
             }
         }
-        if (opts.trySystemPartition && (cand.offset == 0 || cand.systemOnly)) {
-            for (VeraCryptPrf prf : {VeraCryptPrf::Sha256, VeraCryptPrf::Sha512}) {
-                if (probeHeaderWithPrf(cand.bytes, prf, true, false, false)) {
-                    scrub(effectivePwd);
-                    return result;
-                }
+        for (VeraCryptPrf prf : {VeraCryptPrf::Sha256, VeraCryptPrf::Sha512, VeraCryptPrf::Blake2s}) {
+            if (needsSystemProbe(cand, prf) &&
+                probeHeaderWithPrf(cand.bytes, prf, true, false, false)) {
+                scrub(effectivePwd);
+                return result;
             }
         }
     }
-    // Pass 2: Whirlpool single ciphers.
+    // Pass 2: Whirlpool single ciphers (both standard and system encryption).
     for (const HeaderCandidate& cand : candidates) {
-        if (cand.systemOnly) continue;
-        if (probeHeaderWithPrf(cand.bytes, VeraCryptPrf::Whirlpool, false, cand.hidden, false)) {
+        if (!cand.systemOnly) {
+            if (probeHeaderWithPrf(cand.bytes, VeraCryptPrf::Whirlpool, false, cand.hidden, false)) {
+                scrub(effectivePwd);
+                return result;
+            }
+        }
+        if (needsSystemProbe(cand, VeraCryptPrf::Whirlpool) &&
+            probeHeaderWithPrf(cand.bytes, VeraCryptPrf::Whirlpool, true, false, false)) {
             scrub(effectivePwd);
             return result;
         }
@@ -444,10 +461,19 @@ VeraCryptUnlockResult unlockVeraCryptWithOptions(DiskReader& reader, const std::
     // Pass 3: 2- and 3-cipher XTS cascades (192-byte derived key), if enabled.
     if (opts.tryCascades) {
         for (const HeaderCandidate& cand : candidates) {
-            if (cand.systemOnly) continue;
-            for (VeraCryptPrf prf : {VeraCryptPrf::Sha512, VeraCryptPrf::Sha256,
+            if (!cand.systemOnly) {
+                for (VeraCryptPrf prf : {VeraCryptPrf::Sha512, VeraCryptPrf::Sha256,
+                                         VeraCryptPrf::Blake2s, VeraCryptPrf::Whirlpool}) {
+                    if (probeHeaderWithPrf(cand.bytes, prf, false, cand.hidden, true)) {
+                        scrub(effectivePwd);
+                        return result;
+                    }
+                }
+            }
+            for (VeraCryptPrf prf : {VeraCryptPrf::Sha256, VeraCryptPrf::Sha512,
                                      VeraCryptPrf::Blake2s, VeraCryptPrf::Whirlpool}) {
-                if (probeHeaderWithPrf(cand.bytes, prf, false, cand.hidden, true)) {
+                if (needsSystemProbe(cand, prf) &&
+                    probeHeaderWithPrf(cand.bytes, prf, true, false, true)) {
                     scrub(effectivePwd);
                     return result;
                 }
@@ -467,7 +493,12 @@ bool applyVeraCryptMasterKey(DiskReader& reader, const VeraCryptUnlockResult& un
     if (!reader.setBitLockerFvek(unlocked.masterKey.data(), unlocked.masterKey.size(), mode)) return false;
     reader.setXtsUnitBytes(512);
     reader.setXtsTweakUnitBytes(512);
-    reader.setXtsDecryptFrom(unlocked.tweakOriginBytes);
+    const uint64_t endBytes =
+        (unlocked.payloadSizeBytes > 0 &&
+         unlocked.payloadOffsetBytes <= UINT64_MAX - unlocked.payloadSizeBytes)
+            ? (unlocked.payloadOffsetBytes + unlocked.payloadSizeBytes)
+            : 0;
+    reader.setXtsBounds(unlocked.tweakOriginBytes, endBytes);
     return true;
 }
 
@@ -531,17 +562,26 @@ std::vector<uint8_t> wrapVeraCrypt(const std::vector<uint8_t>& payload, const st
     std::memcpy(img.data() + headerOffset, header, sizeof(header));
     scrubBytes(header, sizeof(header));
 
+    crypto::VeraCryptXtsSchedule payloadSched;
+    if (!payloadSched.init(cipher, masterKey.data(), keyBytes)) {
+        scrub(masterKey);
+        return {};
+    }
     for (uint64_t off = 0; off < payloadBytes; off += 512) {
         uint8_t sec[512] = {};
         if (off < payload.size()) {
-            const size_t n = std::min(size_t{512},
-                                      std::min(static_cast<size_t>(payloadBytes - off),
-                                               payload.size() - static_cast<size_t>(off)));
+            const size_t n = std::min<size_t>(size_t{512},
+                                              std::min<size_t>(static_cast<size_t>(payloadBytes - off),
+                                                               payload.size() - static_cast<size_t>(off)));
             std::memcpy(sec, payload.data() + off, n);
         }
-        cryptXtsUnit(cipher, masterKey.data(), keyBytes, (dataOffset + off) / 512, sec, sizeof(sec), true);
+        uint8_t tweak[16] = {};
+        const uint64_t unit = (dataOffset + off) / 512;
+        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(unit >> (8 * i));
+        payloadSched.cryptAtBlock(tweak, 0, sec, sec, sizeof(sec), true);
         std::memcpy(img.data() + dataOffset + off, sec, sizeof(sec));
     }
+    payloadSched.clear();
     scrub(masterKey);
     return img;
 }
