@@ -1,12 +1,68 @@
 // Streaming virtual disk open functions — included from vhd_source.cpp inside
-// the anonymous namespace, before openVirtualDiskByteSource.
+// the anonymous namespace, before openVirtualDiskByteSourceDepth.
 
-std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& path, std::string& err,
-                                                           int depth);
+bool sanitizeSiblingFilename(std::string& name) {
+    if (name.empty() || name.size() > 255) return false;
+    for (unsigned char c : name) {
+        if (c < 32) return false;
+    }
+    if (name.size() > 2 && name[0] == '.' && (name[1] == '/' || name[1] == '\\')) {
+        name.erase(0, 2);
+    }
+    if (name.empty() || name == "." || name == "..") return false;
+    if (name.find('\\') != std::string::npos || name.find('/') != std::string::npos ||
+        name.find(':') != std::string::npos) {
+        return false;
+    }
+    return true;
+}
 
-// --- VMDK streaming open ----------------------------------------------------
+bool parseUint64Decimal(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (v > (UINT64_MAX - d) / 10ull) return false;
+        v = v * 10ull + d;
+    }
+    out = v;
+    return true;
+}
+
+class OffsetSliceByteSource final : public ByteSource {
+public:
+    OffsetSliceByteSource(std::shared_ptr<ByteSource> base, uint64_t baseOffset, uint64_t sliceSize)
+        : base_(std::move(base)), baseOffset_(baseOffset), sliceSize_(sliceSize) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > sliceSize_ || len > sliceSize_ - offset) {
+            lastErr_ = "slice read out of range";
+            return false;
+        }
+        if (!base_->read(baseOffset_ + offset, buf, len)) {
+            lastErr_ = base_->lastError();
+            return false;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return sliceSize_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::shared_ptr<ByteSource> base_;
+    uint64_t baseOffset_ = 0;
+    uint64_t sliceSize_ = 0;
+    std::string lastErr_;
+};
+
+// --- VMDK sparse / streamOptimized streaming open ---------------------------
 std::unique_ptr<ByteSource> openVmdkStreaming(std::unique_ptr<ByteSource> backing,
-                                              const std::string& path, std::string& err, int depth) {
+                                              const std::string& path, std::string& err,
+                                              std::vector<std::string>& visited,
+                                              std::unique_ptr<ByteSource> externalParent = nullptr) {
     uint8_t hdr[512]{};
     if (!backing->read(0, hdr, sizeof(hdr))) return nullptr;
     const uint32_t version = readLe32(hdr + 4);
@@ -28,24 +84,23 @@ std::unique_ptr<ByteSource> openVmdkStreaming(std::unique_ptr<ByteSource> backin
     const uint64_t virtBytes = capacity * 512;
     const uint64_t fileSize = backing->size();
 
-    // Parent chain (descriptors carry parentFileNameHint).
-    std::unique_ptr<ByteSource> parent;
-    if (descSize > 0 && descOff > 0 && descSize < 4096 && descOff < (1ull << 22)) {
+    // Parent chain (either provided by an outer text descriptor or embedded descriptor).
+    std::unique_ptr<ByteSource> parent = std::move(externalParent);
+    if (parent) {
+        if (parent->size() < virtBytes) {
+            err = "VMDK parent virtual size mismatch";
+            return nullptr;
+        }
+    } else if (descSize > 0 && descOff > 0 && descSize < 4096 && descOff < (1ull << 22)) {
         const uint64_t descBytes = descSize * 512;
         const uint64_t descByteOff = descOff * 512;
         if (descBytes <= (64u << 10) && descByteOff < fileSize && descBytes <= fileSize - descByteOff) {
             std::vector<uint8_t> dbuf(static_cast<size_t>(descBytes));
             if (backing->read(descByteOff, dbuf.data(), dbuf.size()) &&
                 descriptorHasParent(dbuf.data(), dbuf.size())) {
-                if (depth >= static_cast<int>(kMaxVirtualDiskChainDepth)) {
-                    err = "VMDK chain too deep";
-                    return nullptr;
-                }
                 std::string hint;
                 if (!descriptorParentHint(dbuf.data(), dbuf.size(), hint) ||
-                    hint == "." || hint == ".." ||
-                    hint.find('\\') != std::string::npos || hint.find('/') != std::string::npos ||
-                    hint.find(':') != std::string::npos) {
+                    !sanitizeSiblingFilename(hint)) {
                     err = "VMDK parentFileNameHint invalid";
                     return nullptr;
                 }
@@ -56,10 +111,9 @@ std::unique_ptr<ByteSource> openVmdkStreaming(std::unique_ptr<ByteSource> backin
                     return nullptr;
                 }
                 std::string perr;
-                parent = openVirtualDiskByteSourceDepth(parentPath, perr, depth + 1);
+                parent = openVirtualDiskByteSourceDepth(parentPath, perr, visited, nullptr);
                 if (!parent) {
-                    // Empty err: the in-memory extract fallback resolves small chains itself.
-                    err.clear();
+                    err = perr.empty() ? "VMDK parent image could not be opened" : perr;
                     return nullptr;
                 }
                 if (parent->size() < virtBytes) {
@@ -101,9 +155,311 @@ std::unique_ptr<ByteSource> openVmdkStreaming(std::unique_ptr<ByteSource> backin
                                                      std::move(parent));
 }
 
+// --- VMware Text-Descriptor VMDK streaming open -----------------------------
+struct VmdkDescriptorExtent {
+    uint64_t virtStart = 0;
+    uint64_t virtBytes = 0;
+    uint64_t fileOffset = 0;
+    std::unique_ptr<ByteSource> source;
+    bool isZero = false;
+};
+
+class VmdkDescriptorByteSource final : public ByteSource {
+public:
+    VmdkDescriptorByteSource(std::vector<VmdkDescriptorExtent> extents, uint64_t totalVirtBytes)
+        : extents_(std::move(extents)), totalVirtBytes_(totalVirtBytes) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > totalVirtBytes_ || len > totalVirtBytes_ - offset) {
+            lastErr_ = "VMDK descriptor read out of range";
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t pos = offset + done;
+            auto it = std::upper_bound(
+                extents_.begin(), extents_.end(), pos,
+                [](uint64_t p, const VmdkDescriptorExtent& e) { return p < e.virtStart; });
+            if (it == extents_.begin()) {
+                lastErr_ = "VMDK extent lookup failed";
+                return false;
+            }
+            --it;
+            const uint64_t inExt = pos - it->virtStart;
+            if (inExt >= it->virtBytes) {
+                lastErr_ = "VMDK extent gap";
+                return false;
+            }
+            const size_t chunk = static_cast<size_t>(
+                std::min<uint64_t>(len - done, it->virtBytes - inExt));
+            if (it->isZero || !it->source) {
+                std::memset(buf + done, 0, chunk);
+            } else {
+                if (!it->source->read(it->fileOffset + inExt, buf + done, chunk)) {
+                    lastErr_ = it->source->lastError();
+                    return false;
+                }
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return totalVirtBytes_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::vector<VmdkDescriptorExtent> extents_;
+    uint64_t totalVirtBytes_ = 0;
+    std::string lastErr_;
+};
+
+std::unique_ptr<ByteSource> openVmdkDescriptorStreaming(std::unique_ptr<ByteSource> backing,
+                                                        const std::string& path, std::string& err,
+                                                        std::vector<std::string>& visited) {
+    const uint64_t fileSize = backing->size();
+    if (fileSize == 0 || fileSize > (64u << 10)) {
+        err = "VMDK descriptor too large";
+        return nullptr;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(fileSize));
+    if (!backing->read(0, raw.data(), raw.size())) {
+        err = "VMDK descriptor read failed";
+        return nullptr;
+    }
+    size_t textStart = 0;
+    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        textStart = 3;
+    }
+    const std::string text(reinterpret_cast<const char*>(raw.data() + textStart),
+                           raw.size() - textStart);
+    if (text.compare(0, 21, "# Disk DescriptorFile") != 0) {
+        return nullptr;
+    }
+
+    struct ParsedExtent {
+        uint64_t virtStart = 0;
+        uint64_t virtBytes = 0;
+        uint64_t offsetBytes = 0;
+        std::string type;
+        std::string filename;
+        bool isZero = false;
+    };
+    std::vector<ParsedExtent> parsed;
+    uint64_t totalVirtBytes = 0;
+    std::string createType;
+
+    size_t lineStart = 0;
+    while (lineStart < text.size()) {
+        size_t lineEnd = text.find('\n', lineStart);
+        if (lineEnd == std::string::npos) lineEnd = text.size();
+        std::string line = text.substr(lineStart, lineEnd - lineStart);
+        lineStart = (lineEnd < text.size()) ? lineEnd + 1 : text.size();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        size_t p = 0;
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if (p >= line.size() || line[p] == '#') continue;
+        line.erase(0, p);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty()) continue;
+
+        if (line.compare(0, 11, "createType=") == 0) {
+            std::string val = line.substr(11);
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+                val = val.substr(1, val.size() - 2);
+            }
+            createType = val;
+            continue;
+        }
+
+        // Parse extent line: <access> <sectors> <type> ["<filename>" [<offset>]]
+        auto readToken = [&](size_t& pos) -> std::string {
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            const size_t start = pos;
+            while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+            return line.substr(start, pos - start);
+        };
+        size_t pos = 0;
+        const std::string access = readToken(pos);
+        if (access != "RW" && access != "RDONLY" && access != "NOACCESS") continue;
+
+        const std::string secTok = readToken(pos);
+        const std::string typeTok = readToken(pos);
+        uint64_t sectors = 0;
+        if (!parseUint64Decimal(secTok, sectors) || sectors == 0 || sectors > UINT64_MAX / 512ull) {
+            err = "VMDK extent sector count invalid";
+            return nullptr;
+        }
+        const uint64_t extBytes = sectors * 512ull;
+        if (extBytes > UINT64_MAX - totalVirtBytes) {
+            err = "VMDK descriptor virtual size overflow";
+            return nullptr;
+        }
+        if (parsed.size() >= 4096) {
+            err = "VMDK descriptor has too many extents";
+            return nullptr;
+        }
+
+        ParsedExtent pe;
+        pe.virtStart = totalVirtBytes;
+        pe.virtBytes = extBytes;
+        pe.type = typeTok;
+
+        if (access == "NOACCESS" || typeTok == "ZERO") {
+            pe.isZero = true;
+            parsed.push_back(std::move(pe));
+            totalVirtBytes += extBytes;
+            continue;
+        }
+        if (typeTok != "FLAT" && typeTok != "VMFS" && typeTok != "SPARSE" &&
+            typeTok != "VMFSSPARSE") {
+            err = "unsupported VMDK extent type";
+            return nullptr;
+        }
+
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+        if (pos >= line.size() || line[pos] != '"') {
+            err = "VMDK extent filename missing";
+            return nullptr;
+        }
+        const size_t qEnd = line.find('"', pos + 1);
+        if (qEnd == std::string::npos) {
+            err = "VMDK extent filename unterminated";
+            return nullptr;
+        }
+        std::string fname = line.substr(pos + 1, qEnd - (pos + 1));
+        if (!sanitizeSiblingFilename(fname)) {
+            err = "VMDK extent filename invalid";
+            return nullptr;
+        }
+        pe.filename = std::move(fname);
+        pos = qEnd + 1;
+        const std::string offTok = readToken(pos);
+        if (!offTok.empty()) {
+            uint64_t offSec = 0;
+            if (!parseUint64Decimal(offTok, offSec) || offSec > UINT64_MAX / 512ull) {
+                err = "VMDK extent offset invalid";
+                return nullptr;
+            }
+            if ((typeTok == "SPARSE" || typeTok == "VMFSSPARSE") && offSec != 0) {
+                err = "VMDK sparse extent non-zero offset unsupported";
+                return nullptr;
+            }
+            pe.offsetBytes = offSec * 512ull;
+        }
+
+        parsed.push_back(std::move(pe));
+        totalVirtBytes += extBytes;
+    }
+
+    if (createType == "vmfsRaw" || createType == "vmfsRawDeviceMap" ||
+        createType == "vmfsPassthroughRawDeviceMap" || createType == "fullDevice" ||
+        createType == "partitionedDevice") {
+        err = "unsupported VMDK createType";
+        return nullptr;
+    }
+    if (parsed.empty() || totalVirtBytes == 0) {
+        err = "VMDK descriptor has no extents";
+        return nullptr;
+    }
+
+    // Optional parent disk chain declared by the text descriptor.
+    std::shared_ptr<ByteSource> sharedParent;
+    if (descriptorHasParent(reinterpret_cast<const uint8_t*>(text.data()), text.size())) {
+        std::string hint;
+        if (!descriptorParentHint(reinterpret_cast<const uint8_t*>(text.data()), text.size(), hint) ||
+            !sanitizeSiblingFilename(hint)) {
+            err = "VMDK parentFileNameHint invalid";
+            return nullptr;
+        }
+        const std::string parentPath =
+            pathToUtf8(utf8Path(path).parent_path() / utf8Path(hint));
+        if (parentPath.empty() || isHttpUrl(parentPath) || parentPath == path) {
+            err = "VMDK parent path invalid";
+            return nullptr;
+        }
+        std::string perr;
+        auto parentSrc = openVirtualDiskByteSourceDepth(parentPath, perr, visited, nullptr);
+        if (!parentSrc) {
+            err = perr.empty() ? "VMDK parent image could not be opened" : perr;
+            return nullptr;
+        }
+        if (parentSrc->size() < totalVirtBytes) {
+            err = "VMDK parent virtual size mismatch";
+            return nullptr;
+        }
+        sharedParent = std::move(parentSrc);
+    }
+
+    std::vector<VmdkDescriptorExtent> opened;
+    opened.reserve(parsed.size());
+    const auto descDir = utf8Path(path).parent_path();
+    for (const auto& pe : parsed) {
+        VmdkDescriptorExtent ext;
+        ext.virtStart = pe.virtStart;
+        ext.virtBytes = pe.virtBytes;
+        ext.fileOffset = pe.offsetBytes;
+        ext.isZero = pe.isZero;
+        if (pe.isZero) {
+            opened.push_back(std::move(ext));
+            continue;
+        }
+        const std::string extPath = pathToUtf8(descDir / utf8Path(pe.filename));
+        if (extPath.empty() || isHttpUrl(extPath) || extPath == path) {
+            err = "VMDK extent path invalid";
+            return nullptr;
+        }
+        std::string ioErr;
+        auto extBacking = openFileByteSource(extPath, ioErr);
+        if (!extBacking) {
+            err = "VMDK extent file could not be opened";
+            return nullptr;
+        }
+        if (pe.type == "FLAT" || pe.type == "VMFS") {
+            const uint64_t extFileSize = extBacking->size();
+            if (pe.offsetBytes > extFileSize || pe.virtBytes > extFileSize - pe.offsetBytes) {
+                err = "VMDK flat extent truncated";
+                return nullptr;
+            }
+            ext.source = std::move(extBacking);
+        } else {
+            uint8_t kdmv[4]{};
+            if (extBacking->size() < 512 || !extBacking->read(0, kdmv, sizeof(kdmv)) ||
+                std::memcmp(kdmv, "KDMV", 4) != 0) {
+                err = "VMDK sparse extent header invalid";
+                return nullptr;
+            }
+            std::unique_ptr<ByteSource> sliceParent;
+            if (sharedParent) {
+                sliceParent = std::make_unique<OffsetSliceByteSource>(sharedParent, pe.virtStart,
+                                                                      pe.virtBytes);
+            }
+            std::string extErr;
+            auto sparseSrc = openVmdkStreaming(std::move(extBacking), extPath, extErr, visited,
+                                               std::move(sliceParent));
+            if (!sparseSrc) {
+                err = extErr.empty() ? "VMDK sparse extent invalid" : extErr;
+                return nullptr;
+            }
+            if (sparseSrc->size() < pe.virtBytes) {
+                err = "VMDK sparse extent capacity mismatch";
+                return nullptr;
+            }
+            ext.fileOffset = 0;
+            ext.source = std::move(sparseSrc);
+        }
+        opened.push_back(std::move(ext));
+    }
+
+    return std::make_unique<VmdkDescriptorByteSource>(std::move(opened), totalVirtBytes);
+}
+
 // --- QCOW2 streaming open ---------------------------------------------------
 std::unique_ptr<ByteSource> openQcow2Streaming(std::unique_ptr<ByteSource> backing,
-                                               const std::string& path, std::string& err, int depth) {
+                                               const std::string& path, std::string& err,
+                                               std::vector<std::string>& visited) {
     uint8_t hdr[80]{};
     if (!backing->read(0, hdr, sizeof(hdr))) return nullptr;
     const uint32_t version = readBe32(hdr + 4);
@@ -124,10 +480,6 @@ std::unique_ptr<ByteSource> openQcow2Streaming(std::unique_ptr<ByteSource> backi
 
     std::unique_ptr<ByteSource> parent;
     if (backOff != 0 || backLen != 0) {
-        if (depth >= static_cast<int>(kMaxVirtualDiskChainDepth)) {
-            err = "QCOW2 chain too deep";
-            return nullptr;
-        }
         if (backLen == 0 || backLen > 255 || backOff > fileSize || backLen > fileSize - backOff) {
             err = "QCOW2 backing file invalid";
             return nullptr;
@@ -137,9 +489,7 @@ std::unique_ptr<ByteSource> openQcow2Streaming(std::unique_ptr<ByteSource> backi
         std::string hint(reinterpret_cast<const char*>(bbuf.data()), backLen);
         const auto z = hint.find('\0');
         if (z != std::string::npos) hint.resize(z);
-        if (hint.empty() || hint == "." || hint == ".." ||
-            hint.find('\\') != std::string::npos || hint.find('/') != std::string::npos ||
-            hint.find(':') != std::string::npos) {
+        if (!sanitizeSiblingFilename(hint)) {
             err = "QCOW2 backing file name invalid";
             return nullptr;
         }
@@ -150,10 +500,9 @@ std::unique_ptr<ByteSource> openQcow2Streaming(std::unique_ptr<ByteSource> backi
             return nullptr;
         }
         std::string perr;
-        parent = openVirtualDiskByteSourceDepth(parentPath, perr, depth + 1);
+        parent = openVirtualDiskByteSourceDepth(parentPath, perr, visited, nullptr);
         if (!parent) {
-            // Empty err: the in-memory extract fallback resolves small chains itself.
-            err.clear();
+            err = perr.empty() ? "QCOW2 backing image could not be opened" : perr;
             return nullptr;
         }
         if (parent->size() < virt) {
@@ -172,12 +521,74 @@ std::unique_ptr<ByteSource> openQcow2Streaming(std::unique_ptr<ByteSource> backi
                                                       std::move(l1), std::move(parent));
 }
 
-// --- VDI streaming open -----------------------------------------------------
+// --- VDI streaming open (Fixed, Dynamic, Undo type 3, Differencing type 4) --
+class DifferencingVdiStreamingByteSource final : public ByteSource {
+public:
+    DifferencingVdiStreamingByteSource(std::unique_ptr<ByteSource> backing, uint64_t diskSize,
+                                       uint32_t blockSize, uint32_t offData,
+                                       std::vector<uint32_t> bmap,
+                                       std::unique_ptr<ByteSource> parent)
+        : backing_(std::move(backing)),
+          diskSize_(diskSize),
+          blockSize_(blockSize),
+          offData_(offData),
+          bmap_(std::move(bmap)),
+          parent_(std::move(parent)) {}
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > diskSize_ || len > diskSize_ - offset) {
+            lastErr_ = "VDI read out of range";
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t pos = offset + done;
+            const uint64_t blkIdx = pos / blockSize_;
+            const uint64_t inBlk = pos % blockSize_;
+            const size_t chunk = static_cast<size_t>(
+                std::min<uint64_t>(len - done, blockSize_ - inBlk));
+            uint32_t idx = 0xFFFFFFFFu;
+            if (blkIdx < bmap_.size()) idx = bmap_[static_cast<size_t>(blkIdx)];
+            if (idx == 0xFFFFFFFFu || idx == 0xFFFFFFFEu) {
+                if (parent_) {
+                    if (!parent_->read(pos, buf + done, chunk)) {
+                        lastErr_ = parent_->lastError();
+                        return false;
+                    }
+                } else {
+                    std::memset(buf + done, 0, chunk);
+                }
+            } else {
+                const uint64_t srcOff = static_cast<uint64_t>(offData_) +
+                                        static_cast<uint64_t>(idx) * blockSize_ + inBlk;
+                if (!backing_->read(srcOff, buf + done, chunk)) {
+                    lastErr_ = backing_->lastError();
+                    return false;
+                }
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return diskSize_; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::unique_ptr<ByteSource> backing_;
+    uint64_t diskSize_ = 0;
+    uint32_t blockSize_ = 0;
+    uint32_t offData_ = 0;
+    std::vector<uint32_t> bmap_;
+    std::unique_ptr<ByteSource> parent_;
+    std::string lastErr_;
+};
+
 std::unique_ptr<ByteSource> openVdiStreaming(std::unique_ptr<ByteSource> backing,
-                                             const std::string& path, std::string& err) {
-    (void)path;
-    (void)err;
-    uint8_t hdr[400]{};
+                                             const std::string& path, std::string& err,
+                                             std::vector<std::string>& visited) {
+    uint8_t hdr[448]{};
     if (!backing->read(0, hdr, sizeof(hdr))) return nullptr;
     const uint32_t type = readLe32(hdr + 76);
     const uint32_t offBmap = readLe32(hdr + 340);
@@ -186,8 +597,7 @@ std::unique_ptr<ByteSource> openVdiStreaming(std::unique_ptr<ByteSource> backing
     const uint64_t diskSize = readLe64(hdr + 368);
     const uint32_t blockSize = readLe32(hdr + 376);
     const uint32_t blocks = readLe32(hdr + 384);
-    // Differencing/undo images keep the in-memory parent-resolution path.
-    if (type != 1 && type != 2) return nullptr;
+    if (type != 1 && type != 2 && type != 3 && type != 4) return nullptr;
     if (sectorSize != 512) return nullptr;
     if (diskSize == 0 || (diskSize % 512) != 0) return nullptr;
     if (blockSize < 512 || (blockSize & (blockSize - 1)) != 0 || blocks == 0) return nullptr;
@@ -197,10 +607,68 @@ std::unique_ptr<ByteSource> openVdiStreaming(std::unique_ptr<ByteSource> backing
     if (offBmap == 0 || static_cast<uint64_t>(offBmap) > fileSize || bmapBytes > fileSize - offBmap) {
         return nullptr;
     }
+
+    std::unique_ptr<ByteSource> parent;
+    if (type == 3 || type == 4) {
+        bool hasLinkageUuid = false;
+        for (size_t i = 0; i < 16; ++i) {
+            if (hdr[424 + i] != 0) {
+                hasLinkageUuid = true;
+                break;
+            }
+        }
+        std::string parentPath;
+        std::string findErr;
+        bool foundParent = false;
+        // Real VirtualBox VDI 1.1 stores parent UUID (uuidLinkage) at +424;
+        // legacy fixtures store it at +408. Try +424 first when non-zero.
+        if (hasLinkageUuid) {
+            foundParent = findVdiParentPath(path, hdr + 424, parentPath, findErr);
+        }
+        if (!foundParent) {
+            foundParent = findVdiParentPath(path, hdr + 408, parentPath, findErr);
+        }
+        if (!foundParent) {
+            err = findErr.empty() ? "VDI parent image not found" : findErr;
+            return nullptr;
+        }
+        if (isHttpUrl(parentPath) || parentPath == path) {
+            err = "VDI parent path invalid";
+            return nullptr;
+        }
+        std::string perr;
+        parent = openVirtualDiskByteSourceDepth(parentPath, perr, visited, nullptr);
+        if (!parent) {
+            err = perr.empty() ? "VDI parent image could not be opened" : perr;
+            return nullptr;
+        }
+        if (parent->size() != diskSize) {
+            err = "VDI parent virtual size mismatch";
+            return nullptr;
+        }
+    }
+
     std::vector<uint8_t> bmapRaw(static_cast<size_t>(bmapBytes));
     if (!backing->read(offBmap, bmapRaw.data(), bmapRaw.size())) return nullptr;
     std::vector<uint32_t> bmap(blocks);
-    for (uint32_t i = 0; i < blocks; ++i) bmap[i] = readLe32(bmapRaw.data() + static_cast<size_t>(i) * 4);
+    for (uint32_t i = 0; i < blocks; ++i) {
+        const uint32_t idx = readLe32(bmapRaw.data() + static_cast<size_t>(i) * 4);
+        bmap[i] = idx;
+        if (idx == 0xFFFFFFFFu || idx == 0xFFFFFFFEu) continue;
+        const uint64_t virtOff = static_cast<uint64_t>(i) * blockSize;
+        if (virtOff >= diskSize) continue;
+        const uint64_t chunk = std::min<uint64_t>(blockSize, diskSize - virtOff);
+        const uint64_t srcOff = static_cast<uint64_t>(offData) +
+                                static_cast<uint64_t>(idx) * blockSize;
+        if (srcOff > fileSize || chunk > fileSize - srcOff) {
+            err = "VDI data block out of range";
+            return nullptr;
+        }
+    }
+    if (parent) {
+        return std::make_unique<DifferencingVdiStreamingByteSource>(
+            std::move(backing), diskSize, blockSize, offData, std::move(bmap), std::move(parent));
+    }
     return std::make_unique<VdiStreamingByteSource>(std::move(backing), diskSize, blockSize, offData,
                                                     std::move(bmap));
 }

@@ -360,14 +360,16 @@ bool findVdiParentPath(const std::string& childPath, const uint8_t* parentUuid, 
     out.clear();
     std::error_code ec;
     const auto dir = utf8Path(childPath).parent_path();
-    int seen = 0;
+    int seenEntries = 0;
+    int seenVdis = 0;
     for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (++seen > 32) break;
+        if (++seenEntries > 256) break;
         if (!ent.is_regular_file(ec)) continue;
         auto ext = pathToUtf8(ent.path().extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (ext != ".vdi") continue;
+        if (++seenVdis > 64) break;
         const std::string cand = pathToUtf8(ent.path());
         if (cand == childPath) continue;
         std::ifstream in(utf8Path(cand), std::ios::binary);
@@ -1610,12 +1612,14 @@ private:
 class DynamicVhdByteSource final : public ByteSource {
 public:
     DynamicVhdByteSource(std::unique_ptr<ByteSource> backing, uint64_t virtualSize,
-                         uint32_t blockSize, uint32_t bitmapBytes, std::vector<uint32_t> bat)
+                         uint32_t blockSize, uint32_t bitmapBytes, std::vector<uint32_t> bat,
+                         std::unique_ptr<ByteSource> parent = nullptr)
         : backing_(std::move(backing)),
           virtualSize_(virtualSize),
           blockSize_(blockSize),
           bitmapBytes_(bitmapBytes),
-          bat_(std::move(bat)) {}
+          bat_(std::move(bat)),
+          parent_(std::move(parent)) {}
 
     bool read(uint64_t offset, uint8_t* buf, size_t len) override {
         if (len == 0) return true;
@@ -1631,7 +1635,14 @@ public:
             const size_t chunk = static_cast<size_t>(
                 std::min<uint64_t>(len - done, blockSize_ - inBlk));
             if (blkIdx >= bat_.size() || bat_[static_cast<size_t>(blkIdx)] == 0xFFFFFFFFu) {
-                std::memset(buf + done, 0, chunk);
+                if (parent_) {
+                    if (!parent_->read(pos, buf + done, chunk)) {
+                        lastErr_ = parent_->lastError();
+                        return false;
+                    }
+                } else {
+                    std::memset(buf + done, 0, chunk);
+                }
             } else {
                 const uint64_t blkBase = static_cast<uint64_t>(bat_[static_cast<size_t>(blkIdx)]) * 512ull;
                 if (bitmapBytes_ > 0) {
@@ -1645,25 +1656,40 @@ public:
                         cachedBitmapBlk_ = blkIdx;
                         haveBitmap_ = true;
                     }
-                }
-                const uint64_t dataOff = blkBase + bitmapBytes_ + inBlk;
-                if (!backing_->read(dataOff, buf + done, chunk)) {
-                    lastErr_ = backing_->lastError();
-                    return false;
-                }
-                // MS VHD spec: MSB-first sector bitmap; bit 0 means unwritten/trimmed -> zero.
-                if (bitmapBytes_ > 0) {
+                    // MS VHD spec: MSB-first sector bitmap; bit 1 = present in child,
+                    // bit 0 = absent (fall back to parent for differencing, else zero).
                     size_t sub = 0;
                     while (sub < chunk) {
                         const uint64_t blkByte = inBlk + sub;
                         const uint64_t sec = blkByte / 512ull;
                         const size_t inSec = static_cast<size_t>(blkByte % 512ull);
-                        const size_t step = std::min<size_t>(chunk - sub, 512u - inSec);
-                        const size_t bmByte = static_cast<size_t>(sec / 8);
-                        const bool present = bmByte < bitmap_.size() &&
-                                             ((bitmap_[bmByte] & static_cast<uint8_t>(0x80u >> (sec % 8))) != 0);
-                        if (!present) std::memset(buf + done + sub, 0, step);
-                        sub += step;
+                        const bool present = sectorPresent(sec);
+                        size_t run = std::min<size_t>(chunk - sub, 512u - inSec);
+                        while (sub + run < chunk) {
+                            const uint64_t nextSec = (inBlk + sub + run) / 512ull;
+                            if (sectorPresent(nextSec) != present) break;
+                            run += std::min<size_t>(chunk - (sub + run), 512u);
+                        }
+                        if (present) {
+                            if (!backing_->read(blkBase + bitmapBytes_ + blkByte, buf + done + sub, run)) {
+                                lastErr_ = backing_->lastError();
+                                return false;
+                            }
+                        } else if (parent_) {
+                            if (!parent_->read(pos + sub, buf + done + sub, run)) {
+                                lastErr_ = parent_->lastError();
+                                return false;
+                            }
+                        } else {
+                            std::memset(buf + done + sub, 0, run);
+                        }
+                        sub += run;
+                    }
+                } else {
+                    const uint64_t dataOff = blkBase + inBlk;
+                    if (!backing_->read(dataOff, buf + done, chunk)) {
+                        lastErr_ = backing_->lastError();
+                        return false;
                     }
                 }
             }
@@ -1676,41 +1702,339 @@ public:
     std::string lastError() const override { return lastErr_; }
 
 private:
+    bool sectorPresent(uint64_t sec) const {
+        const size_t bmByte = static_cast<size_t>(sec / 8ull);
+        return bmByte < bitmap_.size() &&
+               ((bitmap_[bmByte] & static_cast<uint8_t>(0x80u >> (sec % 8ull))) != 0);
+    }
+
     std::unique_ptr<ByteSource> backing_;
     uint64_t virtualSize_ = 0;
     uint32_t blockSize_ = 0;
     uint32_t bitmapBytes_ = 0;
     std::vector<uint32_t> bat_;
+    std::unique_ptr<ByteSource> parent_;
     std::vector<uint8_t> bitmap_;
     uint64_t cachedBitmapBlk_ = 0;
     bool haveBitmap_ = false;
     std::string lastErr_;
 };
 
+struct VhdVisitGuard {
+    std::vector<std::string>& visited;
+    VhdVisitGuard(std::vector<std::string>& v, std::string key) : visited(v) {
+        visited.push_back(std::move(key));
+    }
+    ~VhdVisitGuard() {
+        if (!visited.empty()) visited.pop_back();
+    }
+};
+
 #include "vdisk_open.inc"
 
-std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& path, std::string& err,
-                                                           int depth) {
+bool extractVhdParentHint(const uint8_t* dyn, ByteSource& backing, uint64_t fileSize,
+                          std::string& hint, std::string& err) {
+    hint.clear();
+    // Real Microsoft VHD Dynamic Header +64 stores Parent Unicode Name in UTF-16BE
+    // (0x00, ch); also accept UTF-16LE (ch, 0x00) for legacy fixtures.
+    const bool isBe = (dyn[64] == 0 && dyn[65] != 0);
+    for (size_t i = 0; i < 255; ++i) {
+        const uint8_t b0 = dyn[64 + i * 2];
+        const uint8_t b1 = dyn[64 + i * 2 + 1];
+        if (b0 == 0 && b1 == 0) break;
+        const uint8_t hi = isBe ? b0 : b1;
+        const uint8_t lo = isBe ? b1 : b0;
+        if (hi != 0) {
+            err = "VHD parent name invalid";
+            return false;
+        }
+        hint.push_back(static_cast<char>(lo));
+    }
+    // Fallback: MS VHD Parent Locator Entries (+576, 8 x 24B) "W2ru" relative UTF-16LE path.
+    if (hint.empty()) {
+        for (size_t i = 0; i < 8; ++i) {
+            const uint8_t* loc = dyn + 576 + i * 24;
+            if (std::memcmp(loc, "W2ru", 4) != 0) continue;
+            const uint32_t dataLen = readBe32(loc + 8);
+            const uint64_t dataOff = readBe64(loc + 16);
+            if (dataLen == 0 || (dataLen % 2) != 0 || dataLen > 512 ||
+                dataOff > fileSize || dataLen > fileSize - dataOff) {
+                continue;
+            }
+            std::vector<uint8_t> raw(dataLen);
+            if (!backing.read(dataOff, raw.data(), raw.size())) continue;
+            std::string candidate;
+            bool asciiOk = true;
+            for (size_t j = 0; j + 1 < raw.size(); j += 2) {
+                if (raw[j] == 0 && raw[j + 1] == 0) break;
+                if (raw[j + 1] != 0) {
+                    asciiOk = false;
+                    break;
+                }
+                candidate.push_back(static_cast<char>(raw[j]));
+            }
+            if (asciiOk && !candidate.empty()) {
+                hint = std::move(candidate);
+                break;
+            }
+        }
+    }
+    if (!sanitizeSiblingFilename(hint)) {
+        err = "VHD parent name invalid";
+        return false;
+    }
+    return true;
+}
+
+struct EncryptedDmgV2Keys {
+    uint32_t keyBits = 0;
+    uint32_t blockSize = 0;
+    uint64_t dataSize = 0;
+    uint64_t dataOffset = 0;
+    uint8_t aesKey[32]{};
+    uint8_t hmacKey[20]{};
+
+    ~EncryptedDmgV2Keys() {
+        volatile uint8_t* p = aesKey;
+        for (size_t i = 0; i < sizeof(aesKey); ++i) p[i] = 0;
+        volatile uint8_t* q = hmacKey;
+        for (size_t i = 0; i < sizeof(hmacKey); ++i) q[i] = 0;
+    }
+};
+
+bool unwrapEncryptedDmgV2Header(const uint8_t* hdr, size_t hdrLen, uint64_t totalFileSize,
+                                const std::string& password, bool enforceRamCap,
+                                EncryptedDmgV2Keys& out, std::string& err) {
+    if (!isEncryptedDmg(hdr, hdrLen) || hdrLen < 512) {
+        err = "not a v2 encrypted DMG (encrcdsa)";
+        return false;
+    }
+    if (password.empty()) {
+        err = "encrypted DMG requires a password";
+        return false;
+    }
+    const uint32_t keyBits = readBe32(hdr + 28);
+    const uint32_t blockSize = readBe32(hdr + 40);
+    const uint64_t dataSize = readBe64(hdr + 48);
+    const uint64_t dataOffset = readBe64(hdr + 56);
+    const uint32_t kdfIters = readBe32(hdr + 88);
+    const uint32_t saltLen = readBe32(hdr + 92);
+    const uint32_t blobIvLen = readBe32(hdr + 128);
+    const uint32_t blobKeyBits = readBe32(hdr + 164);
+    const uint32_t blobAlgo = readBe32(hdr + 168);
+    const uint32_t blobLen = readBe32(hdr + 172);
+    if ((keyBits != 128u && keyBits != 256u) || blockSize == 0 || (blockSize % 16) != 0 ||
+        blockSize > (1u << 20) || dataOffset >= totalFileSize || dataSize == 0 ||
+        dataSize > totalFileSize - dataOffset ||
+        (enforceRamCap && dataSize > kVhdFamilyMaxExpandBytes) ||
+        kdfIters == 0 || kdfIters > 10000000u || saltLen == 0 || saltLen > 32u ||
+        (blobIvLen != 8u && blobIvLen != 16u) || blobLen < 40u || blobLen > 128u ||
+        176u + blobLen > hdrLen) {
+        err = "encrypted DMG v2 header fields out of bounds";
+        return false;
+    }
+
+    const size_t wrapKeyBytes = (blobKeyBits == 192u) ? 24u : (blobKeyBits == 256u ? 32u : 16u);
+    std::vector<uint8_t> derivedKey(wrapKeyBytes);
+    if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA1,
+                                      reinterpret_cast<const unsigned char*>(password.data()),
+                                      password.size(), hdr + 96, saltLen, kdfIters,
+                                      static_cast<uint32_t>(derivedKey.size()), derivedKey.data()) != 0) {
+        err = "encrypted DMG PBKDF2 derivation failed";
+        return false;
+    }
+
+    std::vector<uint8_t> unwrapped(blobLen, 0);
+    if (blobAlgo == 17u && wrapKeyBytes == 24u && blobIvLen == 8u && (blobLen % 8) == 0) {
+        mbedtls_des3_context des3;
+        mbedtls_des3_init(&des3);
+        uint8_t iv[8]{};
+        std::memcpy(iv, hdr + 132, 8);
+        mbedtls_des3_set3key_dec(&des3, derivedKey.data());
+        mbedtls_des3_crypt_cbc(&des3, MBEDTLS_DES_DECRYPT, blobLen, iv, hdr + 176, unwrapped.data());
+        mbedtls_des3_free(&des3);
+    } else if ((wrapKeyBytes == 16u || wrapKeyBytes == 32u) && blobIvLen == 16u && (blobLen % 16) == 0) {
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        uint8_t iv[16]{};
+        std::memcpy(iv, hdr + 132, 16);
+        mbedtls_aes_setkey_dec(&aes, derivedKey.data(), static_cast<unsigned int>(wrapKeyBytes * 8));
+        mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, blobLen, iv, hdr + 176, unwrapped.data());
+        mbedtls_aes_free(&aes);
+    } else {
+        err = "unsupported encrypted DMG keyblob algorithm";
+        return false;
+    }
+
+    const size_t aesKeyLen = keyBits / 8u;
+    if (unwrapped.size() < aesKeyLen + 20u) {
+        err = "unwrapped DMG keyblob too short";
+        return false;
+    }
+    out.keyBits = keyBits;
+    out.blockSize = blockSize;
+    out.dataSize = dataSize;
+    out.dataOffset = dataOffset;
+    std::memcpy(out.aesKey, unwrapped.data(), aesKeyLen);
+    std::memcpy(out.hmacKey, unwrapped.data() + aesKeyLen, 20u);
+
+    volatile uint8_t* dp = derivedKey.data();
+    for (size_t i = 0; i < derivedKey.size(); ++i) dp[i] = 0;
+    volatile uint8_t* up = unwrapped.data();
+    for (size_t i = 0; i < unwrapped.size(); ++i) up[i] = 0;
+    return true;
+}
+
+void decryptEncryptedDmgChunk(mbedtls_aes_context& dataAes, const mbedtls_md_info_t* sha1Info,
+                              const uint8_t hmacKey[20], uint64_t chunkIndex,
+                              const uint8_t* enc, size_t chunkLen, uint8_t* plain) {
+    const size_t aligned = (chunkLen / 16u) * 16u;
+    uint8_t cBe[4] = {
+        static_cast<uint8_t>((chunkIndex >> 24) & 0xFF),
+        static_cast<uint8_t>((chunkIndex >> 16) & 0xFF),
+        static_cast<uint8_t>((chunkIndex >> 8) & 0xFF),
+        static_cast<uint8_t>(chunkIndex & 0xFF)
+    };
+    uint8_t hmacOut[20]{};
+    mbedtls_md_hmac(sha1Info, hmacKey, 20, cBe, 4, hmacOut);
+    uint8_t iv[16]{};
+    std::memcpy(iv, hmacOut, 16);
+    if (aligned > 0) {
+        mbedtls_aes_crypt_cbc(&dataAes, MBEDTLS_AES_DECRYPT, aligned, iv, enc, plain);
+    }
+    if (chunkLen > aligned) {
+        std::memcpy(plain + aligned, enc + aligned, chunkLen - aligned);
+    }
+}
+
+class EncryptedDmgByteSource final : public ByteSource {
+public:
+    EncryptedDmgByteSource(std::unique_ptr<ByteSource> backing, const EncryptedDmgV2Keys& keys)
+        : backing_(std::move(backing)),
+          sha1Info_(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1)) {
+        keys_.keyBits = keys.keyBits;
+        keys_.blockSize = keys.blockSize;
+        keys_.dataSize = keys.dataSize;
+        keys_.dataOffset = keys.dataOffset;
+        std::memcpy(keys_.aesKey, keys.aesKey, sizeof(keys_.aesKey));
+        std::memcpy(keys_.hmacKey, keys.hmacKey, sizeof(keys_.hmacKey));
+        mbedtls_aes_init(&dataAes_);
+        mbedtls_aes_setkey_dec(&dataAes_, keys_.aesKey, keys_.keyBits);
+    }
+
+    ~EncryptedDmgByteSource() override {
+        mbedtls_aes_free(&dataAes_);
+    }
+
+    bool read(uint64_t offset, uint8_t* buf, size_t len) override {
+        if (len == 0) return true;
+        if (!buf || offset > keys_.dataSize || len > keys_.dataSize - offset) {
+            lastErr_ = "encrypted DMG read out of range";
+            return false;
+        }
+        size_t done = 0;
+        while (done < len) {
+            const uint64_t pos = offset + done;
+            const uint64_t chunkIdx = pos / keys_.blockSize;
+            const uint64_t inChunk = pos % keys_.blockSize;
+            const uint64_t chunkStart = chunkIdx * keys_.blockSize;
+            const size_t chunkLen = static_cast<size_t>(
+                std::min<uint64_t>(keys_.blockSize, keys_.dataSize - chunkStart));
+            const size_t take = static_cast<size_t>(
+                std::min<uint64_t>(len - done, chunkLen - inChunk));
+
+            const std::vector<uint8_t>* cached = chunkCache_.get(chunkIdx);
+            if (!cached) {
+                std::vector<uint8_t> enc(chunkLen);
+                if (!backing_->read(keys_.dataOffset + chunkStart, enc.data(), enc.size())) {
+                    lastErr_ = backing_->lastError();
+                    return false;
+                }
+                std::vector<uint8_t> plain(chunkLen, 0);
+                decryptEncryptedDmgChunk(dataAes_, sha1Info_, keys_.hmacKey, chunkIdx,
+                                         enc.data(), chunkLen, plain.data());
+                chunkCache_.put(chunkIdx, std::move(plain));
+                cached = chunkCache_.get(chunkIdx);
+                if (!cached) return false;
+            }
+            std::memcpy(buf + done, cached->data() + static_cast<size_t>(inChunk), take);
+            done += take;
+        }
+        return true;
+    }
+
+    uint64_t size() const override { return keys_.dataSize; }
+    std::string lastError() const override { return lastErr_; }
+
+private:
+    std::unique_ptr<ByteSource> backing_;
+    EncryptedDmgV2Keys keys_;
+    mbedtls_aes_context dataAes_{};
+    const mbedtls_md_info_t* sha1Info_ = nullptr;
+    TableLru chunkCache_{32};
+    std::string lastErr_;
+};
+
+} // namespace
+
+std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& path,
+                                                           std::string& err,
+                                                           std::vector<std::string>& visited,
+                                                           uint32_t* outSectorSize) {
     err.clear();
+    if (outSectorSize) *outSectorSize = 512u;
     std::string ioErr;
     auto backing = openFileByteSource(path, ioErr);
     if (!backing) return nullptr;
     const uint64_t fileSize = backing->size();
-    if (fileSize < kVhdFooter) return nullptr;
+    if (fileSize == 0) return nullptr;
 
     uint8_t magic[80]{};
-    if (!backing->read(0, magic, sizeof(magic))) return nullptr;
-    if (std::memcmp(magic, "vhdxfile", 8) == 0) {
-        return openVhdxByteSource(path, err);
+    const size_t probeLen = static_cast<size_t>(std::min<uint64_t>(fileSize, sizeof(magic)));
+    if (!backing->read(0, magic, probeLen)) return nullptr;
+
+    // VHDX handles its own visited cycle/depth guard so openVhdxByteSource works standalone too.
+    if (probeLen >= 8 && std::memcmp(magic, "vhdxfile", 8) == 0) {
+        return openVhdxByteSourceDepth(path, err, visited, outSectorSize);
+    }
+
+    if (visited.size() >= kMaxVirtualDiskChainDepth) {
+        err = "virtual disk parent chain exceeds maximum depth";
+        return nullptr;
+    }
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(utf8Path(path), ec);
+    const std::string key = ec ? path : pathToUtf8(canon);
+    for (const auto& seen : visited) {
+        if (seen == key) {
+            err = "virtual disk parent cycle detected";
+            return nullptr;
+        }
+    }
+    VhdVisitGuard visitGuard(visited, key);
+
+    // VMware text-descriptor .vmdk files are often <512 bytes; probe before binary size check.
+    const size_t bomSkip =
+        (probeLen >= 3 && magic[0] == 0xEF && magic[1] == 0xBB && magic[2] == 0xBF) ? 3u : 0u;
+    if (fileSize <= (64u << 10) && probeLen >= bomSkip + 21 &&
+        std::memcmp(magic + bomSkip, "# Disk DescriptorFile", 21) == 0) {
+        return openVmdkDescriptorStreaming(std::move(backing), path, err, visited);
+    }
+
+    if (fileSize < kVhdFooter) return nullptr;
+
+    if (isEncryptedDmg(magic, probeLen)) {
+        err = "encrypted DMG requires a password";
+        return nullptr;
     }
     if (std::memcmp(magic, "KDMV", 4) == 0) {
-        return openVmdkStreaming(std::move(backing), path, err, depth);
+        return openVmdkStreaming(std::move(backing), path, err, visited);
     }
     if (std::memcmp(magic, "QFI\xfb", 4) == 0) {
-        return openQcow2Streaming(std::move(backing), path, err, depth);
+        return openQcow2Streaming(std::move(backing), path, err, visited);
     }
     if (fileSize >= 68 && readLe32(magic + 64) == 0xBEDA107Fu) {
-        return openVdiStreaming(std::move(backing), path, err);
+        return openVdiStreaming(std::move(backing), path, err, visited);
     }
     {
         uint8_t kolyProbe[4]{};
@@ -1734,8 +2058,8 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& pa
         if (virtualSize > fileSize - kVhdFooter) return nullptr;
         return std::make_unique<FixedVhdByteSource>(std::move(backing), virtualSize);
     }
-    if (diskType != kVhdTypeDynamic) {
-        return nullptr; // Differencing VHD falls back to extractVhdFile()
+    if (diskType != kVhdTypeDynamic && diskType != kVhdTypeDifferencing) {
+        return nullptr;
     }
     const uint64_t dataOffset = readBe64(footer + 0x10);
     if (fileSize < kDynHeader || dataOffset > fileSize - kDynHeader) return nullptr;
@@ -1743,6 +2067,28 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& pa
     if (!backing->read(dataOffset, dyn, kDynHeader)) return nullptr;
     if (std::memcmp(dyn, "cxsparse", 8) != 0) return nullptr;
     if (readBe32(dyn + 36) != onesComplementSum(dyn, kDynHeader, 36, 4)) return nullptr;
+
+    std::unique_ptr<ByteSource> parent;
+    if (diskType == kVhdTypeDifferencing) {
+        std::string hint;
+        if (!extractVhdParentHint(dyn, *backing, fileSize, hint, err)) return nullptr;
+        const std::string parentPath =
+            pathToUtf8(utf8Path(path).parent_path() / utf8Path(hint));
+        if (parentPath.empty() || isHttpUrl(parentPath) || parentPath == path) {
+            err = "VHD parent path invalid";
+            return nullptr;
+        }
+        std::string perr;
+        parent = openVirtualDiskByteSourceDepth(parentPath, perr, visited, nullptr);
+        if (!parent) {
+            err = perr.empty() ? "VHD parent image could not be opened" : perr;
+            return nullptr;
+        }
+        if (parent->size() != virtualSize) {
+            err = "VHD parent virtual size mismatch";
+            return nullptr;
+        }
+    }
 
     const uint64_t tableOffset = readBe64(dyn + 16);
     const uint32_t entries = readBe32(dyn + 28);
@@ -1772,13 +2118,54 @@ std::unique_ptr<ByteSource> openVirtualDiskByteSourceDepth(const std::string& pa
         }
     }
     return std::make_unique<DynamicVhdByteSource>(std::move(backing), virtualSize, blockSize,
-                                                  bitmapBytes, std::move(bat));
+                                                  bitmapBytes, std::move(bat), std::move(parent));
 }
 
-} // namespace
+std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err,
+                                                      uint32_t* outSectorSize) {
+    std::vector<std::string> visited;
+    return openVirtualDiskByteSourceDepth(path, err, visited, outSectorSize);
+}
 
-std::unique_ptr<ByteSource> openVirtualDiskByteSource(const std::string& path, std::string& err) {
-    return openVirtualDiskByteSourceDepth(path, err, 0);
+std::unique_ptr<ByteSource> openEncryptedDmgByteSource(const std::string& path,
+                                                       const std::string& password,
+                                                       std::string& err) {
+    err.clear();
+    std::string ioErr;
+    auto backing = openFileByteSource(path, ioErr);
+    if (!backing) {
+        err = ioErr.empty() ? "could not open encrypted DMG file" : ioErr;
+        return nullptr;
+    }
+    const uint64_t fileSize = backing->size();
+    if (fileSize < 512) {
+        err = "not a v2 encrypted DMG (encrcdsa)";
+        return nullptr;
+    }
+    uint8_t hdr[512]{};
+    if (!backing->read(0, hdr, sizeof(hdr))) {
+        err = "encrypted DMG header read failed";
+        return nullptr;
+    }
+    EncryptedDmgV2Keys keys;
+    if (!unwrapEncryptedDmgV2Header(hdr, sizeof(hdr), fileSize, password, false, keys, err)) {
+        return nullptr;
+    }
+    auto decSrc = std::make_unique<EncryptedDmgByteSource>(std::move(backing), keys);
+    if (keys.dataSize >= kDmgKoly) {
+        uint8_t kolyProbe[4]{};
+        if (decSrc->read(keys.dataSize - kDmgKoly, kolyProbe, sizeof(kolyProbe)) &&
+            std::memcmp(kolyProbe, "koly", 4) == 0) {
+            std::string dmgErr;
+            auto udif = openDmgStreaming(std::move(decSrc), dmgErr);
+            if (!udif) {
+                err = dmgErr.empty() ? "encrypted UDIF inner DMG invalid" : dmgErr;
+                return nullptr;
+            }
+            return udif;
+        }
+    }
+    return decSrc;
 }
 
 bool isEncryptedDmg(const uint8_t* head, size_t len) {
@@ -1788,100 +2175,25 @@ bool isEncryptedDmg(const uint8_t* head, size_t len) {
 bool extractEncryptedDmgPayload(const uint8_t* image, size_t n, const std::string& password,
                                 std::vector<uint8_t>& payload, std::string& err) {
     payload.clear();
-    if (!isEncryptedDmg(image, n) || n < 512) {
-        err = "not a v2 encrypted DMG (encrcdsa)";
-        return false;
-    }
-    if (password.empty()) {
-        err = "encrypted DMG requires a password";
-        return false;
-    }
-    const uint32_t keyBits = readBe32(image + 28);
-    const uint32_t blockSize = readBe32(image + 40);
-    const uint64_t dataSize = readBe64(image + 48);
-    const uint64_t dataOffset = readBe64(image + 56);
-    const uint32_t kdfIters = readBe32(image + 88);
-    const uint32_t saltLen = readBe32(image + 92);
-    const uint32_t blobIvLen = readBe32(image + 128);
-    const uint32_t blobKeyBits = readBe32(image + 164);
-    const uint32_t blobAlgo = readBe32(image + 168);
-    const uint32_t blobLen = readBe32(image + 172);
-    if ((keyBits != 128u && keyBits != 256u) || blockSize == 0 || (blockSize % 16) != 0 ||
-        blockSize > (1u << 20) || dataOffset >= n || dataSize == 0 || dataSize > n - dataOffset ||
-        dataSize > kVhdFamilyMaxExpandBytes || kdfIters == 0 || kdfIters > 10000000u ||
-        saltLen == 0 || saltLen > 32u || (blobIvLen != 8u && blobIvLen != 16u) ||
-        blobLen < 40u || blobLen > 128u || 176u + blobLen > n) {
-        err = "encrypted DMG v2 header fields out of bounds";
+    EncryptedDmgV2Keys keys;
+    if (!unwrapEncryptedDmgV2Header(image, n, n, password, true, keys, err)) {
         return false;
     }
 
-    const size_t wrapKeyBytes = (blobKeyBits == 192u) ? 24u : (blobKeyBits == 256u ? 32u : 16u);
-    std::vector<uint8_t> derivedKey(wrapKeyBytes);
-    if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA1,
-                                      reinterpret_cast<const unsigned char*>(password.data()),
-                                      password.size(), image + 96, saltLen, kdfIters,
-                                      static_cast<uint32_t>(derivedKey.size()), derivedKey.data()) != 0) {
-        err = "encrypted DMG PBKDF2 derivation failed";
-        return false;
-    }
-
-    std::vector<uint8_t> unwrapped(blobLen, 0);
-    if (blobAlgo == 17u && wrapKeyBytes == 24u && blobIvLen == 8u && (blobLen % 8) == 0) {
-        mbedtls_des3_context des3;
-        mbedtls_des3_init(&des3);
-        uint8_t iv[8]{};
-        std::memcpy(iv, image + 132, 8);
-        mbedtls_des3_set3key_dec(&des3, derivedKey.data());
-        mbedtls_des3_crypt_cbc(&des3, MBEDTLS_DES_DECRYPT, blobLen, iv, image + 176, unwrapped.data());
-        mbedtls_des3_free(&des3);
-    } else if ((wrapKeyBytes == 16u || wrapKeyBytes == 32u) && blobIvLen == 16u && (blobLen % 16) == 0) {
-        mbedtls_aes_context aes;
-        mbedtls_aes_init(&aes);
-        uint8_t iv[16]{};
-        std::memcpy(iv, image + 132, 16);
-        mbedtls_aes_setkey_dec(&aes, derivedKey.data(), static_cast<unsigned int>(wrapKeyBytes * 8));
-        mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, blobLen, iv, image + 176, unwrapped.data());
-        mbedtls_aes_free(&aes);
-    } else {
-        err = "unsupported encrypted DMG keyblob algorithm";
-        return false;
-    }
-
-    const size_t aesKeyLen = keyBits / 8u;
-    if (unwrapped.size() < aesKeyLen + 20u) {
-        err = "unwrapped DMG keyblob too short";
-        return false;
-    }
-    const uint8_t* aesKey = unwrapped.data();
-    const uint8_t* hmacKey = unwrapped.data() + aesKeyLen;
-
-    std::vector<uint8_t> decryptedDmg(static_cast<size_t>(dataSize), 0);
+    std::vector<uint8_t> decryptedDmg(static_cast<size_t>(keys.dataSize), 0);
     mbedtls_aes_context dataAes;
     mbedtls_aes_init(&dataAes);
-    mbedtls_aes_setkey_dec(&dataAes, aesKey, keyBits);
+    mbedtls_aes_setkey_dec(&dataAes, keys.aesKey, keys.keyBits);
     const mbedtls_md_info_t* sha1Info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
 
-    const uint64_t numChunks = (dataSize + blockSize - 1) / blockSize;
+    const uint64_t numChunks = (keys.dataSize + keys.blockSize - 1) / keys.blockSize;
     for (uint64_t c = 0; c < numChunks; ++c) {
-        const size_t off = static_cast<size_t>(c * blockSize);
-        const size_t chunkLen = static_cast<size_t>(std::min<uint64_t>(blockSize, dataSize - off));
-        const size_t aligned = (chunkLen / 16) * 16;
-        uint8_t cBe[4] = {
-            static_cast<uint8_t>((c >> 24) & 0xFF), static_cast<uint8_t>((c >> 16) & 0xFF),
-            static_cast<uint8_t>((c >> 8) & 0xFF), static_cast<uint8_t>(c & 0xFF)
-        };
-        uint8_t hmacOut[20]{};
-        mbedtls_md_hmac(sha1Info, hmacKey, 20, cBe, 4, hmacOut);
-        uint8_t iv[16]{};
-        std::memcpy(iv, hmacOut, 16);
-        if (aligned > 0) {
-            mbedtls_aes_crypt_cbc(&dataAes, MBEDTLS_AES_DECRYPT, aligned, iv,
-                                  image + dataOffset + off, decryptedDmg.data() + off);
-        }
-        if (chunkLen > aligned) {
-            std::memcpy(decryptedDmg.data() + off + aligned,
-                        image + dataOffset + off + aligned, chunkLen - aligned);
-        }
+        const size_t off = static_cast<size_t>(c * keys.blockSize);
+        const size_t chunkLen = static_cast<size_t>(
+            std::min<uint64_t>(keys.blockSize, keys.dataSize - off));
+        decryptEncryptedDmgChunk(dataAes, sha1Info, keys.hmacKey, c,
+                                 image + keys.dataOffset + off, chunkLen,
+                                 decryptedDmg.data() + off);
     }
     mbedtls_aes_free(&dataAes);
 

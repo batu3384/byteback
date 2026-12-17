@@ -14,9 +14,20 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 
 namespace byteback {
@@ -193,6 +204,383 @@ private:
     std::string err_;
 };
 
+bool isBlockedIpv4(uint32_t ip) {
+    const uint8_t o0 = static_cast<uint8_t>((ip >> 24) & 0xFFu);
+    const uint8_t o1 = static_cast<uint8_t>((ip >> 16) & 0xFFu);
+    if (o0 == 0) return true;                           // 0.0.0.0/8 unspecified / "this" network
+    if (o0 == 10) return true;                          // 10.0.0.0/8 RFC 1918
+    if (o0 == 100 && (o1 & 0xC0u) == 64u) return true;  // 100.64.0.0/10 RFC 6598 CGNAT
+    if (o0 == 127) return true;                         // 127.0.0.0/8 loopback
+    if (o0 == 169 && o1 == 254) return true;            // 169.254.0.0/16 link-local / IMDS
+    if (o0 == 172 && o1 >= 16 && o1 <= 31) return true; // 172.16.0.0/12 RFC 1918
+    if (o0 == 192 && o1 == 168) return true;            // 192.168.0.0/16 RFC 1918
+    if (o0 >= 224) return true;                         // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    return false;
+}
+
+bool parseCanonicalIpv4(const std::string& s, uint32_t& ipOut) {
+    uint32_t parts[4] = {};
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        const size_t dot = (i < 3) ? s.find('.', pos) : std::string::npos;
+        if (i < 3 && dot == std::string::npos) return false;
+        const size_t end = (i < 3) ? dot : s.size();
+        const size_t len = end - pos;
+        if (len == 0 || len > 3) return false;
+        if (len > 1 && s[pos] == '0') return false; // reject octal / leading-zero decimal
+        uint32_t val = 0;
+        for (size_t k = pos; k < end; ++k) {
+            const char c = s[k];
+            if (c < '0' || c > '9') return false;
+            val = val * 10u + static_cast<uint32_t>(c - '0');
+        }
+        if (val > 255u) return false;
+        parts[i] = val;
+        if (i < 3) pos = dot + 1;
+    }
+    ipOut = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return true;
+}
+
+bool isNumericOrHexLabel(const std::string& label) {
+    if (label.empty()) return false;
+    if (label.size() > 2 && label[0] == '0' && label[1] == 'x') {
+        for (size_t i = 2; i < label.size(); ++i) {
+            const char c = label[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+    for (char c : label) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+bool allLabelsNumericOrHex(const std::string& h) {
+    if (h.empty()) return false;
+    size_t pos = 0;
+    while (pos <= h.size()) {
+        const size_t dot = h.find('.', pos);
+        const size_t end = (dot == std::string::npos) ? h.size() : dot;
+        const std::string label = h.substr(pos, end - pos);
+        if (!isNumericOrHexLabel(label)) return false;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return true;
+}
+
+bool parseIpv6Side(const std::string& part, bool allowIpv4Tail, std::vector<uint16_t>& groups) {
+    if (part.empty()) return true;
+    if (part.front() == ':' || part.back() == ':') return false;
+    size_t pos = 0;
+    while (pos <= part.size()) {
+        const size_t colon = part.find(':', pos);
+        const bool isLast = (colon == std::string::npos);
+        const size_t end = isLast ? part.size() : colon;
+        const std::string tok = part.substr(pos, end - pos);
+        if (tok.empty()) return false;
+        if (tok.find('.') != std::string::npos) {
+            if (!isLast || !allowIpv4Tail) return false;
+            uint32_t v4 = 0;
+            if (!parseCanonicalIpv4(tok, v4)) return false;
+            groups.push_back(static_cast<uint16_t>((v4 >> 16) & 0xFFFFu));
+            groups.push_back(static_cast<uint16_t>(v4 & 0xFFFFu));
+            return groups.size() <= 8;
+        }
+        if (tok.size() > 4) return false;
+        uint16_t val = 0;
+        for (char c : tok) {
+            uint16_t nib = 0;
+            if (c >= '0' && c <= '9') nib = static_cast<uint16_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = static_cast<uint16_t>(c - 'a' + 10);
+            else return false;
+            val = static_cast<uint16_t>((val << 4) | nib);
+        }
+        groups.push_back(val);
+        if (groups.size() > 8) return false;
+        if (isLast) break;
+        pos = colon + 1;
+    }
+    return true;
+}
+
+bool parseIpv6Bytes(const std::string& s, uint8_t out[16]) {
+    if (s.empty() || s.find('%') != std::string::npos) return false;
+    const size_t dc = s.find("::");
+    std::vector<uint16_t> leftGroups;
+    std::vector<uint16_t> rightGroups;
+    uint16_t full[8] = {};
+    if (dc != std::string::npos) {
+        if (s.find("::", dc + 1) != std::string::npos) return false;
+        const std::string left = s.substr(0, dc);
+        const std::string right = s.substr(dc + 2);
+        if (!parseIpv6Side(left, false, leftGroups)) return false;
+        if (!parseIpv6Side(right, true, rightGroups)) return false;
+        if (leftGroups.size() + rightGroups.size() >= 8) return false;
+        const size_t zeros = 8 - leftGroups.size() - rightGroups.size();
+        size_t idx = 0;
+        for (uint16_t g : leftGroups) full[idx++] = g;
+        for (size_t z = 0; z < zeros; ++z) full[idx++] = 0;
+        for (uint16_t g : rightGroups) full[idx++] = g;
+    } else {
+        if (!parseIpv6Side(s, true, leftGroups)) return false;
+        if (leftGroups.size() != 8) return false;
+        for (size_t i = 0; i < 8; ++i) full[i] = leftGroups[i];
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        out[i * 2] = static_cast<uint8_t>((full[i] >> 8) & 0xFFu);
+        out[i * 2 + 1] = static_cast<uint8_t>(full[i] & 0xFFu);
+    }
+    return true;
+}
+
+bool isBlockedIpv6(const uint8_t b[16]) {
+    bool allZero12 = true;
+    for (int i = 0; i < 12; ++i) {
+        if (b[i] != 0) {
+            allZero12 = false;
+            break;
+        }
+    }
+    // ::/128 unspecified, ::1/128 loopback, and deprecated IPv4-compatible ::/96.
+    if (allZero12) return true;
+
+    auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    };
+
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    bool zero10 = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0) {
+            zero10 = false;
+            break;
+        }
+    }
+    if (zero10 && b[10] == 0xFFu && b[11] == 0xFFu) {
+        return isBlockedIpv4(be32(b + 12));
+    }
+
+    // IPv4-translated ::ffff:0:0:0/96
+    bool zero8 = true;
+    for (int i = 0; i < 8; ++i) {
+        if (b[i] != 0) {
+            zero8 = false;
+            break;
+        }
+    }
+    if (zero8 && b[8] == 0xFFu && b[9] == 0xFFu && b[10] == 0x00u && b[11] == 0x00u) {
+        return isBlockedIpv4(be32(b + 12));
+    }
+
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
+        if (b[4] == 0x00u && b[5] == 0x01u) return true;
+        bool midZero = true;
+        for (int i = 4; i < 12; ++i) {
+            if (b[i] != 0) {
+                midZero = false;
+                break;
+            }
+        }
+        if (midZero) return isBlockedIpv4(be32(b + 12));
+    }
+
+    // 6to4 2002::/16 embeds IPv4 in bytes 2..5
+    if (b[0] == 0x20u && b[1] == 0x02u) {
+        return isBlockedIpv4(be32(b + 2));
+    }
+
+    // Teredo 2001:0000::/32
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) {
+        if (isBlockedIpv4(be32(b + 4)) || isBlockedIpv4(~be32(b + 12))) return true;
+    }
+
+    // Discard-only 100::/64
+    if (b[0] == 0x01u && b[1] == 0x00u && b[2] == 0x00u && b[3] == 0x00u &&
+        b[4] == 0x00u && b[5] == 0x00u && b[6] == 0x00u && b[7] == 0x00u) {
+        return true;
+    }
+
+    // Unique local fc00::/7
+    if ((b[0] & 0xFEu) == 0xFCu) return true;
+    // Link-local fe80::/10 and deprecated site-local fec0::/10
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true;
+    // Multicast ff00::/8
+    if (b[0] == 0xFFu) return true;
+    return false;
+}
+
+bool parseValidPort(const std::string& portStr) {
+    if (portStr.empty() || portStr.size() > 5) return false;
+    uint32_t val = 0;
+    for (char c : portStr) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10u + static_cast<uint32_t>(c - '0');
+    }
+    return val >= 1u && val <= 65535u;
+}
+
+bool parseHttpHost(const std::string& url, std::string& hostOut) {
+    for (unsigned char c : url) {
+        if (c <= 0x20u || c == 0x7Fu) return false;
+    }
+    const size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    const size_t start = scheme + 3;
+    if (start >= url.size()) return false;
+    const size_t authEnd = url.find_first_of("/?#\\", start);
+    if (authEnd != std::string::npos && url[authEnd] == '\\') return false;
+    const std::string authority =
+        (authEnd == std::string::npos) ? url.substr(start) : url.substr(start, authEnd - start);
+    if (authority.empty()) return false;
+    if (authority.find('@') != std::string::npos) return false;
+
+    if (authority[0] == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos || close <= 1) return false;
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') return false;
+            if (!parseValidPort(authority.substr(close + 2))) return false;
+        }
+        hostOut = authority.substr(1, close - 1);
+        return !hostOut.empty();
+    }
+    if (authority.find('[') != std::string::npos || authority.find(']') != std::string::npos) {
+        return false;
+    }
+    const size_t colon = authority.find(':');
+    if (colon != std::string::npos) {
+        if (authority.find(':', colon + 1) != std::string::npos) return false;
+        if (!parseValidPort(authority.substr(colon + 1))) return false;
+        hostOut = authority.substr(0, colon);
+    } else {
+        hostOut = authority;
+    }
+    return !hostOut.empty();
+}
+
+bool hasSuffix(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool isBlockedHostLiteral(const std::string& host) {
+    if (host.empty()) return true;
+    std::string h = host;
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    if (h.empty()) return true;
+    std::transform(h.begin(), h.end(), h.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (h.size() > 1 && h.back() == '.') h.pop_back();
+    if (h.empty()) return true;
+
+    if (h.find(':') != std::string::npos) {
+        uint8_t v6[16] = {};
+        if (!parseIpv6Bytes(h, v6)) return true;
+        return isBlockedIpv6(v6);
+    }
+
+    if (h.front() == '.' || h.back() == '.' || h.find("..") != std::string::npos) return true;
+    for (unsigned char c : h) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok) return true;
+    }
+
+    if (h == "localhost" || hasSuffix(h, ".localhost") ||
+        h == "local" || hasSuffix(h, ".local") ||
+        h == "internal" || hasSuffix(h, ".internal") ||
+        h == "ip6-localhost" || h == "ip6-loopback") {
+        return true;
+    }
+
+    if (allLabelsNumericOrHex(h)) {
+        uint32_t ip = 0;
+        if (!parseCanonicalIpv4(h, ip)) return true; // reject decimal/octal/hex/shorthand IPv4
+        return isBlockedIpv4(ip);
+    }
+
+    return false;
+}
+
+#ifdef _WIN32
+bool ensureWinsockForHttp() {
+    static bool ok = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    return ok;
+}
+#endif
+
+[[maybe_unused]] bool validateResolvedHostAddresses(const std::string& host, uint16_t port,
+                                                    std::string& err) {
+#ifdef _WIN32
+    if (!ensureWinsockForHttp()) {
+        err = "socket init failed for http host validation";
+        return false;
+    }
+#endif
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    const std::string portStr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+        err = "http host DNS resolution failed";
+        return false;
+    }
+    size_t validCount = 0;
+    bool blocked = false;
+    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+        if (cur->ai_family == AF_INET) {
+            if (cur->ai_addrlen < sizeof(sockaddr_in)) {
+                blocked = true;
+                break;
+            }
+            const auto* sa = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            const uint32_t ip = ntohl(sa->sin_addr.s_addr);
+            if (isBlockedIpv4(ip)) {
+                blocked = true;
+                break;
+            }
+            ++validCount;
+        } else if (cur->ai_family == AF_INET6) {
+            if (cur->ai_addrlen < sizeof(sockaddr_in6)) {
+                blocked = true;
+                break;
+            }
+            const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+            uint8_t bytes[16] = {};
+            std::memcpy(bytes, &sa6->sin6_addr, sizeof(bytes));
+            if (isBlockedIpv6(bytes)) {
+                blocked = true;
+                break;
+            }
+            ++validCount;
+        } else {
+            blocked = true;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    if (blocked) {
+        err = "http url host resolved to blocked address";
+        return false;
+    }
+    if (validCount == 0) {
+        err = "http host resolved to no addresses";
+        return false;
+    }
+    return true;
+}
+
 #ifdef _WIN32
 class HttpRangeByteSource final : public ByteSource {
 public:
@@ -202,8 +590,8 @@ public:
     }
 
     ~HttpRangeByteSource() override {
-        if (hSession_) WinHttpCloseHandle(hSession_);
         if (hConnect_) WinHttpCloseHandle(hConnect_);
+        if (hSession_) WinHttpCloseHandle(hSession_);
     }
 
     bool read(uint64_t offset, uint8_t* buf, size_t len) override {
@@ -228,10 +616,23 @@ public:
     std::string lastError() const override { return err_; }
 
 private:
-    bool readAttempt(uint64_t offset, uint8_t* buf, size_t len) {
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect_, L"GET", path_.c_str(), nullptr,
+    HINTERNET openRequest(const wchar_t* verb) {
+        if (!hConnect_) return nullptr;
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect_, verb, path_.c_str(), nullptr,
                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                 useTls_ ? WINHTTP_FLAG_SECURE : 0);
+        if (!hRequest) return nullptr;
+        DWORD disableRedirects = WINHTTP_DISABLE_REDIRECTS;
+        if (!WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE,
+                              &disableRedirects, sizeof(disableRedirects))) {
+            WinHttpCloseHandle(hRequest);
+            return nullptr;
+        }
+        return hRequest;
+    }
+
+    bool readAttempt(uint64_t offset, uint8_t* buf, size_t len) {
+        HINTERNET hRequest = openRequest(L"GET");
         if (!hRequest) {
             err_ = "WinHttpOpenRequest failed";
             return false;
@@ -282,29 +683,77 @@ private:
     }
 
     void parseUrl(const std::string& url) {
+        if (!httpUrlHostAllowed(url)) {
+            err_ = "http url host not allowed";
+            return;
+        }
         std::wstring w(url.begin(), url.end());
         URL_COMPONENTS uc{};
         uc.dwStructSize = sizeof(uc);
         wchar_t host[256] = {};
         wchar_t path[2048] = {};
+        wchar_t user[64] = {};
+        wchar_t pass[64] = {};
         uc.lpszHostName = host;
         uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
         uc.lpszUrlPath = path;
         uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+        uc.lpszUserName = user;
+        uc.dwUserNameLength = static_cast<DWORD>(std::size(user));
+        uc.lpszPassword = pass;
+        uc.dwPasswordLength = static_cast<DWORD>(std::size(pass));
         if (!WinHttpCrackUrl(w.c_str(), 0, 0, &uc)) {
             err_ = "invalid http url";
+            return;
+        }
+        if (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) {
+            err_ = "not an http(s) url";
+            return;
+        }
+        if (uc.dwUserNameLength > 0 || uc.dwPasswordLength > 0) {
+            err_ = "http url credentials not allowed";
             return;
         }
         host_ = host;
         path_ = path;
         port_ = uc.nPort ? uc.nPort : (uc.nScheme == INTERNET_SCHEME_HTTPS ? 443 : 80);
         useTls_ = uc.nScheme == INTERNET_SCHEME_HTTPS;
+
+        std::string narrowHost;
+        narrowHost.reserve(host_.size());
+        for (wchar_t wc : host_) {
+            if (wc == 0 || wc > 0x7F) {
+                err_ = "http url host not allowed";
+                return;
+            }
+            narrowHost.push_back(static_cast<char>(wc));
+        }
+        if (isBlockedHostLiteral(narrowHost)) {
+            err_ = "http url host not allowed";
+            return;
+        }
+        std::string resolveHost = narrowHost;
+        if (resolveHost.size() >= 2 && resolveHost.front() == '[' && resolveHost.back() == ']') {
+            resolveHost = resolveHost.substr(1, resolveHost.size() - 2);
+        }
+        if (!validateResolvedHostAddresses(resolveHost, static_cast<uint16_t>(port_), err_)) {
+            return;
+        }
+
         hSession_ = WinHttpOpen(L"Byteback/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession_) {
             err_ = "WinHttpOpen failed";
             return;
         }
+#ifdef WINHTTP_OPTION_REDIRECT_POLICY
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(hSession_, WINHTTP_OPTION_REDIRECT_POLICY,
+                              &redirectPolicy, sizeof(redirectPolicy))) {
+            err_ = "WinHttpSetOption(REDIRECT_POLICY) failed";
+            return;
+        }
+#endif
         // Bound every phase so a stalled connection errors instead of hanging
         // on WinHTTP's generous defaults.
         WinHttpSetTimeouts(hSession_, 15000, 20000, 20000, 30000);
@@ -314,9 +763,7 @@ private:
 
     void probeSize() {
         if (!hConnect_) return;
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect_, L"HEAD", path_.c_str(), nullptr,
-                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                useTls_ ? WINHTTP_FLAG_SECURE : 0);
+        HINTERNET hRequest = openRequest(L"HEAD");
         if (!hRequest) {
             err_ = "http HEAD failed";
             return;
@@ -355,9 +802,7 @@ private:
 
     void probeSizeViaRangeGet() {
         if (!hConnect_) return;
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect_, L"GET", path_.c_str(), nullptr,
-                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                useTls_ ? WINHTTP_FLAG_SECURE : 0);
+        HINTERNET hRequest = openRequest(L"GET");
         if (!hRequest) {
             err_ = "http HEAD-less GET failed";
             return;
@@ -410,68 +855,6 @@ private:
     std::string err_;
 };
 #endif
-
-} // namespace
-
-namespace {
-
-bool parseHttpHost(const std::string& url, std::string& hostOut) {
-    const size_t scheme = url.find("://");
-    if (scheme == std::string::npos) return false;
-    size_t start = scheme + 3;
-    if (start >= url.size()) return false;
-    if (url[start] == '[') {
-        const size_t end = url.find(']', start);
-        if (end == std::string::npos) return false;
-        hostOut = url.substr(start + 1, end - start - 1);
-        return !hostOut.empty();
-    }
-    const size_t end = url.find_first_of(":/", start);
-    hostOut = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
-    return !hostOut.empty();
-}
-
-bool ipv4Octets(const std::string& host, uint8_t o[4]) {
-    int parts[4] = {};
-    char tail = 0;
-    if (std::sscanf(host.c_str(), "%d.%d.%d.%d%c", &parts[0], &parts[1], &parts[2], &parts[3], &tail) != 4) {
-        return false;
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (parts[i] < 0 || parts[i] > 255) return false;
-        o[i] = static_cast<uint8_t>(parts[i]);
-    }
-    return true;
-}
-
-bool isBlockedHostLiteral(const std::string& host) {
-    std::string h = host;
-    std::transform(h.begin(), h.end(), h.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (h == "localhost" || h == "0.0.0.0" || h == "::1" || h == "::") return true;
-    if (h.size() >= 6 && h.compare(h.size() - 6, 6, ".local") == 0) return true;
-
-    uint8_t o[4] = {};
-    if (ipv4Octets(h, o)) {
-        if (o[0] == 127) return true;
-        if (o[0] == 10) return true;
-        if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true;
-        if (o[0] == 192 && o[1] == 168) return true;
-        if (o[0] == 169 && o[1] == 254) return true;
-        if (o[0] == 0) return true;
-        return false;
-    }
-
-    if (!h.empty() && h[0] == '[') {
-        const std::string inner = h.substr(1, h.size() - 2);
-        if (inner == "::1") return true;
-        if (inner.rfind("fe80:", 0) == 0 || inner.rfind("fc", 0) == 0 || inner.rfind("fd", 0) == 0) {
-            return true;
-        }
-    }
-    if (h.rfind("fe80:", 0) == 0 || h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0) return true;
-    return false;
-}
 
 } // namespace
 

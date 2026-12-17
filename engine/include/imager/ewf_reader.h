@@ -9,12 +9,20 @@
 
 namespace byteback {
 
-// Read EWF1 images produced by EwfWriter (local path or http(s) URL).
-// Handles both stored (uncompressed) chunks and zlib-deflate compressed
-// chunks (C3): the sectors/table section headers carry the compression flag
-// in reserved byte 32; table entries are byte counts of the chunk extents
-// inside the sectors section. Uncompressed images keep the legacy linear
-// read path — older files (and aborted acquisitions) read exactly as before.
+// Read EnCase EWF-E01 (libewf-compatible) images (local path or http(s) URL),
+// with automatic read-only fallback for legacy pre-v2.1 Byteback 76B+40B EWF
+// containers.
+//
+// Standard EWF-E01 support:
+//   - 13-byte EVF file header + 76-byte Adler-32-verified section descriptors
+//   - `volume`/`disk`/`data` 1052-byte Adler-32-verified geometry
+//   - `sectors` + `table`/`table2` (24B header with base_offset + Adler-32,
+//     per-chunk bit-31 zlib flag, entries Adler-32; supports multiple
+//     sectors/table groups per segment)
+//   - Standard zlib (windowBits=15) compressed chunks and raw+Adler-32
+//     uncompressed chunks
+//   - `error2` acquiry-error runs, `hash`/`digest` MD5, multi-segment
+//     `.E01`..`.E99`..`.EAA` chaining via `next`/`done`
 std::string ewfSegmentPath(const std::string& firstPath, int number);
 
 class EwfReader {
@@ -35,47 +43,76 @@ public:
 
     bool read(uint64_t offsetBytes, uint8_t* buf, size_t len, std::string& err);
 
-    // CA-039: verify the stored MD5 digest by hashing the image data during a
-    // full sequential read and comparing in constant time. Returns false when
-    // no digest is stored (aborted acquisitions), on any read failure, or on
-    // a mismatch.
+    // Verify the stored MD5 digest by hashing the image data during a full
+    // sequential read and comparing in constant time. Returns false when no
+    // digest is stored (aborted acquisitions), on any read failure, or on a
+    // mismatch.
     bool verifyDigest();
 
-    // D2: acquisition read-error runs from the "error" section, as
-    // {startSector, sectorCount} pairs. Empty when the image carries none.
+    // Acquisition read-error runs from the "error2" (or legacy "error")
+    // section, as {startSector, sectorCount} pairs. Empty when absent.
     const std::vector<std::pair<uint64_t, uint64_t>>& acquiryErrors() const {
         return acquiryErrors_;
     }
 
 private:
-    struct SegmentMap {
+    // Standard EnCase EWF-E01 chunk index entry.
+    struct Ewf1ChunkLoc {
+        size_t segmentIdx = 0;
+        uint64_t fileOffset = 0;
+        uint32_t storedSize = 0;
+        bool compressed = false;
+    };
+
+    // Legacy pre-v2.1 Byteback 76B+40B segment state (read-only fallback).
+    struct LegacySegmentMap {
         std::unique_ptr<ByteSource> source;
         uint64_t sectorsDataOffset = 0;
         uint64_t sectorsDataBytes = 0;
         uint64_t imageBaseOffset = 0;
-        // C3: 0 = stored chunks (legacy linear layout), 1 = raw deflate.
         uint8_t chunkCompression = 0;
-        // Chunk start byte counts inside the sectors section (last extent
-        // ends at sectorsDataBytes). Empty for legacy linear images.
         std::vector<uint32_t> chunkTable;
-        // Single-chunk plaintext cache: carve/verify reads walk sequentially.
         mutable uint64_t cachedChunk = UINT64_MAX;
         mutable std::vector<uint8_t> cachedData;
     };
 
-    bool parseAllSegments(const std::string& firstPath, std::string& err);
-    bool parseSegment(ByteSource& src, bool firstSegment, SegmentMap& out, std::string& err);
-    // Inflate chunk `idx` of `seg` into the segment cache; returns false with
-    // err set on any compressed-extent/deflate failure.
-    bool inflateChunk(SegmentMap& seg, uint64_t idx, std::string& err) const;
+    bool parseAllSegmentsEwf1(const std::string& firstPath,
+                              std::unique_ptr<ByteSource> firstSrc,
+                              std::string& err);
+    bool parseSegmentEwf1(ByteSource& src,
+                          size_t segIndex,
+                          uint16_t expectedSegNum,
+                          bool firstSegment,
+                          bool& hasNextOut,
+                          std::string& err);
+    bool decodeChunkEwf1(uint64_t chunkIdx, std::string& err) const;
+    bool readEwf1(uint64_t offsetBytes, uint8_t* buf, size_t len, std::string& err);
+
+    bool parseAllSegmentsLegacy(const std::string& firstPath,
+                                std::unique_ptr<ByteSource> firstSrc,
+                                std::string& err);
+    bool parseSegmentLegacy(ByteSource& src,
+                            bool firstSegment,
+                            LegacySegmentMap& out,
+                            std::string& err);
+    bool inflateChunkLegacy(LegacySegmentMap& seg, uint64_t idx, std::string& err) const;
+    bool readLegacy(uint64_t offsetBytes, uint8_t* buf, size_t len, std::string& err);
 
     uint32_t bytesPerSector_ = 0;
     uint32_t sectorsPerChunk_ = 0;
     uint64_t imageBytes_ = 0;
     std::string md5Hex_;
-    std::vector<SegmentMap> segments_;
     std::vector<std::pair<uint64_t, uint64_t>> acquiryErrors_;
     std::string basePath_;
+
+    bool legacyMode_ = false;
+    // Standard EWF-E01 state.
+    std::vector<std::unique_ptr<ByteSource>> segmentSources_;
+    std::vector<Ewf1ChunkLoc> chunks_;
+    mutable uint64_t cachedChunkIdx_ = UINT64_MAX;
+    mutable std::vector<uint8_t> cachedChunkData_;
+    // Legacy pre-v2.1 fallback state.
+    std::vector<LegacySegmentMap> legacySegments_;
 };
 
 } // namespace byteback

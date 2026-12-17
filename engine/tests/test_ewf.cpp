@@ -1,27 +1,29 @@
-// Native unit tests for the shared MD5 and the EWF (.E01) writer.
+// Native unit tests for the shared MD5 and the EnCase EWF-E01 (.E01) writer.
 //
 // MD5: RFC 1321 test vectors confirm the implementation is byte-exact.
-// EWF: write a small synthetic image, then parse the container back — file
-// header signature, section sequence, volume geometry, table offsets and the
-// embedded MD5 digest must all round-trip. This validates the layout against
-// what libewf-family readers expect without requiring libewf itself.
-//
-// Run with:
-//   cmake -S engine -B engine/build -DBYTEBACK_BUILD_TESTS=ON
-//   cmake --build engine/build --config Release --target byteback_tests
-//   ctest --test-dir engine/build --output-on-failure
+// EWF: verifies authentic EnCase EWF-E01 (libewf-compatible) binary layout:
+// 13-byte EVF file header, 76-byte Adler-32-verified section descriptors,
+// zlib-compressed EnCase header text, 1052-byte Adler-32-verified volume
+// section, sectors chunks (standard zlib windowBits=15 vs raw + trailing
+// Adler-32), 24-byte table/table2 headers with base_offset + bit-31
+// compression flag + entries Adler-32, error2 acquiry errors, 36-byte hash
+// section, and done/next segment chaining.
 #include "crypto/byteback_md5.h"
-#include "imager/ewf_writer.h"
 #include "imager/ewf_reader.h"
+#include "imager/ewf_writer.h"
+#include "zlib.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
-#include <cstdlib>
 
 using namespace byteback;
 using byteback::crypto::md5Hex;
@@ -42,8 +44,6 @@ TEST(Md5, Rfc1321Vectors) {
 }
 
 TEST(Md5, ChunkedUpdateEqualsOneShot) {
-    // Feed a 200-byte pattern in irregular chunk sizes; the digest must match
-    // the one-shot computation over the same bytes.
     std::vector<uint8_t> buf(200);
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(i * 7);
 
@@ -52,7 +52,7 @@ TEST(Md5, ChunkedUpdateEqualsOneShot) {
     const size_t steps[] = {1, 63, 64, 65, 7};
     int s = 0;
     while (pos < buf.size()) {
-        size_t take = std::min(steps[s++ % 5], buf.size() - pos);
+        size_t take = std::min<size_t>(steps[s++ % 5], buf.size() - pos);
         m.update(buf.data() + pos, take);
         pos += take;
     }
@@ -60,16 +60,10 @@ TEST(Md5, ChunkedUpdateEqualsOneShot) {
 }
 
 TEST(Md5, MatchesExternalReferenceForLongInputs) {
-    // Cross-implementation check against Python 3 hashlib.md5 over
-    // bytes((i*7) & 0xFF for i in range(200)):
-    //   d96c89b9da43f6903ceaa14a7166a22e
-    // This is the case that exposed the historical buffering bug (RFC vectors
-    // are all short single-block inputs and never crossed it).
     std::vector<uint8_t> buf(200);
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(i * 7);
     EXPECT_EQ(md5Hex(buf.data(), buf.size()), "d96c89b9da43f6903ceaa14a7166a22e");
 
-    // Same content via chunked updates.
     crypto::Md5 m;
     m.update(buf.data(), 100);
     m.update(buf.data() + 100, 100);
@@ -77,10 +71,6 @@ TEST(Md5, MatchesExternalReferenceForLongInputs) {
 }
 
 TEST(Md5, AllLengthsMod64RoundTrip) {
-    // For every length 0..255 the one-shot digest of a counter pattern must
-    // equal the chunked digest — this sweeps every buffering edge case
-    // (partial tail, exactly-full block, length completing a block, and the
-    // 48..55 mod-64 finalize band the old code got wrong).
     std::vector<uint8_t> buf(300);
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(i & 0xFF);
 
@@ -90,7 +80,6 @@ TEST(Md5, AllLengthsMod64RoundTrip) {
         m.update(buf.data(), len);
         EXPECT_EQ(m.finalHex(), oneShot) << "length " << len;
 
-        // Also feed in 7-byte chunks to force many partial buffers.
         crypto::Md5 m2;
         for (size_t p = 0; p < len; p += 7) {
             m2.update(buf.data() + p, std::min<size_t>(7, len - p));
@@ -99,9 +88,6 @@ TEST(Md5, AllLengthsMod64RoundTrip) {
     }
 }
 
-// B1: midstream state snapshot. update(half) -> save -> fresh Md5 load ->
-// update(rest) must equal the one-shot digest. Sweeps split points around the
-// 64-byte block boundary and after finalize (which must refuse to save).
 TEST(Md5, SaveLoadStateResumesExactly) {
     std::vector<uint8_t> buf(300);
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(i * 7);
@@ -123,10 +109,6 @@ TEST(Md5, SaveLoadStateResumesExactly) {
     }
 }
 
-// B1 hardening: finalize is idempotent — a second finalHex/finalRaw returns
-// the SAME digest instead of appending padding a second time over the already
-// padded stream (the old code silently produced a garbage second digest), and
-// update() after finalize can no longer desync the cached context.
 TEST(Md5, DoubleFinalizeIsIdempotentAndUpdateAfterFinalIsNoOp) {
     const char* abc = "abc";
     const std::string ref = md5Hex(reinterpret_cast<const uint8_t*>(abc), 3);
@@ -135,23 +117,22 @@ TEST(Md5, DoubleFinalizeIsIdempotentAndUpdateAfterFinalIsNoOp) {
     m.update(reinterpret_cast<const uint8_t*>(abc), 3);
     const std::string h1 = m.finalHex();
     EXPECT_EQ(h1, ref);
-    EXPECT_EQ(m.finalHex(), h1); // second finalize: cached, not garbage
+    EXPECT_EQ(m.finalHex(), h1);
 
     uint8_t raw1[16], raw2[16];
     crypto::Md5 m2;
     m2.update(reinterpret_cast<const uint8_t*>(abc), 3);
     m2.finalRaw(raw1);
-    m2.finalRaw(raw2); // second finalRaw: same 16 bytes
+    m2.finalRaw(raw2);
     EXPECT_EQ(0, std::memcmp(raw1, raw2, 16));
 
-    // Late update must not corrupt the finalized digest either.
     crypto::Md5 m3;
     m3.update(reinterpret_cast<const uint8_t*>(abc), 3);
     (void)m3.finalHex();
     m3.update(reinterpret_cast<const uint8_t*>(abc), 3);
     EXPECT_EQ(m3.finalHex(), ref);
     crypto::Md5State st;
-    EXPECT_FALSE(m3.saveState(st)); // still refuses to save a consumed context
+    EXPECT_FALSE(m3.saveState(st));
 }
 
 TEST(Md5, LoadStateRejectsInconsistentAndFinalized) {
@@ -162,9 +143,8 @@ TEST(Md5, LoadStateRejectsInconsistentAndFinalized) {
     finalized.update(buf.data(), buf.size());
     (void)finalized.finalHex();
     crypto::Md5State st;
-    EXPECT_FALSE(finalized.saveState(st)); // consumed context cannot be saved
+    EXPECT_FALSE(finalized.saveState(st));
 
-    // bufLen must equal count % 64 and never exceed 64.
     crypto::Md5 mid;
     mid.update(buf.data(), 100);
     ASSERT_TRUE(mid.saveState(st));
@@ -180,40 +160,90 @@ TEST(Md5, LoadStateRejectsInconsistentAndFinalized) {
     EXPECT_FALSE(restore.loadState(corrupt));
 }
 
-// ---------------- EWF writer ----------------
+// ---------------- EnCase EWF-E01 writer ----------------
 namespace {
+
+constexpr size_t kEwf1FileHdrSize = 13;
+constexpr size_t kEwf1DescSize = 76;
+
 std::vector<uint8_t> readAll(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
-                                 std::istreambuf_iterator<char>());
+                                std::istreambuf_iterator<char>());
 }
-uint64_t rdU64(const uint8_t* p) {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
-    return v;
+
+uint16_t rdU16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
+
 uint32_t rdU32(const uint8_t* p) {
     uint32_t v = 0;
     for (int i = 3; i >= 0; --i) v = (v << 8) | p[i];
     return v;
 }
+
+uint64_t rdU64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+
+uint32_t adlerOf(const uint8_t* p, size_t n) {
+    return static_cast<uint32_t>(::adler32(1UL, p, static_cast<uInt>(n)));
+}
+
+struct ParsedEwf1Section {
+    std::string type;
+    uint64_t offset = 0;
+    uint64_t nextOffset = 0;
+    uint64_t sectionSize = 0;
+    uint64_t dataOffset = 0;
+    uint64_t dataSize = 0;
+};
+
+bool walkEwf1Sections(const std::vector<uint8_t>& f, std::vector<ParsedEwf1Section>& out) {
+    out.clear();
+    if (f.size() < kEwf1FileHdrSize) return false;
+    uint64_t off = kEwf1FileHdrSize;
+    while (off + kEwf1DescSize <= f.size()) {
+        const uint8_t* d = f.data() + off;
+        if (adlerOf(d, 72) != rdU32(d + 72)) return false;
+        char t[17] = {0};
+        std::memcpy(t, d, 16);
+        ParsedEwf1Section s;
+        s.type = t;
+        s.offset = off;
+        s.nextOffset = rdU64(d + 16);
+        s.sectionSize = rdU64(d + 24);
+        s.dataOffset = off + kEwf1DescSize;
+        s.dataSize = s.sectionSize >= kEwf1DescSize ? s.sectionSize - kEwf1DescSize : 0;
+        out.push_back(s);
+        if (s.type == "done" || s.type == "next") break;
+        if (s.sectionSize < kEwf1DescSize || s.nextOffset != off + s.sectionSize) return false;
+        off = s.nextOffset;
+    }
+    return !out.empty();
+}
+
 } // namespace
 
-TEST(Ewf, WritesValidContainerLayout) {
-    std::string path = "test_output.E01";
+TEST(Ewf, WritesValidEnCaseEwf1ContainerLayout) {
+    const std::string path = "test_output_ewf1.E01";
+    ::remove(path.c_str());
     const uint64_t kSectors = 64; // 64 * 512 = 32 KiB image
 
     EwfOptions opts;
     opts.caseNumber = "unittest";
+    opts.evidenceNumber = "EV-42";
+    opts.examiner = "ExaminerAlice";
+    opts.notes = "acquisition notes";
     opts.serial = "TEST0001";
 
     EwfWriter w;
     ASSERT_TRUE(w.open(path, kSectors, 512, opts));
 
-    // Image content: a recognizable pattern.
     std::vector<uint8_t> img(kSectors * 512);
     for (size_t i = 0; i < img.size(); ++i) img[i] = static_cast<uint8_t>(i & 0xFF);
-    // Feed in two writes to exercise chunk repacking (128-sector chunks).
     ASSERT_TRUE(w.write(img.data(), 16 * 512));
     ASSERT_TRUE(w.write(img.data() + 16 * 512, 48 * 512));
     ASSERT_TRUE(w.finish());
@@ -222,93 +252,116 @@ TEST(Ewf, WritesValidContainerLayout) {
 
     auto f = readAll(path);
     ::remove(path.c_str());
-    ASSERT_GT(f.size(), static_cast<size_t>(76));
+    ASSERT_GT(f.size(), kEwf1FileHdrSize + kEwf1DescSize);
 
-    // File header: signature + segment fields + checksum.
+    // 1. Exact 13-byte EnCase EWF-E01 File Header.
     static const uint8_t SIG[8] = {'E', 'V', 'F', 0x09, 0x0D, 0x0A, 0xFF, 0x00};
     EXPECT_EQ(std::memcmp(f.data(), SIG, 8), 0);
-    EXPECT_EQ(rdU32(f.data() + 0x08), 76u);      // fields start
-    EXPECT_EQ(rdU32(f.data() + 0x10) & 0xFFFF, 1u); // segment number (u16)
-    EXPECT_EQ(rdU32(f.data() + 0x12) & 0xFFFF, 1u); // total segments (u16)
-    // Header checksum = first 4 bytes of MD5(header[0..0x44)).
-    std::string hc = md5Hex(f.data(), 0x44);
-    uint32_t expect = 0;
-    for (int i = 0; i < 4; ++i) {
-        char tmp[3] = {hc[i * 2], hc[i * 2 + 1], 0};
-        expect |= static_cast<uint32_t>(std::strtoul(tmp, nullptr, 16)) << (8 * i);
-    }
-    EXPECT_EQ(rdU32(f.data() + 0x44), expect);
+    EXPECT_EQ(f[8], 0x01u);            // fields start
+    EXPECT_EQ(rdU16(f.data() + 9), 1u); // segment_number == 1
+    EXPECT_EQ(rdU16(f.data() + 11), 0u); // fields end == 0
 
-    // Walk the sections: header -> disk -> sectors -> table -> table2 ->
-    // digest -> done.
-    uint64_t off = 76;
-    std::vector<std::string> types;
-    std::vector<uint64_t> sizes;
-    while (off + 40 <= f.size()) {
-        char type[17] = {0};
-        std::memcpy(type, f.data() + off, 16);
-        uint64_t next = rdU64(f.data() + off + 16);
-        uint64_t size = rdU64(f.data() + off + 24);
-        // Single-segment files carry the size in both fields.
-        EXPECT_EQ(next, size) << "section " << type;
-        types.push_back(type);
-        sizes.push_back(size);
-        if (std::string(type) == "done") break;
-        ASSERT_GT(size, 40u) << "section " << type;
-        off += size;
-    }
-    ASSERT_EQ(types.size(), 7u);
-    EXPECT_EQ(types[0], "header");
-    EXPECT_EQ(types[1], "disk");
-    EXPECT_EQ(types[2], "sectors");
-    EXPECT_EQ(types[3], "table");
-    EXPECT_EQ(types[4], "table2");
-    EXPECT_EQ(types[5], "digest");
-    EXPECT_EQ(types[6], "done");
+    // 2. Walk 76-byte Adler-32-verified sections.
+    std::vector<ParsedEwf1Section> secs;
+    ASSERT_TRUE(walkEwf1Sections(f, secs));
+    ASSERT_EQ(secs.size(), 7u);
+    EXPECT_EQ(secs[0].type, "header");
+    EXPECT_EQ(secs[1].type, "volume");
+    EXPECT_EQ(secs[2].type, "sectors");
+    EXPECT_EQ(secs[3].type, "table");
+    EXPECT_EQ(secs[4].type, "table2");
+    EXPECT_EQ(secs[5].type, "hash");
+    EXPECT_EQ(secs[6].type, "done");
 
-    // Disk section: geometry must match what we opened with.
+    // `done` section: next_offset == self_offset, section_size == 76.
+    EXPECT_EQ(secs[6].nextOffset, secs[6].offset);
+    EXPECT_EQ(secs[6].sectionSize, 76u);
+    EXPECT_EQ(secs[6].offset + 76u, f.size());
+
+    // 3. `header` section: standard zlib stream decompressing to EnCase header text.
     {
-        uint64_t diskData = 76 + sizes[0];
-        const uint8_t* vol = f.data() + diskData + 40;
-        uint32_t chunkCount = vol[1] | (vol[2] << 8) | (vol[3] << 16);
-        EXPECT_EQ(chunkCount, 1u); // 64 sectors / 128 sectors-per-chunk -> 1
-        uint32_t spc = rdU32(vol + 4);
-        uint32_t bps = rdU32(vol + 8);
-        uint64_t sectors = rdU64(vol + 12);
-        EXPECT_EQ(spc, 128u);
-        EXPECT_EQ(bps, 512u);
-        EXPECT_EQ(sectors, kSectors);
+        const uint8_t* hd = f.data() + secs[0].dataOffset;
+        ASSERT_GE(secs[0].dataSize, 2u);
+        EXPECT_EQ(hd[0], 0x78u); // standard zlib CMF (deflate, 32K window)
+        std::vector<uint8_t> plain(4096, 0);
+        uLongf dstLen = static_cast<uLongf>(plain.size());
+        ASSERT_EQ(::uncompress(plain.data(), &dstLen, hd, static_cast<uLong>(secs[0].dataSize)),
+                  Z_OK);
+        const std::string text(reinterpret_cast<const char*>(plain.data()), dstLen);
+        EXPECT_NE(text.find("1\r\nmain\r\nc\tn\ta\te\tt\tav\tov\tm\tu\tp\r\n"), std::string::npos);
+        EXPECT_NE(text.find("unittest"), std::string::npos);
+        EXPECT_NE(text.find("EV-42"), std::string::npos);
+        EXPECT_NE(text.find("ExaminerAlice"), std::string::npos);
+        EXPECT_NE(text.find("acquisition notes"), std::string::npos);
     }
 
-    // Sectors section: content must equal the image bytes.
+    // 4. `volume` section: 1052B data (1128B total) + trailing Adler-32 over 1048B.
     {
-        uint64_t secData = 76 + sizes[0] + sizes[1] + 40;
-        EXPECT_EQ(sizes[2], 40u + img.size());
-        EXPECT_EQ(std::memcmp(f.data() + secData, img.data(), img.size()), 0);
+        EXPECT_EQ(secs[1].sectionSize, 1128u);
+        EXPECT_EQ(secs[1].dataSize, 1052u);
+        const uint8_t* vol = f.data() + secs[1].dataOffset;
+        EXPECT_EQ(vol[0], 0x01u);               // media_type = fixed disk
+        EXPECT_EQ(rdU32(vol + 4), 1u);          // chunk_count
+        EXPECT_EQ(rdU32(vol + 8), 128u);        // sectors_per_chunk
+        EXPECT_EQ(rdU32(vol + 12), 512u);       // bytes_per_sector
+        EXPECT_EQ(rdU64(vol + 16), kSectors);   // sector_count
+        EXPECT_EQ(vol[36], 0x01u);              // media_flags = image
+        EXPECT_EQ(vol[52], 0x00u);              // compression_level = none
+        bool anyGuidByte = false;
+        for (int i = 0; i < 16; ++i) anyGuidByte |= (vol[64 + i] != 0);
+        EXPECT_TRUE(anyGuidByte);
+        EXPECT_EQ(rdU32(vol + 1048), adlerOf(vol, 1048));
     }
 
-    // Table: one chunk -> offsets {0, total}.
+    // 5. `sectors` section: uncompressed chunk = raw bytes + 4-byte LE Adler-32.
     {
-        uint64_t tblData = 76 + sizes[0] + sizes[1] + sizes[2] + 40;
-        EXPECT_EQ(rdU32(f.data() + tblData), 0u);
-        EXPECT_EQ(rdU32(f.data() + tblData + 4), static_cast<uint32_t>(img.size()));
+        EXPECT_EQ(secs[2].dataSize, img.size() + 4u);
+        const uint8_t* sd = f.data() + secs[2].dataOffset;
+        EXPECT_EQ(std::memcmp(sd, img.data(), img.size()), 0);
+        EXPECT_EQ(rdU32(sd + img.size()), adlerOf(img.data(), img.size()));
     }
 
-    // Digest: raw MD5 of the image data.
+    // 6. `table` and `table2`: identical 24B header + entries + entries Adler-32.
     {
-        uint64_t digData = 76 + sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + 40;
+        EXPECT_EQ(secs[3].dataSize, 24u + 4u + 4u);
+        EXPECT_EQ(secs[4].dataSize, secs[3].dataSize);
+        const uint8_t* t1 = f.data() + secs[3].dataOffset;
+        const uint8_t* t2 = f.data() + secs[4].dataOffset;
+        EXPECT_EQ(std::memcmp(t1, t2, static_cast<size_t>(secs[3].dataSize)), 0);
+        EXPECT_EQ(rdU32(t1 + 0), 1u);                    // entry_count
+        EXPECT_EQ(rdU32(t1 + 4), 0u);                    // padding
+        EXPECT_EQ(rdU64(t1 + 8), secs[2].dataOffset);    // base_offset == sectorsDataStart
+        EXPECT_EQ(rdU32(t1 + 16), 0u);                   // padding
+        EXPECT_EQ(rdU32(t1 + 20), adlerOf(t1, 20));      // header_adler32
+        const uint32_t entry0 = rdU32(t1 + 24);
+        EXPECT_EQ(entry0 & 0x80000000u, 0u);             // bit 31 clear (uncompressed)
+        EXPECT_EQ(entry0 & 0x7FFFFFFFu, 0u);             // offset 0 relative to base_offset
+        EXPECT_EQ(rdU32(t1 + 28), adlerOf(t1 + 24, 4));  // entries_adler32
+    }
+
+    // 7. `hash` section: 36B data = 16B MD5 + 16B zeros + 4B Adler-32 over 32B.
+    {
+        EXPECT_EQ(secs[5].sectionSize, 112u);
+        EXPECT_EQ(secs[5].dataSize, 36u);
+        const uint8_t* hd = f.data() + secs[5].dataOffset;
         crypto::Md5 m;
         m.update(img.data(), img.size());
         uint8_t raw[16];
         m.finalRaw(raw);
-        EXPECT_EQ(std::memcmp(f.data() + digData, raw, 16), 0);
+        EXPECT_EQ(std::memcmp(hd, raw, 16), 0);
+        for (int i = 16; i < 32; ++i) EXPECT_EQ(hd[i], 0u);
+        EXPECT_EQ(rdU32(hd + 32), adlerOf(hd, 32));
     }
 }
 
 TEST(Ewf, RejectsUnalignedWritesAndDoubleOpen) {
-    std::string path = "test_output2.E01";
+    const std::string path = "test_output2_ewf1.E01";
+    ::remove(path.c_str());
     EwfWriter w;
     ASSERT_TRUE(w.open(path, 8, 512));
+
+    // Double open while still open must fail.
+    EXPECT_FALSE(w.open(path, 8, 512));
 
     // Unaligned length (not a multiple of the sector size) must be rejected.
     std::vector<uint8_t> bad(1000, 0);
@@ -316,9 +369,7 @@ TEST(Ewf, RejectsUnalignedWritesAndDoubleOpen) {
     ASSERT_TRUE(w.finish());
     ::remove(path.c_str());
 
-    // Double open must fail while open (first writer still owns the stream).
     EwfWriter w2;
-    // w is closed now, so opening the same path is fine:
     ASSERT_TRUE(w2.open(path, 8, 512));
     std::vector<uint8_t> sec(512, 1);
     EXPECT_TRUE(w2.write(sec.data(), sec.size()));
@@ -326,15 +377,15 @@ TEST(Ewf, RejectsUnalignedWritesAndDoubleOpen) {
     ::remove(path.c_str());
 }
 
-// CA-004: optional independent reader cross-check when BYTEBACK_EWFINFO is set
-// (CI passes the path to libewf's ewfinfo when installed).
+// Optional independent libewf cross-check when BYTEBACK_EWFINFO is set.
 TEST(Ewf, OptionalEwfinfoCrossCheck) {
     const char* tool = std::getenv("BYTEBACK_EWFINFO");
     if (!tool || !*tool) {
         GTEST_SKIP() << "Set BYTEBACK_EWFINFO to the ewfinfo binary path";
     }
 
-    std::string path = "crosscheck_ewf.E01";
+    const std::string path = "crosscheck_ewf.E01";
+    ::remove(path.c_str());
     const uint64_t kSectors = 8;
     std::vector<uint8_t> img(kSectors * 512, 0x5A);
 
@@ -373,21 +424,22 @@ TEST(Ewf, OptionalEwfinfoCrossCheck) {
 TEST(Ewf, OpenAcceptsOver4GiBGeometry) {
     EwfWriter w;
     const uint64_t sectors = (0x100000000ull / 512ull) + 1ull;
-    ASSERT_TRUE(w.open("too_big.E01", sectors, 512));
+    ASSERT_TRUE(w.open("too_big_ewf1.E01", sectors, 512));
     ASSERT_TRUE(w.finish());
-    ::remove("too_big.E01");
+    ::remove("too_big_ewf1.E01");
 }
 
-TEST(Ewf, RotatesToSecondSegment) {
-    const char* p1 = "rotate_ewf.E01";
-    const char* p2 = "rotate_ewf.E02";
+TEST(Ewf, RotatesToSecondSegmentWithNextAndDone) {
+    const char* p1 = "rotate_ewf1.E01";
+    const char* p2 = "rotate_ewf1.E02";
     ::remove(p1);
     ::remove(p2);
 
     EwfOptions opts;
     opts.sectorsPerChunk = 1;
     EwfWriter w;
-    w.setMaxSectorsSectionBytes(8 * 512);
+    // 8 chunks * (512B data + 4B Adler-32) = 4128 bytes per segment.
+    w.setMaxSectorsSectionBytes(8 * (512 + 4));
     const uint64_t kSectors = 16;
     ASSERT_TRUE(w.open(p1, kSectors, 512, opts));
 
@@ -403,44 +455,51 @@ TEST(Ewf, RotatesToSecondSegment) {
     auto b = readAll(p2);
     ::remove(p1);
     ::remove(p2);
-    ASSERT_GT(a.size(), 76u);
-    ASSERT_GT(b.size(), 76u);
-    EXPECT_EQ(rdU32(a.data() + 0x10) & 0xFFFF, 1u);
-    EXPECT_EQ(rdU32(a.data() + 0x12) & 0xFFFF, 2u);
-    EXPECT_EQ(rdU32(b.data() + 0x10) & 0xFFFF, 2u);
-    EXPECT_EQ(rdU32(b.data() + 0x12) & 0xFFFF, 2u);
+
     static const uint8_t SIG[8] = {'E', 'V', 'F', 0x09, 0x0D, 0x0A, 0xFF, 0x00};
+    ASSERT_GT(a.size(), kEwf1FileHdrSize + kEwf1DescSize);
+    ASSERT_GT(b.size(), kEwf1FileHdrSize + kEwf1DescSize);
+    EXPECT_EQ(std::memcmp(a.data(), SIG, 8), 0);
     EXPECT_EQ(std::memcmp(b.data(), SIG, 8), 0);
+    EXPECT_EQ(rdU16(a.data() + 9), 1u);
+    EXPECT_EQ(rdU16(b.data() + 9), 2u);
+
+    std::vector<ParsedEwf1Section> sa, sb;
+    ASSERT_TRUE(walkEwf1Sections(a, sa));
+    ASSERT_TRUE(walkEwf1Sections(b, sb));
+    ASSERT_EQ(sa.size(), 6u);
+    EXPECT_EQ(sa[0].type, "header");
+    EXPECT_EQ(sa[1].type, "volume");
+    EXPECT_EQ(sa[2].type, "sectors");
+    EXPECT_EQ(sa[3].type, "table");
+    EXPECT_EQ(sa[4].type, "table2");
+    EXPECT_EQ(sa[5].type, "next");
+    EXPECT_EQ(sa[5].nextOffset, sa[5].offset);
+    EXPECT_EQ(sa[5].sectionSize, 76u);
+
+    ASSERT_EQ(sb.size(), 5u);
+    EXPECT_EQ(sb[0].type, "sectors");
+    EXPECT_EQ(sb[1].type, "table");
+    EXPECT_EQ(sb[2].type, "table2");
+    EXPECT_EQ(sb[3].type, "hash");
+    EXPECT_EQ(sb[4].type, "done");
+    EXPECT_EQ(sb[4].nextOffset, sb[4].offset);
+    EXPECT_EQ(sb[4].sectionSize, 76u);
 }
 
-// ---------------- C2: compressed chunks ----------------
-namespace {
-// Walk to the "sectors" section of a single-segment file; returns the section
-// payload size and the compression flag byte (section header byte 32).
-bool findSectorsSection(const std::vector<uint8_t>& f, uint64_t& dataOff,
-                        uint64_t& dataLen, uint8_t& flag) {
-    uint64_t off = 76;
-    while (off + 40 <= f.size()) {
-        char type[17] = {0};
-        std::memcpy(type, f.data() + off, 16);
-        const uint64_t size = rdU64(f.data() + off + 24);
-        if (std::string(type) == "sectors") {
-            dataOff = off + 40;
-            dataLen = size - 40;
-            flag = f[off + 32];
-            return true;
-        }
-        if (size < 40) return false;
-        off += size;
-    }
-    return false;
+TEST(Ewf, SegmentNamingE01ThroughE99ToEAA) {
+    EXPECT_EQ(ewfSegmentPath("case.E01", 1), "case.E01");
+    EXPECT_EQ(ewfSegmentPath("case.E01", 99), "case.E99");
+    EXPECT_EQ(ewfSegmentPath("case.E01", 100), "case.EAA");
+    EXPECT_EQ(ewfSegmentPath("case.E01", 101), "case.EAB");
+    EXPECT_EQ(ewfSegmentPath("case.E01", 126), "case.EBA");
+    EXPECT_EQ(ewfSegmentPath("case.E01", 775), "case.EZZ");
 }
-} // namespace
 
-// Level 0 must keep the legacy layout bit-for-bit: raw chunk bytes, no
-// compression flag in the sectors/table section headers.
-TEST(EwfCompression, Level0StaysLegacyUncompressed) {
-    const char* path = "comp_level0.E01";
+// ---------------- EWF-E01 compression (zlib + bit-31 flag) ----------------
+
+TEST(EwfCompression, Level0StoresRawChunksWithTrailingAdler32) {
+    const char* path = "comp_level0_ewf1.E01";
     ::remove(path);
     const uint64_t kSectors = 40;
     std::vector<uint8_t> img(kSectors * 512);
@@ -456,26 +515,25 @@ TEST(EwfCompression, Level0StaysLegacyUncompressed) {
 
     auto f = readAll(path);
     ::remove(path);
-    uint64_t dataOff = 0, dataLen = 0;
-    uint8_t flag = 0xFF;
-    ASSERT_TRUE(findSectorsSection(f, dataOff, dataLen, flag));
-    EXPECT_EQ(flag, 0u);
-    EXPECT_EQ(dataLen, img.size()); // stored, not deflated
-    EXPECT_EQ(0, std::memcmp(f.data() + dataOff, img.data(), img.size()));
+    std::vector<ParsedEwf1Section> secs;
+    ASSERT_TRUE(walkEwf1Sections(f, secs));
+    ASSERT_GE(secs.size(), 5u);
+    ASSERT_EQ(secs[2].type, "sectors");
+    ASSERT_EQ(secs[3].type, "table");
+    EXPECT_EQ(secs[2].dataSize, img.size() + 4u);
+    EXPECT_EQ(std::memcmp(f.data() + secs[2].dataOffset, img.data(), img.size()), 0);
+    EXPECT_EQ(rdU32(f.data() + secs[2].dataOffset + img.size()), adlerOf(img.data(), img.size()));
+    EXPECT_EQ(rdU32(f.data() + secs[3].dataOffset + 24) & 0x80000000u, 0u);
 }
 
-// Levels 1 and 6: chunks are raw-deflate stored; table entries point at
-// compressed extents; the digest is still over the PLAINTEXT image. (The
-// read-back equality itself is asserted by the EwfReader suite below.)
-TEST(EwfCompression, Level1And6CompressChunksAndKeepDigest) {
-    const uint64_t kSectors = 64; // one 64 KiB chunk at defaults... 128 s/chunk -> partial chunk
+TEST(EwfCompression, Level1And6UseStandardZlibAndBit31Flag) {
+    const uint64_t kSectors = 64;
     std::vector<uint8_t> img(kSectors * 512);
-    // Highly compressible pattern — must actually shrink the sectors section.
     std::memset(img.data(), 0x5A, img.size());
     for (size_t i = 0; i < img.size(); i += 4096) img[i] = static_cast<uint8_t>(i >> 12);
 
     for (uint32_t level : {1u, 6u}) {
-        const std::string path = "comp_l" + std::to_string(level) + ".E01";
+        const std::string path = "comp_ewf1_l" + std::to_string(level) + ".E01";
         ::remove(path.c_str());
         EwfOptions opts;
         opts.compression = level;
@@ -483,30 +541,46 @@ TEST(EwfCompression, Level1And6CompressChunksAndKeepDigest) {
         ASSERT_TRUE(w.open(path, kSectors, 512, opts)) << level;
         ASSERT_TRUE(w.write(img.data(), img.size())) << level;
         ASSERT_TRUE(w.finish()) << level;
-        // Digest enforced: over the plaintext, byte-exact.
         EXPECT_EQ(w.md5Hex(), md5Hex(img.data(), img.size())) << level;
 
         auto f = readAll(path);
         ::remove(path.c_str());
-        uint64_t dataOff = 0, dataLen = 0;
-        uint8_t flag = 0;
-        ASSERT_TRUE(findSectorsSection(f, dataOff, dataLen, flag)) << level;
-        EXPECT_EQ(flag, 1u) << level;
-        EXPECT_LT(dataLen, img.size()) << "compressible image must shrink, level " << level;
+        std::vector<ParsedEwf1Section> secs;
+        ASSERT_TRUE(walkEwf1Sections(f, secs)) << level;
+        ASSERT_EQ(secs[1].type, "volume");
+        ASSERT_EQ(secs[2].type, "sectors");
+        ASSERT_EQ(secs[3].type, "table");
+
+        // Volume compression_level byte: 1 = fast/good, 2 = best.
+        EXPECT_EQ(f[secs[1].dataOffset + 52], level >= 6 ? 2u : 1u);
+        // Compressed chunk shrinks and starts with 0x78 standard zlib CMF byte.
+        EXPECT_LT(secs[2].dataSize, img.size()) << level;
+        EXPECT_EQ(f[secs[2].dataOffset], 0x78u) << level;
+        // Table entry 0 has bit 31 (0x80000000) set.
+        const uint32_t entry0 = rdU32(f.data() + secs[3].dataOffset + 24);
+        EXPECT_NE(entry0 & 0x80000000u, 0u) << level;
+        EXPECT_EQ(entry0 & 0x7FFFFFFFu, 0u) << level;
+
+        // Standard zlib uncompress reproduces plaintext byte-for-byte.
+        std::vector<uint8_t> plain(img.size(), 0);
+        uLongf dstLen = static_cast<uLongf>(plain.size());
+        ASSERT_EQ(::uncompress(plain.data(), &dstLen,
+                               f.data() + secs[2].dataOffset,
+                               static_cast<uLong>(secs[2].dataSize)),
+                  Z_OK) << level;
+        EXPECT_EQ(dstLen, img.size());
+        EXPECT_EQ(plain, img);
     }
 }
 
-// Incompressible (random) data: the deflate stream may equal or slightly
-// exceed the plaintext size; the format stores it anyway and the reader must
-// still reproduce the bytes exactly.
-TEST(EwfCompression, IncompressibleDataRoundTrips) {
-    const char* path = "comp_rand.E01";
+TEST(EwfCompression, IncompressibleDataFallsBackToUncompressedWithAdler32) {
+    const char* path = "comp_rand_ewf1.E01";
     ::remove(path);
     const uint64_t kSectors = 32;
     std::vector<uint8_t> img(kSectors * 512);
     uint32_t seed = 0x12345678;
     for (auto& b : img) {
-        seed = seed * 1664525u + 1013904223u; // LCG: deterministic pseudo-random
+        seed = seed * 1664525u + 1013904223u;
         b = static_cast<uint8_t>(seed >> 24);
     }
 
@@ -518,6 +592,13 @@ TEST(EwfCompression, IncompressibleDataRoundTrips) {
     ASSERT_TRUE(w.finish());
     EXPECT_EQ(w.md5Hex(), md5Hex(img.data(), img.size()));
 
+    // Incompressible chunk did not shrink, so bit 31 must be clear and payload = raw + 4B Adler-32.
+    auto f = readAll(path);
+    std::vector<ParsedEwf1Section> secs;
+    ASSERT_TRUE(walkEwf1Sections(f, secs));
+    EXPECT_EQ(secs[2].dataSize, img.size() + 4u);
+    EXPECT_EQ(rdU32(f.data() + secs[3].dataOffset + 24) & 0x80000000u, 0u);
+
     EwfReader r;
     std::string err;
     ASSERT_TRUE(r.open(path, err)) << err;
@@ -525,12 +606,57 @@ TEST(EwfCompression, IncompressibleDataRoundTrips) {
     ASSERT_TRUE(r.read(0, out.data(), out.size(), err)) << err;
     EXPECT_EQ(out, img);
     EXPECT_TRUE(r.verifyDigest());
+    r.close();
     ::remove(path);
 }
 
-// ---------------- D1: acquiry error section ----------------
-TEST(EwfAcquiryErrors, WriterEmitsErrorSectionEntries) {
-    const char* path = "err_section.E01";
+TEST(EwfCompression, MixedCompressibleAndIncompressibleChunksSetBit31PerChunk) {
+    const char* path = "comp_mixed_ewf1.E01";
+    ::remove(path);
+    EwfOptions opts;
+    opts.sectorsPerChunk = 8; // 4 KiB chunks
+    opts.compression = 6;
+
+    const size_t kChunk = 8u * 512u;
+    std::vector<uint8_t> img(3 * kChunk, 0);
+    // Chunk 0: compressible zeros.
+    // Chunk 1: incompressible pseudo-random.
+    uint32_t seed = 0xCAFEBABEu;
+    for (size_t i = 0; i < kChunk; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        img[kChunk + i] = static_cast<uint8_t>(seed >> 24);
+    }
+    // Chunk 2: compressible repeated pattern.
+    std::memset(img.data() + 2 * kChunk, 0x3C, kChunk);
+
+    EwfWriter w;
+    ASSERT_TRUE(w.open(path, 24, 512, opts));
+    ASSERT_TRUE(w.write(img.data(), img.size()));
+    ASSERT_TRUE(w.finish());
+
+    auto f = readAll(path);
+    std::vector<ParsedEwf1Section> secs;
+    ASSERT_TRUE(walkEwf1Sections(f, secs));
+    const uint8_t* tbl = f.data() + secs[3].dataOffset;
+    ASSERT_EQ(rdU32(tbl), 3u);
+    EXPECT_NE(rdU32(tbl + 24 + 0) & 0x80000000u, 0u); // chunk 0 compressed
+    EXPECT_EQ(rdU32(tbl + 24 + 4) & 0x80000000u, 0u); // chunk 1 stored raw + Adler-32
+    EXPECT_NE(rdU32(tbl + 24 + 8) & 0x80000000u, 0u); // chunk 2 compressed
+
+    EwfReader r;
+    std::string err;
+    ASSERT_TRUE(r.open(path, err)) << err;
+    std::vector<uint8_t> out(img.size());
+    ASSERT_TRUE(r.read(0, out.data(), out.size(), err)) << err;
+    EXPECT_EQ(out, img);
+    EXPECT_TRUE(r.verifyDigest());
+    r.close();
+    ::remove(path);
+}
+
+// ---------------- Standard EWF-E01 `error2` acquiry error section ----------------
+TEST(EwfAcquiryErrors, WriterEmitsStandardError2SectionEntries) {
+    const char* path = "err2_section_ewf1.E01";
     ::remove(path);
     const uint64_t kSectors = 16;
     std::vector<uint8_t> img(kSectors * 512, 0x33);
@@ -538,41 +664,32 @@ TEST(EwfAcquiryErrors, WriterEmitsErrorSectionEntries) {
     EwfWriter w;
     ASSERT_TRUE(w.open(path, kSectors, 512));
     ASSERT_TRUE(w.write(img.data(), img.size()));
-    w.setAcquiryErrors({{100, 4}, {500, 1}, {501, 2}}); // writer stores as given
+    w.setAcquiryErrors({{100, 4}, {500, 1}, {501, 2}});
     ASSERT_TRUE(w.finish());
     EXPECT_EQ(w.md5Hex(), md5Hex(img.data(), img.size()));
 
     auto f = readAll(path);
     ::remove(path);
-    // Find the "error" section and check the payload shape: u32 count +
-    // {u64 start, u64 count} pairs, little-endian, BEFORE the digest section.
-    uint64_t off = 76;
+    std::vector<ParsedEwf1Section> secs;
+    ASSERT_TRUE(walkEwf1Sections(f, secs));
+
     bool found = false;
-    while (off + 40 <= f.size()) {
-        char type[17] = {0};
-        std::memcpy(type, f.data() + off, 16);
-        const uint64_t size = rdU64(f.data() + off + 24);
-        if (std::string(type) == "error") {
+    for (const auto& s : secs) {
+        if (s.type == "error2") {
             found = true;
-            const uint8_t* d = f.data() + off + 40;
-            const uint32_t count = d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24);
-            ASSERT_EQ(count, 3u);
-            auto u64at = [&](size_t p) {
-                uint64_t v = 0;
-                for (int i = 7; i >= 0; --i) v = (v << 8) | d[p + i];
-                return v;
-            };
-            EXPECT_EQ(u64at(4), 100u);
-            EXPECT_EQ(u64at(12), 4u);
-            EXPECT_EQ(u64at(20), 500u);
-            EXPECT_EQ(u64at(28), 1u);
-            EXPECT_EQ(u64at(36), 501u);
-            EXPECT_EQ(u64at(44), 2u);
+            ASSERT_EQ(s.dataSize, 520u + 3u * 8u + 4u);
+            const uint8_t* d = f.data() + s.dataOffset;
+            EXPECT_EQ(rdU32(d + 0), 3u);
+            EXPECT_EQ(rdU32(d + 516), adlerOf(d, 516));
+            EXPECT_EQ(rdU32(d + 520), 100u);
+            EXPECT_EQ(rdU32(d + 524), 4u);
+            EXPECT_EQ(rdU32(d + 528), 500u);
+            EXPECT_EQ(rdU32(d + 532), 1u);
+            EXPECT_EQ(rdU32(d + 536), 501u);
+            EXPECT_EQ(rdU32(d + 540), 2u);
+            EXPECT_EQ(rdU32(d + 544), adlerOf(d + 520, 24));
             break;
         }
-        if (std::string(type) == "done") break;
-        if (size < 40) break;
-        off += size;
     }
     EXPECT_TRUE(found);
 }
