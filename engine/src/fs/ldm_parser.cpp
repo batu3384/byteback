@@ -318,8 +318,24 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         }
         return nullptr;
     };
+    auto ldmExtentByteRange = [](const LdmPrivhead& ph, const LdmPrt3& prt, uint32_t ss,
+                                 uint64_t& offOut, uint64_t& lenOut) -> bool {
+        if (ss == 0) ss = 512;
+        if (prt.size == 0) return false;
+        if (ph.logicalDiskStart > UINT64_MAX - prt.start) return false;
+        const uint64_t startSec = ph.logicalDiskStart + prt.start;
+        if (startSec > UINT64_MAX / ss) return false;
+        if (prt.size > UINT64_MAX / ss) return false;
+        const uint64_t off = startSec * ss;
+        const uint64_t len = prt.size * ss;
+        if (off > UINT64_MAX - len) return false;
+        offOut = off;
+        lenOut = len;
+        return true;
+    };
+
     struct Ext {
-        DiskReader* disk = nullptr;
+        DiskReader* disk = nullptr; // nullptr = known disk from VMDB currently missing/offline
         LdmPrivhead ph;
         LdmPrt3 prt;
     };
@@ -328,9 +344,19 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         std::vector<LdmPrt3> prts;
         if (!readLdmPrt3(*m.d, m.ph, prts)) continue;
         for (const auto& p : prts) {
-            const Member* bound = &m;
-            if (const auto* hit = memberForGuid(guidForDiskId(p.diskId))) bound = hit;
-            all.push_back({bound->d, bound->ph, p});
+            const std::string targetGuid = guidForDiskId(p.diskId);
+            if (!targetGuid.empty()) {
+                if (const auto* hit = memberForGuid(targetGuid)) {
+                    all.push_back({hit->d, hit->ph, p});
+                } else {
+                    // VMDB maps p.diskId to a GUID that is not present among open disks:
+                    // keep slot as missing (nullptr) rather than aliasing &m!
+                    all.push_back({nullptr, LdmPrivhead{}, p});
+                }
+            } else {
+                // Minimal single/multi-disk fixtures without DSK3 records bind locally.
+                all.push_back({m.d, m.ph, p});
+            }
         }
     }
     if (all.size() < 2) return nullptr;
@@ -340,10 +366,13 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         const uint64_t key = e.prt.parentId != 0 ? e.prt.parentId : (0x100000000ull + e.prt.start);
         auto& v = groups[key];
         bool dup = false;
-        for (const auto& x : v) {
+        for (auto& x : v) {
             if (x.prt.diskId == e.prt.diskId && x.prt.start == e.prt.start &&
-                x.prt.volumeOffset == e.prt.volumeOffset && x.prt.index == e.prt.index)
+                x.prt.volumeOffset == e.prt.volumeOffset && x.prt.index == e.prt.index) {
+                if (!x.disk && e.disk) x = e;
                 dup = true;
+                break;
+            }
         }
         if (!dup) v.push_back(e);
     }
@@ -351,26 +380,31 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
     auto contiguous = [](const std::vector<Ext>& v) {
         if (v.size() < 2) return false;
         for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i - 1].prt.volumeOffset > UINT64_MAX - v[i - 1].prt.size) return false;
             if (v[i].prt.volumeOffset != v[i - 1].prt.volumeOffset + v[i - 1].prt.size) return false;
         }
         return true;
     };
 
-    auto buildJbod = [](const std::vector<Ext>& v) -> std::shared_ptr<VirtualRaid> {
-        std::vector<std::shared_ptr<DiskReader>> members;
+    auto buildJbod = [&](const std::vector<Ext>& v) -> std::shared_ptr<VirtualRaid> {
+        std::vector<std::shared_ptr<DiskReader>> jMembers;
         std::vector<uint64_t> offs, lens;
-        members.reserve(v.size());
+        jMembers.reserve(v.size());
         for (const auto& e : v) {
+            if (!e.disk) return nullptr;
             auto c = e.disk->clone();
             if (!c) return nullptr;
             uint32_t ss = e.disk->getSectorSize();
             if (ss == 0) ss = 512;
-            members.push_back(std::shared_ptr<DiskReader>(std::move(c)));
-            offs.push_back((e.ph.logicalDiskStart + e.prt.start) * ss);
-            lens.push_back(e.prt.size * ss);
+            uint64_t off = 0, len = 0;
+            if (!ldmExtentByteRange(e.ph, e.prt, ss, off, len)) return nullptr;
+            if (off + len > e.disk->getDiskSize()) return nullptr;
+            jMembers.push_back(std::shared_ptr<DiskReader>(std::move(c)));
+            offs.push_back(off);
+            lens.push_back(len);
         }
         try {
-            return std::make_shared<VirtualRaid>(RaidLevel::JBOD, std::move(members), 0, 0,
+            return std::make_shared<VirtualRaid>(RaidLevel::JBOD, std::move(jMembers), 0, 0,
                                                  raid_layout::Raid5Algorithm::LeftAsymmetric,
                                                  std::move(offs), std::move(lens));
         } catch (...) {
@@ -378,26 +412,62 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         }
     };
 
-    auto buildStriped = [](RaidLevel level, const std::vector<Ext>& v,
-                           uint64_t stripeBytes) -> std::shared_ptr<VirtualRaid> {
+    auto buildStriped = [&](RaidLevel level, const std::vector<Ext>& v,
+                            uint64_t stripeBytes) -> std::shared_ptr<VirtualRaid> {
         if (stripeBytes == 0) return nullptr;
-        std::vector<std::shared_ptr<DiskReader>> members;
-        std::vector<uint64_t> offs, lens;
-        members.reserve(v.size());
+        uint32_t defaultSs = 0;
+        size_t missingCount = 0;
         for (const auto& e : v) {
+            if (e.disk) {
+                if (defaultSs == 0) {
+                    defaultSs = e.disk->getSectorSize();
+                    if (defaultSs == 0) defaultSs = 512;
+                }
+            } else {
+                ++missingCount;
+            }
+        }
+        if (defaultSs == 0) return nullptr;
+        if (level == RaidLevel::RAID0 && missingCount > 0) return nullptr;
+        if (level == RaidLevel::RAID5 && missingCount > 1) return nullptr;
+
+        std::vector<std::shared_ptr<DiskReader>> sMembers;
+        std::vector<uint64_t> offs, lens;
+        std::vector<size_t> failedSlots;
+        sMembers.reserve(v.size());
+        offs.reserve(v.size());
+        lens.reserve(v.size());
+        for (size_t idx = 0; idx < v.size(); ++idx) {
+            const auto& e = v[idx];
+            if (!e.disk) {
+                if (e.prt.size == 0 || e.prt.size > UINT64_MAX / defaultSs) return nullptr;
+                const uint64_t len = e.prt.size * defaultSs;
+                auto dummy = std::make_shared<DiskReader>();
+                dummy->attachZeroVolume(len, defaultSs);
+                sMembers.push_back(std::move(dummy));
+                offs.push_back(0);
+                lens.push_back(len);
+                failedSlots.push_back(idx);
+                continue;
+            }
             auto c = e.disk->clone();
             if (!c) return nullptr;
             uint32_t ss = e.disk->getSectorSize();
             if (ss == 0) ss = 512;
-            members.push_back(std::shared_ptr<DiskReader>(std::move(c)));
-            offs.push_back((e.ph.logicalDiskStart + e.prt.start) * ss);
-            lens.push_back(e.prt.size * ss);
+            uint64_t off = 0, len = 0;
+            if (!ldmExtentByteRange(e.ph, e.prt, ss, off, len)) return nullptr;
+            if (off + len > e.disk->getDiskSize()) return nullptr;
+            sMembers.push_back(std::shared_ptr<DiskReader>(std::move(c)));
+            offs.push_back(off);
+            lens.push_back(len);
         }
         try {
-            return std::make_shared<VirtualRaid>(level, std::move(members),
-                                                 static_cast<size_t>(stripeBytes), 0,
-                                                 raid_layout::Raid5Algorithm::LeftAsymmetric,
-                                                 std::move(offs), std::move(lens));
+            auto raid = std::make_shared<VirtualRaid>(level, std::move(sMembers),
+                                                      static_cast<size_t>(stripeBytes), 0,
+                                                      raid_layout::Raid5Algorithm::LeftAsymmetric,
+                                                      std::move(offs), std::move(lens));
+            for (size_t slot : failedSlots) raid->fail_disk(slot);
+            return raid;
         } catch (...) {
             return nullptr;
         }
@@ -428,16 +498,135 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         if (c.type == 1 && v.size() >= 2) level = RaidLevel::RAID0;
         else if (c.type == 3 && v.size() >= 3) level = RaidLevel::RAID5;
         else continue;
-        uint32_t ss = v[0].disk->getSectorSize();
-        if (ss == 0) ss = 512;
+        uint32_t ss = 0;
         std::vector<DiskReader*> uniq;
         for (const auto& e : v) {
+            if (!e.disk) continue;
+            if (ss == 0) {
+                ss = e.disk->getSectorSize();
+                if (ss == 0) ss = 512;
+            }
             if (std::find(uniq.begin(), uniq.end(), e.disk) == uniq.end()) uniq.push_back(e.disk);
         }
+        if (ss == 0 || c.chunkSectors > UINT64_MAX / ss) continue;
         auto raid = buildStriped(level, v, c.chunkSectors * static_cast<uint64_t>(ss));
         if (!raid) continue;
         if (uniq.size() >= 2) return raid;
         if (!fallback) fallback = std::move(raid);
+    }
+
+    // LDM Mirrored Volume (RAID-1): a VOL5 volume owning >= 2 sibling CMP3
+    // components of type COMP_BASIC (type == 2, chunkSectors == 0) sharing the
+    // same parentId, where each CMP3 is one mirror plex.
+    std::map<uint64_t, std::vector<LdmCmp3>> mirrorByVol;
+    for (const auto& kv : cmps) {
+        const auto& c = kv.second;
+        if (c.type == 2 && c.chunkSectors == 0 && c.parentId != 0) {
+            mirrorByVol[c.parentId].push_back(c);
+        }
+    }
+    for (const auto& kv : mirrorByVol) {
+        const auto& plexCmps = kv.second;
+        if (plexCmps.size() < 2) continue;
+        struct Plex {
+            std::shared_ptr<DiskReader> reader;
+            uint64_t off = 0;
+            uint64_t len = 0;
+            uint64_t expectedBytes = 0;
+            bool missing = false;
+        };
+        std::vector<Plex> plexes;
+        std::vector<DiskReader*> uniq;
+        uint32_t mirrorSs = 512;
+        size_t livePlexes = 0;
+        uint64_t liveBytes = 0;
+        for (const auto& cmp : plexCmps) {
+            auto it = groups.find(cmp.objId);
+            if (it == groups.end() || it->second.empty()) continue;
+            auto v = it->second;
+            std::sort(v.begin(), v.end(), [](const Ext& a, const Ext& b) {
+                return a.prt.volumeOffset < b.prt.volumeOffset;
+            });
+            if (v.size() >= 2 && !contiguous(v)) continue;
+            if (v[0].prt.volumeOffset != 0) continue;
+            bool plexMissing = false;
+            uint64_t totalSectors = 0;
+            for (const auto& e : v) {
+                if (!e.disk) plexMissing = true;
+                else {
+                    uint32_t es = e.disk->getSectorSize();
+                    if (es != 0) mirrorSs = es;
+                    if (std::find(uniq.begin(), uniq.end(), e.disk) == uniq.end()) uniq.push_back(e.disk);
+                }
+                if (totalSectors > UINT64_MAX - e.prt.size) {
+                    totalSectors = 0;
+                    break;
+                }
+                totalSectors += e.prt.size;
+            }
+            if (totalSectors == 0 || totalSectors > UINT64_MAX / mirrorSs) continue;
+            Plex pl;
+            pl.expectedBytes = totalSectors * mirrorSs;
+            if (plexMissing) {
+                pl.missing = true;
+                plexes.push_back(std::move(pl));
+                continue;
+            }
+            if (v.size() == 1) {
+                auto cloned = v[0].disk->clone();
+                if (!cloned) continue;
+                uint32_t ss = v[0].disk->getSectorSize();
+                if (ss == 0) ss = 512;
+                uint64_t off = 0, len = 0;
+                if (!ldmExtentByteRange(v[0].ph, v[0].prt, ss, off, len)) continue;
+                if (off + len > v[0].disk->getDiskSize()) continue;
+                pl.reader = std::shared_ptr<DiskReader>(std::move(cloned));
+                pl.off = off;
+                pl.len = len;
+            } else {
+                auto jbod = buildJbod(v);
+                if (!jbod || jbod->capacity() == 0) continue;
+                auto r = std::make_shared<DiskReader>();
+                r->setRaidBackend(jbod);
+                pl.reader = std::move(r);
+                pl.off = 0;
+                pl.len = jbod->capacity();
+            }
+            liveBytes = (liveBytes == 0) ? pl.len : std::min<uint64_t>(liveBytes, pl.len);
+            ++livePlexes;
+            plexes.push_back(std::move(pl));
+        }
+        if (plexes.size() < 2 || livePlexes == 0 || liveBytes == 0) continue;
+        std::vector<std::shared_ptr<DiskReader>> mReaders;
+        std::vector<uint64_t> offs, lens;
+        std::vector<size_t> failedSlots;
+        mReaders.reserve(plexes.size());
+        offs.reserve(plexes.size());
+        lens.reserve(plexes.size());
+        for (size_t i = 0; i < plexes.size(); ++i) {
+            if (plexes[i].missing) {
+                auto dummy = std::make_shared<DiskReader>();
+                dummy->attachZeroVolume(liveBytes, mirrorSs);
+                mReaders.push_back(std::move(dummy));
+                offs.push_back(0);
+                lens.push_back(liveBytes);
+                failedSlots.push_back(i);
+            } else {
+                mReaders.push_back(std::move(plexes[i].reader));
+                offs.push_back(plexes[i].off);
+                lens.push_back(plexes[i].len);
+            }
+        }
+        try {
+            auto raid = std::make_shared<VirtualRaid>(RaidLevel::RAID1, std::move(mReaders), 0, 0,
+                                                      raid_layout::Raid5Algorithm::LeftAsymmetric,
+                                                      std::move(offs), std::move(lens));
+            for (size_t slot : failedSlots) raid->fail_disk(slot);
+            if (uniq.size() >= 2 || !failedSlots.empty()) return raid;
+            if (!fallback) fallback = std::move(raid);
+        } catch (...) {
+            continue;
+        }
     }
 
     for (auto& g : groups) {
@@ -452,7 +641,7 @@ std::shared_ptr<VirtualRaid> assembleLdmFromOpenDisks(const std::vector<DiskRead
         if (!contiguous(v)) continue;
         std::vector<DiskReader*> uniq;
         for (const auto& e : v) {
-            if (std::find(uniq.begin(), uniq.end(), e.disk) == uniq.end()) uniq.push_back(e.disk);
+            if (e.disk && std::find(uniq.begin(), uniq.end(), e.disk) == uniq.end()) uniq.push_back(e.disk);
         }
         auto raid = buildJbod(v);
         if (!raid) continue;

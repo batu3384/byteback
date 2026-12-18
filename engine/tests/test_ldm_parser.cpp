@@ -115,6 +115,29 @@ void plantDsk4Vblk(uint8_t* buf, uint8_t objId, uint8_t guidByte) {
     wrBe32(buf + 0x14, static_cast<uint32_t>(rName + 16 + 45));
 }
 
+void plantCmp3Basic(uint8_t* buf, uint8_t objId, uint8_t parentId, uint8_t children = 1) {
+    std::memset(buf, 0, 128);
+    std::memcpy(buf, "VBLK", 4);
+    wrBe32(buf + 4, 1);
+    wrBe32(buf + 8, 1);
+    wrBe16(buf + 0x0C, 0);
+    wrBe16(buf + 0x0E, 1);
+    buf[0x12] = 0x00; // no stripe extension fields
+    buf[0x13] = 0x32;
+    buf[0x18] = 1;
+    buf[0x19] = objId;
+    buf[0x1A] = 1;
+    buf[0x1B] = 'C';
+    buf[0x1C] = 1;
+    buf[0x1D] = 'A';
+    buf[0x1E] = 2; // COMP_BASIC
+    buf[0x23] = 1;
+    buf[0x24] = children;
+    buf[0x35] = 1;
+    buf[0x36] = parentId;
+    wrBe32(buf + 0x14, 32);
+}
+
 void plantCmp3Stripe(uint8_t* buf, uint8_t objId, uint8_t parentId, uint8_t children,
                      uint8_t chunkSectors, uint8_t type = 1) {
     std::memset(buf, 0, 128);
@@ -898,4 +921,230 @@ TEST(Ldm, AssemblesReplicatedVblkBindsByDsk4Guid) {
     }
     EXPECT_EQ(got, std::string("Hello FAT16"));
     std::filesystem::remove_all(dir);
+}
+
+TEST(Ldm, DegradedRaid5MarksMissingSlotFailedAndRecoversFat16) {
+    auto fat = testfix::buildFat16Volume();
+    constexpr uint32_t ss = 512;
+    constexpr uint32_t nDisks = 3;
+    constexpr uint64_t stripeSec = 128;
+    const size_t stripeB = static_cast<size_t>(stripeSec * ss);
+    const uint32_t dataPer = nDisks - 1;
+    const size_t rows = (fat.size() + stripeB * dataPer - 1) / (stripeB * dataPer);
+    std::vector<std::vector<uint8_t>> cols(nDisks);
+    size_t srcOff = 0;
+    for (size_t row = 0; row < rows; ++row) {
+        const uint32_t p = raid_layout::raid5ParityDisk(row, nDisks);
+        std::vector<std::vector<uint8_t>> stripe(nDisks, std::vector<uint8_t>(stripeB, 0));
+        for (uint32_t b = 0; b < dataPer; ++b) {
+            const uint32_t d = raid_layout::raid5DataDisk(row, b, nDisks);
+            if (srcOff < fat.size()) {
+                const size_t n = std::min<size_t>(stripeB, fat.size() - srcOff);
+                std::memcpy(stripe[d].data(), fat.data() + srcOff, n);
+                srcOff += n;
+            }
+        }
+        for (uint32_t d = 0; d < nDisks; ++d) {
+            if (d == p) continue;
+            for (size_t i = 0; i < stripeB; ++i) stripe[p][i] ^= stripe[d][i];
+        }
+        for (uint32_t d = 0; d < nDisks; ++d) {
+            cols[d].insert(cols[d].end(), stripe[d].begin(), stripe[d].end());
+        }
+    }
+    const char* guids[3] = {
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "cccccccc-cccc-cccc-cccc-cccccccccccc",
+    };
+    const uint64_t colSec = cols[0].size() / ss;
+    auto makeDisk = [&](size_t idx) {
+        constexpr uint64_t pub = 128;
+        const uint64_t cfgSize = 2048;
+        const uint64_t cfgStart = pub + colSec;
+        const uint64_t diskSec = cfgStart + cfgSize;
+        std::vector<uint8_t> disk(static_cast<size_t>(diskSec * ss), 0);
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk[0x1BE + 4] = 0x42;
+        uint32_t start = 1;
+        uint32_t nsec = static_cast<uint32_t>(diskSec - 1);
+        std::memcpy(disk.data() + 0x1BE + 8, &start, 4);
+        std::memcpy(disk.data() + 0x1BE + 12, &nsec, 4);
+        plantPrivhead(disk.data() + 6 * ss, pub, colSec, cfgStart, cfgSize, guids[idx]);
+        std::memcpy(disk.data() + pub * ss, cols[idx].data(), cols[idx].size());
+        uint8_t* vmdb = disk.data() + (cfgStart + 17) * ss;
+        std::memcpy(vmdb, "VMDB", 4);
+        wrBe32(vmdb + 4, 16);
+        wrBe32(vmdb + 8, 128);
+        wrBe32(vmdb + 0x0C, 512);
+        wrBe16(vmdb + 0x12, 4);
+        wrBe16(vmdb + 0x14, 10);
+        uint8_t* slot = disk.data() + (cfgStart + 18) * ss;
+        plantCmp3Stripe(slot, 3, 2, 3, static_cast<uint8_t>(stripeSec), 3);
+        plantDsk3Vblk(slot + 128, 10, guids[0]);
+        plantDsk3Vblk(slot + 256, 11, guids[1]);
+        plantDsk3Vblk(slot + 384, 12, guids[2]);
+        plantPrt3Vblk(slot + 512, 0, colSec, 0, 10, 3);
+        plantPrt3Vblk(slot + 640, 0, colSec, 1, 11, 3);
+        plantPrt3Vblk(slot + 768, 0, colSec, 2, 12, 3);
+        return disk;
+    };
+
+    // Test missing each slot (0, 1, 2) individually: missing GUID must be failed, never aliased!
+    for (size_t missing = 0; missing < 3; ++missing) {
+        std::vector<DiskReader> live(2);
+        size_t pos = 0;
+        for (size_t i = 0; i < 3; ++i) {
+            if (i == missing) continue;
+            live[pos++].attachMemoryVolume(makeDisk(i));
+        }
+        auto raid = assembleLdmFromOpenDisks({&live[0], &live[1]});
+        ASSERT_NE(raid, nullptr) << "degraded LDM RAID-5 failed when missing slot " << missing;
+        EXPECT_EQ(raid->level(), RaidLevel::RAID5);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(raid->is_disk_active(i), i != missing);
+        }
+
+        DiskReader lvR;
+        lvR.setRaidBackend(raid);
+        FileRecord hit;
+        std::atomic<bool> running{true};
+        runQuickScan(lvR, [&](const FileRecord& fr) {
+            if (fr.name.find("TEST") != std::string::npos) hit = fr;
+        }, [&](uint64_t, uint64_t) {}, &running, nullptr);
+        ASSERT_FALSE(hit.name.empty()) << "TEST.TXT not found when missing slot " << missing;
+        const auto dir = bytebackTestTemp("bb_ldm_deg_r5_" + std::to_string(missing));
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        RecoveryEngine engine;
+        auto res = engine.recoverFile(lvR, hit, dir.string());
+        ASSERT_TRUE(res.success) << res.error;
+        std::string got;
+        {
+            std::ifstream in(res.destPath, std::ios::binary);
+            got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        EXPECT_EQ(got, std::string("Hello FAT16"));
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST(Ldm, AssemblesMirroredVolumeHealthyAndDegradedRecoversFat16) {
+    auto fat = testfix::buildFat16Volume();
+    constexpr uint32_t ss = 512;
+    const uint64_t fatSec = (fat.size() + ss - 1) / ss;
+    const char* guidA = "11111111-1111-1111-1111-111111111111";
+    const char* guidB = "22222222-2222-2222-2222-222222222222";
+    auto makeMirrorDisk = [&](const char* guid) {
+        constexpr uint64_t pub = 128;
+        const uint64_t cfgSize = 2048;
+        const uint64_t cfgStart = pub + fatSec;
+        const uint64_t diskSec = cfgStart + cfgSize;
+        std::vector<uint8_t> disk(static_cast<size_t>(diskSec * ss), 0);
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk[0x1BE + 4] = 0x42;
+        uint32_t start = 1;
+        uint32_t nsec = static_cast<uint32_t>(diskSec - 1);
+        std::memcpy(disk.data() + 0x1BE + 8, &start, 4);
+        std::memcpy(disk.data() + 0x1BE + 12, &nsec, 4);
+        plantPrivhead(disk.data() + 6 * ss, pub, fatSec, cfgStart, cfgSize, guid);
+        std::memcpy(disk.data() + pub * ss, fat.data(), fat.size());
+        uint8_t* vmdb = disk.data() + (cfgStart + 17) * ss;
+        std::memcpy(vmdb, "VMDB", 4);
+        wrBe32(vmdb + 4, 16);
+        wrBe32(vmdb + 8, 128);
+        wrBe32(vmdb + 0x0C, 512);
+        wrBe16(vmdb + 0x12, 4);
+        wrBe16(vmdb + 0x14, 10);
+        uint8_t* slot = disk.data() + (cfgStart + 18) * ss;
+        // Two sibling COMP_BASIC components (objId 3 and 4) sharing volume parentId 2
+        plantCmp3Basic(slot, 3, 2, 1);
+        plantCmp3Basic(slot + 128, 4, 2, 1);
+        plantDsk3Vblk(slot + 256, 10, guidA);
+        plantDsk3Vblk(slot + 384, 11, guidB);
+        plantPrt3Vblk(slot + 512, 0, fatSec, 0, 10, 3);
+        plantPrt3Vblk(slot + 640, 0, fatSec, 0, 11, 4);
+        return disk;
+    };
+
+    auto verifyMirror = [&](std::shared_ptr<VirtualRaid> raid, const std::string& tag) {
+        ASSERT_NE(raid, nullptr) << tag;
+        EXPECT_EQ(raid->level(), RaidLevel::RAID1) << tag;
+        DiskReader lvR;
+        lvR.setRaidBackend(raid);
+        FileRecord hit;
+        std::atomic<bool> running{true};
+        runQuickScan(lvR, [&](const FileRecord& fr) {
+            if (fr.name.find("TEST") != std::string::npos) hit = fr;
+        }, [&](uint64_t, uint64_t) {}, &running, nullptr);
+        ASSERT_FALSE(hit.name.empty()) << tag;
+        const auto dir = bytebackTestTemp("bb_ldm_mir_" + tag);
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        RecoveryEngine engine;
+        auto res = engine.recoverFile(lvR, hit, dir.string());
+        ASSERT_TRUE(res.success) << res.error;
+        std::string got;
+        {
+            std::ifstream in(res.destPath, std::ios::binary);
+            got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        EXPECT_EQ(got, std::string("Hello FAT16"));
+        std::filesystem::remove_all(dir);
+    };
+
+    // Healthy 2-disk mirror
+    {
+        DiskReader a, b;
+        a.attachMemoryVolume(makeMirrorDisk(guidA));
+        b.attachMemoryVolume(makeMirrorDisk(guidB));
+        verifyMirror(assembleLdmFromOpenDisks({&a, &b}), "healthy");
+    }
+    // Degraded mirror with plex 0 (disk A) missing
+    {
+        DiskReader b;
+        b.attachMemoryVolume(makeMirrorDisk(guidB));
+        auto raid = assembleLdmFromOpenDisks({&b});
+        ASSERT_NE(raid, nullptr);
+        EXPECT_FALSE(raid->is_disk_active(0));
+        EXPECT_TRUE(raid->is_disk_active(1));
+        verifyMirror(raid, "deg_missing_a");
+    }
+    // Degraded mirror with plex 1 (disk B) missing
+    {
+        DiskReader a;
+        a.attachMemoryVolume(makeMirrorDisk(guidA));
+        auto raid = assembleLdmFromOpenDisks({&a});
+        ASSERT_NE(raid, nullptr);
+        EXPECT_TRUE(raid->is_disk_active(0));
+        EXPECT_FALSE(raid->is_disk_active(1));
+        verifyMirror(raid, "deg_missing_b");
+    }
+}
+
+TEST(Ldm, RejectsSectorMultiplicationOverflowInPrt3) {
+    constexpr uint32_t ss = 512;
+    constexpr uint64_t pub = 128;
+    constexpr uint64_t cfgStart = 256;
+    constexpr uint64_t cfgSize = 2048;
+    const uint64_t diskSec = cfgStart + cfgSize;
+    std::vector<uint8_t> disk(static_cast<size_t>(diskSec * ss), 0);
+    plantPrivhead(disk.data() + 6 * ss, pub, 128, cfgStart, cfgSize,
+                  "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    uint8_t* vmdb = disk.data() + (cfgStart + 17) * ss;
+    std::memcpy(vmdb, "VMDB", 4);
+    wrBe32(vmdb + 4, 8);
+    wrBe32(vmdb + 8, 128);
+    wrBe32(vmdb + 0x0C, 512);
+    wrBe16(vmdb + 0x12, 4);
+    wrBe16(vmdb + 0x14, 10);
+    uint8_t* slot = disk.data() + (cfgStart + 18) * ss;
+    // Overflow: (logicalDiskStart + start) wraps uint64 or overflows * 512
+    plantPrt3Vblk(slot, UINT64_MAX - 10, 64, 0, 1, 2);
+    plantPrt3Vblk(slot + 128, (UINT64_MAX / ss) + 10, 64, 64, 1, 2);
+    DiskReader r;
+    r.attachMemoryVolume(std::move(disk));
+    EXPECT_EQ(assembleLdmFromOpenDisks({&r}), nullptr);
 }

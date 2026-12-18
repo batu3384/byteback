@@ -4,6 +4,7 @@
 // logical offset, psize, geometry and ashift the physical layout is fixed.
 
 #include "fs/zfs_parser.h"
+#include "fs/raid6_math.h"
 #include "byteback_io.h"
 #include "io/volume_mapper_win.h"
 
@@ -108,13 +109,67 @@ const NvValue* nvFind(const std::vector<std::pair<std::string, NvValue>>& nv,
 } // namespace
 
 // vdev_tree nvlist shape (zpool/vdev label):
-//   vdev_tree = { type="root", children=[ {type="raidz", nparity=N, id=T,
-//                 children=[ {type="disk", guid=.., ashift=..}, ... ]} ] }
-bool parseRaidzGeometry(const std::vector<uint8_t>& vdevTreeNvlist,
-                        ZfsRaidzGeometry& out, std::string& err) {
+//   Either top-level raidz directly (real OpenZFS per-disk label):
+//     vdev_tree = { type="raidz", nparity=N, id=T, ashift=A, children=[ {type="disk", guid=..}, ... ] }
+//   Or root-wrapped (zpool config cache / fixtures):
+//     vdev_tree = { type="root", children=[ {type="raidz", nparity=N, id=T, children=[...]} ] }
+namespace {
+
+bool parseRaidzNode(const std::vector<std::pair<std::string, NvValue>>& top,
+                    ZfsRaidzGeometry& out, std::vector<uint64_t>& leafGuidsOut,
+                    std::string& err) {
+    const NvValue* type = nvFind(top, "type");
+    if (!type || type->kind != NvValue::kStr || type->str != "raidz") return false;
+    const NvValue* np = nvFind(top, "nparity");
+    const NvValue* id = nvFind(top, "id");
+    const NvValue* kids = nvFind(top, "children");
+    if (!np || np->kind != NvValue::kU64 || !kids || kids->kind != NvValue::kNvlistArray) {
+        err = "raidz vdev missing nparity or children";
+        return false;
+    }
+    out = ZfsRaidzGeometry{};
+    out.nparity = static_cast<uint32_t>(np->u64);
+    if (id && id->kind == NvValue::kU64) out.vdevId = id->u64;
+    auto leaves = splitNvlistArray(kids->nvlistBytes);
+    out.dcols = static_cast<uint32_t>(leaves.size());
+    out.ashift = 9;
+    const NvValue* topAs = nvFind(top, "ashift");
+    if (topAs && topAs->kind == NvValue::kU64 && topAs->u64 >= 9 && topAs->u64 <= 16) {
+        out.ashift = static_cast<uint32_t>(topAs->u64);
+    }
+    leafGuidsOut.assign(leaves.size(), 0);
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        std::vector<std::pair<std::string, NvValue>> leaf;
+        std::string leafErr;
+        if (!parseNvlist(leaves[i].data(), leaves[i].size(), leaf, leafErr)) continue;
+        if (i == 0 && (!topAs || topAs->kind != NvValue::kU64)) {
+            const NvValue* as = nvFind(leaf, "ashift");
+            if (as && as->kind == NvValue::kU64 && as->u64 >= 9 && as->u64 <= 16) {
+                out.ashift = static_cast<uint32_t>(as->u64);
+            }
+        }
+        const NvValue* g = nvFind(leaf, "guid");
+        if (g && g->kind == NvValue::kU64) leafGuidsOut[i] = g->u64;
+    }
+    if (out.nparity < 1 || out.nparity > 3 || out.dcols <= out.nparity) {
+        err = "implausible raidz geometry";
+        return false;
+    }
+    return true;
+}
+
+bool parseRaidzGeometryAndLeafGuids(const std::vector<uint8_t>& vdevTreeNvlist,
+                                    ZfsRaidzGeometry& out,
+                                    std::vector<uint64_t>& leafGuidsOut,
+                                    std::string& err) {
+    leafGuidsOut.clear();
     std::vector<std::pair<std::string, NvValue>> root;
     if (!parseNvlist(vdevTreeNvlist.data(), vdevTreeNvlist.size(), root, err))
         return false;
+    const NvValue* rootType = nvFind(root, "type");
+    if (rootType && rootType->kind == NvValue::kStr && rootType->str == "raidz") {
+        return parseRaidzNode(root, out, leafGuidsOut, err);
+    }
     const NvValue* children = nvFind(root, "children");
     if (!children || children->kind != NvValue::kNvlistArray) {
         err = "vdev_tree has no children array";
@@ -122,41 +177,22 @@ bool parseRaidzGeometry(const std::vector<uint8_t>& vdevTreeNvlist,
     }
     for (const auto& topBytes : splitNvlistArray(children->nvlistBytes)) {
         std::vector<std::pair<std::string, NvValue>> top;
-        if (!parseNvlist(topBytes.data(), topBytes.size(), top, err)) continue;
+        std::string childErr;
+        if (!parseNvlist(topBytes.data(), topBytes.size(), top, childErr)) continue;
         const NvValue* type = nvFind(top, "type");
-        if (!type || type->kind != NvValue::kStr) continue;
-        if (type->str == "raidz") {
-            const NvValue* np = nvFind(top, "nparity");
-            const NvValue* id = nvFind(top, "id");
-            const NvValue* kids = nvFind(top, "children");
-            if (!np || np->kind != NvValue::kU64 || !kids ||
-                kids->kind != NvValue::kNvlistArray) {
-                err = "raidz vdev missing nparity or children";
-                return false;
-            }
-            out.nparity = static_cast<uint32_t>(np->u64);
-            if (id && id->kind == NvValue::kU64) out.vdevId = id->u64;
-            auto leaves = splitNvlistArray(kids->nvlistBytes);
-            out.dcols = static_cast<uint32_t>(leaves.size());
-            // ashift from the first leaf (children share it on real pools)
-            out.ashift = 9;
-            if (!leaves.empty()) {
-                std::vector<std::pair<std::string, NvValue>> leaf;
-                if (parseNvlist(leaves[0].data(), leaves[0].size(), leaf, err)) {
-                    const NvValue* as = nvFind(leaf, "ashift");
-                    if (as && as->kind == NvValue::kU64 && as->u64 >= 9 && as->u64 <= 16)
-                        out.ashift = static_cast<uint32_t>(as->u64);
-                }
-            }
-            if (out.nparity < 1 || out.nparity > 3 || out.dcols <= out.nparity) {
-                err = "implausible raidz geometry";
-                return false;
-            }
-            return true;
-        }
+        if (!type || type->kind != NvValue::kStr || type->str != "raidz") continue;
+        return parseRaidzNode(top, out, leafGuidsOut, err);
     }
     err = "no raidz vdev in tree";
     return false;
+}
+
+} // namespace
+
+bool parseRaidzGeometry(const std::vector<uint8_t>& vdevTreeNvlist,
+                        ZfsRaidzGeometry& out, std::string& err) {
+    std::vector<uint64_t> ignoredGuids;
+    return parseRaidzGeometryAndLeafGuids(vdevTreeNvlist, out, ignoredGuids, err);
 }
 
 // ---- stripe translation + parity reconstruction ------------------------------
@@ -263,162 +299,151 @@ bool raidzReadPhysical(const std::vector<DiskReader*>& children,
     }
     if (missingData.size() > nparity || missingData.size() > 3) return false;
 
-    // Reconstruction per OpenZFS vdev_raidz.c:
-    // Full rows [0, fullBytes) span all `ndata = acols - nparity` data columns
-    // with Q Horner exponent `ndata - 1 - di`. When q > 0 && r > 0, the final
-    // partial row [fullBytes, maxCol) spans ONLY the first `r` data columns
-    // (c = nparity .. nparity + r - 1), so its Horner exponent is `r - 1 - di`!
+    // Reconstruction per OpenZFS vdev_raidz.c / vdev_raidz_math_scalar.c:
+    // Parity generation runs Horner's rule across ALL `ndata = acols - nparity`
+    // data columns up to `pcnt = maxCol` bytes, multiplying Q by 2 and R by 4
+    // even past the end of short columns [nparity + r .. acols - 1]. Thus short
+    // columns behave identically to zero-padded full rows: column `di = c - nparity`
+    // ALWAYS carries Q coefficient 2^(ndata - 1 - di) and R coefficient
+    // 4^(ndata - 1 - di) across all [0, maxCol) bytes, including partial tail rows!
     const uint64_t ndata = acols - nparity;
+    if (ndata == 0 || ndata > 255) return false;
     for (uint64_t c = 0; c < acols; ++c) {
         if (!data[c].ok) data[c].bytes.assign(maxCol, 0);
         else if (data[c].bytes.size() < maxCol)
             data[c].bytes.resize(maxCol, 0);
     }
 
-    struct RowSegment {
-        size_t start;
-        size_t end;
-        uint64_t segDataCols;
+    auto qCoeffOf = [&](uint64_t c) -> uint8_t {
+        const uint64_t di = c - nparity;
+        return zfsGfPow2(static_cast<unsigned>(ndata - 1 - di));
     };
-    std::vector<RowSegment> segments;
-    const size_t fullBytes = static_cast<size_t>(q * secSize);
-    if (q > 0 && r > 0 && fullBytes < maxCol) {
-        segments.push_back({0, fullBytes, ndata});
-        segments.push_back({fullBytes, maxCol, r});
-    } else {
-        segments.push_back({0, maxCol, ndata});
-    }
+    auto rCoeffOf = [&](uint64_t c) -> uint8_t {
+        const uint8_t cq = qCoeffOf(c);
+        return zfsGfMul(cq, cq);
+    };
 
-    for (const RowSegment& seg : segments) {
-        const uint64_t segAcols = nparity + seg.segDataCols;
-        std::vector<unsigned> segMissing;
-        for (unsigned x : missingData) {
-            if (x < segAcols) segMissing.push_back(x);
-        }
-        if (segMissing.empty()) continue;
-
-        auto coeffOf = [&](uint64_t c) -> uint8_t {
-            const uint64_t di = c - nparity;
-            return zfsGfPow2(static_cast<unsigned>(seg.segDataCols - 1 - di));
-        };
-
-        if (segMissing.size() == 1) {
-            const unsigned x = segMissing[0];
-            if (data[0].ok && data[0].parity) {
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t acc = data[0].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c != x) acc ^= data[c].bytes[i];
-                    }
-                    data[x].bytes[i] = acc;
-                }
-            } else if (nparity >= 2 && data[1].ok && data[1].parity) {
-                const uint8_t cx = coeffOf(x);
-                if (cx == 0) return false;
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t qx = data[1].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c != x) qx ^= zfsGfMul(coeffOf(c), data[c].bytes[i]);
-                    }
-                    data[x].bytes[i] = gfDiv(qx, cx);
-                }
-            } else if (nparity >= 3 && data[2].ok && data[2].parity) {
-                const uint8_t cx = coeffOf(x);
-                const uint8_t crx = zfsGfMul(cx, cx);
-                if (crx == 0) return false;
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t rx = data[2].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c == x) continue;
-                        const uint8_t cq = coeffOf(c);
-                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
-                    }
-                    data[x].bytes[i] = gfDiv(rx, crx);
-                }
-            } else {
-                return false;
+    if (missingData.size() == 1) {
+        const unsigned x = missingData[0];
+        if (data[0].ok && data[0].parity) {
+            std::memcpy(data[x].bytes.data(), data[0].bytes.data(), maxCol);
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c != x) raid6_math::xorRegion(data[x].bytes.data(), data[c].bytes.data(), maxCol);
             }
-        } else if (segMissing.size() == 2) {
-            const unsigned x = segMissing[0], y = segMissing[1];
-            const uint8_t cx = coeffOf(x), cy = coeffOf(y);
-            const uint8_t rxCoefX = zfsGfMul(cx, cx), rxCoefY = zfsGfMul(cy, cy);
-            if (data[0].ok && nparity >= 2 && data[1].ok) {
-                const uint8_t denom = cx ^ cy;
-                if (denom == 0) return false;
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t px = data[0].bytes[i], qx = data[1].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c == x || c == y) continue;
-                        px ^= data[c].bytes[i];
-                        qx ^= zfsGfMul(coeffOf(c), data[c].bytes[i]);
-                    }
-                    const uint8_t ox = gfDiv(static_cast<uint8_t>(qx ^ zfsGfMul(cy, px)), denom);
-                    data[x].bytes[i] = ox;
-                    data[y].bytes[i] = static_cast<uint8_t>(px ^ ox);
+        } else if (nparity >= 2 && data[1].ok && data[1].parity) {
+            const uint8_t cx = qCoeffOf(x);
+            if (cx == 0) return false;
+            std::memcpy(data[x].bytes.data(), data[1].bytes.data(), maxCol);
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c != x) {
+                    raid6_math::gfMulXorRegion(data[x].bytes.data(), data[c].bytes.data(),
+                                               qCoeffOf(c), maxCol);
                 }
-            } else if (data[0].ok && nparity >= 3 && data[2].ok) {
-                const uint8_t denom = rxCoefX ^ rxCoefY;
-                if (denom == 0) return false;
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t px = data[0].bytes[i], rx = data[2].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c == x || c == y) continue;
-                        const uint8_t cq = coeffOf(c);
-                        px ^= data[c].bytes[i];
-                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
-                    }
-                    const uint8_t ox = gfDiv(static_cast<uint8_t>(rx ^ zfsGfMul(rxCoefY, px)), denom);
-                    data[x].bytes[i] = ox;
-                    data[y].bytes[i] = static_cast<uint8_t>(px ^ ox);
-                }
-            } else if (nparity >= 3 && data[1].ok && data[2].ok) {
-                const uint8_t denom = zfsGfMul(cx, static_cast<uint8_t>(cx ^ cy));
-                if (denom == 0 || cy == 0) return false;
-                for (size_t i = seg.start; i < seg.end; ++i) {
-                    uint8_t qx = data[1].bytes[i], rx = data[2].bytes[i];
-                    for (uint64_t c = nparity; c < segAcols; ++c) {
-                        if (c == x || c == y) continue;
-                        const uint8_t cq = coeffOf(c);
-                        qx ^= zfsGfMul(cq, data[c].bytes[i]);
-                        rx ^= zfsGfMul(zfsGfMul(cq, cq), data[c].bytes[i]);
-                    }
-                    const uint8_t ox = gfDiv(static_cast<uint8_t>(rx ^ zfsGfMul(cy, qx)), denom);
-                    data[x].bytes[i] = ox;
-                    data[y].bytes[i] = gfDiv(static_cast<uint8_t>(qx ^ zfsGfMul(cx, ox)), cy);
-                }
-            } else {
-                return false;
             }
+            const uint8_t invCx = gfDiv(1, cx);
+            raid6_math::gfMulRegion(data[x].bytes.data(), data[x].bytes.data(), invCx, maxCol);
+        } else if (nparity >= 3 && data[2].ok && data[2].parity) {
+            const uint8_t crx = rCoeffOf(x);
+            if (crx == 0) return false;
+            std::memcpy(data[x].bytes.data(), data[2].bytes.data(), maxCol);
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c != x) {
+                    raid6_math::gfMulXorRegion(data[x].bytes.data(), data[c].bytes.data(),
+                                               rCoeffOf(c), maxCol);
+                }
+            }
+            const uint8_t invCrx = gfDiv(1, crx);
+            raid6_math::gfMulRegion(data[x].bytes.data(), data[x].bytes.data(), invCrx, maxCol);
         } else {
-            if (nparity < 3 || !data[0].ok || !data[1].ok || !data[2].ok) return false;
-            const unsigned x = segMissing[0], y = segMissing[1], z = segMissing[2];
-            const uint8_t a = coeffOf(x), b = coeffOf(y), c3 = coeffOf(z);
-            const uint8_t denomX = zfsGfMul(static_cast<uint8_t>(a ^ b), static_cast<uint8_t>(a ^ c3));
-            const uint8_t denomY = zfsGfMul(static_cast<uint8_t>(b ^ a), static_cast<uint8_t>(b ^ c3));
-            if (denomX == 0 || denomY == 0) return false;
-            const uint8_t bc = zfsGfMul(b, c3);
-            const uint8_t bXorC = static_cast<uint8_t>(b ^ c3);
-            const uint8_t ac = zfsGfMul(a, c3);
-            const uint8_t aXorC = static_cast<uint8_t>(a ^ c3);
-            for (size_t i = seg.start; i < seg.end; ++i) {
-                uint8_t px = data[0].bytes[i], qx = data[1].bytes[i], rx = data[2].bytes[i];
-                for (uint64_t col = nparity; col < segAcols; ++col) {
-                    if (col == x || col == y || col == z) continue;
-                    const uint8_t d = data[col].bytes[i];
-                    const uint8_t cq = coeffOf(col);
-                    px ^= d;
-                    qx ^= zfsGfMul(cq, d);
-                    rx ^= zfsGfMul(zfsGfMul(cq, cq), d);
-                }
-                const uint8_t numX = static_cast<uint8_t>(rx ^ zfsGfMul(bXorC, qx) ^ zfsGfMul(bc, px));
-                const uint8_t numY = static_cast<uint8_t>(rx ^ zfsGfMul(aXorC, qx) ^ zfsGfMul(ac, px));
-                const uint8_t ox = gfDiv(numX, denomX);
-                const uint8_t oy = gfDiv(numY, denomY);
-                data[x].bytes[i] = ox;
-                data[y].bytes[i] = oy;
-                data[z].bytes[i] = static_cast<uint8_t>(px ^ ox ^ oy);
-            }
+            return false;
         }
+    } else if (missingData.size() == 2) {
+        const unsigned x = missingData[0], y = missingData[1];
+        const uint8_t cx = qCoeffOf(x), cy = qCoeffOf(y);
+        const uint8_t rxCoefX = rCoeffOf(x), rxCoefY = rCoeffOf(y);
+        if (data[0].ok && nparity >= 2 && data[1].ok) {
+            const uint8_t denom = static_cast<uint8_t>(cx ^ cy);
+            if (denom == 0) return false;
+            std::vector<uint8_t> px = data[0].bytes;
+            std::vector<uint8_t> qx = data[1].bytes;
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c == x || c == y) continue;
+                raid6_math::xorRegion(px.data(), data[c].bytes.data(), maxCol);
+                raid6_math::gfMulXorRegion(qx.data(), data[c].bytes.data(), qCoeffOf(c), maxCol);
+            }
+            const uint8_t invD = gfDiv(1, denom);
+            raid6_math::gfMulRegion(data[x].bytes.data(), px.data(), zfsGfMul(cy, invD), maxCol);
+            raid6_math::gfMulXorRegion(data[x].bytes.data(), qx.data(), invD, maxCol);
+            std::memcpy(data[y].bytes.data(), px.data(), maxCol);
+            raid6_math::xorRegion(data[y].bytes.data(), data[x].bytes.data(), maxCol);
+        } else if (data[0].ok && nparity >= 3 && data[2].ok) {
+            const uint8_t denom = static_cast<uint8_t>(rxCoefX ^ rxCoefY);
+            if (denom == 0) return false;
+            std::vector<uint8_t> px = data[0].bytes;
+            std::vector<uint8_t> rx = data[2].bytes;
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c == x || c == y) continue;
+                raid6_math::xorRegion(px.data(), data[c].bytes.data(), maxCol);
+                raid6_math::gfMulXorRegion(rx.data(), data[c].bytes.data(), rCoeffOf(c), maxCol);
+            }
+            const uint8_t invD = gfDiv(1, denom);
+            raid6_math::gfMulRegion(data[x].bytes.data(), px.data(), zfsGfMul(rxCoefY, invD), maxCol);
+            raid6_math::gfMulXorRegion(data[x].bytes.data(), rx.data(), invD, maxCol);
+            std::memcpy(data[y].bytes.data(), px.data(), maxCol);
+            raid6_math::xorRegion(data[y].bytes.data(), data[x].bytes.data(), maxCol);
+        } else if (nparity >= 3 && data[1].ok && data[2].ok) {
+            const uint8_t denom = zfsGfMul(cx, static_cast<uint8_t>(cx ^ cy));
+            if (denom == 0 || cy == 0) return false;
+            std::vector<uint8_t> qx = data[1].bytes;
+            std::vector<uint8_t> rx = data[2].bytes;
+            for (uint64_t c = nparity; c < acols; ++c) {
+                if (c == x || c == y) continue;
+                raid6_math::gfMulXorRegion(qx.data(), data[c].bytes.data(), qCoeffOf(c), maxCol);
+                raid6_math::gfMulXorRegion(rx.data(), data[c].bytes.data(), rCoeffOf(c), maxCol);
+            }
+            const uint8_t invD = gfDiv(1, denom);
+            raid6_math::gfMulRegion(data[x].bytes.data(), qx.data(), zfsGfMul(cy, invD), maxCol);
+            raid6_math::gfMulXorRegion(data[x].bytes.data(), rx.data(), invD, maxCol);
+            std::memcpy(data[y].bytes.data(), qx.data(), maxCol);
+            raid6_math::gfMulXorRegion(data[y].bytes.data(), data[x].bytes.data(), cx, maxCol);
+            raid6_math::gfMulRegion(data[y].bytes.data(), data[y].bytes.data(), gfDiv(1, cy), maxCol);
+        } else {
+            return false;
+        }
+    } else {
+        if (nparity < 3 || !data[0].ok || !data[1].ok || !data[2].ok) return false;
+        const unsigned x = missingData[0], y = missingData[1], z = missingData[2];
+        const uint8_t a = qCoeffOf(x), b = qCoeffOf(y), c3 = qCoeffOf(z);
+        const uint8_t denomX = zfsGfMul(static_cast<uint8_t>(a ^ b), static_cast<uint8_t>(a ^ c3));
+        const uint8_t denomY = zfsGfMul(static_cast<uint8_t>(b ^ a), static_cast<uint8_t>(b ^ c3));
+        if (denomX == 0 || denomY == 0) return false;
+        std::vector<uint8_t> px = data[0].bytes;
+        std::vector<uint8_t> qx = data[1].bytes;
+        std::vector<uint8_t> rx = data[2].bytes;
+        for (uint64_t col = nparity; col < acols; ++col) {
+            if (col == x || col == y || col == z) continue;
+            raid6_math::xorRegion(px.data(), data[col].bytes.data(), maxCol);
+            raid6_math::gfMulXorRegion(qx.data(), data[col].bytes.data(), qCoeffOf(col), maxCol);
+            raid6_math::gfMulXorRegion(rx.data(), data[col].bytes.data(), rCoeffOf(col), maxCol);
+        }
+        const uint8_t invDX = gfDiv(1, denomX);
+        const uint8_t invDY = gfDiv(1, denomY);
+        const uint8_t bc = zfsGfMul(b, c3);
+        const uint8_t bXorC = static_cast<uint8_t>(b ^ c3);
+        const uint8_t ac = zfsGfMul(a, c3);
+        const uint8_t aXorC = static_cast<uint8_t>(a ^ c3);
+
+        raid6_math::gfMulRegion(data[x].bytes.data(), px.data(), zfsGfMul(bc, invDX), maxCol);
+        raid6_math::gfMulXorRegion(data[x].bytes.data(), qx.data(), zfsGfMul(bXorC, invDX), maxCol);
+        raid6_math::gfMulXorRegion(data[x].bytes.data(), rx.data(), invDX, maxCol);
+
+        raid6_math::gfMulRegion(data[y].bytes.data(), px.data(), zfsGfMul(ac, invDY), maxCol);
+        raid6_math::gfMulXorRegion(data[y].bytes.data(), qx.data(), zfsGfMul(aXorC, invDY), maxCol);
+        raid6_math::gfMulXorRegion(data[y].bytes.data(), rx.data(), invDY, maxCol);
+
+        std::memcpy(data[z].bytes.data(), px.data(), maxCol);
+        raid6_math::xorRegion(data[z].bytes.data(), data[x].bytes.data(), maxCol);
+        raid6_math::xorRegion(data[z].bytes.data(), data[y].bytes.data(), maxCol);
     }
     for (unsigned x : missingData) data[x].ok = true;
 
@@ -527,26 +552,131 @@ std::shared_ptr<VirtualVolume> assembleZfsRaidzVolume(
                                             std::move(partStarts), geom);
 }
 
+namespace {
+
+// Probe where a ZFS vdev label begins on a disk image: check offset 0 first
+// (bare partition image), then scan GPT partitions (512B and 4096B LBA sizes),
+// prioritizing Solaris/Linux/macOS ZFS (6A898CC3-...) and FreeBSD ZFS
+// (516E7CBA-...) partition type GUIDs before checking any other GPT partition.
+bool probeZfsPartitionStart(DiskReader& reader, uint64_t& partStartOut) {
+    partStartOut = 0;
+    std::vector<std::pair<std::string, NvValue>> nv;
+    std::string nvErr;
+    if (readVdevLabelNvlist(reader, 0, nv, nvErr)) {
+        partStartOut = 0;
+        return true;
+    }
+
+    static const uint8_t kZfsSolarisLinuxGuid[16] = {
+        0xC3, 0x8C, 0x89, 0x6A, 0xD2, 0x1D, 0xB2, 0x11,
+        0x99, 0xA6, 0x08, 0x00, 0x20, 0x73, 0x66, 0x31,
+    };
+    static const uint8_t kZfsFreeBsdGuid[16] = {
+        0xBA, 0x7C, 0x6E, 0x51, 0xCF, 0x6E, 0xD6, 0x11,
+        0x8F, 0xF8, 0x00, 0x02, 0x2D, 0x09, 0x71, 0x2B,
+    };
+
+    const uint64_t diskSize = reader.getDiskSize();
+    std::vector<std::pair<uint64_t, uint64_t>> zfsTyped;
+    std::vector<std::pair<uint64_t, uint64_t>> otherParts;
+
+    for (uint64_t lbaBytes : {uint64_t{512}, uint64_t{4096}}) {
+        uint8_t hdr[512]{};
+        if (diskSize < lbaBytes + 512) continue;
+        auto hRes = reader.readBytes(lbaBytes, 512, hdr);
+        if (!hRes.success || hRes.bytesRead < 512 || std::memcmp(hdr, "EFI PART", 8) != 0) {
+            continue;
+        }
+        uint64_t entryLba = 0;
+        uint32_t numEntries = 0, entrySize = 0;
+        std::memcpy(&entryLba, hdr + 72, 8);
+        std::memcpy(&numEntries, hdr + 80, 4);
+        std::memcpy(&entrySize, hdr + 84, 4);
+        if (entrySize < 128 || entrySize > 512 || numEntries == 0) continue;
+        if (numEntries > 4096) numEntries = 4096;
+        if (entryLba > UINT64_MAX / lbaBytes) continue;
+        const uint64_t tableOff = entryLba * lbaBytes;
+        for (uint32_t i = 0; i < numEntries; ++i) {
+            const uint64_t entOff = tableOff + static_cast<uint64_t>(i) * entrySize;
+            if (entOff >= diskSize || entrySize > diskSize - entOff) break;
+            uint8_t ent[512]{};
+            auto eRes = reader.readBytes(entOff, entrySize, ent);
+            if (!eRes.success || eRes.bytesRead < 128) break;
+            bool empty = true;
+            for (int k = 0; k < 16; ++k) {
+                if (ent[k] != 0) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (empty) continue;
+            uint64_t firstLba = 0, lastLba = 0;
+            std::memcpy(&firstLba, ent + 32, 8);
+            std::memcpy(&lastLba, ent + 40, 8);
+            if (lastLba < firstLba || firstLba > UINT64_MAX / lbaBytes) continue;
+            const uint64_t startOff = firstLba * lbaBytes;
+            const uint64_t sectors = lastLba - firstLba + 1;
+            if (sectors > UINT64_MAX / lbaBytes) continue;
+            const uint64_t partBytes = sectors * lbaBytes;
+            if (startOff >= diskSize || partBytes < kLabelSize || startOff > diskSize - kLabelSize) continue;
+            const bool isZfsGuid =
+                std::memcmp(ent, kZfsSolarisLinuxGuid, 16) == 0 ||
+                std::memcmp(ent, kZfsFreeBsdGuid, 16) == 0;
+            if (isZfsGuid) zfsTyped.push_back({startOff, std::min<uint64_t>(partBytes, diskSize - startOff)});
+            else otherParts.push_back({startOff, std::min<uint64_t>(partBytes, diskSize - startOff)});
+        }
+        if (!zfsTyped.empty() || !otherParts.empty()) break;
+    }
+
+    auto tryList = [&](const std::vector<std::pair<uint64_t, uint64_t>>& parts) -> bool {
+        for (const auto& pr : parts) {
+            nv.clear();
+            if (readVdevLabelNvlist(reader, pr.first, nv, nvErr)) {
+                partStartOut = pr.first;
+                return true;
+            }
+            if (scanUberblocks(reader, pr.first, pr.second).found) {
+                partStartOut = pr.first;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (tryList(zfsTyped) || tryList(otherParts)) return true;
+    if (scanUberblocks(reader, 0, diskSize).found) {
+        partStartOut = 0;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 // Evidence-file entry mirroring the Storage Spaces one: open every child
-// image, probe the raidz geometry off the first readable label, assemble.
-// Children are matched by stripe position, so the caller passes images in
-// any order — position comes from the vdev_tree child order, and a missing
-// or unreadable member simply becomes a parity-rebuilt gap.
+// image, probe GPT partitions (or raw offset 0), read each member's vdev label,
+// and order children using their label `guid` matched against `vdev_tree` leaf
+// `children` GUID order (falling back to positional order for fixtures without
+// per-disk top-level GUIDs).
 std::shared_ptr<VirtualVolume> assembleZfsRaidzFromEvidencePaths(
     const std::vector<std::string>& paths, std::string& err) {
     if (paths.size() < 2 || paths.size() > 32) {
         err = "a raidz set needs 2 to 32 member images";
         return nullptr;
     }
-    // Members are positional in stripe order; the token "missing" marks a
-    // degraded child rebuilt from parity. Geometry comes from the first
-    // PRESENT member's label.
-    std::vector<std::shared_ptr<DiskReader>> readers;
+    struct ProbedMember {
+        std::shared_ptr<DiskReader> reader;
+        uint64_t partStart = 0;
+        uint64_t diskGuid = 0;
+    };
+    std::vector<ProbedMember> probed(paths.size());
     size_t firstPresent = std::string::npos;
+    bool haveGeom = false;
+    ZfsRaidzGeometry geom;
+    std::vector<uint64_t> leafGuids;
+
     for (size_t i = 0; i < paths.size(); ++i) {
         const std::string& path = paths[i];
         if (path.empty() || path == "missing" || path == "missing-" + std::to_string(i)) {
-            readers.push_back(nullptr);
             continue;
         }
         if (path.size() > 4096 || !isEvidenceImagePath(path)) {
@@ -560,32 +690,126 @@ std::shared_ptr<VirtualVolume> assembleZfsRaidzFromEvidencePaths(
             return nullptr;
         }
         if (firstPresent == std::string::npos) firstPresent = i;
-        readers.push_back(std::move(reader));
+
+        uint64_t partStart = 0;
+        (void)probeZfsPartitionStart(*reader, partStart);
+        probed[i].partStart = partStart;
+
+        std::vector<std::pair<std::string, NvValue>> nv;
+        std::string nvErr;
+        if (readVdevLabelNvlist(*reader, partStart, nv, nvErr)) {
+            if (const NvValue* g = nvFind(nv, "guid"); g && g->kind == NvValue::kU64) {
+                probed[i].diskGuid = g->u64;
+            }
+            if (!haveGeom) {
+                const NvValue* tree = nvFind(nv, "vdev_tree");
+                if (tree && tree->kind == NvValue::kNvlist) {
+                    std::string gErr;
+                    ZfsRaidzGeometry candGeom;
+                    std::vector<uint64_t> candLeafGuids;
+                    if (parseRaidzGeometryAndLeafGuids(tree->nvlistBytes, candGeom, candLeafGuids, gErr)) {
+                        geom = candGeom;
+                        leafGuids = std::move(candLeafGuids);
+                        haveGeom = true;
+                    }
+                }
+            }
+        }
+        probed[i].reader = std::move(reader);
     }
     if (firstPresent == std::string::npos) {
         err = "every raidz member is missing";
         return nullptr;
     }
-    ZfsRaidzGeometry geom;
-    if (!probeRaidzGeometry(*readers[firstPresent], 0, geom)) {
+    if (!haveGeom) {
         err = "no raidz vdev_tree in the member ZFS labels";
         return nullptr;
     }
-    if (geom.dcols != readers.size()) {
-        err = "raidz child count (" + std::to_string(geom.dcols) +
-              ") does not match the member count — use the missing token for absent children";
-        return nullptr;
+
+    // Check if leaf child GUIDs are fully populated and unique, and at least
+    // one present disk advertises a matching top-level label `guid`.
+    bool canOrderByGuid = (leafGuids.size() == geom.dcols);
+    if (canOrderByGuid) {
+        for (size_t i = 0; i < leafGuids.size(); ++i) {
+            if (leafGuids[i] == 0) {
+                canOrderByGuid = false;
+                break;
+            }
+            for (size_t j = i + 1; j < leafGuids.size(); ++j) {
+                if (leafGuids[i] == leafGuids[j]) {
+                    canOrderByGuid = false;
+                    break;
+                }
+            }
+        }
     }
+    bool anyDiskHasGuid = false;
+    if (canOrderByGuid) {
+        for (const auto& m : probed) {
+            if (m.reader && m.diskGuid != 0) {
+                anyDiskHasGuid = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<std::shared_ptr<DiskReader>> orderedReaders;
+    std::vector<uint64_t> orderedPartStarts;
+
+    if (canOrderByGuid && anyDiskHasGuid) {
+        if (paths.size() > geom.dcols) {
+            err = "raidz member count exceeds vdev_tree child count (" + std::to_string(geom.dcols) + ")";
+            return nullptr;
+        }
+        orderedReaders.assign(geom.dcols, nullptr);
+        orderedPartStarts.assign(geom.dcols, 0);
+        for (size_t i = 0; i < probed.size(); ++i) {
+            if (!probed[i].reader) continue;
+            if (probed[i].diskGuid == 0) {
+                err = "raidz member missing label guid while ordering by vdev_tree guid";
+                return nullptr;
+            }
+            size_t targetSlot = std::string::npos;
+            for (size_t s = 0; s < leafGuids.size(); ++s) {
+                if (leafGuids[s] == probed[i].diskGuid) {
+                    targetSlot = s;
+                    break;
+                }
+            }
+            if (targetSlot == std::string::npos) {
+                err = "raidz member guid not found in vdev_tree children";
+                return nullptr;
+            }
+            if (orderedReaders[targetSlot]) {
+                err = "duplicate raidz member guid";
+                return nullptr;
+            }
+            orderedReaders[targetSlot] = probed[i].reader;
+            orderedPartStarts[targetSlot] = probed[i].partStart;
+        }
+    } else {
+        if (geom.dcols != probed.size()) {
+            err = "raidz child count (" + std::to_string(geom.dcols) +
+                  ") does not match the member count — use the missing token for absent children";
+            return nullptr;
+        }
+        orderedReaders.reserve(probed.size());
+        orderedPartStarts.reserve(probed.size());
+        for (auto& m : probed) {
+            orderedReaders.push_back(std::move(m.reader));
+            orderedPartStarts.push_back(m.partStart);
+        }
+    }
+
     // parity can rebuild at most nparity gaps
     size_t gaps = 0;
-    for (const auto& r : readers)
+    for (const auto& r : orderedReaders)
         if (!r) ++gaps;
     if (gaps > geom.nparity) {
         err = "too many missing children for raidz" + std::to_string(geom.nparity);
         return nullptr;
     }
-    std::vector<uint64_t> partStarts(readers.size(), 0);
-    return assembleZfsRaidzVolume(readers, partStarts, geom);
+    return assembleZfsRaidzVolume(std::move(orderedReaders), std::move(orderedPartStarts), geom);
 }
 
 ZfsPoolVolume::ZfsPoolVolume(std::vector<std::shared_ptr<DiskReader>> readers,
@@ -671,10 +895,12 @@ std::shared_ptr<VirtualVolume> assembleZfsPoolFromEvidencePaths(
             err = "cannot open ZFS member: " + path;
             return nullptr;
         }
+        uint64_t partStart = 0;
+        (void)probeZfsPartitionStart(*r, partStart);
         uint64_t vid = static_cast<uint64_t>(i);
         std::vector<std::pair<std::string, NvValue>> nv;
         std::string nvErr;
-        if (readVdevLabelNvlist(*r, 0, nv, nvErr)) {
+        if (readVdevLabelNvlist(*r, partStart, nv, nvErr)) {
             anyValidZfs = true;
             for (const auto& kv : nv) {
                 if (kv.first == "vdev_tree" && kv.second.kind == NvValue::kNvlist) {
@@ -687,12 +913,13 @@ std::shared_ptr<VirtualVolume> assembleZfsPoolFromEvidencePaths(
                 }
             }
         } else {
-            UberScan ub = scanUberblocks(*r, 0, r->getDiskSize());
+            const uint64_t pSize = r->getDiskSize() > partStart ? r->getDiskSize() - partStart : 0;
+            UberScan ub = scanUberblocks(*r, partStart, pSize);
             if (ub.found) anyValidZfs = true;
         }
         readers.push_back(std::move(r));
         vdevIds.push_back(vid);
-        partStarts.push_back(0);
+        partStarts.push_back(partStart);
     }
     if (readers.empty() || !anyValidZfs) {
         err = raidzErr.empty() ? "no valid ZFS vdev labels or uberblocks found" : raidzErr;

@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <stdexcept>
 #include <memory>
+#include <mutex>
 #include <string>
 #include "byteback_io.h"
+#include "fs/raid6_math.h"
 #include "fs/raid_layout.h"
 
 namespace byteback {
@@ -62,6 +64,11 @@ public:
                 std::vector<uint64_t> member_data_offsets = {},
                 std::vector<uint64_t> member_data_lengths = {});
 
+    VirtualRaid(VirtualRaid&& other) noexcept;
+    VirtualRaid& operator=(VirtualRaid&& other) noexcept;
+    VirtualRaid(const VirtualRaid&) = delete;
+    VirtualRaid& operator=(const VirtualRaid&) = delete;
+
     // Convenience: one in-memory image per member disk.
     static VirtualRaid fromImages(RaidLevel level, std::vector<std::vector<uint8_t>> images,
                                   size_t block_size, uint64_t data_offset_bytes = 0,
@@ -91,6 +98,10 @@ public:
     // Reverse RAID: invert logical block ordering within each stripe row (and disk 0 parity on RAID-4).
     void setReverseLayout(bool reverse);
     bool reverseLayout() const { return reverse_layout_; }
+
+    // SNIA DDF hardware RAID-6 Q-syndrome ordering: Q = XOR_{i != P,Q} 2^i * D_i.
+    void setDdfLayout(bool ddf);
+    bool ddfLayout() const { return ddf_layout_; }
 
     // Reads are read-only; write() always throws (forensic mode).
     void write(size_t offset, const std::vector<uint8_t>& data);
@@ -122,14 +133,16 @@ private:
     size_t span_width_ = 0; // 0 = auto (num_disks / 2 for RAID50/60)
     size_t parity_delay_ = 1; // 1 = standard per-stripe rotation; >1 = delayed parity
     bool reverse_layout_ = false; // true = reverse stripe/block slot order (Reverse RAID)
+    bool ddf_layout_ = false; // true = SNIA DDF RAID-6 Q-slot ordering (2^disk)
     uint64_t data_offset_bytes_ = 0;
     std::vector<uint64_t> member_data_offsets_;
     std::vector<uint64_t> member_data_lengths_;
     raid_layout::Raid5Algorithm raid5_algorithm_ = raid_layout::Raid5Algorithm::LeftAsymmetric;
     std::vector<std::shared_ptr<byteback::DiskReader>> disk_readers_;
+    mutable std::mutex stateMu_;
     mutable std::vector<bool> disk_active_;
     mutable std::vector<std::shared_ptr<VirtualRaid>> cached_spans_;
-    void rebuildSpans() const;
+    void rebuildSpansUnlocked() const;
 
     // Sector-aligned read of [offset, offset+length) from one member disk.
     // DiskReader::readSectors rejects unaligned offsets/sizes, and RAID
@@ -157,17 +170,5 @@ private:
     size_t resolvedSpanWidth(bool isRaid60) const;
     uint64_t memberExtentBytes(size_t disk_idx) const;
 };
-
-// GF(2^8) arithmetic used by RAID 6 Q-syndrome (Reed-Solomon). Polynomial
-// 0x11D (x^8 + x^4 + x^3 + x^2 + 1) — the same field ATA/SCSI RAID-6
-// implementations use. Tables are built once, lazily.
-namespace raid6_math {
-// Multiply two GF(2^8) elements.
-uint8_t gfMul(uint8_t a, uint8_t b);
-// Raise the generator (2) to the given power.
-uint8_t gfPow(int exponent);
-// Divide in GF(2^8) (b must be nonzero).
-uint8_t gfDiv(uint8_t a, uint8_t b);
-} // namespace raid6_math
 
 } // namespace byteback

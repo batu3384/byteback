@@ -484,3 +484,66 @@ TEST(StorageSpaces, SimplePoolHostsFat16ScanAndRecovery) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST(StorageSpaces, DirtySingleParityReturnsHealthyDataWhenAllDataPresent) {
+    constexpr uint32_t kCols = 3; // 2 data + 1 parity
+    constexpr uint64_t kIL = 512;
+    ssfix::FixturePool pool = makePool(kCols, 3, 1, 1, kCols, kIL, 512ULL << 20);
+    for (uint32_t c = 0; c < kCols; ++c)
+        pool.extents.push_back({200 + 1, 0, c, 0, c, 0});
+    PoolFiles files = writePool(pool, "bb_ss_dirty_p1");
+
+    uint8_t d0[kIL], d1[kIL], staleP[kIL];
+    for (size_t i = 0; i < kIL; ++i) {
+        d0[i] = static_cast<uint8_t>(i * 7 + 1);
+        d1[i] = static_cast<uint8_t>(i * 13 + 5);
+        staleP[i] = static_cast<uint8_t>((d0[i] ^ d1[i]) ^ 0xA5); // deliberately stale/dirty parity
+    }
+    ssfix::writePayload(files.paths[0].u8string(), ssfix::extentPhys(0, 0), d0, kIL);
+    ssfix::writePayload(files.paths[1].u8string(), ssfix::extentPhys(0, 0), d1, kIL);
+    ssfix::writePayload(files.paths[2].u8string(), ssfix::extentPhys(0, 0), staleP, kIL);
+
+    auto members = openMembers(files);
+    ASSERT_EQ(members.size(), kCols);
+    std::string err;
+    auto vol = assembleStorageSpaces(members, err);
+    ASSERT_NE(vol, nullptr) << err;
+
+    // All data columns read cleanly (nd == 0): must return intact data, not throw.
+    const std::vector<uint8_t> got = vol->read(0, 2 * kIL);
+    ASSERT_EQ(got.size(), 2 * kIL);
+    EXPECT_EQ(std::memcmp(got.data(), d0, kIL), 0);
+    EXPECT_EQ(std::memcmp(got.data() + kIL, d1, kIL), 0);
+}
+
+TEST(StorageSpaces, DirtyDualParityReturnsHealthyDataWhenAllDataPresent) {
+    constexpr uint32_t kCols = 4; // 2 data + P + Q
+    constexpr uint64_t kIL = 512;
+    ssfix::FixturePool pool = makePool(kCols, 3, 2, 1, kCols, kIL, 768ULL << 20);
+    for (uint32_t c = 0; c < kCols; ++c)
+        pool.extents.push_back({200 + 1, 0, c, 0, c, 0});
+    PoolFiles files = writePool(pool, "bb_ss_dirty_p2");
+
+    uint8_t d0[kIL], d1[kIL], staleP[kIL], staleQ[kIL];
+    for (size_t i = 0; i < kIL; ++i) {
+        d0[i] = static_cast<uint8_t>(i * 3 + 11);
+        d1[i] = static_cast<uint8_t>(i * 5 + 7);
+        staleP[i] = 0xDE;
+        staleQ[i] = 0xAD;
+    }
+    ssfix::writePayload(files.paths[0].u8string(), ssfix::extentPhys(0, 0), d0, kIL);
+    ssfix::writePayload(files.paths[1].u8string(), ssfix::extentPhys(0, 0), d1, kIL);
+    ssfix::writePayload(files.paths[2].u8string(), ssfix::extentPhys(0, 0), staleP, kIL);
+    ssfix::writePayload(files.paths[3].u8string(), ssfix::extentPhys(0, 0), staleQ, kIL);
+
+    auto members = openMembers(files);
+    ASSERT_EQ(members.size(), kCols);
+    std::string err;
+    auto vol = assembleStorageSpaces(members, err);
+    ASSERT_NE(vol, nullptr) << err;
+
+    const std::vector<uint8_t> got = vol->read(0, 2 * kIL);
+    ASSERT_EQ(got.size(), 2 * kIL);
+    EXPECT_EQ(std::memcmp(got.data(), d0, kIL), 0);
+    EXPECT_EQ(std::memcmp(got.data() + kIL, d1, kIL), 0);
+}

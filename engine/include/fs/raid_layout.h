@@ -47,11 +47,15 @@ Raid6Map raid6Disks(uint64_t stripeIndex, uint32_t numDisks,
 uint32_t raid6DataDisk(uint64_t stripeIndex, uint32_t blockInStripe, uint32_t numDisks,
                        Raid5Algorithm algo = Raid5Algorithm::LeftAsymmetric);
 
-// RAID 6 — Q-syndrome slot of a data disk: Q = XOR of g^slot * D. md counts
-// slots from the disk after Q (disk 0 when Q is the last disk), wrapping and
-// skipping P and Q (raid6_d0 / raid6_idx_to_slot).
+// RAID 6 — Q-syndrome slot of a data disk: Q = XOR of g^slot * D.
+// When ddfLayout == false (Linux md default), slots count from the disk after
+// Q (disk 0 when Q is the last disk), wrapping and skipping P and Q
+// (raid6_d0 / raid6_idx_to_slot).
+// When ddfLayout == true (SNIA DDF hardware RAID-6), each data disk uses its
+// physical disk index directly: Q = XOR_{i != P,Q} 2^i * D_i.
 uint32_t raid6QSlot(uint64_t stripeIndex, uint32_t disk, uint32_t numDisks,
-                    Raid5Algorithm algo = Raid5Algorithm::LeftAsymmetric);
+                    Raid5Algorithm algo = Raid5Algorithm::LeftAsymmetric,
+                    bool ddfLayout = false);
 
 // RAID 10 — stripe of mirror pairs: block b lives on pair (b % (N/2));
 // the pair's members are disks 2*pair and 2*pair+1 (either serves a read).

@@ -1,7 +1,7 @@
 #include "fs/storage_spaces.h"
+#include "fs/raid6_math.h"
 #include "fs/virtual_raid.h"
 #include "byteback_io.h"
-#include "fs/virtual_raid.h"
 #include "io/volume_mapper_win.h"
 
 #include <algorithm>
@@ -1043,13 +1043,30 @@ private:
         if (nmiss > tg.space.redundancy)
             throw std::runtime_error("storage spaces: too many pieces of a parity row missing");
 
+        unsigned nd = 0;
+        uint32_t a = 0, b = 0;
+        for (uint32_t j = 0; j < dataCols; ++j) {
+            if ((missing >> j) & 1) {
+                if (nd++) b = j;
+                else a = j;
+            }
+        }
+        // When all data columns read cleanly (nd == 0), return the data directly:
+        // uncleanly detached parity spaces often carry stale/dirty P or Q stripes
+        // whose data columns are completely intact, and rejecting them would cause
+        // DiskReader to zero-fill healthy files.
+        if (nd == 0) {
+            std::memcpy(dst, row.data() + static_cast<size_t>(localPiece) * il + in, len);
+            return;
+        }
+
         auto mulPiece = [&](uint8_t* outP, const uint8_t* inP, uint8_t c, bool add) {
             if (!tg.useGf256) {
                 gf16MulPiece(outP, inP, c, il, add);
             } else if (add) {
-                for (size_t x = 0; x < il; ++x) outP[x] ^= raid6_math::gfMul(inP[x], c);
+                raid6_math::gfMulXorRegion(outP, inP, c, il);
             } else {
-                for (size_t x = 0; x < il; ++x) outP[x] = raid6_math::gfMul(inP[x], c);
+                raid6_math::gfMulRegion(outP, inP, c, il);
             }
         };
         auto invCoeff = [&](uint8_t c) -> uint8_t {
@@ -1065,16 +1082,10 @@ private:
         const bool qGone = dual && (((missing >> (dataCols + 1)) & 1) != 0);
         if (pGone) std::memset(pacc.data(), 0, il);
         if (qGone) std::memset(qacc.data(), 0, il);
-        unsigned nd = 0;
-        uint32_t a = 0, b = 0;
         for (uint32_t j = 0; j < dataCols; ++j) {
-            if ((missing >> j) & 1) {
-                if (nd++) b = j;
-                else a = j;
-                continue;
-            }
+            if ((missing >> j) & 1) continue;
             const uint8_t* piece = row.data() + static_cast<size_t>(j) * il;
-            for (size_t x = 0; x < il; ++x) pacc[x] ^= piece[x];
+            raid6_math::xorRegion(pacc.data(), piece, il);
             if (dual) mulPiece(qacc.data(), piece, tg.coeffs[j], true);
         }
         auto zero = [](const uint8_t* p, size_t z) {
@@ -1082,10 +1093,7 @@ private:
                 if (p[x]) return false;
             return true;
         };
-        if (nd == 0) {
-            if ((!pGone && !zero(pacc.data(), il)) || (dual && !qGone && !zero(qacc.data(), il)))
-                throw std::runtime_error("storage spaces: parity row does not match its parity");
-        } else if (nd == 1 && !pGone) {
+        if (nd == 1 && !pGone) {
             uint8_t* pieceA = row.data() + static_cast<size_t>(a) * il;
             std::memcpy(pieceA, pacc.data(), il);
             if (dual && !qGone) {
@@ -1101,10 +1109,10 @@ private:
             uint8_t* pieceB = row.data() + static_cast<size_t>(b) * il;
             std::vector<uint8_t> t1(il);
             mulPiece(t1.data(), pacc.data(), tg.coeffs[a], false);
-            for (size_t x = 0; x < il; ++x) t1[x] ^= qacc[x];
+            raid6_math::xorRegion(t1.data(), qacc.data(), il);
             mulPiece(pieceB, t1.data(), invCoeff(static_cast<uint8_t>(tg.coeffs[a] ^ tg.coeffs[b])), false);
             std::memcpy(pieceA, pacc.data(), il);
-            for (size_t x = 0; x < il; ++x) pieceA[x] ^= pieceB[x];
+            raid6_math::xorRegion(pieceA, pieceB, il);
         } else {
             throw std::runtime_error("storage spaces: parity row cannot be rebuilt");
         }

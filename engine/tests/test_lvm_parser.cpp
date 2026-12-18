@@ -1339,3 +1339,253 @@ TEST(LvmParser, AssembleLvmFromEvidencePathsRejectsDevice) {
     EXPECT_EQ(assembleLvmFromEvidencePaths({"\\\\.\\PhysicalDrive0", "C:\\cases\\disk.img"}), nullptr);
     EXPECT_EQ(assembleLvmFromEvidencePaths({"/dev/sda", "/tmp/a.img"}), nullptr);
 }
+
+TEST(LvmParser, ParseMultipleSingleSegmentLvsWithoutMerging) {
+    Lvm2Pv pv;
+    pv.peStartBytes = kPeStartSec * 512;
+    const std::string text =
+        "contents = \"Text Format Volume Group\"\n"
+        "version = 1\n"
+        "vg0 {\n"
+        "extent_size = 128\n"
+        "physical_volumes {\n"
+        "pv0 { id = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" pe_start = 2048 }\n"
+        "}\n"
+        "logical_volumes {\n"
+        "swap {\n"
+        "segment_count = 1\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 4\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 0 ]\n"
+        "}\n"
+        "}\n"
+        "root {\n"
+        "segment_count = 1\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 16\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 4 ]\n"
+        "}\n"
+        "}\n"
+        "home {\n"
+        "segment_count = 1\n"
+        "segment1 {\n"
+        "start_extent = 0\n"
+        "extent_count = 32\n"
+        "type = \"striped\"\n"
+        "stripe_count = 1\n"
+        "stripes = [ \"pv0\", 20 ]\n"
+        "}\n"
+        "}\n"
+        "}\n"
+        "}\n";
+    std::vector<Lvm2LinearLv> lvs;
+    ASSERT_TRUE(parseLvm2LinearLvs(text.data(), text.size(), pv, lvs));
+    ASSERT_EQ(lvs.size(), 3u);
+    const uint64_t extBytes = 128ull * 512ull;
+    EXPECT_EQ(lvs[0].name, "swap");
+    EXPECT_EQ(lvs[0].sizeBytes, 4u * extBytes);
+    EXPECT_EQ(lvs[0].dataStartBytes, pv.peStartBytes + 0u * extBytes);
+    EXPECT_EQ(lvs[1].name, "root");
+    EXPECT_EQ(lvs[1].sizeBytes, 16u * extBytes);
+    EXPECT_EQ(lvs[1].dataStartBytes, pv.peStartBytes + 4u * extBytes);
+    EXPECT_EQ(lvs[2].name, "home");
+    EXPECT_EQ(lvs[2].sizeBytes, 32u * extBytes);
+    EXPECT_EQ(lvs[2].dataStartBytes, pv.peStartBytes + 20u * extBytes);
+}
+
+TEST(LvmParser, ResolvesDmRaidSubLvRimageNamesAndDistinctRaid6Layouts) {
+    Lvm2Pv pv;
+    pv.peStartBytes = kPeStartSec * 512;
+    auto buildDmRaid6Vg = [](const char* raid6Type) {
+        return std::string(
+            "contents = \"Text Format Volume Group\"\n"
+            "version = 1\n"
+            "vg0 {\n"
+            "extent_size = 128\n"
+            "physical_volumes {\n"
+            "pv0 { id = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" pe_start = 2048 }\n"
+            "pv1 { id = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\" pe_start = 2048 }\n"
+            "pv2 { id = \"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\" pe_start = 2048 }\n"
+            "pv3 { id = \"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\" pe_start = 2048 }\n"
+            "}\n"
+            "logical_volumes {\n"
+            "data_rmeta_0 { segment_count = 1 segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv0\", 0 ] } }\n"
+            "data_rimage_0 { segment_count = 1 segment1 { start_extent = 0 extent_count = 16 type = \"striped\" stripe_count = 1 stripes = [ \"pv0\", 1 ] } }\n"
+            "data_rmeta_1 { segment_count = 1 segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv1\", 0 ] } }\n"
+            "data_rimage_1 { segment_count = 1 segment1 { start_extent = 0 extent_count = 16 type = \"striped\" stripe_count = 1 stripes = [ \"pv1\", 2 ] } }\n"
+            "data_rmeta_2 { segment_count = 1 segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv2\", 0 ] } }\n"
+            "data_rimage_2 { segment_count = 1 segment1 { start_extent = 0 extent_count = 16 type = \"striped\" stripe_count = 1 stripes = [ \"pv2\", 3 ] } }\n"
+            "data_rmeta_3 { segment_count = 1 segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv3\", 0 ] } }\n"
+            "data_rimage_3 { segment_count = 1 segment1 { start_extent = 0 extent_count = 16 type = \"striped\" stripe_count = 1 stripes = [ \"pv3\", 4 ] } }\n"
+            "data {\n"
+            "segment_count = 1\n"
+            "segment1 {\n"
+            "start_extent = 0\n"
+            "extent_count = 32\n"
+            "type = \"") + raid6Type + "\"\n"
+            "device_count = 4\n"
+            "stripe_size = 8\n"
+            "raids = [\n"
+            "\"data_rmeta_0\", \"data_rimage_0\",\n"
+            "\"data_rmeta_1\", \"data_rimage_1\",\n"
+            "\"data_rmeta_2\", \"data_rimage_2\",\n"
+            "\"data_rmeta_3\", \"data_rimage_3\"\n"
+            "]\n"
+            "}\n"
+            "}\n"
+            "}\n"
+            "}\n";
+    };
+
+    const struct {
+        const char* raidType;
+        raid_layout::Raid5Algorithm expectedAlgo;
+    } cases[] = {
+        {"raid6_zr", raid_layout::Raid5Algorithm::LeftAsymmetric},
+        {"raid6_nr", raid_layout::Raid5Algorithm::RightAsymmetric},
+        {"raid6_nc", raid_layout::Raid5Algorithm::LeftSymmetric},
+    };
+    for (const auto& tc : cases) {
+        const std::string text = buildDmRaid6Vg(tc.raidType);
+        std::vector<Lvm2LinearLv> lvs;
+        ASSERT_TRUE(parseLvm2LinearLvs(text.data(), text.size(), pv, lvs)) << tc.raidType;
+        // Internal _rmeta_ and _rimage_ sub-LVs must be resolved and excluded from user LV list.
+        ASSERT_EQ(lvs.size(), 1u) << tc.raidType;
+        EXPECT_EQ(lvs[0].name, "data");
+        EXPECT_TRUE(lvs[0].raid6);
+        EXPECT_EQ(lvs[0].raid5Algorithm, tc.expectedAlgo) << tc.raidType;
+        ASSERT_EQ(lvs[0].stripes.size(), 4u);
+        EXPECT_EQ(lvs[0].stripes[0].pvName, "pv0");
+        EXPECT_EQ(lvs[0].stripes[0].startPe, 1u);
+        EXPECT_EQ(lvs[0].stripes[1].pvName, "pv1");
+        EXPECT_EQ(lvs[0].stripes[1].startPe, 2u);
+        EXPECT_EQ(lvs[0].stripes[2].pvName, "pv2");
+        EXPECT_EQ(lvs[0].stripes[2].startPe, 3u);
+        EXPECT_EQ(lvs[0].stripes[3].pvName, "pv3");
+        EXPECT_EQ(lvs[0].stripes[3].startPe, 4u);
+        EXPECT_EQ(lvs[0].stripes[3].pvUuid[0], static_cast<uint8_t>('D'));
+    }
+}
+
+TEST(LvmParser, CollectsMbrType8ELinuxLvmPartition) {
+    auto pvImg = buildLvmPvWithFat16();
+    constexpr uint32_t kPartStart = 64;
+    const uint32_t pvSecs = static_cast<uint32_t>(pvImg.size() / 512);
+    std::vector<uint8_t> disk(static_cast<size_t>(kPartStart + pvSecs) * 512, 0);
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    uint8_t* pe = disk.data() + 446;
+    pe[4] = 0x8E; // MBR Linux LVM
+    wrLe32(pe + 8, kPartStart);
+    wrLe32(pe + 12, pvSecs);
+    std::memcpy(disk.data() + static_cast<size_t>(kPartStart) * 512, pvImg.data(), pvImg.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    auto raid = assembleLvmFromOpenDisks({&reader});
+    ASSERT_NE(raid, nullptr);
+    DiskReader lvR;
+    lvR.setRaidBackend(raid);
+    bool found = false;
+    std::atomic<bool> running{true};
+    runQuickScan(lvR, [&](const FileRecord& fr) {
+        if (fr.name.find("TEST") != std::string::npos) found = true;
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr);
+    EXPECT_TRUE(found);
+}
+
+TEST(LvmParser, AssembleLvmFromOpenDisksMountsThinLvEndToEnd) {
+    auto fat = byteback::testfix::buildFat16Volume();
+    constexpr uint64_t kThinExtSec = 128; // 64 KiB PE == 64 KiB dm-thin chunk
+    constexpr uint64_t kThinExtBytes = kThinExtSec * 512ull;
+    const uint64_t fatChunks = (fat.size() + kThinExtBytes - 1) / kThinExtBytes;
+    const uint64_t peBytes = kPeStartSec * 512ull;
+    // PE 0 = thinpool_tmeta (1 PE = 64 KiB), PE 1..4 = thinpool_tdata (4 PEs = 256 KiB)
+    const uint64_t totalBytes = peBytes + 5 * kThinExtBytes;
+    std::vector<uint8_t> pvImg(static_cast<size_t>(totalBytes), 0);
+    fillLabel(pvImg.data() + 512, 1, peBytes, totalBytes - peBytes, kMetaOff, 4096, totalBytes, 'T');
+
+    const std::string text =
+        "contents = \"Text Format Volume Group\"\n"
+        "version = 1\n"
+        "vgthin {\n"
+        "extent_size = 128\n"
+        "physical_volumes {\n"
+        "pv0 { id = \"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\" pe_start = 2048 }\n"
+        "}\n"
+        "logical_volumes {\n"
+        "thinpool_tmeta {\n"
+        "segment_count = 1\n"
+        "segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv0\", 0 ] }\n"
+        "}\n"
+        "thinpool_tdata {\n"
+        "segment_count = 1\n"
+        "segment1 { start_extent = 0 extent_count = 4 type = \"striped\" stripe_count = 1 stripes = [ \"pv0\", 1 ] }\n"
+        "}\n"
+        "thinpool {\n"
+        "segment_count = 1\n"
+        "segment1 { start_extent = 0 extent_count = 4 type = \"thin-pool\" metadata = \"thinpool_tmeta\" pool = \"thinpool_tdata\" chunk_size = 128 }\n"
+        "}\n"
+        "thinvol {\n"
+        "segment_count = 1\n"
+        "segment1 { start_extent = 0 extent_count = " + std::to_string(fatChunks) +
+        " type = \"thin\" thin_pool = \"thinpool\" device_id = 1 }\n"
+        "}\n"
+        "}\n"
+        "}\n";
+    ASSERT_LT(text.size(), 4096u);
+    std::memcpy(pvImg.data() + kMetaOff, text.data(), text.size());
+
+    // Populate dm-thin metadata B-tree in PE 0 (thinpool_tmeta)
+    constexpr uint32_t kMetaBlk = 4096;
+    uint8_t* tmeta = pvImg.data() + peBytes;
+    wrLe64(tmeta + 32, 27022010ull); // THIN_SUPERBLOCK_MAGIC
+    wrLe32(tmeta + 40, 2u);          // version 2
+    wrLe64(tmeta + 320, 1ull);       // data_mapping_root = block 1
+    wrLe32(tmeta + 336, static_cast<uint32_t>(kThinExtSec));
+    wrLe32(tmeta + 340, 8u);         // metadata block size = 4096B
+
+    // Block 1: top-level leaf mapping dev_id=1 -> bottom tree at block 2
+    uint8_t* top = tmeta + 1 * kMetaBlk;
+    wrLe32(top + 4, 2u);
+    wrLe64(top + 8, 1ull);
+    wrLe32(top + 16, 1u);
+    wrLe32(top + 20, 10u);
+    wrLe32(top + 24, 8u);
+    wrLe64(top + 32, 1ull);          // dev_id = 1
+    wrLe64(top + 32 + 10 * 8, 2ull); // block 2
+
+    // Block 2: bottom-level leaf mapping vBlock 0 -> physBlock 2 in _tdata
+    uint8_t* bot = tmeta + 2 * kMetaBlk;
+    wrLe32(bot + 4, 2u);
+    wrLe64(bot + 8, 2ull);
+    wrLe32(bot + 16, 1u);
+    wrLe32(bot + 20, 10u);
+    wrLe32(bot + 24, 8u);
+    wrLe64(bot + 32, 0ull);
+    wrLe64(bot + 32 + 10 * 8, (2ull << 24) | 1u);
+
+    // Copy FAT16's first 64 KiB chunk (boot+FAT+root+TEST.TXT) into _tdata physical block 2
+    uint8_t* tdata = pvImg.data() + peBytes + kThinExtBytes;
+    std::memcpy(tdata + 2 * kThinExtBytes, fat.data(), static_cast<size_t>(kThinExtBytes));
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(pvImg));
+    auto raid = assembleLvmFromOpenDisks({&reader});
+    ASSERT_NE(raid, nullptr);
+    EXPECT_EQ(raid->capacity(), fatChunks * kThinExtBytes);
+    DiskReader lvR;
+    lvR.setRaidBackend(raid);
+    bool found = false;
+    std::atomic<bool> running{true};
+    runQuickScan(lvR, [&](const FileRecord& fr) {
+        if (fr.name.find("TEST") != std::string::npos) found = true;
+    }, [&](uint64_t, uint64_t) {}, &running, nullptr);
+    EXPECT_TRUE(found) << "thin LV mounted via assembleLvmFromOpenDisks must list FAT16 TEST.TXT";
+}

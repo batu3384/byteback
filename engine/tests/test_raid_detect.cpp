@@ -374,15 +374,13 @@ TEST(RaidDetect, FsSignaturePicksTrue128KNotDivisor64K) {
     EXPECT_TRUE(g.fsConfirmed);
 }
 
-TEST(RaidDetect, AllZeroMembersTieBreakToLeastRedundantAssumption) {
-    // Degenerate: zeros satisfy every candidate. Documented tie order keeps
-    // the first (mirror) instead of inventing parity geometry.
+TEST(RaidDetect, AllZeroMembersAreRejectedNotFalsePositive) {
+    // All-zero / ultra-low-entropy disks must NEVER false-positive as RAID-1/5/6.
     auto members = openMembers({std::vector<uint8_t>(256 * kKiB, 0),
                                 std::vector<uint8_t>(256 * kKiB, 0),
                                 std::vector<uint8_t>(256 * kKiB, 0)});
     RaidGeometry g;
-    ASSERT_TRUE(detectRaidGeometry(raw(members), g));
-    EXPECT_EQ(g.level, RaidLevel::RAID1);
+    EXPECT_FALSE(detectRaidGeometry(raw(members), g));
 }
 
 TEST(RaidDetect, DetectsRaid6FromEvidenceFiles) {
@@ -1737,4 +1735,185 @@ TEST(RaidDetect, ScanRaidSourceAssemblesDegradedShrDespiteUnequalMembers) {
     bb_scan_destroy(session);
     std::filesystem::remove(dbPath);
     for (const auto& path : paths) std::filesystem::remove(path);
+}
+
+TEST(RaidDetect, SparseRaid0DoesNotFalsePositiveAsRaid1OrRaid5) {
+    // 90%-sparse 3-disk RAID-0: only first 2 stripes hold real high-entropy data,
+    // remaining 30 stripes are zero. Entropy filtering must reject RAID-1/5/6!
+    constexpr size_t kStripe = 64 * kKiB;
+    std::vector<std::vector<uint8_t>> images(3, std::vector<uint8_t>(32 * kStripe, 0));
+    for (size_t d = 0; d < 3; ++d) {
+        std::vector<uint8_t> head(2 * kStripe);
+        fillPseudo(head, static_cast<uint32_t>(0x9000 + d * 1337u));
+        std::memcpy(images[d].data(), head.data(), head.size());
+    }
+    auto members = openMembers(std::move(images));
+    RaidGeometry g;
+    EXPECT_FALSE(detectRaidGeometry(raw(members), g));
+}
+
+TEST(RaidDetect, SwappedCablesThreeDiskRaid5_0_2_1_AlwaysDetects) {
+    // Non-cyclic swap (0, 2, 1) — missed by rotation+reverse-only search!
+    constexpr size_t kStripe = 64 * kKiB;
+    constexpr size_t kStripes = 32;
+    constexpr uint32_t kPartStart = static_cast<uint32_t>((2 * kStripe) / 512);
+    auto images = buildRaid5(3, kStripes, kStripe, 0, 0x5CAB, 0,
+                             raid_layout::Raid5Algorithm::LeftSymmetric);
+    overlayRaid5Payload(images, kStripe, 0, noiseFilledMbrFat(0xA77, kPartStart),
+                        raid_layout::Raid5Algorithm::LeftSymmetric);
+    auto members = openMembers(std::move(images));
+    std::vector<std::shared_ptr<DiskReader>> swapped = {members[0], members[2], members[1]};
+    RaidGeometry g;
+    ASSERT_TRUE(detectRaidGeometry(raw(swapped), g));
+    EXPECT_EQ(g.level, RaidLevel::RAID5);
+    EXPECT_EQ(g.blockSize, kStripe);
+    EXPECT_TRUE(g.fsConfirmed);
+    ASSERT_EQ(g.memberOrder.size(), 3u);
+    std::vector<std::shared_ptr<DiskReader>> ordered;
+    for (size_t idx : g.memberOrder) ordered.push_back(swapped[idx]);
+    VirtualRaid vr(g.level, ordered, g.blockSize, 0, g.raid5Algorithm);
+    auto fat = vr.read(static_cast<uint64_t>(kPartStart) * 512, 512);
+    ASSERT_EQ(fat.size(), 512u);
+    EXPECT_EQ(std::memcmp(fat.data() + 0x36, "FAT", 3), 0);
+}
+
+TEST(RaidDetect, SwappedCablesFourDiskRaid6_0_2_1_3_AndSmallStripe16K) {
+    constexpr size_t kStripe = 16 * kKiB;
+    auto images = buildRaid6(4, 16, kStripe, 0, 0x6160,
+                             raid_layout::Raid5Algorithm::LeftSymmetric);
+    auto members = openMembers(std::move(images));
+    std::vector<DiskReader*> swapped = {
+        members[0].get(), members[2].get(), members[1].get(), members[3].get()
+    };
+    RaidGeometry g;
+    ASSERT_TRUE(detectRaidGeometry(swapped, g));
+    EXPECT_EQ(g.level, RaidLevel::RAID6);
+    EXPECT_EQ(g.blockSize, kStripe);
+    ASSERT_EQ(g.memberOrder.size(), 4u);
+    EXPECT_EQ(g.memberOrder[0], 0u);
+    EXPECT_EQ(g.memberOrder[1], 2u);
+    EXPECT_EQ(g.memberOrder[2], 1u);
+    EXPECT_EQ(g.memberOrder[3], 3u);
+}
+
+TEST(RaidDetect, DetectsSmallStripe4KiBRaid6) {
+    constexpr size_t kStripe = 4 * kKiB;
+    auto images = buildRaid6(4, 24, kStripe, 0, 0x4096,
+                             raid_layout::Raid5Algorithm::LeftSymmetric);
+    auto members = openMembers(std::move(images));
+    RaidGeometry g;
+    ASSERT_TRUE(detectRaidGeometry(raw(members), g));
+    EXPECT_EQ(g.level, RaidLevel::RAID6);
+    EXPECT_EQ(g.blockSize, kStripe);
+    EXPECT_GE(g.confidence, 0.90);
+}
+
+TEST(RaidDetect, ImsmHonorsNonIdentityDiskOrd) {
+    constexpr size_t kMember = 512 * kKiB;
+    std::vector<std::vector<uint8_t>> images(3, std::vector<uint8_t>(kMember, 0));
+    for (uint32_t i = 0; i < 3; ++i) {
+        fillPseudo(images[i], 0x5100 + i);
+        std::vector<uint8_t> logical(532, 0);
+        std::memcpy(logical.data(), kImsmSig, 24);
+        std::memcpy(logical.data() + 24, "1.2.02", 6);
+        logical[56] = 3;
+        logical[57] = 1;
+        wr32(logical.data() + 36, 532);
+        wr32(logical.data() + 40, 0x5E5E5E5F);
+        uint8_t* map = logical.data() + 472;
+        wr32(map + 0, 16);
+        wr16(map + 12, 128);
+        map[15] = 5;
+        map[16] = 3;
+        map[17] = 1;
+        wr32(map + 48, 2); // slot 0 -> disk 2
+        wr32(map + 52, 0); // slot 1 -> disk 0
+        wr32(map + 56, 1); // slot 2 -> disk 1
+        wr32(logical.data() + 32, imsmCsum(logical.data(), 532));
+        std::memcpy(images[i].data() + images[i].size() - 1024, logical.data(), 512);
+        std::memcpy(images[i].data() + images[i].size() - 1536, logical.data() + 512, 20);
+    }
+    auto members = openMembers(std::move(images));
+    RaidGeometry g;
+    ASSERT_TRUE(detectRaidGeometry(raw(members), g));
+    EXPECT_EQ(g.level, RaidLevel::RAID5);
+    ASSERT_EQ(g.memberOrder.size(), 3u);
+    EXPECT_EQ(g.memberOrder[0], 2u);
+    EXPECT_EQ(g.memberOrder[1], 0u);
+    EXPECT_EQ(g.memberOrder[2], 1u);
+}
+
+TEST(RaidDetect, DdfHonorsStartingLbaRlqAndVdMemberOrder) {
+    // 4-disk SNIA DDF 2.0 RAID-6: PRL=6, RLQ=3 (LeftSymmetric / N-Continue),
+    // Starting_LBA = 128 sectors, PDD per-disk references {0x100..0x400},
+    // VD Physical_Disk_Sequence = {0x300, 0x100, 0x400, 0x200} => order {2, 0, 3, 1}.
+    constexpr size_t kMember = 512 * kKiB;
+    const uint64_t secs = kMember / 512;
+    const uint64_t primary = secs - 4; // primary @ secs-4, VDCR @ secs-3, PDD @ secs-2, anchor @ secs-1
+    const uint32_t pdRefs[4] = {0x100u, 0x200u, 0x300u, 0x400u};
+    const uint32_t vdSeq[4] = {0x300u, 0x100u, 0x400u, 0x200u};
+    constexpr uint64_t kStartLba = 128;
+
+    std::vector<std::vector<uint8_t>> images(4, std::vector<uint8_t>(kMember, 0));
+    for (size_t d = 0; d < 4; ++d) {
+        fillPseudo(images[d], 0xDD90 + static_cast<uint32_t>(d));
+        auto writeHdr = [&](uint64_t lba, uint8_t type) {
+            uint8_t* sec = images[d].data() + lba * 512;
+            std::memset(sec, 0xFF, 512);
+            wrBe32(sec, kDdfMagic);
+            std::memset(sec + 8, 0x11, 24);
+            std::memcpy(sec + 32, "02.00.00", 8);
+            wrBe64(sec + 96, primary);
+            wrBe64(sec + 104, 0);
+            sec[112] = type;
+            wrBe16(sec + 116, 16);
+            wrBe16(sec + 118, 16);
+            wrBe16(sec + 122, 1); // Configuration_Record_Length = 1 sector
+            wrBe16(sec + 124, 8); // Max_Primary_Element_Entries = 8
+            wrBe32(sec + 188, 1); // cr_section offset = +1
+            wrBe32(sec + 192, 1); // cr_length = 1
+            wrBe32(sec + 196, 2); // pdd_section offset = +2
+            wrBe32(sec + 200, 1); // pdd_length = 1
+            sealDdfCrc(sec);
+        };
+        writeHdr(primary, 1);
+        writeHdr(secs - 1, 0);
+
+        // VDCR @ primary + 1
+        uint8_t* vd = images[d].data() + (primary + 1) * 512;
+        std::memset(vd, 0xFF, 512);
+        wrBe32(vd, kDdfVdMagic);
+        std::memset(vd + 8, 0x22, 24);
+        wrBe16(vd + 64, 4);
+        vd[66] = 7; // 128 sectors = 64 KiB
+        vd[67] = 6; // RAID-6
+        vd[68] = 3; // DDF_RAID6_N_CONTINUE -> LeftSymmetric
+        vd[69] = 1;
+        for (size_t s = 0; s < 4; ++s) {
+            wrBe32(vd + 384 + s * 4, vdSeq[s]);
+            wrBe64(vd + 384 + 8 * 4 + s * 8, kStartLba);
+        }
+        sealDdfCrc(vd);
+
+        // PDD @ primary + 2
+        uint8_t* pdd = images[d].data() + (primary + 2) * 512;
+        std::memset(pdd, 0xFF, 512);
+        wrBe32(pdd, 0x33333333u);
+        std::memset(pdd + 8, static_cast<int>(0x40 + d), 24);
+        wrBe32(pdd + 32, pdRefs[d]);
+        sealDdfCrc(pdd);
+    }
+
+    auto members = openMembers(std::move(images));
+    RaidGeometry g;
+    ASSERT_TRUE(detectRaidGeometry(raw(members), g));
+    EXPECT_EQ(g.level, RaidLevel::RAID6);
+    EXPECT_EQ(g.blockSize, 64 * kKiB);
+    EXPECT_EQ(g.dataOffsetSectors, kStartLba);
+    EXPECT_EQ(g.raid5Algorithm, raid_layout::Raid5Algorithm::LeftSymmetric);
+    ASSERT_EQ(g.memberOrder.size(), 4u);
+    EXPECT_EQ(g.memberOrder[0], 2u);
+    EXPECT_EQ(g.memberOrder[1], 0u);
+    EXPECT_EQ(g.memberOrder[2], 3u);
+    EXPECT_EQ(g.memberOrder[3], 1u);
 }

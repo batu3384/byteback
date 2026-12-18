@@ -8,16 +8,20 @@
 #include "fs/raid_detect.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
 #include "byteback_io.h"
 #include "fs/lvm_parser.h"
+#include "fs/raid6_math.h"
 #include "fs/raid_layout.h"
 #include "io/volume_mapper_win.h"
+#include "math/entropy_calculator.h"
 
 namespace byteback {
 namespace {
@@ -27,20 +31,41 @@ constexpr size_t kMinSamples = 8;   // below this only a perfect score passes
 constexpr size_t kTinySamples = 3;  // absolute floor for tiny images
 constexpr double kRaid1Floor = 0.95;
 constexpr double kParityFloor = 0.90;
+constexpr double kMinSampleEntropy = 0.5; // bits/byte floor to reject sparse/zero false positives
 constexpr size_t kRaid1Chunk = 64 * 1024;
 constexpr uint64_t kSector = 512;
 
-// Common controller stripe sizes, largest first.
+// Common controller & software stripe sizes, largest first.
 const size_t kStripeSizes[] = {
     1 * 1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024,
+    32 * 1024, 16 * 1024, 8 * 1024, 4 * 1024,
 };
-// Per-member start reservation, 1MiB-aligned (0 = no reservation).
-const uint64_t kDataOffsetSectors[] = {0, 2048};
+// Per-member start reservations: 0, 1 MiB (2048 sectors), and mdadm 1.2 128 MiB (262144 sectors).
+const uint64_t kDataOffsetSectors[] = {0, 2048, 262144};
 
 bool readBlock(DiskReader* r, uint64_t offset, uint32_t len, std::vector<uint8_t>& buf) {
     buf.resize(len);
     const ReadResult res = r->readSectors(offset, len, buf.data());
     return res.success && res.bytesRead == len;
+}
+
+bool isAllZeroBytes(const uint8_t* p, size_t n) {
+    if (!p || n == 0) return true;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        if (w != 0) return false;
+    }
+    for (; i < n; ++i) {
+        if (p[i] != 0) return false;
+    }
+    return true;
+}
+
+bool blockHasEntropy(const uint8_t* p, size_t n) {
+    if (!p || n == 0 || isAllZeroBytes(p, n)) return false;
+    return math::calculateEntropy(p, n) > kMinSampleEntropy;
 }
 
 // Samples below kMinSamples come from tiny images — no slack, require a
@@ -50,25 +75,82 @@ bool passesConfidence(double conf, size_t samples, double floorLevel) {
     return conf >= (samples < kMinSamples ? 1.0 : floorLevel);
 }
 
-bool xorEquals(const std::vector<size_t>& idxs, const std::vector<std::vector<uint8_t>>& blocks,
-               const uint8_t* expected) {
+// SIMD-accelerated XOR identity check across all members (B_0 ^ ... ^ B_{N-1} == 0).
+// Invariant under any member permutation and RAID-5 layout; checks in 4 KiB
+// slices so mismatches reject almost instantly with zero heap allocations.
+bool xorAllZero(const std::vector<std::vector<uint8_t>>& blocks) {
+    if (blocks.size() < 2 || blocks[0].empty()) return false;
     const size_t len = blocks[0].size();
-    for (size_t b = 0; b < len; ++b) {
-        uint8_t x = 0;
-        for (size_t i : idxs) x ^= blocks[i][b];
-        if (x != expected[b]) return false;
+    const size_t n = blocks.size();
+    constexpr size_t kSlice = 4096;
+    static thread_local std::vector<uint8_t> acc;
+    if (acc.size() < kSlice) acc.resize(kSlice);
+
+    for (size_t off = 0; off < len; off += kSlice) {
+        const size_t chunk = std::min<size_t>(kSlice, len - off);
+        std::memcpy(acc.data(), blocks[0].data() + off, chunk);
+        for (size_t i = 1; i < n; ++i) {
+            raid6_math::xorRegion(acc.data(), blocks[i].data() + off, chunk);
+        }
+        if (!isAllZeroBytes(acc.data(), chunk)) return false;
     }
     return true;
 }
 
-bool raid5Consistent(uint64_t si, uint32_t n, const std::vector<std::vector<uint8_t>>& blocks,
-                     raid_layout::Raid5Algorithm algo) {
-    const uint32_t p = raid_layout::raid5ParityDisk(si, n, algo);
-    std::vector<size_t> data;
-    data.reserve(n - 1);
-    for (uint32_t i = 0; i < n; ++i)
-        if (i != p) data.push_back(i);
-    return xorEquals(data, blocks, blocks[p].data());
+// SIMD-accelerated RAID-6 P+Q syndrome check for a given permutation `perm`
+// (logical slot s -> physical member index perm[s]).
+// Verifies BOTH P-syndrome (XOR over all N-1 disks EXCLUDING qDisk == 0)
+// and Q-syndrome (GF(2^8) linear combination == blocks[qPhys]).
+// Hoists GF(2^8) coefficients outside all inner byte loops and early-rejects
+// on the first 512 bytes.
+bool raid6QConsistentPerm(uint64_t si, const std::vector<size_t>& perm,
+                          const std::vector<std::vector<uint8_t>>& blocks,
+                          raid_layout::Raid5Algorithm algo) {
+    const uint32_t n = static_cast<uint32_t>(perm.size());
+    if (n < 4 || n > 64 || blocks.size() != n || blocks[0].empty()) return false;
+    const auto pq = raid_layout::raid6Disks(si, n, algo);
+    const size_t pPhys = perm[pq.pDisk];
+    const size_t qPhys = perm[pq.qDisk];
+    size_t dataPhys[64];
+    uint8_t coeffs[64];
+    size_t nd = 0;
+    for (uint32_t slot = 0; slot < n; ++slot) {
+        if (slot == pq.pDisk || slot == pq.qDisk) continue;
+        dataPhys[nd] = perm[slot];
+        coeffs[nd] = raid6_math::gfPow(static_cast<int>(
+            raid_layout::raid6QSlot(si, slot, n, algo)));
+        ++nd;
+    }
+    if (nd == 0) return false;
+
+    const size_t len = blocks[0].size();
+    constexpr size_t kSlice = 4096;
+    static thread_local std::vector<uint8_t> pAcc;
+    static thread_local std::vector<uint8_t> qAcc;
+    if (pAcc.size() < kSlice) pAcc.resize(kSlice);
+    if (qAcc.size() < kSlice) qAcc.resize(kSlice);
+
+    // Early-reject on first 512 bytes before scanning the full stripe.
+    size_t off = 0;
+    size_t chunk = std::min<size_t>(512, len);
+    while (off < len) {
+        // 1. P-syndrome: D_0 ^ ... ^ D_{N-3} == P (Q is NOT part of P!)
+        std::memcpy(pAcc.data(), blocks[dataPhys[0]].data() + off, chunk);
+        for (size_t k = 1; k < nd; ++k) {
+            raid6_math::xorRegion(pAcc.data(), blocks[dataPhys[k]].data() + off, chunk);
+        }
+        if (std::memcmp(pAcc.data(), blocks[pPhys].data() + off, chunk) != 0) return false;
+
+        // 2. Q-syndrome: sum_k (g^slot_k * D_k) == Q
+        raid6_math::gfMulRegion(qAcc.data(), blocks[dataPhys[0]].data() + off, coeffs[0], chunk);
+        for (size_t k = 1; k < nd; ++k) {
+            raid6_math::gfMulXorRegion(qAcc.data(), blocks[dataPhys[k]].data() + off, coeffs[k], chunk);
+        }
+        if (std::memcmp(qAcc.data(), blocks[qPhys].data() + off, chunk) != 0) return false;
+        off += chunk;
+        chunk = std::min<size_t>(kSlice, len - off);
+    }
+    return true;
 }
 
 uint32_t readLe32(const uint8_t* p) {
@@ -99,11 +181,11 @@ uint32_t crc32Ieee(const uint8_t* data, size_t len) {
     return crc ^ 0xFFFFFFFFu;
 }
 
-bool ddfCrcOk(const uint8_t* buf) {
-    uint8_t tmp[512];
-    std::memcpy(tmp, buf, 512);
+bool ddfCrcOk(const uint8_t* buf, size_t len = 512) {
+    if (!buf || len < 512 || len > 16384) return false;
+    std::vector<uint8_t> tmp(buf, buf + len);
     tmp[4] = tmp[5] = tmp[6] = tmp[7] = 0xFF;
-    return crc32Ieee(tmp, 512) == readBe32(buf + 4);
+    return crc32Ieee(tmp.data(), len) == readBe32(buf + 4);
 }
 
 uint16_t readLe16(const uint8_t* p) {
@@ -474,348 +556,157 @@ bool scoreRaid1eCopies(const std::vector<DiskReader*>& members, uint64_t memberS
         if (o0 + sb > memberSize || o1 + sb > memberSize) continue;
         if (!readBlock(members[l0.disk], o0, static_cast<uint32_t>(sb), a)) continue;
         if (!readBlock(members[l1.disk], o1, static_cast<uint32_t>(sb), b)) continue;
-        ++total;
-        if (std::memcmp(a.data(), b.data(), sb) == 0) ++hits;
+        const bool zA = isAllZeroBytes(a.data(), sb);
+        const bool zB = isAllZeroBytes(b.data(), sb);
+        if (zA && zB) continue; // ignore all-zero copy pairs
+        if (std::memcmp(a.data(), b.data(), sb) == 0) {
+            if (!blockHasEntropy(a.data(), sb)) continue; // filter low-entropy false matches
+            ++total;
+            ++hits;
+        } else {
+            ++total;
+        }
     }
     if (total == 0) return false;
     conf = static_cast<double>(hits) / static_cast<double>(total);
     return passesConfidence(conf, total, kRaid1Floor);
 }
 
-bool raid6Consistent(uint64_t si, uint32_t n, const std::vector<std::vector<uint8_t>>& blocks,
-                     raid_layout::Raid5Algorithm algo) {
-    const auto pq = raid_layout::raid6Disks(si, n, algo);
-    std::vector<size_t> data;
-    data.reserve(n - 2);
-    for (uint32_t i = 0; i < n; ++i)
-        if (i != pq.pDisk && i != pq.qDisk) data.push_back(i);
-    if (!xorEquals(data, blocks, blocks[pq.pDisk].data())) return false;
-    // Q = XOR of g^slot * data, slot = data index in disk order — exactly how
-    // virtual_raid.cpp builds Q, so scoring matches the read path.
-    const size_t len = blocks[0].size();
-    for (size_t b = 0; b < len; ++b) {
-        uint8_t q = 0;
-        for (uint32_t j = 0; j + 2 < n; ++j) {
-            const uint32_t disk = raid_layout::raid6DataDisk(si, j, n, algo);
-            q ^= raid6_math::gfMul(blocks[disk][b], raid6_math::gfPow(static_cast<int>(raid_layout::raid6QSlot(si, disk, n, algo))));
-        }
-        if (q != blocks[pq.qDisk][b]) return false;
+// Score whether disk `r` starts with recognizable boot/superblock metadata at
+// `offBytes` (used to prune RAID-5 logical block 0 permutations cleanly).
+int diskHeadSuperblockScore(DiskReader* r, uint64_t offBytes, uint64_t memberSize) {
+    if (!r || offBytes + 512 > memberSize) return 0;
+    std::vector<uint8_t> sec;
+    if (!readBlock(r, offBytes, 512, sec)) return 0;
+    int sc = superblockHits(sec);
+    if (offBytes + 1024 <= memberSize && readBlock(r, offBytes + 512, 512, sec) &&
+        std::memcmp(sec.data(), "EFI PART", 8) == 0) {
+        sc += 6;
     }
-    return true;
+    if (offBytes + 1536 <= memberSize && readBlock(r, offBytes + 1024, 512, sec)) {
+        if (sec[0x38] == 0x53 && sec[0x39] == 0xEF) sc += 6; // ext2/3/4
+        if (sec[0] == 0x48 && (sec[1] == 0x2B || sec[1] == 0x58)) sc += 6; // HFS+
+    }
+    if (offBytes + 65536 + 512 <= memberSize && readBlock(r, offBytes + 65536, 512, sec) &&
+        std::memcmp(sec.data() + 0x40, "_BHRfS_M", 8) == 0) {
+        sc += 6; // Btrfs
+    }
+    return sc;
 }
 
-bool scoreAdjacentMirrorPairs(const std::vector<DiskReader*>& members, uint64_t memberSize,
-                              double& confOut) {
+std::vector<size_t> identityOrder(size_t n) {
+    std::vector<size_t> o(n);
+    std::iota(o.begin(), o.end(), size_t{0});
+    return o;
+}
+
+std::vector<DiskReader*> applyOrder(const std::vector<DiskReader*>& members,
+                                    const std::vector<size_t>& order) {
+    std::vector<DiskReader*> perm(order.size());
+    for (size_t i = 0; i < order.size(); ++i) perm[i] = members[order[i]];
+    return perm;
+}
+
+// Match N even members into N/2 mirror pairs using cached, entropy-filtered chunks.
+// Works even when mirror members are scrambled / non-adjacent.
+bool findMirrorPairs(const std::vector<DiskReader*>& members, uint64_t memberSize,
+                     std::vector<std::pair<size_t, size_t>>& pairsOut, double& minConfOut) {
+    pairsOut.clear();
+    minConfOut = 0.0;
     const size_t n = members.size();
     if (n < 4 || (n % 2) != 0 || memberSize < kSector) return false;
+
     const uint32_t chunk =
         static_cast<uint32_t>(std::min<uint64_t>(kRaid1Chunk, (memberSize / kSector) * kSector));
     const size_t regions = static_cast<size_t>(memberSize / chunk);
-    const size_t nSamples = std::min(kMaxSamples, std::max(regions, size_t{1}));
-    double minConf = 1.0;
-    std::vector<uint8_t> a, b;
-    for (size_t p = 0; p < n; p += 2) {
+    const size_t nSamples = std::min<size_t>(kMaxSamples, std::max<size_t>(regions, 1u));
+
+    std::vector<std::vector<std::vector<uint8_t>>> cache(nSamples, std::vector<std::vector<uint8_t>>(n));
+    std::vector<std::vector<uint8_t>> okRead(nSamples, std::vector<uint8_t>(n, 0));
+    std::vector<std::vector<uint8_t>> isZero(nSamples, std::vector<uint8_t>(n, 1));
+    std::vector<std::vector<uint8_t>> highEnt(nSamples, std::vector<uint8_t>(n, 0));
+
+    for (size_t k = 0; k < nSamples; ++k) {
+        const uint64_t off = (nSamples > 1)
+            ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
+            : 0;
+        for (size_t m = 0; m < n; ++m) {
+            if (!readBlock(members[m], off, chunk, cache[k][m])) continue;
+            okRead[k][m] = 1;
+            isZero[k][m] = isAllZeroBytes(cache[k][m].data(), chunk) ? 1 : 0;
+            if (!isZero[k][m]) {
+                highEnt[k][m] = (math::calculateEntropy(cache[k][m].data(), chunk) > kMinSampleEntropy) ? 1 : 0;
+            }
+        }
+    }
+
+    auto scorePair = [&](size_t a, size_t b, double& conf) -> bool {
         size_t consistent = 0, total = 0;
         for (size_t k = 0; k < nSamples; ++k) {
-            const uint64_t off = (nSamples > 1)
-                ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
-                : 0;
-            if (!readBlock(members[p], off, chunk, a) || !readBlock(members[p + 1], off, chunk, b))
-                continue;
-            ++total;
-            if (a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0) ++consistent;
+            if (!okRead[k][a] || !okRead[k][b]) continue;
+            if (isZero[k][a] && isZero[k][b]) continue;
+            if (std::memcmp(cache[k][a].data(), cache[k][b].data(), chunk) == 0) {
+                if (!highEnt[k][a]) continue;
+                ++total;
+                ++consistent;
+            } else {
+                ++total;
+            }
         }
         if (total == 0) return false;
-        const double conf = static_cast<double>(consistent) / static_cast<double>(total);
-        if (!passesConfidence(conf, total, kRaid1Floor)) return false;
-        minConf = std::min(minConf, conf);
+        conf = static_cast<double>(consistent) / static_cast<double>(total);
+        return passesConfidence(conf, total, kRaid1Floor);
+    };
+
+    // Prefer already-adjacent pairs (0,1), (2,3), ... first when they all match.
+    bool allAdj = true;
+    double adjMin = 1.0;
+    for (size_t p = 0; p < n; p += 2) {
+        double c = 0.0;
+        if (!scorePair(p, p + 1, c)) {
+            allAdj = false;
+            break;
+        }
+        adjMin = std::min(adjMin, c);
     }
-    confOut = minConf;
+    if (allAdj) {
+        for (size_t p = 0; p < n; p += 2) pairsOut.push_back({p, p + 1});
+        minConfOut = adjMin;
+        return true;
+    }
+
+    // Otherwise compute full N x N mirror pair matrix and greedily match.
+    struct CandPair {
+        size_t a, b;
+        double conf;
+    };
+    std::vector<CandPair> edges;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            double c = 0.0;
+            if (scorePair(i, j, c)) edges.push_back({i, j, c});
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const CandPair& x, const CandPair& y) {
+        return x.conf > y.conf;
+    });
+    std::vector<uint8_t> used(n, 0);
+    double minC = 1.0;
+    for (const auto& e : edges) {
+        if (used[e.a] || used[e.b]) continue;
+        used[e.a] = used[e.b] = 1;
+        pairsOut.push_back({e.a, e.b});
+        minC = std::min(minC, e.conf);
+    }
+    if (pairsOut.size() != n / 2) {
+        pairsOut.clear();
+        return false;
+    }
+    minConfOut = minC;
     return true;
 }
 
 } // namespace
-
-bool detectRaidGeometryFixedOrder(const std::vector<DiskReader*>& members, RaidGeometry& out) {
-    out = RaidGeometry{};
-    const size_t n = members.size();
-    if (n < 2) return false;
-
-    uint64_t memberSize = UINT64_MAX;
-    for (const DiskReader* m : members) memberSize = std::min(memberSize, m->getDiskSize());
-    if (memberSize == UINT64_MAX || memberSize < kSector) return false;
-
-    // Tie-break rule: highest confidence wins; then the LARGER stripe size
-    // (smaller stripes score spuriously on repetitive data); then offset 0
-    // (no reservation is the simpler layout). Levels are evaluated mirror ->
-    // RAID5 -> RAID6. RAID10 (adjacent mirrors) is scored after RAID1 and
-    // suppresses vacuous RAID5 XOR on A,A,B,B. A full tie keeps the earlier
-    // (least-redundant) assumption — e.g. all-zero members detect as RAID1,
-    // not RAID5. RAID0 is never emitted: it has no parity, nothing here can score it.
-    bool have = false;
-    auto consider = [&](const RaidGeometry& c) {
-        if (!have) {
-            out = c;
-            have = true;
-            return;
-        }
-        if (c.confidence > out.confidence) {
-            out = c;
-            return;
-        }
-        if (c.confidence < out.confidence || c.level != out.level) return;
-        if (c.blockSize > out.blockSize) {
-            out = c;
-            return;
-        }
-        if (c.blockSize < out.blockSize) return;
-        if (c.dataOffsetSectors < out.dataOffsetSectors) out = c;
-    };
-
-    // --- RAID1: members byte-identical, sampled across the disk. ----------
-    if (memberSize >= kSector) {
-        const uint32_t chunk =
-            static_cast<uint32_t>(std::min<uint64_t>(kRaid1Chunk, (memberSize / kSector) * kSector));
-        const size_t regions = static_cast<size_t>(memberSize / chunk);
-        const size_t nSamples = std::min(kMaxSamples, std::max(regions, size_t{1}));
-        std::vector<std::vector<uint8_t>> bufs(n);
-        size_t consistent = 0, total = 0;
-        for (size_t k = 0; k < nSamples; ++k) {
-            // Chunk starts only — readSectors requires sector alignment. Linear
-            // byte interpolation of (memberSize-chunk) missed the FAT16 4120-sector
-            // mirror (only 2/32 samples landed on a 512B boundary).
-            const uint64_t off = (nSamples > 1)
-                ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
-                : 0;
-            bool ok = true;
-            for (size_t m = 0; m < n && ok; ++m) ok = readBlock(members[m], off, chunk, bufs[m]);
-            if (!ok) continue;
-            ++total;
-            bool eq = true;
-            for (size_t m = 1; m < n && eq; ++m)
-                eq = std::memcmp(bufs[0].data(), bufs[m].data(), chunk) == 0;
-            if (eq) ++consistent;
-        }
-        if (total > 0) {
-            const double conf = static_cast<double>(consistent) / static_cast<double>(total);
-            if (passesConfidence(conf, total, kRaid1Floor))
-                consider(RaidGeometry{RaidLevel::RAID1, 0, 0, conf}); // blockSize N/A for mirrors
-        }
-    }
-
-    // --- RAID10: adjacent mirror pairs. XOR of A,A,B,B is vacuously RAID5
-    // consistent — skip parity when pairs match. Stripe only when FS magics
-    // land (no parity to score size). RAID1 already won if every member matches.
-    double raid10PairConf = 0;
-    const bool raid10Pairs = !have && scoreAdjacentMirrorPairs(members, memberSize, raid10PairConf);
-    if (raid10Pairs) {
-        std::vector<RaidGeometry> raid10Pass;
-        for (size_t sb : kStripeSizes) {
-            for (uint64_t offSectors : kDataOffsetSectors) {
-                const uint64_t offBytes = offSectors * kSector;
-                if (offBytes + sb > memberSize) continue;
-                RaidGeometry cand{RaidLevel::RAID10, sb, offSectors, raid10PairConf};
-                if (fsSignatureScore(members, cand) > 0) raid10Pass.push_back(cand);
-            }
-        }
-        if (!raid10Pass.empty()) {
-            RaidGeometry best = raid10Pass[0];
-            int bestFs = fsSignatureScore(members, best);
-            for (const auto& c : raid10Pass) {
-                const int fs = fsSignatureScore(members, c);
-                if (fs > bestFs) {
-                    best = c;
-                    bestFs = fs;
-                } else if (fs == bestFs) {
-                    // ponytail: no XOR size vote; boot-only ties keep the smaller stripe.
-                    if (c.blockSize < best.blockSize) best = c;
-                    else if (c.blockSize == best.blockSize && c.dataOffsetSectors < best.dataOffsetSectors)
-                        best = c;
-                }
-            }
-            best.fsConfirmed = bestFs > 0;
-            consider(best);
-        }
-    }
-
-    // --- RAID1E: odd N, 2-copy near. Even N is RAID10 pair mapping.
-    bool raid1eFs = false;
-    if (!have && n >= 3 && (n % 2) == 1) {
-        std::vector<RaidGeometry> raid1ePass;
-        for (size_t sb : kStripeSizes) {
-            for (uint64_t offSectors : kDataOffsetSectors) {
-                const uint64_t offBytes = offSectors * kSector;
-                double conf = 0;
-                if (!scoreRaid1eCopies(members, memberSize, sb, offBytes, conf)) continue;
-                RaidGeometry cand{RaidLevel::RAID1E, sb, offSectors, conf};
-                if (fsSignatureScore(members, cand) > 0) raid1ePass.push_back(cand);
-            }
-        }
-        if (!raid1ePass.empty()) {
-            RaidGeometry best = raid1ePass[0];
-            int bestFs = fsSignatureScore(members, best);
-            for (const auto& c : raid1ePass) {
-                const int fs = fsSignatureScore(members, c);
-                if (fs > bestFs) {
-                    best = c;
-                    bestFs = fs;
-                } else if (fs == bestFs) {
-                    if (c.blockSize < best.blockSize) best = c;
-                    else if (c.blockSize == best.blockSize && c.dataOffsetSectors < best.dataOffsetSectors)
-                        best = c;
-                }
-            }
-            best.fsConfirmed = bestFs > 0;
-            consider(best);
-            raid1eFs = best.fsConfirmed;
-        }
-    }
-
-    // --- RAID5 / RAID6: parity-consistency per candidate geometry. --------
-    // ponytail: RAID5 P-syndrome still scores some aligned wrong sizes; when
-    // the assembled view has no FS magic, tie-break stays largest stripe.
-    // When boot/MBR/NTFS/FAT/ext magics land, fsSignatureScore picks the
-    // geometry that reconstructs them. RAID6 Q-syndrome already pins size.
-    std::vector<RaidGeometry> raid5Pass;
-    std::vector<RaidGeometry> raid6Pass;
-    auto evalParity = [&](RaidLevel level, size_t stripeBytes) {
-        for (uint64_t offSectors : kDataOffsetSectors) {
-            const uint64_t offBytes = offSectors * kSector;
-            if (offBytes + stripeBytes > memberSize) continue;
-            const uint64_t nStripes = (memberSize - offBytes) / stripeBytes;
-            const size_t nSamples = static_cast<size_t>(std::min<uint64_t>(kMaxSamples, nStripes));
-            std::vector<std::vector<uint8_t>> blocks(n);
-            size_t total = 0;
-            static const raid_layout::Raid5Algorithm kAlgos[] = {
-                raid_layout::Raid5Algorithm::LeftAsymmetric,
-                raid_layout::Raid5Algorithm::RightAsymmetric,
-                raid_layout::Raid5Algorithm::LeftSymmetric,
-                raid_layout::Raid5Algorithm::RightSymmetric,
-            };
-            size_t raid5Hits[4] = {0, 0, 0, 0};
-            size_t raid6Hits[4] = {0, 0, 0, 0};
-            for (size_t k = 0; k < nSamples; ++k) {
-                const uint64_t si = k * nStripes / nSamples;
-                const uint64_t off = offBytes + si * stripeBytes;
-                bool ok = true;
-                for (size_t m = 0; m < n && ok; ++m)
-                    ok = readBlock(members[m], off, static_cast<uint32_t>(stripeBytes), blocks[m]);
-                if (!ok) continue; // skip samples with any failed member read
-                ++total;
-                if (level == RaidLevel::RAID6) {
-                    // No metadata here, so the layout is unknown: a NAS array
-                    // (mdadm default is left-symmetric) must still score.
-                    for (size_t a = 0; a < 4; ++a)
-                        if (raid6Consistent(si, static_cast<uint32_t>(n), blocks, kAlgos[a])) ++raid6Hits[a];
-                } else {
-                    // Same for RAID5: the P syndrome is position-independent
-                    // over the data set, so symmetric/asymmetric of one
-                    // rotation score identically — all four are candidates.
-                    for (size_t a = 0; a < 4; ++a)
-                        if (raid5Consistent(si, static_cast<uint32_t>(n), blocks, kAlgos[a])) ++raid5Hits[a];
-                }
-            }
-            if (total == 0) continue;
-            auto emit = [&](size_t hits, raid_layout::Raid5Algorithm algo) {
-                const double conf = static_cast<double>(hits) / static_cast<double>(total);
-                if (!passesConfidence(conf, total, kParityFloor)) return;
-                RaidGeometry cand{level, stripeBytes, offSectors, conf};
-                cand.raid5Algorithm = algo;
-                if (level == RaidLevel::RAID5) raid5Pass.push_back(cand);
-                if (level == RaidLevel::RAID6) raid6Pass.push_back(cand);
-                consider(cand);
-            };
-            // Parity syndrome cannot tell symmetric from asymmetric of the
-            // same rotation — both score identical hits. Emit the symmetric
-            // variant first so an unresolvable tie defaults to the mdadm
-            // layout convention (default: left-symmetric); FS-signature
-            // refinement below still overrides when a filesystem is readable.
-            const size_t* hits = (level == RaidLevel::RAID6) ? raid6Hits : raid5Hits;
-            emit(hits[2], kAlgos[2]); // LeftSymmetric (mdadm default)
-            emit(hits[3], kAlgos[3]); // RightSymmetric
-            emit(hits[0], kAlgos[0]); // LeftAsymmetric
-            emit(hits[1], kAlgos[1]); // RightAsymmetric
-        }
-    };
-
-    if (!raid10Pairs && !raid1eFs) {
-        if (n >= 3)
-            for (size_t sb : kStripeSizes) evalParity(RaidLevel::RAID5, sb);
-        if (n >= 4)
-            for (size_t sb : kStripeSizes) evalParity(RaidLevel::RAID6, sb);
-
-        const std::vector<RaidGeometry>& parityPass =
-            (out.level == RaidLevel::RAID6) ? raid6Pass : raid5Pass;
-        if (have && (out.level == RaidLevel::RAID5 || out.level == RaidLevel::RAID6) && !parityPass.empty()) {
-            auto raid5Fs = [&](RaidGeometry& c) {
-                static const raid_layout::Raid5Algorithm kAlgos[] = {
-                    raid_layout::Raid5Algorithm::LeftAsymmetric,
-                    raid_layout::Raid5Algorithm::LeftSymmetric,
-                    raid_layout::Raid5Algorithm::RightAsymmetric,
-                    raid_layout::Raid5Algorithm::RightSymmetric,
-                };
-                int best = fsSignatureScore(members, c);
-                auto bestA = c.raid5Algorithm;
-                for (auto a : kAlgos) {
-                    if (a == bestA) continue;
-                    RaidGeometry t = c;
-                    t.raid5Algorithm = a;
-                    const int fs = fsSignatureScore(members, t);
-                    if (fs > best) {
-                        best = fs;
-                        bestA = a;
-                    }
-                }
-                c.raid5Algorithm = bestA;
-                return best;
-            };
-            int bestFs = raid5Fs(out);
-            RaidGeometry best = out;
-            for (auto c : parityPass) {
-                const int fs = raid5Fs(c);
-                if (fs > bestFs) {
-                    best = c;
-                    bestFs = fs;
-                } else if (fs == bestFs && bestFs > 0) {
-                    if (c.blockSize > best.blockSize) best = c;
-                    else if (c.blockSize == best.blockSize && c.dataOffsetSectors < best.dataOffsetSectors)
-                        best = c;
-                }
-            }
-            out = best;
-            for (const auto& candidate : parityPass) {
-                auto& sizes = out.parityStripeCandidates;
-                if (std::find(sizes.begin(), sizes.end(), candidate.blockSize) == sizes.end()) {
-                    sizes.push_back(candidate.blockSize);
-                }
-            }
-            out.fsConfirmed = bestFs > 0;
-            if (bestFs == 0) {
-                // Nothing arbitrated the layout: vote on file-magic
-                // continuity across chunk boundaries. A positive score
-                // beats the symmetric-default tie convention; zero keeps it.
-                int bestSig = signatureContinuityScore(members, out);
-                auto sigA = out.raid5Algorithm;
-                for (auto a : {raid_layout::Raid5Algorithm::LeftAsymmetric,
-                               raid_layout::Raid5Algorithm::LeftSymmetric,
-                               raid_layout::Raid5Algorithm::RightAsymmetric,
-                               raid_layout::Raid5Algorithm::RightSymmetric}) {
-                    if (a == out.raid5Algorithm) continue;
-                    RaidGeometry t = out;
-                    t.raid5Algorithm = a;
-                    const int sc = signatureContinuityScore(members, t);
-                    if (sc > bestSig) {
-                        bestSig = sc;
-                        sigA = a;
-                    }
-                }
-                if (bestSig > 0) out.raid5Algorithm = sigA;
-            }
-        }
-    }
-
-    return have;
-}
 
 bool tryMdadmGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out);
 bool tryImsmGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out);
@@ -824,65 +715,708 @@ bool tryDdfGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out);
 bool detectRaidGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out) {
     out = RaidGeometry{};
     const size_t n = members.size();
-    if (n < 2) return false;
+    if (n < 2 || n > 64) return false;
+    for (const DiskReader* m : members) {
+        if (!m) return false;
+    }
+
     if (tryMdadmGeometry(members, out)) return true;
     if (tryImsmGeometry(members, out)) return true;
     if (tryDdfGeometry(members, out)) return true;
 
     uint64_t memberSize = UINT64_MAX;
-    for (const DiskReader* m : members) {
-        if (m) memberSize = std::min(memberSize, m->getDiskSize());
-    }
-    double pairConf = 0;
-    const bool adjacentPairs = scoreAdjacentMirrorPairs(members, memberSize, pairConf);
+    for (const DiskReader* m : members) memberSize = std::min<uint64_t>(memberSize, m->getDiskSize());
+    if (memberSize == UINT64_MAX || memberSize < kSector) return false;
 
-    auto identity = [](size_t m) {
-        std::vector<size_t> o(m);
-        for (size_t i = 0; i < m; ++i) o[i] = i;
-        return o;
-    };
-
-    RaidGeometry best;
-    int bestFs = -1;
-    bool any = false;
-    auto considerPerm = [&](const std::vector<DiskReader*>& perm, std::vector<size_t> order) {
-        RaidGeometry g;
-        if (!detectRaidGeometryFixedOrder(perm, g)) return;
-        // A,A,B,B XOR is RAID5 in other slot orders; keep RAID10-or-fail.
-        if (adjacentPairs && g.level != RaidLevel::RAID10) return;
-        const int fs = fsSignatureScore(perm, g);
-        g.memberOrder = std::move(order);
-        if (!any || fs > bestFs) {
-            best = std::move(g);
-            bestFs = fs;
-            any = true;
-        }
-    };
-
-    considerPerm(members, identity(n));
-    // RAID1 reconstruct ignores slot order.
-    // ponytail: n rotations + reverse, not n! — member cap 16.
-    if (!(any && best.level == RaidLevel::RAID1)) {
-        for (size_t r = 1; r < n; ++r) {
-            std::vector<DiskReader*> perm(n);
-            std::vector<size_t> order(n);
-            for (size_t i = 0; i < n; ++i) {
-                order[i] = (i + r) % n;
-                perm[i] = members[order[i]];
+    // --- 1. RAID-1: all members byte-identical across informative samples ---
+    {
+        const uint32_t chunk =
+            static_cast<uint32_t>(std::min<uint64_t>(kRaid1Chunk, (memberSize / kSector) * kSector));
+        const size_t regions = static_cast<size_t>(memberSize / chunk);
+        const size_t nSamples = std::min<size_t>(kMaxSamples, std::max<size_t>(regions, 1u));
+        std::vector<std::vector<uint8_t>> bufs(n);
+        size_t consistent = 0, total = 0, mismatches = 0;
+        for (size_t k = 0; k < nSamples; ++k) {
+            const uint64_t off = (nSamples > 1)
+                ? static_cast<uint64_t>(chunk) * ((regions - 1) * k / (nSamples - 1))
+                : 0;
+            bool ok = true;
+            for (size_t m = 0; m < n && ok; ++m) ok = readBlock(members[m], off, chunk, bufs[m]);
+            if (!ok) continue;
+            bool anyNonZero = false;
+            for (size_t m = 0; m < n; ++m) {
+                if (!isAllZeroBytes(bufs[m].data(), chunk)) {
+                    anyNonZero = true;
+                    break;
+                }
             }
-            considerPerm(perm, std::move(order));
+            if (!anyNonZero) continue; // skip all-zero chunks
+            bool eq = true;
+            for (size_t m = 1; m < n && eq; ++m) {
+                eq = std::memcmp(bufs[0].data(), bufs[m].data(), chunk) == 0;
+            }
+            if (eq) {
+                if (!blockHasEntropy(bufs[0].data(), chunk)) continue;
+                ++total;
+                ++consistent;
+            } else {
+                ++total;
+                ++mismatches;
+            }
         }
-        std::vector<DiskReader*> rev(n);
-        std::vector<size_t> revOrder(n);
-        for (size_t i = 0; i < n; ++i) {
-            revOrder[i] = n - 1 - i;
-            rev[i] = members[revOrder[i]];
+        if (total > 0) {
+            const double conf = static_cast<double>(consistent) / static_cast<double>(total);
+            if (passesConfidence(conf, total, kRaid1Floor)) {
+                out = RaidGeometry{RaidLevel::RAID1, 0, 0, conf};
+                out.memberOrder = identityOrder(n);
+                return true;
+            }
         }
-        considerPerm(rev, std::move(revOrder));
+        // Freshly formatted sparse mirror (e.g. FAT16 with 99% zero data clusters):
+        // if zero mismatches occurred across the whole disk AND sector 0 is identical
+        // across all members with entropy > 0.5 and a real filesystem boot signature,
+        // accept as RAID-1 (all-zero disks and sparse RAID-0/JBOD still fail cleanly).
+        if (mismatches == 0 && total < kTinySamples) {
+            std::vector<std::vector<uint8_t>> sec0(n);
+            bool ok = true;
+            for (size_t m = 0; m < n && ok; ++m) ok = readBlock(members[m], 0, 512, sec0[m]);
+            if (ok) {
+                bool eq = true;
+                for (size_t m = 1; m < n && eq; ++m) {
+                    eq = std::memcmp(sec0[0].data(), sec0[m].data(), 512) == 0;
+                }
+                if (eq && blockHasEntropy(sec0[0].data(), 512) && superblockHits(sec0[0]) >= 4) {
+                    out = RaidGeometry{RaidLevel::RAID1, 0, 0, 1.0, true};
+                    out.memberOrder = identityOrder(n);
+                    return true;
+                }
+            }
+        }
     }
-    if (!any) return false;
-    out = std::move(best);
-    return true;
+
+    // --- 2. RAID-10: analytical mirror-pair grouping + pair-order refinement ---
+    // XOR of A,A,B,B is vacuously RAID-5 consistent, so when members partition
+    // into mirror pairs, RAID-10 either confirms via FS signatures or returns false.
+    {
+        std::vector<std::pair<size_t, size_t>> pairs;
+        double pairConf = 0.0;
+        if (findMirrorPairs(members, memberSize, pairs, pairConf)) {
+            const size_t numPairs = pairs.size();
+            auto buildPairOrder = [&](const std::vector<size_t>& pOrd) {
+                std::vector<size_t> order;
+                order.reserve(n);
+                for (size_t p : pOrd) {
+                    order.push_back(pairs[p].first);
+                    order.push_back(pairs[p].second);
+                }
+                return order;
+            };
+
+            bool have10 = false;
+            RaidGeometry best10;
+            int bestFs10 = 0;
+
+            auto evalPairPerm = [&](const std::vector<size_t>& pOrd) {
+                const auto order = buildPairOrder(pOrd);
+                const auto perm = applyOrder(members, order);
+                for (size_t sb : kStripeSizes) {
+                    for (uint64_t offSectors : kDataOffsetSectors) {
+                        const uint64_t offBytes = offSectors * kSector;
+                        if (offBytes + sb > memberSize) continue;
+                        RaidGeometry cand{RaidLevel::RAID10, sb, offSectors, pairConf};
+                        const int fs = fsSignatureScore(perm, cand);
+                        if (fs <= 0) continue;
+                        cand.fsConfirmed = true;
+                        cand.memberOrder = order;
+                        if (!have10 || fs > bestFs10 ||
+                            (fs == bestFs10 && (cand.blockSize < best10.blockSize ||
+                             (cand.blockSize == best10.blockSize &&
+                              cand.dataOffsetSectors < best10.dataOffsetSectors)))) {
+                            best10 = std::move(cand);
+                            bestFs10 = fs;
+                            have10 = true;
+                        }
+                    }
+                }
+            };
+
+            std::vector<size_t> pOrd = identityOrder(numPairs);
+            if (numPairs <= 6) {
+                do {
+                    evalPairPerm(pOrd);
+                } while (std::next_permutation(pOrd.begin(), pOrd.end()));
+            } else {
+                // Rotations + reverse + pairwise swap refinement for >12 disks.
+                evalPairPerm(pOrd);
+                for (size_t r = 1; r < numPairs; ++r) {
+                    std::vector<size_t> rot(numPairs);
+                    for (size_t i = 0; i < numPairs; ++i) rot[i] = (i + r) % numPairs;
+                    evalPairPerm(rot);
+                }
+                std::vector<size_t> rev = pOrd;
+                std::reverse(rev.begin(), rev.end());
+                evalPairPerm(rev);
+                if (have10) {
+                    // Pairwise swap hill-climb on best pair order
+                    std::vector<size_t> cur(numPairs);
+                    for (size_t i = 0; i < numPairs; ++i) {
+                        for (size_t j = 0; j < numPairs; ++j) {
+                            if (pairs[j].first == best10.memberOrder[2 * i]) cur[i] = j;
+                        }
+                    }
+                    bool improved = true;
+                    while (improved) {
+                        improved = false;
+                        for (size_t i = 0; i < numPairs; ++i) {
+                            for (size_t j = i + 1; j < numPairs; ++j) {
+                                const int before = bestFs10;
+                                std::swap(cur[i], cur[j]);
+                                evalPairPerm(cur);
+                                if (bestFs10 > before) {
+                                    improved = true;
+                                } else {
+                                    std::swap(cur[i], cur[j]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (have10) {
+                out = std::move(best10);
+                return true;
+            }
+            return false; // mirror pairs without FS: never misclassify as RAID-5
+        }
+    }
+
+    // --- 3. RAID-1E (odd N >= 3, 2-copy near) ---
+    {
+        bool have1e = false;
+        RaidGeometry best1e;
+        int bestFs1e = 0;
+        if (n >= 3 && (n % 2) == 1) {
+            auto eval1ePerm = [&](const std::vector<size_t>& order) {
+                const auto perm = applyOrder(members, order);
+                for (size_t sb : kStripeSizes) {
+                    for (uint64_t offSectors : kDataOffsetSectors) {
+                        const uint64_t offBytes = offSectors * kSector;
+                        double conf = 0.0;
+                        if (!scoreRaid1eCopies(perm, memberSize, sb, offBytes, conf)) continue;
+                        RaidGeometry cand{RaidLevel::RAID1E, sb, offSectors, conf};
+                        const int fs = fsSignatureScore(perm, cand);
+                        if (fs <= 0) continue;
+                        cand.fsConfirmed = true;
+                        cand.memberOrder = order;
+                        if (!have1e || fs > bestFs1e ||
+                            (fs == bestFs1e && (cand.blockSize < best1e.blockSize ||
+                             (cand.blockSize == best1e.blockSize &&
+                              cand.dataOffsetSectors < best1e.dataOffsetSectors)))) {
+                            best1e = std::move(cand);
+                            bestFs1e = fs;
+                            have1e = true;
+                        }
+                    }
+                }
+            };
+            auto ord = identityOrder(n);
+            if (n <= 5) {
+                do {
+                    eval1ePerm(ord);
+                } while (std::next_permutation(ord.begin(), ord.end()));
+            } else {
+                eval1ePerm(ord);
+                for (size_t r = 1; r < n; ++r) {
+                    std::vector<size_t> rot(n);
+                    for (size_t i = 0; i < n; ++i) rot[i] = (i + r) % n;
+                    eval1ePerm(rot);
+                }
+            }
+            if (have1e) {
+                out = std::move(best1e);
+                return true;
+            }
+        }
+    }
+
+    // --- 4. Cached-stripe RAID-5 & RAID-6 parity scoring + permutation search ---
+    struct Raid5SizeCand {
+        size_t blockSize = 0;
+        uint64_t dataOffsetSectors = 0;
+        double confidence = 0.0;
+    };
+    struct Raid6Cand {
+        size_t blockSize = 0;
+        uint64_t dataOffsetSectors = 0;
+        double confidence = 0.0;
+        raid_layout::Raid5Algorithm algo = raid_layout::Raid5Algorithm::LeftSymmetric;
+        std::vector<size_t> memberOrder;
+    };
+    struct CachedStripe {
+        uint64_t si = 0;
+        std::vector<std::vector<uint8_t>> blocks;
+        bool xorZero = false;
+    };
+
+    std::vector<Raid5SizeCand> raid5Sizes;
+    std::vector<Raid6Cand> raid6Cands;
+
+    if (n >= 3) {
+        for (size_t sb : kStripeSizes) {
+            for (uint64_t offSectors : kDataOffsetSectors) {
+                const uint64_t offBytes = offSectors * kSector;
+                if (offBytes + sb > memberSize) continue;
+                const uint64_t nStripes = (memberSize - offBytes) / sb;
+                const size_t nSamples = static_cast<size_t>(std::min<uint64_t>(kMaxSamples, nStripes));
+                if (nSamples < kTinySamples) continue;
+
+                std::vector<CachedStripe> stripes;
+                stripes.reserve(nSamples);
+                size_t r5Hits = 0;
+                size_t r5Total = 0;
+                size_t r6Total = 0;
+
+                for (size_t k = 0; k < nSamples; ++k) {
+                    const uint64_t si = k * nStripes / nSamples;
+                    const uint64_t off = offBytes + si * sb;
+                    std::vector<std::vector<uint8_t>> blocks(n);
+                    bool ok = true;
+                    for (size_t m = 0; m < n && ok; ++m) {
+                        ok = readBlock(members[m], off, static_cast<uint32_t>(sb), blocks[m]);
+                    }
+                    if (!ok) continue;
+
+                    bool anyNonZero = false;
+                    for (size_t m = 0; m < n; ++m) {
+                        if (!isAllZeroBytes(blocks[m].data(), sb)) {
+                            anyNonZero = true;
+                            break;
+                        }
+                    }
+                    if (!anyNonZero) continue; // filter all-zero stripes
+
+                    const bool xZero = xorAllZero(blocks);
+                    bool anyHighEnt = false;
+                    for (size_t m = 0; m < n; ++m) {
+                        if (blockHasEntropy(blocks[m].data(), sb)) {
+                            anyHighEnt = true;
+                            break;
+                        }
+                    }
+
+                    // RAID-5: skip low-entropy positive XOR matches; count mismatches.
+                    if (!xZero || anyHighEnt) {
+                        ++r5Total;
+                        if (xZero) ++r5Hits;
+                    }
+
+                    // RAID-6: Q != 0 breaks all-N XOR, so cache ALL non-zero stripes
+                    // independently (low-entropy stripes are still cached when !anyHighEnt
+                    // only as mismatches if needed, or skipped if low-entropy).
+                    if (n >= 4 && anyHighEnt) {
+                        ++r6Total;
+                        stripes.push_back({si, std::move(blocks), xZero});
+                    }
+                }
+
+                if (r5Total > 0) {
+                    const double r5Conf = static_cast<double>(r5Hits) / static_cast<double>(r5Total);
+                    if (passesConfidence(r5Conf, r5Total, kParityFloor)) {
+                        raid5Sizes.push_back({sb, offSectors, r5Conf});
+                    }
+                }
+
+                // Evaluate RAID-6 P+Q syndromes purely in-RAM on `stripes` across
+                // full permutations (N <= 6) or rotations + pairwise swaps (N > 6).
+                if (n >= 4 && r6Total >= kTinySamples && !stripes.empty()) {
+                    const size_t minRequired = (r6Total < kMinSamples)
+                        ? r6Total
+                        : static_cast<size_t>(std::ceil(kParityFloor * static_cast<double>(r6Total) - 1e-12));
+                    const size_t maxMisses = r6Total - minRequired;
+
+                    auto scoreQDir = [&](const std::vector<size_t>& perm,
+                                         raid_layout::Raid5Algorithm algo,
+                                         bool earlyAbort) -> size_t {
+                        size_t qHits = 0;
+                        size_t misses = 0;
+                        for (const auto& st : stripes) {
+                            if (raid6QConsistentPerm(st.si, perm, st.blocks, algo)) {
+                                ++qHits;
+                            } else {
+                                ++misses;
+                                if (earlyAbort && misses > maxMisses) return 0;
+                            }
+                        }
+                        return qHits;
+                    };
+
+                    static const raid_layout::Raid5Algorithm kQDirs[2] = {
+                        raid_layout::Raid5Algorithm::LeftSymmetric,
+                        raid_layout::Raid5Algorithm::RightSymmetric,
+                    };
+
+                    auto recordIfPassing = [&](const std::vector<size_t>& perm,
+                                               raid_layout::Raid5Algorithm dirAlgo,
+                                               size_t qHits) {
+                        if (qHits == 0) return;
+                        const double qConf = static_cast<double>(qHits) / static_cast<double>(r6Total);
+                        if (!passesConfidence(qConf, r6Total, kParityFloor)) return;
+                        raid6Cands.push_back({sb, offSectors, qConf, dirAlgo, perm});
+                    };
+
+                    if (n <= 6) {
+                        std::vector<size_t> perm = identityOrder(n);
+                        do {
+                            for (auto dirAlgo : kQDirs) {
+                                const size_t qHits = scoreQDir(perm, dirAlgo, true);
+                                recordIfPassing(perm, dirAlgo, qHits);
+                            }
+                        } while (std::next_permutation(perm.begin(), perm.end()));
+                    } else {
+                        // Analytical rotation + reverse + greedy pairwise swap refinement for N > 6.
+                        std::vector<std::vector<size_t>> seeds;
+                        seeds.push_back(identityOrder(n));
+                        for (size_t r = 1; r < n; ++r) {
+                            std::vector<size_t> rot(n);
+                            for (size_t i = 0; i < n; ++i) rot[i] = (i + r) % n;
+                            seeds.push_back(std::move(rot));
+                        }
+                        {
+                            auto rev = identityOrder(n);
+                            std::reverse(rev.begin(), rev.end());
+                            seeds.push_back(std::move(rev));
+                        }
+                        for (auto dirAlgo : kQDirs) {
+                            std::vector<size_t> bestPerm = seeds[0];
+                            size_t bestHits = 0;
+                            for (const auto& seed : seeds) {
+                                const size_t h = scoreQDir(seed, dirAlgo, false);
+                                if (h > bestHits) {
+                                    bestHits = h;
+                                    bestPerm = seed;
+                                }
+                                recordIfPassing(seed, dirAlgo, h);
+                            }
+                            if (bestHits < minRequired) {
+                                bool improved = true;
+                                while (improved && bestHits < r6Total) {
+                                    improved = false;
+                                    for (size_t i = 0; i < n && !improved; ++i) {
+                                        for (size_t j = i + 1; j < n; ++j) {
+                                            std::swap(bestPerm[i], bestPerm[j]);
+                                            const size_t h = scoreQDir(bestPerm, dirAlgo, false);
+                                            if (h > bestHits) {
+                                                bestHits = h;
+                                                improved = true;
+                                                break;
+                                            }
+                                            std::swap(bestPerm[i], bestPerm[j]);
+                                        }
+                                    }
+                                }
+                                recordIfPassing(bestPerm, dirAlgo, bestHits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 5. Select winning RAID-6 geometry if Q-syndrome matched ---
+    if (!raid6Cands.empty()) {
+        RaidGeometry best;
+        int bestFs = -1;
+        int bestSig = -1000000;
+        bool have = false;
+
+        for (const auto& c : raid6Cands) {
+            const auto perm = applyOrder(members, c.memberOrder);
+            const bool isRight = (c.algo == raid_layout::Raid5Algorithm::RightSymmetric ||
+                                  c.algo == raid_layout::Raid5Algorithm::RightAsymmetric);
+            const raid_layout::Raid5Algorithm pairAlgos[2] = {
+                isRight ? raid_layout::Raid5Algorithm::RightSymmetric
+                        : raid_layout::Raid5Algorithm::LeftSymmetric,
+                isRight ? raid_layout::Raid5Algorithm::RightAsymmetric
+                        : raid_layout::Raid5Algorithm::LeftAsymmetric,
+            };
+            for (auto algo : pairAlgos) {
+                RaidGeometry cand{RaidLevel::RAID6, c.blockSize, c.dataOffsetSectors, c.confidence};
+                cand.raid5Algorithm = algo;
+                cand.memberOrder = c.memberOrder;
+                const int fs = fsSignatureScore(perm, cand);
+                cand.fsConfirmed = fs > 0;
+                const int sig = (fs == 0) ? signatureContinuityScore(perm, cand) : 0;
+
+                bool better = false;
+                if (!have) {
+                    better = true;
+                } else if (fs > bestFs) {
+                    better = true;
+                } else if (fs == bestFs) {
+                    if (fs == 0 && sig > bestSig) {
+                        better = true;
+                    } else if (fs > 0 || sig == bestSig) {
+                        if (cand.confidence > best.confidence) {
+                            better = true;
+                        } else if (cand.confidence == best.confidence) {
+                            if (cand.blockSize > best.blockSize) {
+                                better = true;
+                            } else if (cand.blockSize == best.blockSize &&
+                                       cand.dataOffsetSectors < best.dataOffsetSectors) {
+                                better = true;
+                            }
+                        }
+                    }
+                }
+                if (better) {
+                    best = std::move(cand);
+                    bestFs = fs;
+                    bestSig = sig;
+                    have = true;
+                }
+            }
+        }
+        if (have) {
+            for (const auto& c : raid6Cands) {
+                auto& sizes = best.parityStripeCandidates;
+                if (std::find(sizes.begin(), sizes.end(), c.blockSize) == sizes.end()) {
+                    sizes.push_back(c.blockSize);
+                }
+            }
+            out = std::move(best);
+            return true;
+        }
+    }
+
+    // --- 6. Select winning RAID-5 geometry + permutation/algorithm refinement ---
+    if (!raid5Sizes.empty()) {
+        static const raid_layout::Raid5Algorithm kAllAlgos[4] = {
+            raid_layout::Raid5Algorithm::LeftSymmetric,
+            raid_layout::Raid5Algorithm::RightSymmetric,
+            raid_layout::Raid5Algorithm::LeftAsymmetric,
+            raid_layout::Raid5Algorithm::RightAsymmetric,
+        };
+        static const raid_layout::Raid5Algorithm kLeftAlgos[2] = {
+            raid_layout::Raid5Algorithm::LeftSymmetric,
+            raid_layout::Raid5Algorithm::LeftAsymmetric,
+        };
+        static const raid_layout::Raid5Algorithm kRightAlgos[2] = {
+            raid_layout::Raid5Algorithm::RightSymmetric,
+            raid_layout::Raid5Algorithm::RightAsymmetric,
+        };
+
+        RaidGeometry best;
+        int bestFs = 0;
+        bool haveFs = false;
+
+        auto isIdentity = [](const std::vector<size_t>& ord) {
+            for (size_t i = 0; i < ord.size(); ++i)
+                if (ord[i] != i) return false;
+            return true;
+        };
+        auto algoTieRank = [](raid_layout::Raid5Algorithm a) -> int {
+            switch (a) {
+            case raid_layout::Raid5Algorithm::LeftSymmetric: return 3;
+            case raid_layout::Raid5Algorithm::LeftAsymmetric: return 2;
+            case raid_layout::Raid5Algorithm::RightSymmetric: return 1;
+            case raid_layout::Raid5Algorithm::RightAsymmetric: return 0;
+            }
+            return 0;
+        };
+
+        auto considerFs = [&](const RaidGeometry& cand, int fs) {
+            if (fs <= 0) return;
+            bool better = false;
+            if (!haveFs || fs > bestFs) {
+                better = true;
+            } else if (fs == bestFs) {
+                if (cand.blockSize > best.blockSize) {
+                    better = true;
+                } else if (cand.blockSize == best.blockSize) {
+                    if (cand.dataOffsetSectors < best.dataOffsetSectors) {
+                        better = true;
+                    } else if (cand.dataOffsetSectors == best.dataOffsetSectors) {
+                        const bool candId = isIdentity(cand.memberOrder);
+                        const bool bestId = isIdentity(best.memberOrder);
+                        if (candId != bestId) {
+                            better = candId;
+                        } else if (!candId && algoTieRank(cand.raid5Algorithm) > algoTieRank(best.raid5Algorithm)) {
+                            better = true;
+                        }
+                    }
+                }
+            }
+            if (better) {
+                best = cand;
+                best.fsConfirmed = true;
+                bestFs = fs;
+                haveFs = true;
+            }
+        };
+
+        // Pre-compute disk-head superblock scores per distinct dataOffsetSectors.
+        for (const auto& r5 : raid5Sizes) {
+            const uint64_t offBytes = r5.dataOffsetSectors * kSector;
+            std::vector<int> headScore(n, 0);
+            bool anyHead = false;
+            for (size_t d = 0; d < n; ++d) {
+                headScore[d] = diskHeadSuperblockScore(members[d], offBytes, memberSize);
+                if (headScore[d] > 0) anyHead = true;
+            }
+
+            if (n <= 6) {
+                // Full permutation search (N! <= 720); prune to permutations that place
+                // a superblock-bearing disk at logical block 0 (slot 0 for Left*, slot 1 for Right*).
+                if (anyHead) {
+                    std::vector<size_t> perm = identityOrder(n);
+                    do {
+                        const bool tryLeft = (n <= 4) || (headScore[perm[0]] > 0);
+                        const bool tryRight = (n <= 4) || (headScore[perm[1]] > 0);
+                        if (!tryLeft && !tryRight) continue;
+                        const auto ordered = applyOrder(members, perm);
+                        if (tryLeft) {
+                            for (auto algo : kLeftAlgos) {
+                                RaidGeometry cand{RaidLevel::RAID5, r5.blockSize, r5.dataOffsetSectors, r5.confidence};
+                                cand.raid5Algorithm = algo;
+                                cand.memberOrder = perm;
+                                considerFs(cand, fsSignatureScore(ordered, cand));
+                            }
+                        }
+                        if (tryRight) {
+                            for (auto algo : kRightAlgos) {
+                                RaidGeometry cand{RaidLevel::RAID5, r5.blockSize, r5.dataOffsetSectors, r5.confidence};
+                                cand.raid5Algorithm = algo;
+                                cand.memberOrder = perm;
+                                considerFs(cand, fsSignatureScore(ordered, cand));
+                            }
+                        }
+                    } while (std::next_permutation(perm.begin(), perm.end()));
+                } else if (n <= 4) {
+                    // Small N without head hit: still check FS on identity/rotations in case
+                    // MBR/GPT/partition lives in a later stripe.
+                    std::vector<size_t> perm = identityOrder(n);
+                    do {
+                        const auto ordered = applyOrder(members, perm);
+                        for (auto algo : kAllAlgos) {
+                            RaidGeometry cand{RaidLevel::RAID5, r5.blockSize, r5.dataOffsetSectors, r5.confidence};
+                            cand.raid5Algorithm = algo;
+                            cand.memberOrder = perm;
+                            considerFs(cand, fsSignatureScore(ordered, cand));
+                        }
+                    } while (std::next_permutation(perm.begin(), perm.end()));
+                }
+            } else {
+                // Analytical seed + greedy pairwise swap refinement for N > 6.
+                std::vector<std::vector<size_t>> seeds;
+                seeds.push_back(identityOrder(n));
+                for (size_t r = 1; r < n; ++r) {
+                    std::vector<size_t> rot(n);
+                    for (size_t i = 0; i < n; ++i) rot[i] = (i + r) % n;
+                    seeds.push_back(std::move(rot));
+                }
+                {
+                    auto rev = identityOrder(n);
+                    std::reverse(rev.begin(), rev.end());
+                    seeds.push_back(std::move(rev));
+                }
+                for (auto algo : kAllAlgos) {
+                    std::vector<size_t> localBest = seeds[0];
+                    int localFs = -1;
+                    for (const auto& seed : seeds) {
+                        RaidGeometry cand{RaidLevel::RAID5, r5.blockSize, r5.dataOffsetSectors, r5.confidence};
+                        cand.raid5Algorithm = algo;
+                        cand.memberOrder = seed;
+                        const int fs = fsSignatureScore(applyOrder(members, seed), cand);
+                        considerFs(cand, fs);
+                        if (fs > localFs) {
+                            localFs = fs;
+                            localBest = seed;
+                        }
+                    }
+                    bool improved = true;
+                    while (improved) {
+                        improved = false;
+                        for (size_t i = 0; i < n && !improved; ++i) {
+                            for (size_t j = i + 1; j < n; ++j) {
+                                std::swap(localBest[i], localBest[j]);
+                                RaidGeometry cand{RaidLevel::RAID5, r5.blockSize, r5.dataOffsetSectors, r5.confidence};
+                                cand.raid5Algorithm = algo;
+                                cand.memberOrder = localBest;
+                                const int fs = fsSignatureScore(applyOrder(members, localBest), cand);
+                                considerFs(cand, fs);
+                                if (fs > localFs) {
+                                    localFs = fs;
+                                    improved = true;
+                                    break;
+                                }
+                                std::swap(localBest[i], localBest[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!haveFs) {
+            // No filesystem signature landed: pick highest confidence, then largest
+            // stripe size, then smallest offset (mdadm default LeftSymmetric).
+            const Raid5SizeCand* top = &raid5Sizes[0];
+            for (const auto& c : raid5Sizes) {
+                if (c.confidence > top->confidence ||
+                    (c.confidence == top->confidence &&
+                     (c.blockSize > top->blockSize ||
+                      (c.blockSize == top->blockSize && c.dataOffsetSectors < top->dataOffsetSectors)))) {
+                    top = &c;
+                }
+            }
+            best = RaidGeometry{RaidLevel::RAID5, top->blockSize, top->dataOffsetSectors, top->confidence};
+            best.raid5Algorithm = raid_layout::Raid5Algorithm::LeftSymmetric;
+            best.memberOrder = identityOrder(n);
+            best.fsConfirmed = false;
+
+            // Vote on file-magic continuity across chunk boundaries on identity order first,
+            // so identity ties keep identity order + LeftSymmetric convention.
+            int bestSig = signatureContinuityScore(members, best);
+            for (auto algo : kAllAlgos) {
+                if (algo == best.raid5Algorithm) continue;
+                RaidGeometry t = best;
+                t.raid5Algorithm = algo;
+                const int sc = signatureContinuityScore(members, t);
+                if (sc > bestSig) {
+                    bestSig = sc;
+                    best.raid5Algorithm = algo;
+                }
+            }
+            if (bestSig <= 0 && n <= 4) {
+                std::vector<size_t> perm = identityOrder(n);
+                while (std::next_permutation(perm.begin(), perm.end())) {
+                    const auto ordered = applyOrder(members, perm);
+                    for (auto algo : kAllAlgos) {
+                        RaidGeometry t = best;
+                        t.raid5Algorithm = algo;
+                        t.memberOrder = perm;
+                        const int sc = signatureContinuityScore(ordered, t);
+                        if (sc > bestSig) {
+                            bestSig = sc;
+                            best = std::move(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (const auto& c : raid5Sizes) {
+            auto& sizes = best.parityStripeCandidates;
+            if (std::find(sizes.begin(), sizes.end(), c.blockSize) == sizes.end()) {
+                sizes.push_back(c.blockSize);
+            }
+        }
+        out = std::move(best);
+        return true;
+    }
+
+    return false;
 }
 
 bool detectRaidFromEvidencePaths(const std::vector<std::string>& paths, RaidGeometry& out) {
@@ -1481,8 +2015,16 @@ bool tryImsmGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out)
     out.confidence = 1.0;
     if (level == RaidLevel::RAID5)
         out.raid5Algorithm = raid_layout::Raid5Algorithm::LeftAsymmetric;
-    out.memberOrder.resize(members.size());
-    for (size_t i = 0; i < members.size(); ++i) out.memberOrder[i] = i;
+    if (a.diskOrd.size() != members.size()) return false;
+    std::vector<size_t> order(members.size());
+    std::vector<uint8_t> seen(members.size(), 0);
+    for (size_t i = 0; i < members.size(); ++i) {
+        const uint32_t d = a.diskOrd[i];
+        if (d >= members.size() || seen[d]) return false;
+        seen[d] = 1;
+        order[i] = static_cast<size_t>(d);
+    }
+    out.memberOrder = std::move(order);
     return true;
 }
 
@@ -1490,7 +2032,7 @@ bool parseDdfHeader(const uint8_t* buf, size_t n, DdfHeader& out) {
     out = DdfHeader{};
     if (!buf || n < 512) return false;
     if (readBe32(buf) != 0xDE11DE11u) return false;
-    if (!ddfCrcOk(buf)) return false;
+    if (!ddfCrcOk(buf, 512)) return false;
     out.primaryLba = readBe64(buf + 96);
     out.configSectionOffset = readBe32(buf + 188);
     out.configSectionLength = readBe32(buf + 192);
@@ -1503,7 +2045,7 @@ bool parseDdfVd(const uint8_t* buf, size_t n, DdfSuper& out) {
     out = DdfSuper{};
     if (!buf || n < 512) return false;
     if (readBe32(buf) != 0xEEEEEEEEu) return false;
-    if (!ddfCrcOk(buf)) return false;
+    if (!ddfCrcOk(buf, n)) return false;
     const uint16_t nmem = readBe16(buf + 64);
     const uint8_t chunkShift = buf[66];
     const uint8_t prl = buf[67];
@@ -1523,46 +2065,107 @@ bool parseDdfVd(const uint8_t* buf, size_t n, DdfSuper& out) {
     return true;
 }
 
-bool readDdfSuper(DiskReader& reader, DdfSuper& out) {
-    out = DdfSuper{};
+namespace {
+
+struct DdfMemberInfo {
+    DdfSuper super;
+    uint32_t selfPdRef = 0xFFFFFFFFu;
+    std::vector<uint32_t> vdPhysRefs;   // phys_refnum[0..numMembers-1] (0xFFFFFFFF if unset)
+    std::vector<uint64_t> vdLbaOffsets; // lba_offset[0..numMembers-1] (UINT64_MAX if unset)
+};
+
+bool readDdfMemberInfo(DiskReader& reader, DdfMemberInfo& out) {
+    out = DdfMemberInfo{};
     const uint64_t disk = reader.getDiskSize();
     if (disk < 4 * kSector || (disk % kSector) != 0) return false;
-    std::vector<uint8_t> buf(512, 0);
-    const ReadResult anchorRes = reader.readBytes(disk - kSector, 512, buf.data());
+    std::vector<uint8_t> primBuf(512, 0);
+    const ReadResult anchorRes = reader.readBytes(disk - kSector, 512, primBuf.data());
     if (!anchorRes.success || anchorRes.bytesRead < 512) return false;
     DdfHeader anchor;
-    if (!parseDdfHeader(buf.data(), 512, anchor)) return false;
+    if (!parseDdfHeader(primBuf.data(), 512, anchor)) return false;
     const uint64_t lastLba = disk / kSector - 1;
     DdfHeader primary = anchor;
     if (anchor.type != 1) {
         if (anchor.primaryLba > lastLba || anchor.primaryLba == lastLba) return false;
-        const ReadResult pRes = reader.readBytes(anchor.primaryLba * kSector, 512, buf.data());
+        const ReadResult pRes = reader.readBytes(anchor.primaryLba * kSector, 512, primBuf.data());
         if (!pRes.success || pRes.bytesRead < 512) return false;
-        if (!parseDdfHeader(buf.data(), 512, primary)) return false;
+        if (!parseDdfHeader(primBuf.data(), 512, primary)) return false;
     }
     if (primary.type != 1 && primary.type != 2) return false;
     if (primary.configSectionLength == 0 || primary.configSectionLength > 1024) return false;
+
+    // Configuration_Record_Length (@122) and Max_Primary_Element_Entries (@124) per SNIA DDF 2.0.
+    uint16_t cfgRecLen = readBe16(primBuf.data() + 122);
+    if (cfgRecLen == 0 || cfgRecLen == 0xFFFFu) cfgRecLen = 1;
+    if (cfgRecLen > 16) return false;
+    uint16_t mppe = readBe16(primBuf.data() + 124);
+    if (mppe == 0 || mppe == 0xFFFFu) mppe = (cfgRecLen == 1) ? 8u : 0u;
+
     const uint64_t cfgLba = primary.primaryLba + primary.configSectionOffset;
-    if (cfgLba > lastLba) return false;
-    const ReadResult cRes = reader.readBytes(cfgLba * kSector, 512, buf.data());
-    if (!cRes.success || cRes.bytesRead < 512) return false;
-    return parseDdfVd(buf.data(), 512, out);
+    if (cfgLba > lastLba || static_cast<uint64_t>(cfgRecLen) > lastLba - cfgLba + 1) return false;
+    const size_t vdBytes = static_cast<size_t>(cfgRecLen) * static_cast<size_t>(kSector);
+    std::vector<uint8_t> vdBuf(vdBytes, 0);
+    const ReadResult cRes = reader.readBytes(cfgLba * kSector, static_cast<uint32_t>(vdBytes), vdBuf.data());
+    if (!cRes.success || cRes.bytesRead < vdBytes) return false;
+    if (!parseDdfVd(vdBuf.data(), vdBytes, out.super)) return false;
+
+    // Extract Physical_Disk_Sequence (offset 384, 4B BE each) and Starting_LBA
+    // (offset 384 + 4*mppe, 8B BE each) per SNIA DDF 2.0 / mdadm super-ddf.c.
+    if (mppe >= out.super.numMembers &&
+        384u + static_cast<size_t>(mppe) * 12u <= vdBytes) {
+        const size_t refBase = 384u;
+        const size_t lbaBase = refBase + static_cast<size_t>(mppe) * 4u;
+        out.vdPhysRefs.resize(out.super.numMembers, 0xFFFFFFFFu);
+        out.vdLbaOffsets.resize(out.super.numMembers, UINT64_MAX);
+        for (uint32_t i = 0; i < out.super.numMembers; ++i) {
+            out.vdPhysRefs[i] = readBe32(vdBuf.data() + refBase + static_cast<size_t>(i) * 4u);
+            out.vdLbaOffsets[i] = readBe64(vdBuf.data() + lbaBase + static_cast<size_t>(i) * 8u);
+        }
+    }
+
+    // Physical Disk Data (PDD, signature 0x33333333) at primaryLba + pdd_section (@196).
+    const uint32_t pddOff = readBe32(primBuf.data() + 196);
+    const uint32_t pddLen = readBe32(primBuf.data() + 200);
+    if (pddOff != 0xFFFFFFFFu && pddLen > 0 && pddLen != 0xFFFFFFFFu && pddLen <= 1024) {
+        if (primary.primaryLba <= lastLba && pddOff <= lastLba - primary.primaryLba) {
+            uint8_t pddBuf[512]{};
+            const ReadResult dRes = reader.readBytes((primary.primaryLba + pddOff) * kSector, 512, pddBuf);
+            if (dRes.success && dRes.bytesRead >= 512 &&
+                readBe32(pddBuf) == 0x33333333u && ddfCrcOk(pddBuf, 512)) {
+                out.selfPdRef = readBe32(pddBuf + 32);
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool readDdfSuper(DiskReader& reader, DdfSuper& out) {
+    DdfMemberInfo info;
+    if (!readDdfMemberInfo(reader, info)) {
+        out = DdfSuper{};
+        return false;
+    }
+    out = info.super;
+    return true;
 }
 
 bool tryDdfGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out) {
     out = RaidGeometry{};
     if (members.size() < 2 || members.size() > 16) return false;
-    std::vector<DdfSuper> sbs;
-    sbs.reserve(members.size());
+    std::vector<DdfMemberInfo> infos;
+    infos.reserve(members.size());
     for (DiskReader* m : members) {
         if (!m) return false;
-        DdfSuper sb;
-        if (!readDdfSuper(*m, sb)) return false;
-        sbs.push_back(sb);
+        DdfMemberInfo info;
+        if (!readDdfMemberInfo(*m, info)) return false;
+        infos.push_back(std::move(info));
     }
-    const DdfSuper& a = sbs[0];
+    const DdfSuper& a = infos[0].super;
     if (a.numMembers != members.size()) return false;
-    for (const auto& s : sbs) {
+    for (const auto& info : infos) {
+        const DdfSuper& s = info.super;
         if (s.level != a.level || s.rlq != a.rlq || s.chunkSectors != a.chunkSectors ||
             s.numMembers != a.numMembers || std::memcmp(s.guid, a.guid, 24) != 0)
             return false;
@@ -1581,31 +2184,100 @@ bool tryDdfGeometry(const std::vector<DiskReader*>& members, RaidGeometry& out) 
     if (level == RaidLevel::RAID10 && (members.size() < 4 || (members.size() % 2) != 0))
         return false;
 
+    // Honor SNIA DDF RLQ algorithm for both RAID-5 and RAID-6.
     raid_layout::Raid5Algorithm r5 = raid_layout::Raid5Algorithm::LeftAsymmetric;
     if (level == RaidLevel::RAID5) {
         uint32_t kernelLayout = 0xFFFFFFFFu;
         switch (a.rlq) {
-        case 0: kernelLayout = 1; break; // DDF_RAID5_0_RESTART → RIGHT_ASYM
-        case 2: kernelLayout = 0; break; // DDF_RAID5_N_RESTART → LEFT_ASYM
-        case 3: kernelLayout = 2; break; // DDF_RAID5_N_CONTINUE → LEFT_SYM
+        case 0: kernelLayout = 1; break; // DDF_RAID5_0_RESTART -> RIGHT_ASYM
+        case 2: kernelLayout = 0; break; // DDF_RAID5_N_RESTART -> LEFT_ASYM
+        case 3: kernelLayout = 2; break; // DDF_RAID5_N_CONTINUE -> LEFT_SYM
+        default: return false;
+        }
+        r5 = raid5AlgoFromMdadmLayout(kernelLayout);
+    } else if (level == RaidLevel::RAID6) {
+        uint32_t kernelLayout = 0xFFFFFFFFu;
+        switch (a.rlq) {
+        case 0:
+        case 1: kernelLayout = 1; break; // DDF_RAID6_0_RESTART -> RIGHT_ASYM
+        case 2: kernelLayout = 0; break; // DDF_RAID6_N_RESTART -> LEFT_ASYM
+        case 3: kernelLayout = 2; break; // DDF_RAID6_N_CONTINUE -> LEFT_SYM
         default: return false;
         }
         r5 = raid5AlgoFromMdadmLayout(kernelLayout);
     }
 
-    const uint64_t memberSize = members[0]->getDiskSize();
+    // Honor VD member ordering when Physical_Disk_Sequence and per-disk PDD references exist.
+    std::vector<size_t> order(members.size());
+    bool haveVdRefs = (infos[0].vdPhysRefs.size() == members.size());
+    if (haveVdRefs) {
+        for (uint32_t ref : infos[0].vdPhysRefs) {
+            if (ref == 0xFFFFFFFFu) {
+                haveVdRefs = false;
+                break;
+            }
+        }
+    }
+    bool allHaveSelfRef = true;
+    for (const auto& info : infos) {
+        if (info.selfPdRef == 0xFFFFFFFFu) {
+            allHaveSelfRef = false;
+            break;
+        }
+    }
+    if (haveVdRefs && allHaveSelfRef) {
+        std::vector<uint8_t> used(members.size(), 0);
+        for (size_t slot = 0; slot < members.size(); ++slot) {
+            const uint32_t wantRef = infos[0].vdPhysRefs[slot];
+            size_t found = members.size();
+            for (size_t m = 0; m < members.size(); ++m) {
+                if (infos[m].selfPdRef == wantRef) {
+                    found = m;
+                    break;
+                }
+            }
+            if (found >= members.size() || used[found]) return false;
+            used[found] = 1;
+            order[slot] = found;
+        }
+    } else {
+        for (size_t i = 0; i < members.size(); ++i) order[i] = i;
+    }
+
+    // Honor Starting_LBA from VDCR lba_offset[] when populated (!= UINT64_MAX).
+    uint64_t startingLba = 0;
+    if (infos[0].vdLbaOffsets.size() == members.size()) {
+        bool haveLba = false;
+        for (size_t slot = 0; slot < members.size(); ++slot) {
+            const uint64_t lba = infos[0].vdLbaOffsets[slot];
+            if (lba == UINT64_MAX) continue;
+            if (!haveLba) {
+                startingLba = lba;
+                haveLba = true;
+            } else if (lba != startingLba) {
+                return false;
+            }
+        }
+    }
+
+    if (startingLba > UINT64_MAX / kSector) return false;
+    const uint64_t offBytes = startingLba * kSector;
+    uint64_t minMemberSize = UINT64_MAX;
+    for (DiskReader* m : members) {
+        minMemberSize = std::min<uint64_t>(minMemberSize, m->getDiskSize());
+    }
     const size_t stripe = static_cast<size_t>(a.chunkSectors) * static_cast<size_t>(kSector);
+    if (offBytes >= minMemberSize) return false;
     if (level != RaidLevel::RAID1) {
-        if (stripe == 0 || stripe > memberSize) return false;
+        if (stripe == 0 || stripe > minMemberSize - offBytes) return false;
     }
 
     out.level = level;
     out.blockSize = (level == RaidLevel::RAID1) ? 0 : stripe;
-    out.dataOffsetSectors = 0;
+    out.dataOffsetSectors = startingLba;
     out.confidence = 1.0;
-    if (level == RaidLevel::RAID5) out.raid5Algorithm = r5;
-    out.memberOrder.resize(members.size());
-    for (size_t i = 0; i < members.size(); ++i) out.memberOrder[i] = i;
+    if (level == RaidLevel::RAID5 || level == RaidLevel::RAID6) out.raid5Algorithm = r5;
+    out.memberOrder = std::move(order);
     return true;
 }
 

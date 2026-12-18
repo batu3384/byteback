@@ -49,9 +49,12 @@ uint32_t raid6DataDisk(uint64_t stripeIndex, uint32_t blockInStripe, uint32_t nu
     return blockInStripe >= m.pDisk ? blockInStripe + 2 : blockInStripe; // D D P Q D
 }
 
-uint32_t raid6QSlot(uint64_t stripeIndex, uint32_t disk, uint32_t numDisks, Raid5Algorithm algo) {
-    if (numDisks < 3) return 0;
+uint32_t raid6QSlot(uint64_t stripeIndex, uint32_t disk, uint32_t numDisks,
+                    Raid5Algorithm algo, bool ddfLayout) {
+    if (numDisks < 3 || disk >= numDisks) return 0;
     const Raid6Map m = raid6Disks(stripeIndex, numDisks, algo);
+    if (disk == m.pDisk || disk == m.qDisk) return 0; // P/Q disk: no data slot
+    if (ddfLayout) return disk; // SNIA DDF: Q = XOR_{i != P,Q} 2^i * D_i
     const uint32_t d0 = m.qDisk == numDisks - 1 ? 0 : m.qDisk + 1;
     uint32_t slot = 0;
     for (uint32_t k = 0, i = d0; k < numDisks; ++k, i = (i + 1) % numDisks) {
@@ -59,7 +62,7 @@ uint32_t raid6QSlot(uint64_t stripeIndex, uint32_t disk, uint32_t numDisks, Raid
         if (i == disk) return slot;
         ++slot;
     }
-    return 0; // P/Q disk: no data slot
+    return 0;
 }
 
 uint32_t raid10Pair(uint64_t blockIndex, uint32_t numDisks) {
