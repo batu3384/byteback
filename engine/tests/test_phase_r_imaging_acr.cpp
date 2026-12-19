@@ -2,6 +2,7 @@
 
 #include "byteback_api.h"
 #include "byteback_io.h"
+#include "../src/api/api_common.h"
 #include "carver/structural_parsers.h"
 #include "carver/video_reconstructor.h"
 #include "imager/thermal_guard.h"
@@ -11,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -246,4 +248,146 @@ TEST(PhaseRImagingAcr, AcrCameraProfilesInsta360TrailerAndMoovlessFragmentedVide
     const size_t beforeTrailer = movie.size();
     ASSERT_TRUE(preserveInsta360Trailer(instaTail.data(), instaTail.size(), movie));
     EXPECT_GT(movie.size(), beforeTrailer);
+}
+
+namespace byteback::api {
+int parsePhysicalDriveIndexFromPath(const std::string& drivePath);
+} // namespace byteback::api
+
+TEST(PhaseRImagingAcr, PhysicalDriveIndexParsingAndRuntimeImagePolicyGuards) {
+    // 1. Physical drive index parser handles BOTH bare numeric resolveSource output
+    //    ("0", "1", ...) AND "\\.\PhysicalDriveN" / "\\?\PhysicalDriveN" spellings.
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("0"), 0);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("1"), 1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("12"), 12);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("\\\\.\\PhysicalDrive0"), 0);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("\\\\?\\PhysicalDrive3"), 3);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("\\\\.\\physicaldrive7"), 7);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath(""), -1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("-1"), -1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("image"), -1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("raid"), -1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("\\\\.\\PhysicalDrive0abc"), -1);
+    EXPECT_EQ(byteback::api::parsePhysicalDriveIndexFromPath("abc"), -1);
+
+    // 2. POSIX destination policy guard coverage.
+#ifndef _WIN32
+    using byteback::api::destPolicyViolation;
+    EXPECT_NE(destPolicyViolation("/etc"), nullptr);
+    EXPECT_NE(destPolicyViolation("/etc/cron.d/job"), nullptr);
+    EXPECT_NE(destPolicyViolation("/private/etc/hosts"), nullptr);
+    EXPECT_NE(destPolicyViolation("/usr/local/bin"), nullptr);
+    EXPECT_NE(destPolicyViolation("/bin/sh"), nullptr);
+    EXPECT_NE(destPolicyViolation("/sbin/init"), nullptr);
+    EXPECT_NE(destPolicyViolation("/boot/grub"), nullptr);
+    EXPECT_NE(destPolicyViolation("/lib/modules"), nullptr);
+    EXPECT_NE(destPolicyViolation("/lib64/ld.so"), nullptr);
+    EXPECT_NE(destPolicyViolation("/sys/block"), nullptr);
+    EXPECT_NE(destPolicyViolation("/proc/self"), nullptr);
+    EXPECT_NE(destPolicyViolation("/dev/sda"), nullptr);
+    EXPECT_NE(destPolicyViolation("/System/Library"), nullptr);
+    EXPECT_NE(destPolicyViolation("/Library/Preferences"), nullptr);
+    EXPECT_NE(destPolicyViolation("/Applications/App.app"), nullptr);
+    EXPECT_NE(destPolicyViolation("/home/alice/.config/autostart"), nullptr);
+    EXPECT_NE(destPolicyViolation("/home/alice/.config/autostart/evil.desktop"), nullptr);
+    EXPECT_NE(destPolicyViolation("/Users/alice/Library/LaunchAgents/a.plist"), nullptr);
+    EXPECT_NE(destPolicyViolation("/Library/LaunchDaemons/b.plist"), nullptr);
+    EXPECT_NE(destPolicyViolation("/home/alice/.ssh"), nullptr);
+    EXPECT_NE(destPolicyViolation("/home/alice/.ssh/authorized_keys"), nullptr);
+    // Allowed paths & boundary checks (no false-positive prefix matches).
+    EXPECT_EQ(destPolicyViolation("/tmp/out"), nullptr);
+    EXPECT_EQ(destPolicyViolation("/home/alice/recovered"), nullptr);
+    EXPECT_EQ(destPolicyViolation("/etcetera/out"), nullptr);
+    EXPECT_EQ(destPolicyViolation("/home/alice/.ssh_backup/file"), nullptr);
+#endif
+
+    // 3. bb_scan_set_runtime_image policy validation & live scan wiring.
+    const auto dir = tempTestDir("rt_policy");
+    const auto srcPath = dir / "evidence.raw";
+    const auto dbPath = dir / "scan.db";
+    const auto cachePath = dir / "runtime_cache.dd";
+
+    std::vector<uint8_t> raw(128u * 1024u, 0);
+    {
+        std::ofstream out(srcPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+
+    bb_scan_options opts{};
+    const std::string srcStr = srcPath.string();
+    const std::string dbStr = dbPath.string();
+    opts.source_id = srcStr.c_str();
+    opts.deep = 0;
+    opts.db_path = dbStr.c_str();
+    bb_scan_session* sess = bb_scan_create(&opts);
+    ASSERT_NE(sess, nullptr) << bb_last_error();
+
+    EXPECT_EQ(bb_scan_set_runtime_image(nullptr, cachePath.string().c_str()), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, "   "), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, "\\\\server\\share\\cache.dd"), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, "\\\\?\\UNC\\server\\share\\cache.dd"), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, "relative_no_parent.dd"), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, (dir / "missing_subdir" / "cache.dd").string().c_str()), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, dir.string().c_str()), -1);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, srcStr.c_str()), -1);
+
+#ifdef _WIN32
+    {
+        const char* sysRootEnv = std::getenv("SystemRoot");
+        const std::string sysRoot = (sysRootEnv && sysRootEnv[0]) ? std::string(sysRootEnv) : std::string("C:\\Windows");
+        EXPECT_EQ(bb_scan_set_runtime_image(sess, (sysRoot + "\\bb_rt_blocked.dd").c_str()), -1);
+    }
+#else
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, "/etc/bb_rt_blocked.dd"), -1);
+#endif
+
+    // NULL / "" disables cleanly per header contract.
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, nullptr), 0);
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, ""), 0);
+
+    // Valid destination for an evidence-image scan succeeds and wires RuntimeImageVolume on start!
+    ASSERT_EQ(bb_scan_set_runtime_image(sess, cachePath.string().c_str()), 0) << bb_last_error();
+    std::atomic<bool> done{false};
+    auto onEv = [](bb_scan_event_kind k, const char*, void* u) {
+        if (k == BB_SCAN_EVENT_COMPLETED || k == BB_SCAN_EVENT_STOPPED || k == BB_SCAN_EVENT_FAILED) {
+            static_cast<std::atomic<bool>*>(u)->store(true);
+        }
+    };
+    ASSERT_EQ(bb_scan_start(sess, nullptr, nullptr, onEv, &done), 0) << bb_last_error();
+    for (int i = 0; i < 400 && !done.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(done.load());
+    EXPECT_EQ(bb_scan_set_runtime_image(sess, cachePath.string().c_str()), -1);
+    bb_scan_destroy(sess);
+
+    // RuntimeImageVolume was genuinely mounted by ScanCoordinator and populated the cache + maps.
+    EXPECT_TRUE(std::filesystem::exists(cachePath));
+    EXPECT_TRUE(std::filesystem::exists(cachePath.string() + ".rtmap"));
+    EXPECT_TRUE(std::filesystem::exists(cachePath.string() + ".map"));
+
+    // 4. Physical-drive scan rejects runtime cache located on the scanned evidence disk (fail-closed).
+    {
+        const auto physDbPath = dir / "phys_scan.db";
+        const std::string physDbStr = physDbPath.string();
+        std::string physSourceId = "\\\\.\\PhysicalDrive0";
+#ifdef _WIN32
+        const std::string canonDir = byteback::api::canonicalizeExistingDir(dir.string());
+        const auto disks = byteback::api::destDiskNumbers(canonDir);
+        if (disks && !disks->empty()) {
+            physSourceId = "\\\\.\\PhysicalDrive" + std::to_string((*disks)[0]);
+        }
+#endif
+        bb_scan_options physOpts{};
+        physOpts.source_id = physSourceId.c_str();
+        physOpts.deep = 0;
+        physOpts.db_path = physDbStr.c_str();
+        bb_scan_session* physSess = bb_scan_create(&physOpts);
+        ASSERT_NE(physSess, nullptr) << bb_last_error();
+        EXPECT_EQ(bb_scan_set_runtime_image(physSess, (dir / "on_evidence.dd").string().c_str()), -1);
+        bb_scan_destroy(physSess);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

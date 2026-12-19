@@ -469,7 +469,7 @@ bool parsePhysicalDriveTarget(const std::string& path, int& outDiskNum) {
 #ifdef _WIN32
 struct LockedVolumeGuard {
     std::vector<HANDLE> handles;
-    ~LockedVolumeGuard() {
+    void unlockAll() {
         for (HANDLE h : handles) {
             if (h != INVALID_HANDLE_VALUE) {
                 DWORD br = 0;
@@ -477,41 +477,87 @@ struct LockedVolumeGuard {
                 CloseHandle(h);
             }
         }
+        handles.clear();
     }
-    void lockAndDismountForDisk(DWORD diskNumber) {
+    ~LockedVolumeGuard() {
+        unlockAll();
+    }
+    bool lockAndDismountForDisk(DWORD diskNumber) {
         wchar_t volName[MAX_PATH]{};
         HANDLE findH = FindFirstVolumeW(volName, MAX_PATH);
-        if (findH == INVALID_HANDLE_VALUE) return;
+        if (findH == INVALID_HANDLE_VALUE) return true;
         do {
             size_t len = wcslen(volName);
             if (len > 0 && volName[len - 1] == L'\\') volName[len - 1] = L'\0';
+            HANDLE qh = CreateFileW(volName, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+            if (qh == INVALID_HANDLE_VALUE) continue;
+            bool onTarget = false;
+            std::vector<uint8_t> extBuf(sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT), 0);
+            DWORD br = 0;
+            for (;;) {
+                auto* vde = reinterpret_cast<VOLUME_DISK_EXTENTS*>(extBuf.data());
+                if (DeviceIoControl(qh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
+                                    vde, static_cast<DWORD>(extBuf.size()), &br, nullptr)) {
+                    for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
+                        if (vde->Extents[i].DiskNumber == diskNumber) {
+                            onTarget = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (GetLastError() != ERROR_MORE_DATA ||
+                    extBuf.size() > sizeof(VOLUME_DISK_EXTENTS) + 256 * sizeof(DISK_EXTENT)) {
+                    break;
+                }
+                extBuf.resize(extBuf.size() + 16 * sizeof(DISK_EXTENT), 0);
+            }
+            CloseHandle(qh);
+            if (!onTarget) continue;
+
             HANDLE vh = CreateFileW(volName, GENERIC_READ | GENERIC_WRITE,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                     OPEN_EXISTING, 0, nullptr);
-            if (vh == INVALID_HANDLE_VALUE) continue;
-            uint8_t extBuf[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]{};
-            DWORD br = 0;
-            bool onTarget = false;
-            if (DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
-                                extBuf, sizeof(extBuf), &br, nullptr)) {
-                const auto* vde = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(extBuf);
-                for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
-                    if (vde->Extents[i].DiskNumber == diskNumber) {
-                        onTarget = true;
-                        break;
-                    }
-                }
+            if (vh == INVALID_HANDLE_VALUE) {
+                FindVolumeClose(findH);
+                unlockAll();
+                return false;
             }
-            if (onTarget) {
+            bool lockedOk = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
                 DWORD dummy = 0;
-                DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
-                DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
-                handles.push_back(vh);
-            } else {
+                if (DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                    lockedOk = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            if (!lockedOk) {
                 CloseHandle(vh);
+                FindVolumeClose(findH);
+                unlockAll();
+                return false;
+            }
+            handles.push_back(vh);
+            bool dismountedOk = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                DWORD dummy = 0;
+                if (DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                    dismountedOk = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            if (!dismountedOk) {
+                FindVolumeClose(findH);
+                unlockAll();
+                return false;
             }
         } while (FindNextVolumeW(findH, volName, MAX_PATH));
         FindVolumeClose(findH);
+        return true;
     }
 };
 #endif
@@ -638,7 +684,10 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
     if (format == ImageFormat::Raw && parsePhysicalDriveTarget(destPath, rawTargetDiskNum)) {
 #ifdef _WIN32
         LockedVolumeGuard volGuard;
-        volGuard.lockAndDismountForDisk(static_cast<DWORD>(rawTargetDiskNum));
+        if (!volGuard.lockAndDismountForDisk(static_cast<DWORD>(rawTargetDiskNum))) {
+            fail();
+            return;
+        }
         const std::wstring wideDest = utf8Path(destPath).wstring();
         HANDLE dstH = CreateFileW(
             wideDest.c_str(), GENERIC_WRITE | GENERIC_READ,
@@ -648,10 +697,42 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
             fail();
             return;
         }
+        // Query destination physical drive sector geometry so FILE_FLAG_NO_BUFFERING
+        // writes satisfy destination alignment (including 512B -> 4Kn clones).
+        uint32_t dstSectorSize = sectorSize;
+        uint64_t dstDiskSize = 0;
+        {
+            DISK_GEOMETRY_EX geom{};
+            DWORD br = 0;
+            if (DeviceIoControl(dstH, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0,
+                                &geom, sizeof(geom), &br, nullptr)) {
+                const uint32_t bps = geom.Geometry.BytesPerSector;
+                if (bps >= 512u && (bps & (bps - 1u)) == 0u) {
+                    dstSectorSize = bps;
+                }
+                if (geom.DiskSize.QuadPart > 0) {
+                    dstDiskSize = static_cast<uint64_t>(geom.DiskSize.QuadPart);
+                }
+            }
+        }
+        const uint32_t writeAlign = std::max<uint32_t>(sectorSize, dstSectorSize);
+        const uint64_t srcTotalBytes = totalSectors * static_cast<uint64_t>(sectorSize);
+        const uint64_t paddedTotalBytes =
+            (srcTotalBytes == 0)
+                ? 0ull
+                : (((srcTotalBytes + writeAlign - 1ull) / writeAlign) * writeAlign);
+        if (dstDiskSize > 0 && dstDiskSize < paddedTotalBytes) {
+            CloseHandle(dstH);
+            fail();
+            return;
+        }
+        const uint32_t sectorsPerAlign = std::max<uint32_t>(1u, writeAlign / sectorSize);
         uint32_t cs = (4u * 1024u * 1024u) / sectorSize;
         if (chunkSectorsOverride_ != 0) cs = chunkSectorsOverride_;
         if (cs == 0) cs = 1;
-        const size_t allocBytes = static_cast<size_t>(cs) * sectorSize;
+        cs = ((cs + sectorsPerAlign - 1u) / sectorsPerAlign) * sectorsPerAlign;
+        const size_t allocBytes =
+            ((static_cast<size_t>(cs) * sectorSize + writeAlign - 1u) / writeAlign) * writeAlign;
         auto* alignedBuf = static_cast<uint8_t*>(
             VirtualAlloc(nullptr, allocBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!alignedBuf) {
@@ -696,8 +777,13 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
                 }
             }
             if (!isRunning_) break;
+            const uint32_t writeBytes = static_cast<uint32_t>(
+                ((static_cast<uint64_t>(nBytes) + writeAlign - 1ull) / writeAlign) * writeAlign);
+            if (writeBytes > nBytes) {
+                std::memset(alignedBuf + nBytes, 0, writeBytes - nBytes);
+            }
             DWORD written = 0;
-            if (!WriteFile(dstH, alignedBuf, nBytes, &written, nullptr) || written != nBytes) {
+            if (!WriteFile(dstH, alignedBuf, writeBytes, &written, nullptr) || written != writeBytes) {
                 writeOk = false;
                 break;
             }
@@ -707,6 +793,8 @@ void DiskImager::imagingRun(DiskReader& reader, const std::string& destPath, Pro
             if (onProgress && sector < totalSectors) onProgress(sector, totalSectors);
         }
         FlushFileBuffers(dstH);
+        DWORD propDummy = 0;
+        DeviceIoControl(dstH, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &propDummy, nullptr);
         VirtualFree(alignedBuf, 0, MEM_RELEASE);
         CloseHandle(dstH);
         if (!writeOk) { fail(); return; }

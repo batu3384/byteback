@@ -15,6 +15,10 @@
 
 namespace byteback {
 
+namespace crypto {
+struct XtsCipherContext;
+} // namespace crypto
+
 class VirtualRaid;
 class EwfReader;
 class ByteSource;
@@ -255,6 +259,7 @@ public:
         }
         c->setReadTimeoutMs(readTimeoutMs());
         c->copyXtsFvekFrom(*this);
+        c->setXtsDecryptEnd(xtsDecryptEndBytes());
         return c;
     }
 
@@ -399,9 +404,13 @@ public:
     bool setXtsFvek128(const uint8_t* key32, size_t n);
     bool setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCipherMode mode);
     void setXtsDecryptFrom(uint64_t byteOffset);
+    void setXtsDecryptEnd(uint64_t endBytes);
+    void setXtsBounds(uint64_t startBytes, uint64_t endBytes);
+    void setXtsRange(uint64_t startBytes, uint64_t endBytes);
     void setXtsUnitBytes(uint32_t unitBytes);
     void setXtsTweakUnitBytes(uint32_t unitBytes);
     uint64_t xtsDecryptFromBytes() const;
+    uint64_t xtsDecryptEndBytes() const;
     void clearXtsFvek();
     bool hasXtsFvek() const;
     size_t xtsFvekBytes() const;
@@ -494,6 +503,8 @@ private:
     uint32_t xtsTweakUnitBytes_ = 0; // 0 = same as data unit; LUKS2 plain64 uses 512
     uint64_t volumeOverlayStart_ = 0;
     std::vector<uint8_t> volumeOverlayData_;
+    uint64_t xtsEndBytes_ = 0; // 0 = unbounded to end of volume
+    std::shared_ptr<crypto::XtsCipherContext> xtsCtx_;
 
     void maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8_t* buffer);
 };

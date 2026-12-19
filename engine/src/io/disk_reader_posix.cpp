@@ -2,9 +2,11 @@
 // ponytail: minimal POSIX disk reader — memory + file/EWF backends; no PhysicalDrive yet.
 #include "byteback_io.h"
 #include "io/sector_mutation.h"
+#include "io/io_error_policy.h"
 #include "imager/ewf_reader.h"
 #include "io/byte_source.h"
 #include "io/vhd_source.h"
+#include "io/aff4_source.h"
 #include "crypto/byteback_aes.h"
 #include "fs/virtual_raid.h" // CA-056: raidBackend_->capacity() needs the complete type
 
@@ -18,12 +20,14 @@
 #include <exception>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 #ifdef __linux__
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <linux/fs.h> // BLKGETSIZE64, BLKSSZGET
+#include <scsi/sg.h>  // SG_IO, sg_io_hdr_t
 #elif defined(__APPLE__)
 #include <dirent.h>
 #include <sys/stat.h>
@@ -37,11 +41,97 @@ namespace byteback {
 // noteBadRead and mergeBadSectorTelemetryFrom).
 static constexpr size_t kMaxBadSamples = 4096;
 
+namespace {
+
+struct PosixReaderState {
+    bool directIo = false;
+    bool sgIoUnsupported = false;
+    io_policy::AlignedBounceBuffer bounce;
+};
+
+std::atomic<bool> gPosixStateRegistryAlive{true};
+
+struct PosixStateRegistry {
+    std::mutex mu;
+    std::unordered_map<const DiskReader*, std::shared_ptr<PosixReaderState>> map;
+    ~PosixStateRegistry() {
+        gPosixStateRegistryAlive.store(false, std::memory_order_release);
+    }
+};
+
+PosixStateRegistry& posixStateRegistry() {
+    static PosixStateRegistry reg;
+    return reg;
+}
+
+std::shared_ptr<PosixReaderState> getOrCreatePosixState(const DiskReader* self) {
+    if (!gPosixStateRegistryAlive.load(std::memory_order_acquire)) {
+        return std::make_shared<PosixReaderState>();
+    }
+    auto& reg = posixStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto& slot = reg.map[self];
+    if (!slot) slot = std::make_shared<PosixReaderState>();
+    return slot;
+}
+
+std::shared_ptr<PosixReaderState> findPosixState(const DiskReader* self) {
+    if (!gPosixStateRegistryAlive.load(std::memory_order_acquire)) return nullptr;
+    auto& reg = posixStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto it = reg.map.find(self);
+    return (it == reg.map.end()) ? nullptr : it->second;
+}
+
+void erasePosixState(const DiskReader* self) {
+    if (!gPosixStateRegistryAlive.load(std::memory_order_acquire)) return;
+    auto& reg = posixStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    reg.map.erase(self);
+}
+
+int openBlockFdDirect(const std::string& path, bool& directOut) {
+    directOut = false;
+#if defined(__linux__) && defined(O_DIRECT)
+    const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        directOut = true;
+        return fd;
+    }
+    if (errno == EINVAL) {
+        return open(path.c_str(), O_RDONLY);
+    }
+    return -1;
+#else
+    return open(path.c_str(), O_RDONLY);
+#endif
+}
+
+#ifdef __linux__
+void parsePosixScsiSense(const uint8_t sense[32], uint8_t& senseKeyOut, uint8_t& ascOut) {
+    senseKeyOut = 0;
+    ascOut = 0;
+    const uint8_t resp = sense[0] & 0x7Fu;
+    if (resp == 0x70u || resp == 0x71u) {
+        senseKeyOut = sense[2] & 0x0Fu;
+        ascOut = sense[12];
+    } else if (resp == 0x72u || resp == 0x73u) {
+        senseKeyOut = sense[1] & 0x0Fu;
+        ascOut = sense[2];
+    }
+}
+#endif
+
+} // namespace
+
 DiskReader::DiskReader()
     : handle_(reinterpret_cast<void*>(-1)), diskSize_(0), sectorSize_(512), currentDriveIndex_(-1),
       shareWrite_(false) {}
 
-DiskReader::~DiskReader() { closeDrive(); }
+DiskReader::~DiskReader() {
+    closeDrive();
+    erasePosixState(this);
+}
 
 namespace {
 
@@ -170,7 +260,8 @@ bool DiskReader::openDrive(int index) {
     const auto names = listBlockDeviceNames();
     if (index < 0 || static_cast<size_t>(index) >= names.size()) return false;
     const std::string dev = "/dev/" + names[static_cast<size_t>(index)];
-    const int fd = open(dev.c_str(), O_RDONLY);
+    bool directIo = false;
+    const int fd = openBlockFdDirect(dev, directIo);
     if (fd < 0) return false;
     uint64_t sz = 0;
     uint32_t ss = 512;
@@ -183,6 +274,9 @@ bool DiskReader::openDrive(int index) {
     sectorSize_ = isMutatedSectorSize(ss) ? 512 : ss;
     diskSize_ = mutatedLogicalSize(sz, ss);
     currentDriveIndex_ = index;
+    auto state = getOrCreatePosixState(this);
+    state->directIo = directIo;
+    state->sgIoUnsupported = false;
     return true;
 }
 
@@ -191,7 +285,8 @@ bool DiskReader::openVolumePath(const std::string& path) {
     if (path.compare(0, 5, "/dev/") != 0) return false;
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
-    const int fd = open(path.c_str(), O_RDONLY);
+    bool directIo = false;
+    const int fd = openBlockFdDirect(path, directIo);
     if (fd < 0) return false;
     uint64_t sz = 0;
     uint32_t ss = 512;
@@ -205,6 +300,9 @@ bool DiskReader::openVolumePath(const std::string& path) {
     diskSize_ = mutatedLogicalSize(sz, ss);
     currentDriveIndex_ = -1;
     volumePath_ = path;
+    auto state = getOrCreatePosixState(this);
+    state->directIo = directIo;
+    state->sgIoUnsupported = false;
     return true;
 }
 
@@ -217,6 +315,11 @@ void DiskReader::closeDriveUnlocked() {
     if (handle_ != reinterpret_cast<void*>(-1)) {
         close(static_cast<int>(reinterpret_cast<intptr_t>(handle_)));
         handle_ = reinterpret_cast<void*>(-1);
+    }
+    if (auto state = findPosixState(this)) {
+        state->directIo = false;
+        state->sgIoUnsupported = false;
+        state->bounce.reset();
     }
     diskSize_ = 0;
     physicalSectorSize_ = 0;
@@ -243,6 +346,11 @@ void DiskReader::closeDriveUnlocked() {
     volatile uint8_t* vp = apfsVek_;
     for (size_t i = 0; i < sizeof(apfsVek_); ++i) vp[i] = 0;
     apfsVekSet_ = false;
+    if (!zfsSecret_.empty()) {
+        volatile char* zp = &zfsSecret_[0];
+        for (size_t i = 0; i < zfsSecret_.size(); ++i) zp[i] = 0;
+        zfsSecret_.clear();
+    }
     volumeOverlayStart_ = 0;
     volumeOverlayData_.clear();
 }
@@ -343,13 +451,14 @@ bool DiskReader::attachVhdMemory(std::vector<uint8_t> image, std::string* errOut
 
 bool DiskReader::attachVhdFile(const std::string& path, std::string* errOut) {
     std::string streamErr;
-    if (auto src = openVirtualDiskByteSource(path, streamErr)) {
+    uint32_t detectedSectorSize = 512;
+    if (auto src = openVirtualDiskByteSource(path, streamErr, &detectedSectorSize)) {
         std::lock_guard<std::mutex> lock(ioMutex_);
         closeDriveUnlocked();
         rawBackend_ = std::move(src);
         rawBackendIsHttp_ = false;
         rawBackendIsVhd_ = true;
-        sectorSize_ = 512;
+        sectorSize_ = (detectedSectorSize == 4096u) ? 4096u : 512u;
         diskSize_ = rawBackend_->size();
         rawFilePath_ = path;
         return true;
@@ -372,14 +481,24 @@ bool DiskReader::attachRawFile(const std::string& path, std::string* errOut) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     closeDriveUnlocked();
     std::string err;
-    auto src = openFileByteSource(path, err);
+    std::unique_ptr<ByteSource> src;
+    const bool isAff4Ext = path.size() >= 5 &&
+                           (path.compare(path.size() - 5, 5, ".aff4") == 0 ||
+                            path.compare(path.size() - 5, 5, ".AFF4") == 0);
+    if (isAff4Ext) {
+        src = aff4::openAff4ByteSource(path, err);
+    } else {
+        src = openFileByteSource(path, err);
+    }
     if (!src) {
         if (errOut) *errOut = err;
         return false;
     }
     rawBackend_ = std::move(src);
+    rawBackendIsHttp_ = false;
     sectorSize_ = 512;
     diskSize_ = rawBackend_->size();
+    currentDriveIndex_ = -1;
     rawFilePath_ = path; // A2: clone() re-opens this path
     return true;
 }
@@ -407,6 +526,8 @@ bool DiskReader::setXtsFvek(const uint8_t* key, size_t keyBytes) {
     if (!key || (keyBytes != 32 && keyBytes != 64)) {
         xtsKeyLen_ = 0;
         cipherMode_ = DiskCipherMode::Xts;
+        volatile uint8_t* p = xtsKey_;
+        for (size_t i = 0; i < sizeof(xtsKey_); ++i) p[i] = 0;
         return false;
     }
     std::memcpy(xtsKey_, key, keyBytes);
@@ -513,6 +634,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     bool vekSet = false;
     uint64_t ovStart = 0;
     std::vector<uint8_t> ovData;
+    std::string zfsSec;
     {
         std::lock_guard<std::mutex> lock(src.ioMutex_);
         len = src.xtsKeyLen_;
@@ -527,6 +649,7 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
         if (vekSet) std::memcpy(vek, src.apfsVek_, 32);
         ovStart = src.volumeOverlayStart_;
         ovData = src.volumeOverlayData_;
+        zfsSec = src.zfsSecret_;
     }
     if (len == 16 || len == 32 || len == 64 || len == 128 || len == 192) {
         setBitLockerFvek(key, len, mode);
@@ -541,6 +664,14 @@ void DiskReader::copyXtsFvekFrom(const DiskReader& src) {
     // parity with disk_reader_win.cpp: the FileVault2 VEK rides along so
     // recovery/preview/content-search readers decrypt with the session key.
     if (vekSet) setApfsVek(vek); else clearApfsVek();
+    if (!zfsSec.empty()) {
+        setZfsSecret(zfsSec);
+        volatile char* zp = &zfsSec[0];
+        for (size_t i = 0; i < zfsSec.size(); ++i) zp[i] = 0;
+        zfsSec.clear();
+    } else {
+        clearZfsSecret();
+    }
     volatile uint8_t* p = key;
     for (size_t i = 0; i < sizeof(key); ++i) p[i] = 0;
     volatile uint8_t* q = vek;
@@ -684,6 +815,10 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         }
     }
     if (handle_ != reinterpret_cast<void*>(-1)) {
+        if (sizeBytes == 0) {
+            result.success = true;
+            return result;
+        }
         if (offsetBytes > diskSize_ || sizeBytes > diskSize_ - offsetBytes) {
             result.error = "read past end of drive";
             noteBadRead(offsetBytes, sizeBytes);
@@ -692,8 +827,6 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
         const bool mutateSectors = sectorSize_ == 512 && isMutatedSectorSize(physicalSectorSize_);
         uint64_t deviceOffset = offsetBytes;
         uint64_t deviceReadSize = sizeBytes;
-        std::vector<uint8_t> mutationScratch;
-        uint8_t* deviceBuffer = buffer;
         if (mutateSectors) {
             MutatedSectorReadPlan plan;
             if (!planMutatedSectorRead(offsetBytes, sizeBytes, physicalSectorSize_, plan) ||
@@ -705,44 +838,264 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
                 result.success = true;
                 return result;
             }
-            mutationScratch.resize(static_cast<size_t>(plan.physicalSize));
             deviceOffset = plan.physicalOffset;
             deviceReadSize = plan.physicalSize;
-            deviceBuffer = mutationScratch.data();
         }
 
         const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle_));
-        uint64_t done = 0;
-        while (done < deviceReadSize) {
-            const ssize_t n = pread(fd, deviceBuffer + done,
-                                    static_cast<size_t>(deviceReadSize - done),
-                                    static_cast<off_t>(deviceOffset + done));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                result.error = std::string("drive read failed: ") + std::strerror(errno);
-                if (mutateSectors) noteBadRead(offsetBytes, sizeBytes);
-                else noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
-                return result;
+        auto state = getOrCreatePosixState(this);
+        const auto policy = io_policy::getIoErrorPolicy();
+        constexpr uint32_t kMaxBounceChunk = 4u * 1024u * 1024u;
+
+#ifdef __linux__
+        enum class SgIoAttemptStatus {
+            SkippedOrUnsupported,
+            Succeeded,
+            Failed
+        };
+
+        // SG_IO READ(16) uses raw disk LBA 0 (not partition-relative LBA), so it
+        // is strictly restricted to whole-disk handles (currentDriveIndex_ >= 0).
+        const bool sgIoEligibleBase =
+            (readTimeoutMs_ > 0u) &&
+            (currentDriveIndex_ >= 0) &&
+            !mutateSectors &&
+            (sectorSize_ == 512u || sectorSize_ == 4096u) &&
+            (sizeBytes <= 1024u * 1024u) &&
+            ((sizeBytes / sectorSize_) > 0u && (sizeBytes / sectorSize_) <= 2048u);
+
+        auto trySgIoRead16 = [&](int& errCodeOut) -> SgIoAttemptStatus {
+            errCodeOut = 0;
+            if (!sgIoEligibleBase || state->sgIoUnsupported) {
+                return SgIoAttemptStatus::SkippedOrUnsupported;
             }
-            if (n == 0) {
-                result.error = "drive read returned eof early";
-                if (mutateSectors) noteBadRead(offsetBytes, sizeBytes);
-                else noteBadRead(offsetBytes + done, sizeBytes - static_cast<uint32_t>(done));
-                return result;
+            if (!state->bounce.ensureCapacity(sizeBytes)) {
+                errCodeOut = ENOMEM;
+                return SgIoAttemptStatus::Failed;
             }
-            done += static_cast<uint64_t>(n);
+
+            uint8_t cdb[16]{};
+            const uint64_t lba = offsetBytes / sectorSize_;
+            const uint32_t blockCount = sizeBytes / sectorSize_;
+            io_policy::buildScsiRead16Cdb(lba, blockCount, cdb);
+
+            uint8_t sense[32]{};
+            sg_io_hdr_t ioHdr{};
+            ioHdr.interface_id = 'S';
+            ioHdr.dxfer_direction = SG_DXFER_FROM_DEV;
+            ioHdr.cmd_len = 16u;
+            ioHdr.mx_sb_len = static_cast<unsigned char>(sizeof(sense));
+            ioHdr.dxfer_len = sizeBytes;
+            ioHdr.dxferp = state->bounce.data();
+            ioHdr.cmdp = cdb;
+            ioHdr.sbp = sense;
+            ioHdr.timeout = readTimeoutMs_;
+
+            int rc = -1;
+            do {
+                rc = ioctl(fd, SG_IO, &ioHdr);
+            } while (rc < 0 && errno == EINTR);
+
+            if (rc < 0) {
+                const int e = errno;
+                if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP || e == EPERM || e == EACCES) {
+                    state->sgIoUnsupported = true;
+                    return SgIoAttemptStatus::SkippedOrUnsupported;
+                }
+                errCodeOut = e;
+                return SgIoAttemptStatus::Failed;
+            }
+
+            const uint32_t transferred =
+                (ioHdr.resid >= 0 && static_cast<uint32_t>(ioHdr.resid) <= sizeBytes)
+                    ? (sizeBytes - static_cast<uint32_t>(ioHdr.resid))
+                    : 0u;
+
+            if ((ioHdr.info & SG_INFO_OK_MASK) == SG_INFO_OK) {
+                if (transferred == sizeBytes) {
+                    std::memcpy(buffer, state->bounce.data(), sizeBytes);
+                    return SgIoAttemptStatus::Succeeded;
+                }
+                errCodeOut = EIO;
+                return SgIoAttemptStatus::Failed;
+            }
+
+            // Linux SCSI host_status codes (DID_NO_CONNECT=0x01, DID_TIME_OUT=0x03, DID_BAD_TARGET=0x04)
+            constexpr unsigned short kHostDidNoConnect = 0x01u;
+            constexpr unsigned short kHostDidTimeOut = 0x03u;
+            constexpr unsigned short kHostDidBadTarget = 0x04u;
+            if (ioHdr.host_status == kHostDidTimeOut) {
+                errCodeOut = ETIMEDOUT;
+                return SgIoAttemptStatus::Failed;
+            }
+            if (ioHdr.host_status == kHostDidNoConnect || ioHdr.host_status == kHostDidBadTarget) {
+                errCodeOut = ENXIO;
+                return SgIoAttemptStatus::Failed;
+            }
+            if (ioHdr.status == 0x02u && ioHdr.sb_len_wr >= 14u) {
+                uint8_t senseKey = 0;
+                uint8_t asc = 0;
+                parsePosixScsiSense(sense, senseKey, asc);
+                if (senseKey == 0x01u && transferred == sizeBytes) {
+                    std::memcpy(buffer, state->bounce.data(), sizeBytes);
+                    return SgIoAttemptStatus::Succeeded;
+                }
+                if (senseKey == 0x05u && (asc == 0x20u || asc == 0x24u)) {
+                    state->sgIoUnsupported = true;
+                    return SgIoAttemptStatus::SkippedOrUnsupported;
+                }
+            }
+            errCodeOut = EIO;
+            return SgIoAttemptStatus::Failed;
+        };
+#endif
+
+        auto tryAlignedPread = [&](int& errCodeOut, bool& eofHitOut, uint64_t& doneBytesOut) -> bool {
+            errCodeOut = 0;
+            eofHitOut = false;
+            doneBytesOut = 0;
+
+            auto disableDirectIoOnEinval = [&]() -> bool {
+#if defined(__linux__) && defined(O_DIRECT)
+                if (!state->directIo) return false;
+                const int fl = fcntl(fd, F_GETFL);
+                if (fl >= 0 && fcntl(fd, F_SETFL, fl & ~O_DIRECT) == 0) {
+                    state->directIo = false;
+                    return true;
+                }
+#endif
+                return false;
+            };
+
+            if (mutateSectors) {
+                if (!state->bounce.ensureCapacity(static_cast<size_t>(deviceReadSize))) {
+                    errCodeOut = ENOMEM;
+                    return false;
+                }
+                uint64_t done = 0;
+                while (done < deviceReadSize) {
+                    const ssize_t n = pread(fd, state->bounce.data() + done,
+                                            static_cast<size_t>(deviceReadSize - done),
+                                            static_cast<off_t>(deviceOffset + done));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        if (errno == EINVAL && disableDirectIoOnEinval()) continue;
+                        errCodeOut = errno;
+                        doneBytesOut = done;
+                        return false;
+                    }
+                    if (n == 0) {
+                        eofHitOut = true;
+                        doneBytesOut = done;
+                        return false;
+                    }
+                    done += static_cast<uint64_t>(n);
+                }
+                doneBytesOut = done;
+                return true;
+            }
+
+            uint64_t done = 0;
+            while (done < deviceReadSize) {
+                const uint32_t chunkLen = static_cast<uint32_t>(
+                    (std::min<uint64_t>)(deviceReadSize - done, static_cast<uint64_t>(kMaxBounceChunk)));
+                if (!state->bounce.ensureCapacity(chunkLen)) {
+                    errCodeOut = ENOMEM;
+                    doneBytesOut = done;
+                    return false;
+                }
+                uint32_t chunkDone = 0;
+                while (chunkDone < chunkLen) {
+                    const ssize_t n = pread(fd, state->bounce.data() + chunkDone,
+                                            static_cast<size_t>(chunkLen - chunkDone),
+                                            static_cast<off_t>(deviceOffset + done + chunkDone));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        if (errno == EINVAL && disableDirectIoOnEinval()) continue;
+                        errCodeOut = errno;
+                        doneBytesOut = done + chunkDone;
+                        return false;
+                    }
+                    if (n == 0) {
+                        eofHitOut = true;
+                        doneBytesOut = done + chunkDone;
+                        return false;
+                    }
+                    chunkDone += static_cast<uint32_t>(n);
+                }
+                std::memcpy(buffer + done, state->bounce.data(), chunkDone);
+                done += chunkDone;
+            }
+            doneBytesOut = done;
+            return true;
+        };
+
+        int errCode = 0;
+        bool eofHit = false;
+        uint64_t doneBytes = 0;
+        bool succeeded = false;
+        bool usedSgIo = false;
+
+        for (int attempt = 0; ; ++attempt) {
+            errCode = 0;
+            eofHit = false;
+            doneBytes = 0;
+            usedSgIo = false;
+
+#ifdef __linux__
+            const SgIoAttemptStatus sgSt = trySgIoRead16(errCode);
+            if (sgSt == SgIoAttemptStatus::Succeeded) {
+                succeeded = true;
+                usedSgIo = true;
+                doneBytes = sizeBytes;
+                break;
+            }
+            if (sgSt == SgIoAttemptStatus::SkippedOrUnsupported) {
+                if (tryAlignedPread(errCode, eofHit, doneBytes)) {
+                    succeeded = true;
+                    break;
+                }
+            }
+#else
+            if (tryAlignedPread(errCode, eofHit, doneBytes)) {
+                succeeded = true;
+                break;
+            }
+#endif
+            if (eofHit) break;
+            if (policy.shouldSkip(static_cast<uint32_t>(errCode))) break;
+            const bool retryableErr = (errCode == EIO || errCode == ETIMEDOUT || errCode == ENXIO);
+            if (!retryableErr || attempt >= policy.maxRetries) break;
         }
-        result.success = true;
-        if (mutateSectors) {
-            result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), done,
-                                                       offsetBytes, sizeBytes,
-                                                       physicalSectorSize_, buffer);
-            if (result.bytesRead > 0) {
-                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+
+        if (succeeded) {
+            result.success = true;
+            if (mutateSectors && !usedSgIo) {
+                result.bytesRead = copyMutatedSectorWindow(state->bounce.data(), doneBytes,
+                                                           offsetBytes, sizeBytes,
+                                                           physicalSectorSize_, buffer);
+                if (result.bytesRead > 0) {
+                    maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+                }
+            } else {
+                result.bytesRead = sizeBytes;
+                maybeDecryptXts(offsetBytes, sizeBytes, buffer);
             }
+            return result;
+        }
+
+        if (eofHit) {
+            result.error = "drive read returned eof early";
         } else {
-            result.bytesRead = sizeBytes;
-            maybeDecryptXts(offsetBytes, sizeBytes, buffer);
+            result.error = std::string("drive read failed: ") + std::strerror(errCode);
+            if (errCode == EIO || errCode == ETIMEDOUT || policy.shouldSkip(static_cast<uint32_t>(errCode))) {
+                result.error += " (bad sector)";
+            }
+        }
+        if (mutateSectors || doneBytes >= sizeBytes) {
+            noteBadRead(offsetBytes, sizeBytes);
+        } else {
+            noteBadRead(offsetBytes + doneBytes, sizeBytes - static_cast<uint32_t>(doneBytes));
         }
         return result;
     }

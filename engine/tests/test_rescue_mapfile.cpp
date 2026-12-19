@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "imager/rescue_mapfile.h"
 
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -173,6 +175,134 @@ TEST(RescueMapfile, AdjacentMergingAcrossWriteBoundary) {
     map.setRange(100, 100, S::Finished);
     ASSERT_EQ(map.ranges().size(), 1u);
     EXPECT_EQ(map.ranges()[0].size, 300u);
+}
+
+TEST(RescueMapfile, TenThousandIntervalsSplitCoalescePerformance) {
+    constexpr uint64_t kStride = 4096u;
+    constexpr uint64_t kIntervals = 10000u;
+    constexpr uint64_t kDomain = kIntervals * kStride;
+    RescueMap map(kDomain);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    // Create 10,000 alternating intervals: even = Finished, odd = NonTried / BadSector.
+    for (uint64_t i = 0; i < kIntervals; i += 2) {
+        map.setRange(i * kStride, kStride, S::Finished);
+    }
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(elapsedMs, 2000) << "10,000 O(log R) splits should complete well under 2s";
+
+    ASSERT_EQ(map.rangeCount(), kIntervals);
+    ASSERT_EQ(map.ranges().size(), kIntervals);
+    EXPECT_EQ(map.bytesWith(S::Finished), (kIntervals / 2u) * kStride);
+    EXPECT_EQ(map.bytesWith(S::NonTried), (kIntervals / 2u) * kStride);
+
+    // Spot-check O(log R) statusAt and directional next/prev lookups.
+    S st{};
+    ASSERT_TRUE(map.statusAt(0, st));
+    EXPECT_EQ(st, S::Finished);
+    ASSERT_TRUE(map.statusAt(kStride, st));
+    EXPECT_EQ(st, S::NonTried);
+    ASSERT_TRUE(map.statusAt((kIntervals - 1u) * kStride + 100u, st));
+    EXPECT_EQ(st, S::NonTried);
+
+    RescueMap::Range found{};
+    ASSERT_TRUE(map.nextRangeWith(S::NonTried, 5000u * kStride, found));
+    EXPECT_EQ(found.pos, 5001u * kStride);
+    EXPECT_EQ(found.size, kStride);
+
+    ASSERT_TRUE(map.prevRangeWith(S::Finished, 5001u * kStride, found));
+    EXPECT_EQ(found.pos, 5000u * kStride);
+    EXPECT_EQ(found.size, kStride);
+
+    // Overwrite 4,000 intervals in the middle in one shot -> coalesces immediately.
+    map.setRange(2000u * kStride, 4000u * kStride, S::NonTrimmed);
+    EXPECT_EQ(map.bytesWith(S::NonTrimmed), 4000u * kStride);
+    EXPECT_EQ(map.bytesWith(S::Finished), 3000u * kStride);
+    EXPECT_EQ(map.bytesWith(S::NonTried), 3000u * kStride);
+    EXPECT_EQ(map.rangeCount(), 6001u);
+
+    // Fill every remaining non-Finished interval -> collapses cleanly back to 1 range.
+    for (uint64_t i = 1; i < kIntervals; i += 2) {
+        map.setRange(i * kStride, kStride, S::Finished);
+    }
+    map.setRange(2000u * kStride, 4000u * kStride, S::Finished);
+    ASSERT_EQ(map.rangeCount(), 1u);
+    ASSERT_EQ(map.ranges().size(), 1u);
+    EXPECT_EQ(map.ranges()[0].pos, 0u);
+    EXPECT_EQ(map.ranges()[0].size, kDomain);
+    EXPECT_EQ(map.ranges()[0].status, S::Finished);
+    EXPECT_EQ(map.bytesWith(S::Finished), kDomain);
+    EXPECT_EQ(map.bytesWith(S::NonTried), 0u);
+    EXPECT_EQ(map.bytesWith(S::NonTrimmed), 0u);
+}
+
+TEST(RescueMapfile, CurrentStateHeaderRoundTripAndDdrescueCompat) {
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "bb_maptest_header_rt.map").string();
+    std::filesystem::remove(path);
+
+    const std::array<S, 5> statuses = {
+        S::NonTried, S::NonTrimmed, S::NonScraped, S::BadSector, S::Finished
+    };
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        RescueMap map(8192);
+        map.setRange(0, 2048, S::Finished);
+        map.setRange(2048, 1024, S::NonTrimmed);
+        const uint64_t expectedPos = 0x1000u + static_cast<uint64_t>(i) * 0x200u;
+        const uint32_t expectedPass = static_cast<uint32_t>(i + 1u);
+        map.setCurrentState(expectedPos, statuses[i], expectedPass);
+
+        const std::string text = map.serialize();
+        EXPECT_EQ(text.find("0x0     ?               1"), std::string::npos);
+
+        ASSERT_TRUE(map.save(path));
+        EXPECT_FALSE(std::filesystem::exists(path + ".tmp"));
+
+        RescueMap loaded;
+        ASSERT_TRUE(RescueMap::load(path, loaded));
+        EXPECT_EQ(loaded.currentPos(), expectedPos);
+        EXPECT_EQ(loaded.currentStatus(), statuses[i]);
+        EXPECT_EQ(loaded.currentPass(), expectedPass);
+        EXPECT_EQ(loaded.bytesWith(S::Finished), 2048u);
+        EXPECT_EQ(loaded.bytesWith(S::NonTrimmed), 1024u);
+    }
+
+    // Verify GNU ddrescue upstream sample header parses real position and pass.
+    const std::string gnuText =
+        "# Mapfile. Created by GNU ddrescue version 1.27\n"
+        "# current_pos  current_status  current_pass\n"
+        "0x00020000     *               2\n"
+        "#      pos        size  status\n"
+        "0x00000000  0x00010000  +\n"
+        "0x00010000  0x00010000  *\n";
+    RescueMap parsed;
+    ASSERT_TRUE(RescueMap::parse(gnuText, parsed));
+    EXPECT_EQ(parsed.currentPos(), 0x20000u);
+    EXPECT_EQ(parsed.currentStatus(), S::NonTrimmed);
+    EXPECT_EQ(parsed.currentPass(), 2u);
+
+    std::filesystem::remove(path);
+}
+
+TEST(RescueMapfile, RejectsCorruptHeaderStatusLineWithoutMutatingOut) {
+    RescueMap valid(1024);
+    valid.setRange(0, 512, S::Finished);
+    valid.setCurrentState(512, S::NonTried, 2);
+
+    // Duplicate status header line must fail.
+    EXPECT_FALSE(RescueMap::parse("0x0 ? 1\n0x100 ? 2\n0x0 0x100 +\n", valid));
+    // Status header after domain rows must fail.
+    EXPECT_FALSE(RescueMap::parse("0x0 0x100 +\n0x100 ? 1\n", valid));
+    // Overflow uint32 pass must fail.
+    EXPECT_FALSE(RescueMap::parse("0x0 ? 999999999999\n0x0 0x100 +\n", valid));
+    // Non-numeric pass must fail.
+    EXPECT_FALSE(RescueMap::parse("0x0 ? abc\n0x0 0x100 +\n", valid));
+
+    // Original valid map remains untouched after failed parses.
+    EXPECT_EQ(valid.bytesWith(S::Finished), 512u);
+    EXPECT_EQ(valid.currentPos(), 512u);
+    EXPECT_EQ(valid.currentPass(), 2u);
 }
 
 } // namespace

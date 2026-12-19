@@ -17,6 +17,17 @@ enum class ImageFormat {
     Ewf  // Expert Witness Format (.E01) with on-the-fly MD5
 };
 
+// Options for multipass ddrescue/OpenSuperClone-class RAW rescue imaging.
+// All fields carry safe defaults so partial/aggregate initializers compile cleanly.
+struct RescueOptions {
+    bool reversePass = false;
+    int maxRetries = 0;
+    std::string mapPath;
+    uint32_t slowThresholdMs = 350;
+    int thermalLimitC = 0;
+    int thermalDriveIndex = -1;
+};
+
 class DiskImager {
 public:
     // Callback receives (currentSector, totalSectors); when imaging finishes,
@@ -69,6 +80,18 @@ public:
     // implemented or called — dead API removed instead of being faked.
     // CA-007: read-failure telemetry surfaced to the UI.
     uint64_t badSectorReads() const { return badSectorReads_.load(); }
+    uint64_t slowSkipCount() const { return slowSkipCount_.load(); }
+    uint64_t slowReadCount() const { return slowReadCount_.load(); }
+    uint32_t thermalPauseCount() const { return thermalPauseCount_.load(); }
+
+    // Test hook for deterministic ThermalGuard verification inside imagingRunRescue.
+    void setThermalProbeForTest(std::function<int()> probe,
+                                uint32_t pollIntervalMs = 0u,
+                                uint32_t sleepStepMs = 5u) {
+        thermalProbeOverride_ = std::move(probe);
+        thermalPollIntervalMsOverride_ = pollIntervalMs;
+        thermalSleepStepMsOverride_ = sleepStepMs;
+    }
 
 private:
     void imagingWorker(int driveIndex, std::string destPath, ProgressCallback onProgress,
@@ -100,9 +123,20 @@ private:
     bool rescueReverse_ = false;
     int rescueMaxRetries_ = 0;
     std::string rescueMapPath_; // empty = <dest>.map
+    uint32_t rescueSlowThresholdMs_ = 350u;
+    int rescueThermalLimitC_ = 0;
+    int rescueThermalDriveIndex_ = -1;
+    std::function<int()> thermalProbeOverride_;
+    uint32_t thermalPollIntervalMsOverride_ = 10000u;
+    uint32_t thermalSleepStepMsOverride_ = 200u;
+    std::atomic<uint64_t> slowSkipCount_{0};
+    std::atomic<uint64_t> slowReadCount_{0};
+    std::atomic<uint32_t> thermalPauseCount_{0};
     void imagingRunRescue(DiskReader& reader, const std::string& destPath, ProgressCallback onProgress);
 
 public:
+    using RescueOptions = byteback::RescueOptions;
+
     struct RescueSnapshot {
         int phase = 0;             // 0 none, 1 copy, 2 trim, 3 scrape, 4 retry
         uint64_t speedBps = 0;
@@ -110,10 +144,13 @@ public:
         uint64_t totalBytes = 0;
         // Downsampled domain: 0 untried, 1 good, 2 working, 3 bad.
         std::vector<uint8_t> buckets;
+        uint64_t slowSkipCount = 0;
+        uint64_t slowReadCount = 0;
     };
     // Thread-safe snapshot for the heatmap UI; false when no rescue is active.
     bool rescueSnapshot(RescueSnapshot& out, uint32_t bucketCount);
     void setRescueOptions(bool reversePass, int maxRetries, const std::string& mapPath);
+    void setRescueOptions(const RescueOptions& opts);
 private:
     mutable std::mutex rescueMutex_;
     RescueSnapshot rescueLive_;

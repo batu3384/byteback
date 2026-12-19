@@ -18,7 +18,10 @@
 #include <ntddstor.h>
 #include <devguid.h>
 #include <winioctl.h>
+#include <ntddscsi.h>
+#include <cstddef>
 #include <cstdio>
+#include <unordered_map>
 
 namespace byteback {
 
@@ -26,11 +29,387 @@ namespace byteback {
 // noteBadRead and mergeBadSectorTelemetryFrom).
 static constexpr size_t kMaxBadSamples = 4096;
 
+namespace {
+
+struct ScsiPassThroughDirectWithSense {
+    SCSI_PASS_THROUGH_DIRECT sptd{};
+    ULONG filler = 0;
+    UCHAR sense[32]{};
+};
+
+struct AtaPassThroughWithData {
+    ATA_PASS_THROUGH_EX apt{};
+    ULONG filler = 0;
+    UCHAR data[512]{};
+};
+
+// Heap-allocated context for overlapped hardware I/O so that if CancelIoEx does
+// not complete within 200ms (driver wedged in 60-180s kernel retry), ownership
+// transfers safely to WedgedIoReaper without stack UAF or caller freeze.
+struct AsyncReadCtx {
+    OVERLAPPED ol{};
+    HANDLE ev = nullptr;
+    io_policy::AlignedBounceBuffer buf;
+    std::unique_ptr<ScsiPassThroughDirectWithSense> sptdPkt;
+    std::unique_ptr<AtaPassThroughWithData> ataPkt;
+    std::shared_ptr<std::atomic<uint32_t>> ownerInFlight;
+
+    AsyncReadCtx() = default;
+    ~AsyncReadCtx() {
+        if (ev != nullptr) {
+            CloseHandle(ev);
+            ev = nullptr;
+        }
+        if (ownerInFlight) {
+            ownerInFlight->fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    AsyncReadCtx(const AsyncReadCtx&) = delete;
+    AsyncReadCtx& operator=(const AsyncReadCtx&) = delete;
+
+    bool prepareForIo(uint64_t offsetBytes) {
+        if (ev == nullptr) {
+            ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (ev == nullptr) return false;
+        } else {
+            ResetEvent(ev);
+        }
+        std::memset(&ol, 0, sizeof(ol));
+        ol.Offset = static_cast<DWORD>(offsetBytes & 0xFFFFFFFFull);
+        ol.OffsetHigh = static_cast<DWORD>((offsetBytes >> 32) & 0xFFFFFFFFull);
+        ol.hEvent = ev;
+        return true;
+    }
+};
+
+// Single bounded background reaper for wedged kernel IRPs.
+// Only runLoop() erases/destroys entries so handles waited on by
+// WaitForMultipleObjects are never closed concurrently from another thread.
+struct WedgedIoReaper {
+    static constexpr size_t kMaxPending = 64u;
+
+    std::mutex mu;
+    std::vector<std::unique_ptr<AsyncReadCtx>> pending;
+    HANDLE wakeEvent = nullptr;
+    std::once_flag startOnce;
+
+    void startWorkerIfNeeded() {
+        std::call_once(startOnce, [this]() {
+            wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            std::thread([this]() { runLoop(); }).detach();
+        });
+    }
+
+    void enqueue(std::unique_ptr<AsyncReadCtx> ctx) {
+        if (!ctx || !ctx->ev) return;
+        if (WaitForSingleObject(ctx->ev, 0) == WAIT_OBJECT_0) {
+            return; // IRP already finished before enqueue
+        }
+        startWorkerIfNeeded();
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            pending.push_back(std::move(ctx));
+        }
+        if (wakeEvent) SetEvent(wakeEvent);
+    }
+
+    size_t pendingCount() {
+        std::lock_guard<std::mutex> lock(mu);
+        return pending.size();
+    }
+
+    void runLoop() {
+        for (;;) {
+            HANDLE handles[MAXIMUM_WAIT_OBJECTS]{};
+            DWORD count = 0;
+            if (wakeEvent) handles[count++] = wakeEvent;
+            bool hasOverflow = false;
+            std::vector<std::unique_ptr<AsyncReadCtx>> completed;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                for (auto it = pending.begin(); it != pending.end();) {
+                    if (WaitForSingleObject((*it)->ev, 0) == WAIT_OBJECT_0) {
+                        completed.push_back(std::move(*it));
+                        it = pending.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (const auto& ctx : pending) {
+                    if (count < MAXIMUM_WAIT_OBJECTS) {
+                        handles[count++] = ctx->ev;
+                    } else {
+                        hasOverflow = true;
+                        break;
+                    }
+                }
+            }
+            completed.clear(); // destroy outside mu
+
+            if (count == 0) {
+                Sleep(100);
+                continue;
+            }
+            const DWORD waitMs = hasOverflow ? 250u : INFINITE;
+            (void)WaitForMultipleObjects(count, handles, FALSE, waitMs);
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                for (auto it = pending.begin(); it != pending.end();) {
+                    if (WaitForSingleObject((*it)->ev, 0) == WAIT_OBJECT_0) {
+                        completed.push_back(std::move(*it));
+                        it = pending.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            completed.clear();
+        }
+    }
+};
+
+WedgedIoReaper& wedgedReaper() {
+    static auto* instance = new WedgedIoReaper();
+    return *instance;
+}
+
+struct WinReaderState {
+    bool unbuffered = false;
+    bool sptdUnsupported = false;
+    bool passThroughOpenTried = false;
+    HANDLE passThroughHandle = INVALID_HANDLE_VALUE;
+    bool sctErcUnsupported = false;
+    uint32_t lastSctErcMs = 0;
+    std::unique_ptr<AsyncReadCtx> cachedCtx;
+    std::shared_ptr<std::atomic<uint32_t>> inFlightReaps =
+        std::make_shared<std::atomic<uint32_t>>(0u);
+
+    ~WinReaderState() {
+        if (passThroughHandle != INVALID_HANDLE_VALUE) {
+            CancelIoEx(passThroughHandle, nullptr);
+            CloseHandle(passThroughHandle);
+            passThroughHandle = INVALID_HANDLE_VALUE;
+        }
+    }
+};
+
+std::atomic<bool> gWinStateRegistryAlive{true};
+
+struct WinStateRegistry {
+    std::mutex mu;
+    std::unordered_map<const DiskReader*, std::shared_ptr<WinReaderState>> map;
+    ~WinStateRegistry() {
+        gWinStateRegistryAlive.store(false, std::memory_order_release);
+    }
+};
+
+WinStateRegistry& winStateRegistry() {
+    static WinStateRegistry reg;
+    return reg;
+}
+
+std::shared_ptr<WinReaderState> getOrCreateWinState(const DiskReader* self) {
+    if (!gWinStateRegistryAlive.load(std::memory_order_acquire)) {
+        return std::make_shared<WinReaderState>();
+    }
+    auto& reg = winStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto& slot = reg.map[self];
+    if (!slot) slot = std::make_shared<WinReaderState>();
+    return slot;
+}
+
+std::shared_ptr<WinReaderState> findWinState(const DiskReader* self) {
+    if (!gWinStateRegistryAlive.load(std::memory_order_acquire)) return nullptr;
+    auto& reg = winStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto it = reg.map.find(self);
+    return (it == reg.map.end()) ? nullptr : it->second;
+}
+
+void eraseWinState(const DiskReader* self) {
+    if (!gWinStateRegistryAlive.load(std::memory_order_acquire)) return;
+    auto& reg = winStateRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    reg.map.erase(self);
+}
+
+enum class AsyncIoOutcome {
+    Completed,
+    TimedOut,
+    Wedged
+};
+
+AsyncIoOutcome finishOverlappedIo(HANDLE h,
+                                  std::unique_ptr<AsyncReadCtx>& ctx,
+                                  BOOL immediateOk,
+                                  DWORD immediateErr,
+                                  DWORD timeoutMs,
+                                  const std::shared_ptr<std::atomic<uint32_t>>& inFlightCounter,
+                                  DWORD& bytesOut,
+                                  DWORD& errOut) {
+    bytesOut = 0;
+    errOut = ERROR_SUCCESS;
+    if (immediateOk) {
+        if (GetOverlappedResult(h, &ctx->ol, &bytesOut, FALSE)) {
+            return AsyncIoOutcome::Completed;
+        }
+        errOut = GetLastError();
+        return AsyncIoOutcome::Completed;
+    }
+    if (immediateErr != ERROR_IO_PENDING) {
+        errOut = immediateErr;
+        return AsyncIoOutcome::Completed;
+    }
+
+    const DWORD wr = WaitForSingleObject(ctx->ev, timeoutMs);
+    if (wr == WAIT_OBJECT_0) {
+        if (GetOverlappedResult(h, &ctx->ol, &bytesOut, FALSE)) {
+            return AsyncIoOutcome::Completed;
+        }
+        errOut = GetLastError();
+        return AsyncIoOutcome::Completed;
+    }
+
+    // Timeout or wait failure: cancel and wait at most 200ms.
+    // NEVER call blocking GetOverlappedResult(..., TRUE) here.
+    CancelIoEx(h, &ctx->ol);
+    const DWORD cancelWait = WaitForSingleObject(ctx->ev, 200u);
+    if (cancelWait == WAIT_OBJECT_0) {
+        DWORD br = 0;
+        if (GetOverlappedResult(h, &ctx->ol, &br, FALSE)) {
+            bytesOut = br;
+            return AsyncIoOutcome::Completed;
+        }
+        const DWORD cancelErr = GetLastError();
+        errOut = (wr == WAIT_TIMEOUT && cancelErr == ERROR_OPERATION_ABORTED)
+                     ? ERROR_SEM_TIMEOUT
+                     : cancelErr;
+        return (wr == WAIT_TIMEOUT) ? AsyncIoOutcome::TimedOut : AsyncIoOutcome::Completed;
+    }
+
+    // Storage driver IRP is still wedged in kernel retry: transfer ctx ownership
+    // to WedgedIoReaper so ctx->ol, ctx->ev, and ctx->buf remain alive until completion.
+    if (inFlightCounter) {
+        inFlightCounter->fetch_add(1u, std::memory_order_acq_rel);
+        ctx->ownerInFlight = inFlightCounter;
+    }
+    wedgedReaper().enqueue(std::move(ctx));
+    errOut = (wr == WAIT_TIMEOUT) ? ERROR_SEM_TIMEOUT : GetLastError();
+    return AsyncIoOutcome::Wedged;
+}
+
+void parseScsiSense(const UCHAR sense[32], uint8_t& senseKeyOut, uint8_t& ascOut) {
+    senseKeyOut = 0;
+    ascOut = 0;
+    const uint8_t resp = sense[0] & 0x7Fu;
+    if (resp == 0x70u || resp == 0x71u) {
+        // SPC-4 fixed-format sense data
+        senseKeyOut = sense[2] & 0x0Fu;
+        ascOut = sense[12];
+    } else if (resp == 0x72u || resp == 0x73u) {
+        // SPC-4 descriptor-format sense data
+        senseKeyOut = sense[1] & 0x0Fu;
+        ascOut = sense[2];
+    }
+}
+
+// Best-effort non-persistent ATA SCT Error Recovery Control (volatile read timer).
+// Safe no-op on NVMe, USB bridges without SAT/ATA pass-through, or read-only handles.
+bool trySetAtaSctErcMs(HANDLE h, uint16_t readTimeoutMs,
+                       const std::shared_ptr<std::atomic<uint32_t>>& inFlightCounter = nullptr) {
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) return false;
+    if (wedgedReaper().pendingCount() >= WedgedIoReaper::kMaxPending) return false;
+
+    auto sendTransport = [&](bool use48BitWriteLogExt, DWORD& winErrOut, bool& wedgedOut) -> bool {
+        winErrOut = ERROR_SUCCESS;
+        wedgedOut = false;
+        auto ctx = std::make_unique<AsyncReadCtx>();
+        if (!ctx->prepareForIo(0)) return false;
+        ctx->ataPkt = std::make_unique<AtaPassThroughWithData>();
+        AtaPassThroughWithData* pkt = ctx->ataPkt.get();
+        std::memset(pkt, 0, sizeof(*pkt));
+        pkt->apt.Length = sizeof(ATA_PASS_THROUGH_EX);
+        pkt->apt.DataTransferLength = 512u;
+        pkt->apt.TimeOutValue = 2u;
+        pkt->apt.DataBufferOffset = offsetof(AtaPassThroughWithData, data);
+        if (use48BitWriteLogExt) {
+            pkt->apt.AtaFlags = ATA_FLAGS_DATA_OUT | ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_48BIT_COMMAND;
+            pkt->apt.CurrentTaskFile[0] = 0x00u; // Features
+            pkt->apt.CurrentTaskFile[1] = 0x01u; // Sector Count = 1
+            pkt->apt.CurrentTaskFile[2] = 0xE0u; // LBA Low = Log Address 0xE0 (SCT Command/Status)
+            pkt->apt.CurrentTaskFile[3] = 0x00u; // LBA Mid = Page 0
+            pkt->apt.CurrentTaskFile[4] = 0x00u; // LBA High = Page 0
+            pkt->apt.CurrentTaskFile[5] = 0x00u; // Device
+            pkt->apt.CurrentTaskFile[6] = 0x3Fu; // WRITE LOG EXT
+        } else {
+            pkt->apt.AtaFlags = ATA_FLAGS_DATA_OUT | ATA_FLAGS_DRDY_REQUIRED;
+            pkt->apt.CurrentTaskFile[0] = 0xD6u; // SMART WRITE LOG
+            pkt->apt.CurrentTaskFile[1] = 0x01u; // Sector Count = 1
+            pkt->apt.CurrentTaskFile[2] = 0xE0u; // LBA Low = Log Address 0xE0
+            pkt->apt.CurrentTaskFile[3] = 0x4Fu; // SMART signature low
+            pkt->apt.CurrentTaskFile[4] = 0xC2u; // SMART signature high
+            pkt->apt.CurrentTaskFile[5] = 0x00u; // Device
+            pkt->apt.CurrentTaskFile[6] = 0xB0u; // ATA_SMART_CMD
+        }
+        io_policy::buildAtaSctErcReadPayload(readTimeoutMs, pkt->data);
+
+        BOOL ok = DeviceIoControl(h, IOCTL_ATA_PASS_THROUGH,
+                                  pkt, sizeof(*pkt),
+                                  pkt, sizeof(*pkt),
+                                  nullptr, &ctx->ol);
+        DWORD immErr = ok ? ERROR_SUCCESS : GetLastError();
+        DWORD bytesOut = 0;
+        const AsyncIoOutcome outcome =
+            finishOverlappedIo(h, ctx, ok, immErr, 2000u, inFlightCounter, bytesOut, winErrOut);
+        if (outcome == AsyncIoOutcome::Wedged) {
+            wedgedOut = true;
+            return false;
+        }
+        if (outcome != AsyncIoOutcome::Completed || winErrOut != ERROR_SUCCESS || !ctx) {
+            return false;
+        }
+        // Check returned ATA Status register: ERR (bit 0) and DF (bit 5) must be 0.
+        const UCHAR ataStatus = ctx->ataPkt->apt.CurrentTaskFile[6];
+        return (ataStatus & 0x21u) == 0u;
+    };
+
+    DWORD winErr = ERROR_SUCCESS;
+    bool wedged = false;
+    if (sendTransport(true, winErr, wedged)) return true;
+    if (wedged || winErr == ERROR_ACCESS_DENIED || winErr == ERROR_INVALID_FUNCTION ||
+        winErr == ERROR_NOT_SUPPORTED || winErr == ERROR_INVALID_PARAMETER) {
+        return false;
+    }
+    return sendTransport(false, winErr, wedged);
+}
+
+HANDLE openHandleWithUnbufferedFallback(const wchar_t* path, DWORD desiredAccess,
+                                        DWORD shareMode, DWORD baseFlags,
+                                        bool& unbufferedOut) {
+    unbufferedOut = false;
+    HANDLE h = CreateFileW(path, desiredAccess, shareMode, nullptr, OPEN_EXISTING,
+                           baseFlags | FILE_FLAG_NO_BUFFERING, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        unbufferedOut = true;
+        return h;
+    }
+    if (GetLastError() == ERROR_INVALID_PARAMETER) {
+        h = CreateFileW(path, desiredAccess, shareMode, nullptr, OPEN_EXISTING,
+                        baseFlags, nullptr);
+    }
+    return h;
+}
+
+} // namespace
+
 DiskReader::DiskReader()
     : handle_(INVALID_HANDLE_VALUE), diskSize_(0), sectorSize_(512), currentDriveIndex_(-1), shareWrite_(false) {}
 
 DiskReader::~DiskReader() {
     closeDrive();
+    eraseWinState(this);
     if (readEvent_ != nullptr) {
         CloseHandle(static_cast<HANDLE>(readEvent_));
         readEvent_ = nullptr;
@@ -200,21 +579,20 @@ bool DiskReader::openDrive(int driveIndex) {
     }
 
     shareWrite_ = false;
-    handle_ = CreateFileW(path, GENERIC_READ,
-        FILE_SHARE_READ,
-        NULL, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-        NULL);
+    bool unbuffered = false;
+    const DWORD baseFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
+    handle_ = openHandleWithUnbufferedFallback(path, GENERIC_READ, FILE_SHARE_READ,
+                                               baseFlags, unbuffered);
     if (handle_ == INVALID_HANDLE_VALUE) {
-        handle_ = CreateFileW(path, GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-            NULL);
+        handle_ = openHandleWithUnbufferedFallback(path, GENERIC_READ,
+                                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                   baseFlags, unbuffered);
         if (handle_ != INVALID_HANDLE_VALUE) shareWrite_ = true;
     }
 
     if (handle_ == INVALID_HANDLE_VALUE) return false;
+    auto state = getOrCreateWinState(this);
+    state->unbuffered = unbuffered;
 
     currentDriveIndex_ = driveIndex;
     volumePath_.clear();
@@ -284,20 +662,20 @@ bool DiskReader::openVolumePath(const std::string& path) {
         }
     }
     shareWrite_ = false;
-    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-        nullptr);
+    bool unbuffered = false;
+    const DWORD baseFlags =
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
+    HANDLE h = openHandleWithUnbufferedFallback(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                                baseFlags, unbuffered);
     if (h == INVALID_HANDLE_VALUE) {
-        h = CreateFileW(wpath.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-            nullptr);
+        h = openHandleWithUnbufferedFallback(wpath.c_str(), GENERIC_READ,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             baseFlags, unbuffered);
         if (h != INVALID_HANDLE_VALUE) shareWrite_ = true;
     }
     if (h == INVALID_HANDLE_VALUE) return false;
+    auto state = getOrCreateWinState(this);
+    state->unbuffered = unbuffered;
 
     handle_ = h;
     currentDriveIndex_ = -1;
@@ -333,6 +711,7 @@ bool DiskReader::openVolumePath(const std::string& path) {
 
     CloseHandle(h);
     handle_ = INVALID_HANDLE_VALUE;
+    state->unbuffered = false;
     volumePath_.clear(); // spec only tracked for successfully opened volumes
     return false;
 }
@@ -344,8 +723,30 @@ void DiskReader::closeDrive() {
 
 void DiskReader::closeDriveUnlocked() {
     if (handle_ != INVALID_HANDLE_VALUE) {
+        CancelIoEx(static_cast<HANDLE>(handle_), nullptr);
         CloseHandle(static_cast<HANDLE>(handle_));
         handle_ = INVALID_HANDLE_VALUE;
+    }
+    if (auto state = findWinState(this)) {
+        if (state->passThroughHandle != INVALID_HANDLE_VALUE) {
+            CancelIoEx(state->passThroughHandle, nullptr);
+            CloseHandle(state->passThroughHandle);
+            state->passThroughHandle = INVALID_HANDLE_VALUE;
+        }
+        // Bounded drain grace window for any wedged kernel IRPs cancelled above.
+        const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (state->inFlightReaps &&
+               state->inFlightReaps->load(std::memory_order_acquire) > 0u &&
+               std::chrono::steady_clock::now() < drainDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        state->unbuffered = false;
+        state->sptdUnsupported = false;
+        state->passThroughOpenTried = false;
+        state->sctErcUnsupported = false;
+        state->lastSctErcMs = 0;
+        state->cachedCtx.reset();
+        state->inFlightReaps = std::make_shared<std::atomic<uint32_t>>(0u);
     }
     diskSize_ = 0;
     physicalSectorSize_ = 0;
@@ -479,13 +880,14 @@ bool DiskReader::attachVhdMemory(std::vector<uint8_t> image, std::string* errOut
 
 bool DiskReader::attachVhdFile(const std::string& path, std::string* errOut) {
     std::string streamErr;
-    if (auto src = openVirtualDiskByteSource(path, streamErr)) {
+    uint32_t detectedSectorSize = 512;
+    if (auto src = openVirtualDiskByteSource(path, streamErr, &detectedSectorSize)) {
         std::lock_guard<std::mutex> lock(ioMutex_);
         closeDriveUnlocked();
         rawBackend_ = std::move(src);
         rawBackendIsHttp_ = false;
         rawBackendIsVhd_ = true;
-        sectorSize_ = 512;
+        sectorSize_ = (detectedSectorSize == 4096u) ? 4096u : 512u;
         diskSize_ = rawBackend_->size();
         currentDriveIndex_ = -1;
         rawFilePath_ = path;
@@ -915,8 +1317,6 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
     const bool mutateSectors = sectorSize_ == 512 && isMutatedSectorSize(physicalSectorSize_);
     uint64_t deviceOffset = offsetBytes;
     uint64_t deviceReadSize = sizeBytes;
-    std::vector<uint8_t> mutationScratch;
-    uint8_t* deviceBuffer = buffer;
     if (mutateSectors) {
         MutatedSectorReadPlan plan;
         if (!planMutatedSectorRead(offsetBytes, sizeBytes, physicalSectorSize_, plan) ||
@@ -928,130 +1328,295 @@ ReadResult DiskReader::readSectors(uint64_t offsetBytes, uint32_t sizeBytes, uin
             result.success = true;
             return result;
         }
-        mutationScratch.resize(static_cast<size_t>(plan.physicalSize));
         deviceOffset = plan.physicalOffset;
         deviceReadSize = plan.physicalSize;
-        deviceBuffer = mutationScratch.data();
     }
 
-    if (readEvent_ == nullptr) {
-        readEvent_ = CreateEventW(NULL, TRUE, FALSE, NULL);
-        if (!readEvent_) {
-            result.error = "Failed to create event";
-            return result;
+    auto state = getOrCreateWinState(this);
+    const DWORD waitMs = readTimeoutMs_ ? static_cast<DWORD>(readTimeoutMs_) : 5000u;
+    const auto policy = io_policy::getIoErrorPolicy();
+    constexpr uint32_t kMaxPerReaderWedged = 8u;
+    constexpr uint32_t kMaxBounceChunk = 4u * 1024u * 1024u;
+
+    auto ensureCtx = [&](size_t neededBufBytes) -> bool {
+        if (!state->cachedCtx) {
+            state->cachedCtx = std::make_unique<AsyncReadCtx>();
         }
-    } else {
-        ResetEvent(static_cast<HANDLE>(readEvent_));
-    }
-    HANDLE hEvent = static_cast<HANDLE>(readEvent_);
+        return state->cachedCtx->buf.ensureCapacity(neededBufBytes);
+    };
 
-    OVERLAPPED ol = {0};
-    ol.Offset = static_cast<DWORD>(deviceOffset & 0xFFFFFFFF);
-    ol.OffsetHigh = static_cast<DWORD>(deviceOffset >> 32);
-    ol.hEvent = hEvent;
+    enum class SptdAttemptStatus {
+        SkippedOrUnsupported,
+        Succeeded,
+        Failed
+    };
 
-    BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), deviceBuffer,
-                          static_cast<DWORD>(deviceReadSize), NULL, &ol);
-    DWORD err = bRead ? ERROR_SUCCESS : GetLastError();
-    DWORD bytesRead = 0;
+    const bool sptdEligibleBase =
+        (currentDriveIndex_ >= 0 && currentDriveIndex_ < 1000) &&
+        !mutateSectors &&
+        (sectorSize_ == 512u || sectorSize_ == 4096u) &&
+        (readTimeoutMs_ > 0u && readTimeoutMs_ <= 5000u) &&
+        (sizeBytes <= 1024u * 1024u) &&
+        ((sizeBytes / sectorSize_) > 0u && (sizeBytes / sectorSize_) <= 2048u);
 
-    if (!bRead && err == ERROR_IO_PENDING) {
-        const DWORD waitMs = readTimeoutMs_ ? readTimeoutMs_ : 5000u;
-        DWORD waitRes = WaitForSingleObject(hEvent, waitMs);
-        if (waitRes == WAIT_TIMEOUT) {
-            CancelIoEx(static_cast<HANDLE>(handle_), &ol);
-            GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, TRUE);
-            result.error = "Read timed out (5000ms)";
-            result.success = false;
-            noteBadRead(offsetBytes, sizeBytes);
-            return result;
-        } else if (waitRes == WAIT_OBJECT_0) {
-            bRead = GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, FALSE);
-            if (!bRead) err = GetLastError();
-        } else {
-            CancelIoEx(static_cast<HANDLE>(handle_), &ol);
-            GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, TRUE);
-            result.error = "Wait failed: " + std::to_string(GetLastError());
-            result.success = false;
-            return result;
+    auto trySptdRead = [&](DWORD& bytesReadOut, DWORD& errOut, bool& wedgedOut) -> SptdAttemptStatus {
+        bytesReadOut = 0;
+        errOut = ERROR_SUCCESS;
+        wedgedOut = false;
+        if (!sptdEligibleBase || state->sptdUnsupported) {
+            return SptdAttemptStatus::SkippedOrUnsupported;
         }
-    } else if (bRead) {
-        bRead = GetOverlappedResult(static_cast<HANDLE>(handle_), &ol, &bytesRead, FALSE);
-        if (!bRead) err = GetLastError();
-    }
+        if (state->inFlightReaps->load(std::memory_order_acquire) >= kMaxPerReaderWedged ||
+            wedgedReaper().pendingCount() >= WedgedIoReaper::kMaxPending) {
+            errOut = ERROR_BUSY;
+            return SptdAttemptStatus::Failed;
+        }
+        if (!state->passThroughOpenTried) {
+            state->passThroughOpenTried = true;
+            wchar_t ptPath[64];
+            swprintf_s(ptPath, L"\\\\.\\PhysicalDrive%d", currentDriveIndex_);
+            // Dedicated pass-through handle (read-only READ(16) + volatile SCT ERC only;
+            // primary handle_ stays strictly GENERIC_READ).
+            state->passThroughHandle = CreateFileW(
+                ptPath,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                nullptr);
+        }
+        HANDLE ptHandle = (state->passThroughHandle != INVALID_HANDLE_VALUE)
+                              ? state->passThroughHandle
+                              : static_cast<HANDLE>(handle_);
 
-    if (bRead) {
-        result.success = true;
+        // Best-effort volatile ATA SCT ERC so SATA drives abort bad sectors within readTimeoutMs_.
+        if (!state->sctErcUnsupported && state->lastSctErcMs != readTimeoutMs_) {
+            const uint16_t ercMs = static_cast<uint16_t>((std::min<uint32_t>)(readTimeoutMs_, 60000u));
+            if (trySetAtaSctErcMs(ptHandle, ercMs, state->inFlightReaps)) {
+                state->lastSctErcMs = readTimeoutMs_;
+            } else {
+                state->sctErcUnsupported = true;
+            }
+        }
+
+        if (!ensureCtx(sizeBytes)) {
+            errOut = ERROR_NOT_ENOUGH_MEMORY;
+            return SptdAttemptStatus::Failed;
+        }
+        auto& ctx = state->cachedCtx;
+        if (!ctx->prepareForIo(0)) {
+            errOut = GetLastError();
+            return SptdAttemptStatus::Failed;
+        }
+        if (!ctx->sptdPkt) {
+            ctx->sptdPkt = std::make_unique<ScsiPassThroughDirectWithSense>();
+        }
+        ScsiPassThroughDirectWithSense* pkt = ctx->sptdPkt.get();
+        std::memset(pkt, 0, sizeof(*pkt));
+        const uint64_t lba = offsetBytes / sectorSize_;
+        const uint32_t blockCount = sizeBytes / sectorSize_;
+        pkt->sptd.Length = sizeof(SCSI_PASS_THROUGH_DIRECT);
+        pkt->sptd.CdbLength = 16u;
+        pkt->sptd.SenseInfoLength = static_cast<UCHAR>(sizeof(pkt->sense));
+        pkt->sptd.DataIn = SCSI_IOCTL_DATA_IN;
+        pkt->sptd.DataTransferLength = sizeBytes;
+        pkt->sptd.TimeOutValue = (std::max<ULONG>)(1u, static_cast<ULONG>((readTimeoutMs_ + 999u) / 1000u));
+        pkt->sptd.DataBuffer = ctx->buf.data();
+        pkt->sptd.SenseInfoOffset = static_cast<ULONG>(offsetof(ScsiPassThroughDirectWithSense, sense));
+        io_policy::buildScsiRead16Cdb(lba, blockCount, pkt->sptd.Cdb);
+
+        BOOL ok = DeviceIoControl(ptHandle, IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                                  pkt, sizeof(*pkt),
+                                  pkt, sizeof(*pkt),
+                                  nullptr, &ctx->ol);
+        DWORD immErr = ok ? ERROR_SUCCESS : GetLastError();
+        DWORD ioctlBytes = 0;
+        const AsyncIoOutcome outcome =
+            finishOverlappedIo(ptHandle, ctx, ok, immErr, waitMs, state->inFlightReaps, ioctlBytes, errOut);
+        if (outcome == AsyncIoOutcome::Wedged) {
+            wedgedOut = true;
+            return SptdAttemptStatus::Failed;
+        }
+        if (outcome == AsyncIoOutcome::TimedOut) {
+            return SptdAttemptStatus::Failed;
+        }
+        if (errOut != ERROR_SUCCESS) {
+            if (errOut == ERROR_INVALID_FUNCTION || errOut == ERROR_NOT_SUPPORTED ||
+                errOut == ERROR_INVALID_PARAMETER || errOut == ERROR_ACCESS_DENIED) {
+                state->sptdUnsupported = true;
+                return SptdAttemptStatus::SkippedOrUnsupported;
+            }
+            return SptdAttemptStatus::Failed;
+        }
+        if (!ctx || !ctx->sptdPkt) {
+            errOut = ERROR_IO_DEVICE;
+            return SptdAttemptStatus::Failed;
+        }
+        const UCHAR scsiStatus = ctx->sptdPkt->sptd.ScsiStatus;
+        if (scsiStatus == 0x00u) {
+            bytesReadOut = (std::min<DWORD>)(ctx->sptdPkt->sptd.DataTransferLength, sizeBytes);
+            if (bytesReadOut > 0) {
+                std::memcpy(buffer, ctx->buf.data(), bytesReadOut);
+            }
+            return SptdAttemptStatus::Succeeded;
+        }
+        if (scsiStatus == 0x02u) { // CHECK CONDITION
+            uint8_t senseKey = 0;
+            uint8_t asc = 0;
+            parseScsiSense(ctx->sptdPkt->sense, senseKey, asc);
+            if (senseKey == 0x01u && ctx->sptdPkt->sptd.DataTransferLength > 0u) {
+                // RECOVERED ERROR: data was recovered by drive ECC.
+                bytesReadOut = (std::min<DWORD>)(ctx->sptdPkt->sptd.DataTransferLength, sizeBytes);
+                std::memcpy(buffer, ctx->buf.data(), bytesReadOut);
+                return SptdAttemptStatus::Succeeded;
+            }
+            if (senseKey == 0x05u && (asc == 0x20u || asc == 0x24u)) {
+                // ILLEGAL REQUEST: READ(16) unsupported by bridge/target -> fall back to ReadFile.
+                state->sptdUnsupported = true;
+                return SptdAttemptStatus::SkippedOrUnsupported;
+            }
+            errOut = (senseKey == 0x03u) ? ERROR_CRC : ERROR_IO_DEVICE;
+            return SptdAttemptStatus::Failed;
+        }
+        errOut = ERROR_IO_DEVICE;
+        return SptdAttemptStatus::Failed;
+    };
+
+    auto tryAlignedReadFile = [&](DWORD& bytesReadOut, DWORD& errOut, bool& wedgedOut,
+                                  uint8_t* dstOut, uint64_t readOff, uint64_t readLen) -> bool {
+        bytesReadOut = 0;
+        errOut = ERROR_SUCCESS;
+        wedgedOut = false;
+
         if (mutateSectors) {
-            result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), bytesRead,
-                                                       offsetBytes, sizeBytes,
-                                                       physicalSectorSize_, buffer);
-            if (result.bytesRead > 0) {
-                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
+            if (state->inFlightReaps->load(std::memory_order_acquire) >= kMaxPerReaderWedged ||
+                wedgedReaper().pendingCount() >= WedgedIoReaper::kMaxPending) {
+                errOut = ERROR_BUSY;
+                return false;
             }
-        } else {
-            result.bytesRead = bytesRead;
-            maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
+            if (!ensureCtx(static_cast<size_t>(readLen))) {
+                errOut = ERROR_NOT_ENOUGH_MEMORY;
+                return false;
+            }
+            auto& ctx = state->cachedCtx;
+            if (!ctx->prepareForIo(readOff)) {
+                errOut = GetLastError();
+                return false;
+            }
+            BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), ctx->buf.data(),
+                                  static_cast<DWORD>(readLen), nullptr, &ctx->ol);
+            DWORD immErr = bRead ? ERROR_SUCCESS : GetLastError();
+            DWORD br = 0;
+            const AsyncIoOutcome outcome =
+                finishOverlappedIo(static_cast<HANDLE>(handle_), ctx, bRead, immErr, waitMs,
+                                   state->inFlightReaps, br, errOut);
+            if (outcome == AsyncIoOutcome::Wedged) {
+                wedgedOut = true;
+                return false;
+            }
+            if (outcome != AsyncIoOutcome::Completed || errOut != ERROR_SUCCESS || !ctx) {
+                return false;
+            }
+            bytesReadOut = static_cast<DWORD>(
+                copyMutatedSectorWindow(ctx->buf.data(), br, offsetBytes, sizeBytes,
+                                        physicalSectorSize_, dstOut));
+            return true;
         }
-    } else {
-        // Selective OS I/O error-code skip/retry policy (DMDE 4.4 parity):
-        // retry transient errors up to io_policy::maxErrorRetries() unless skipped.
-        const int maxRetries = io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))
-                                   ? 0
-                                   : io_policy::maxErrorRetries();
-        for (int attempt = 0; attempt < maxRetries && !bRead; ++attempt) {
-            ResetEvent(hEvent);
-            OVERLAPPED retryOl{};
-            retryOl.Offset = static_cast<DWORD>(deviceOffset & 0xFFFFFFFF);
-            retryOl.OffsetHigh = static_cast<DWORD>((deviceOffset >> 32) & 0xFFFFFFFF);
-            retryOl.hEvent = hEvent;
-            DWORD retryBytes = 0;
-            BOOL rb = ReadFile(static_cast<HANDLE>(handle_), deviceBuffer,
-                               static_cast<DWORD>(deviceReadSize), &retryBytes, &retryOl);
-            DWORD rerr = rb ? ERROR_SUCCESS : GetLastError();
-            if (!rb && rerr == ERROR_IO_PENDING) {
-                const DWORD waitMs = readTimeoutMs_ ? readTimeoutMs_ : 5000u;
-                if (WaitForSingleObject(hEvent, waitMs) == WAIT_OBJECT_0) {
-                    rb = GetOverlappedResult(static_cast<HANDLE>(handle_), &retryOl, &retryBytes, FALSE);
-                    if (!rb) rerr = GetLastError();
-                } else {
-                    CancelIoEx(static_cast<HANDLE>(handle_), &retryOl);
-                    GetOverlappedResult(static_cast<HANDLE>(handle_), &retryOl, &retryBytes, TRUE);
-                    rb = FALSE;
-                    rerr = ERROR_SEM_TIMEOUT;
-                }
+
+        uint64_t done = 0;
+        while (done < readLen) {
+            if (state->inFlightReaps->load(std::memory_order_acquire) >= kMaxPerReaderWedged ||
+                wedgedReaper().pendingCount() >= WedgedIoReaper::kMaxPending) {
+                errOut = ERROR_BUSY;
+                return false;
             }
-            if (rb) {
-                bRead = TRUE;
-                bytesRead = retryBytes;
+            const uint32_t chunkLen = static_cast<uint32_t>(
+                (std::min<uint64_t>)(readLen - done, static_cast<uint64_t>(kMaxBounceChunk)));
+            if (!ensureCtx(chunkLen)) {
+                errOut = ERROR_NOT_ENOUGH_MEMORY;
+                return false;
+            }
+            auto& ctx = state->cachedCtx;
+            if (!ctx->prepareForIo(readOff + done)) {
+                errOut = GetLastError();
+                return false;
+            }
+            // Offset and length remain exact sectorSize_ multiples (never expanded to 4 KiB
+            // when sectorSize_ == 512), while ctx->buf is 4096-byte aligned for NO_BUFFERING.
+            BOOL bRead = ReadFile(static_cast<HANDLE>(handle_), ctx->buf.data(),
+                                  chunkLen, nullptr, &ctx->ol);
+            DWORD immErr = bRead ? ERROR_SUCCESS : GetLastError();
+            DWORD br = 0;
+            const AsyncIoOutcome outcome =
+                finishOverlappedIo(static_cast<HANDLE>(handle_), ctx, bRead, immErr, waitMs,
+                                   state->inFlightReaps, br, errOut);
+            if (outcome == AsyncIoOutcome::Wedged) {
+                wedgedOut = true;
+                return false;
+            }
+            if (outcome != AsyncIoOutcome::Completed || errOut != ERROR_SUCCESS || !ctx) {
+                return false;
+            }
+            const DWORD toCopy = (std::min<DWORD>)(br, chunkLen);
+            if (toCopy > 0) {
+                std::memcpy(dstOut + done, ctx->buf.data(), toCopy);
+                done += toCopy;
+            }
+            if (br < chunkLen) {
+                break; // short read / EOF
+            }
+        }
+        bytesReadOut = static_cast<DWORD>(done);
+        return true;
+    };
+
+    DWORD bytesRead = 0;
+    DWORD err = ERROR_SUCCESS;
+    bool succeeded = false;
+    bool wedged = false;
+
+    for (int attempt = 0; ; ++attempt) {
+        bytesRead = 0;
+        err = ERROR_SUCCESS;
+        wedged = false;
+
+        const SptdAttemptStatus sptdSt = trySptdRead(bytesRead, err, wedged);
+        if (sptdSt == SptdAttemptStatus::Succeeded) {
+            succeeded = true;
+            break;
+        }
+        if (sptdSt == SptdAttemptStatus::SkippedOrUnsupported) {
+            if (tryAlignedReadFile(bytesRead, err, wedged, buffer, deviceOffset, deviceReadSize)) {
+                succeeded = true;
                 break;
             }
-            err = rerr;
-            if (io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))) break;
         }
-        if (bRead) {
-            result.success = true;
-            if (mutateSectors) {
-                result.bytesRead = copyMutatedSectorWindow(mutationScratch.data(), bytesRead,
-                                                           offsetBytes, sizeBytes,
-                                                           physicalSectorSize_, buffer);
-                if (result.bytesRead > 0) {
-                    maybeDecryptXts(offsetBytes, static_cast<uint32_t>(result.bytesRead), buffer);
-                }
-            } else {
-                result.bytesRead = bytesRead;
-                maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
-            }
-            return result;
+
+        if (policy.shouldSkip(static_cast<uint32_t>(err))) break;
+        if (attempt >= policy.maxRetries) break;
+        if (wedged && state->inFlightReaps->load(std::memory_order_acquire) >= kMaxPerReaderWedged) break;
+    }
+
+    if (succeeded) {
+        result.success = true;
+        result.bytesRead = bytesRead;
+        if (bytesRead > 0) {
+            maybeDecryptXts(offsetBytes, static_cast<uint32_t>(bytesRead), buffer);
         }
+        return result;
+    }
+
+    if (err == ERROR_SEM_TIMEOUT) {
+        result.error = "Read timed out (" + std::to_string(waitMs) + "ms)";
+    } else {
         result.error = "ReadFile failed: error " + std::to_string(err);
-        if (err == ERROR_CRC || err == ERROR_IO_DEVICE || io_policy::shouldSkipErrorCode(static_cast<uint32_t>(err))) {
+        if (err == ERROR_CRC || err == ERROR_IO_DEVICE || policy.shouldSkip(static_cast<uint32_t>(err))) {
             result.bytesRead = 0;
             result.error += " (bad sector)";
         }
-        noteBadRead(offsetBytes, sizeBytes);
     }
-
+    noteBadRead(offsetBytes, sizeBytes);
     return result;
 }
 
