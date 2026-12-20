@@ -29,13 +29,37 @@ void writeLe64(std::vector<uint8_t>& img, size_t off, uint64_t v) {
 
 std::vector<uint8_t> buildNtfsMftCarveDisk() {
     constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8; // 4096
     std::vector<uint8_t> img(ss * 64, 0);
     std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, ss);
     img[0x0D] = 8;
+    writeLe64(img, 0x30, 1); // $MFT at cluster 1
+    img[0x40] = 0xF6;        // 1024-byte MFT records
     img[510] = 0x55;
     img[511] = 0xAA;
 
-    const size_t mft = 8 * ss;
+    // Record 0 ($MFT): non-resident $DATA covering cluster 1 (records 0..3)
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 256);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t a0 = rec0 + 0x38;
+    writeLe32(img, a0 + 0, 0x80);
+    writeLe32(img, a0 + 4, 72);
+    img[a0 + 8] = 1;
+    writeLe16(img, a0 + 0x20, 0x40);
+    writeLe64(img, a0 + 0x28, clusterBytes);
+    writeLe64(img, a0 + 0x30, clusterBytes);
+    img[a0 + 0x40] = 0x11;
+    img[a0 + 0x41] = 0x01;
+    img[a0 + 0x42] = 0x01;
+    writeLe32(img, a0 + 72, 0xFFFFFFFF);
+
+    // Record 1 inside $MFT: doc.txt
+    const size_t mft = rec0 + 1024;
     std::memcpy(img.data() + mft, "FILE", 4);
     writeLe16(img, mft + 0x14, 0x38);
     writeLe16(img, mft + 0x16, 0x01);
@@ -70,6 +94,27 @@ std::vector<uint8_t> buildNtfsMftCarveDisk() {
     attr += 29;
     writeLe32(img, attr + 0, 0xFFFFFFFF);
     writeLe32(img, attr + 4, 0);
+
+    // Orphan FILE record outside $MFT at sector 40 — live VSS scan must NOT raw-carve it.
+    const size_t orphan = 40 * ss;
+    std::memcpy(img.data() + orphan, "FILE", 4);
+    writeLe16(img, orphan + 0x14, 0x38);
+    writeLe16(img, orphan + 0x16, 0x01);
+    writeLe32(img, orphan + 0x18, 256);
+    writeLe32(img, orphan + 0x1C, 1024);
+    attr = orphan + 0x38;
+    const char* oname = "orphan_outside_mft.bin";
+    const size_t olen = std::strlen(oname);
+    const size_t ofn = 66 + olen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + ofn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(ofn));
+    writeLe16(img, attr + 20, 24);
+    img[attr + 24 + 64] = static_cast<uint8_t>(olen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < olen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(oname[i]));
+    writeLe32(img, attr + 24 + ofn, 0xFFFFFFFF);
     return img;
 }
 
@@ -97,12 +142,15 @@ TEST(VssScan, TagsNtfsFilesAsVssNtfs) {
 
     bool vssNtfs = false;
     bool pathPrefixed = false;
+    bool sawOrphan = false;
     for (size_t i = 0; i < sources.size(); ++i) {
         if (sources[i] == "vss_ntfs") vssNtfs = true;
         if (paths[i].find("/VSS3/") == 0) pathPrefixed = true;
+        if (paths[i].find("orphan_outside_mft.bin") != std::string::npos) sawOrphan = true;
     }
     EXPECT_TRUE(vssNtfs);
     EXPECT_TRUE(pathPrefixed);
+    EXPECT_FALSE(sawOrphan) << "live VSS scan must pass carveOrphanMft=false";
 }
 
 TEST(VssScan, VolumeWalkDoesNotEmitRawLcnProgress) {
@@ -399,4 +447,390 @@ TEST(NsrlPhaseC, DirectRdsV3SqliteLookupAndRawVssUriDiscovery) {
     EXPECT_EQ(bb_nsrl_check_md5("11111111111111111111111111111111"), 0);
     EXPECT_EQ(bb_set_nsrl_db("", &cnt), 0);
     std::filesystem::remove(rdsPath, ec);
+}
+
+#include "zlib.h"
+
+TEST(VssRawWave3, ForwarderFlagAndLayeredParentLookup) {
+    // 256 KiB synthetic volume with TWO shadow copies (seq 1 older, seq 2 newer):
+    //   - Catalog at 32 KiB (0x8000)
+    //   - Store Block List #1 (older, seq 1) at 48 KiB (0xC000):
+    //       * IS_FORWARDER (flags=0x01, storeOff=0): orig 0x18000 -> rel 0x1C000
+    //       * Cycle forwarder pair: 0x24000 <-> 0x28000 (must terminate safely!)
+    //   - Store Block List #2 (newer, seq 2) at 64 KiB (0x10000):
+    //       * Overlay (flags=0x02): orig 0x1C000 -> store 0x30000 (filled 'F')
+    //       * Overlay (flags=0x02): orig 0x20000 -> store 0x34000 (filled 'P')
+    //       * NOT_USED (flags=0x04): orig 0x18000 -> store 0x38000 (must be ignored!)
+    //   - Live volume blocks 0x18000..0x24000 filled with 'L'.
+    std::vector<uint8_t> vol(256 * 1024, 0);
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) vol[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+    auto wr64 = [&](size_t off, uint64_t v) {
+        for (int i = 0; i < 8; ++i) vol[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+    const uint8_t kVssSig[16] = {
+        0x6B, 0x87, 0x08, 0x38, 0x0E, 0xAD, 0xB2, 0x4D,
+        0x9B, 0x19, 0x28, 0xB4, 0x07, 0xD2, 0xF0, 0xE9
+    };
+    const uint8_t kGuid1[16] = {0x11,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    const uint8_t kGuid2[16] = {0x22,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+
+    // Volume header at +0x1E00
+    std::memcpy(vol.data() + 0x1E00, kVssSig, 16);
+    wr32(0x1E00 + 16, 1);
+    wr32(0x1E00 + 20, 1);
+    wr64(0x1E00 + 48, 0x8000);
+
+    // Catalog at 0x8000
+    std::memcpy(vol.data() + 0x8000, kVssSig, 16);
+    wr32(0x8000 + 16, 1);
+    wr32(0x8000 + 20, 2);
+    // Entry 0: Store 1 descriptor (seq 1)
+    wr64(0x8000 + 128 + 0, 2);
+    wr64(0x8000 + 128 + 8, vol.size());
+    std::memcpy(vol.data() + 0x8000 + 128 + 16, kGuid1, 16);
+    wr32(0x8000 + 128 + 32, 1);
+    // Entry 1: Store 1 block list @ 0xC000
+    wr64(0x8000 + 256 + 0, 3);
+    wr64(0x8000 + 256 + 8, 0xC000);
+    std::memcpy(vol.data() + 0x8000 + 256 + 16, kGuid1, 16);
+    // Entry 2: Store 2 descriptor (seq 2)
+    wr64(0x8000 + 384 + 0, 2);
+    wr64(0x8000 + 384 + 8, vol.size());
+    std::memcpy(vol.data() + 0x8000 + 384 + 16, kGuid2, 16);
+    wr32(0x8000 + 384 + 32, 2);
+    // Entry 3: Store 2 block list @ 0x10000
+    wr64(0x8000 + 512 + 0, 3);
+    wr64(0x8000 + 512 + 8, 0x10000);
+    std::memcpy(vol.data() + 0x8000 + 512 + 16, kGuid2, 16);
+
+    // Store Block List #1 (seq 1) at 0xC000
+    std::memcpy(vol.data() + 0xC000, kVssSig, 16);
+    wr32(0xC000 + 16, 1);
+    wr32(0xC000 + 20, 3);
+    // Forwarder: 0x18000 -> 0x1C000 (flags = 0x01, storeOff = 0)
+    wr64(0xC000 + 128 + 0, 0x18000);
+    wr64(0xC000 + 128 + 8, 0x1C000);
+    wr64(0xC000 + 128 + 16, 0);
+    wr32(0xC000 + 128 + 24, 0x01);
+    // Cycle forwarder: 0x24000 -> 0x28000 and 0x28000 -> 0x24000
+    wr64(0xC000 + 160 + 0, 0x24000);
+    wr64(0xC000 + 160 + 8, 0x28000);
+    wr32(0xC000 + 160 + 24, 0x01);
+    wr64(0xC000 + 192 + 0, 0x28000);
+    wr64(0xC000 + 192 + 8, 0x24000);
+    wr32(0xC000 + 192 + 24, 0x01);
+
+    // Store Block List #2 (seq 2) at 0x10000
+    std::memcpy(vol.data() + 0x10000, kVssSig, 16);
+    wr32(0x10000 + 16, 1);
+    wr32(0x10000 + 20, 3);
+    // Direct overlay: 0x1C000 -> 0x30000 ('F')
+    wr64(0x10000 + 128 + 0, 0x1C000);
+    wr64(0x10000 + 128 + 16, 0x30000);
+    wr32(0x10000 + 128 + 24, 0x02);
+    // Direct overlay: 0x20000 -> 0x34000 ('P')
+    wr64(0x10000 + 160 + 0, 0x20000);
+    wr64(0x10000 + 160 + 16, 0x34000);
+    wr32(0x10000 + 160 + 24, 0x02);
+    // NOT_USED (flags = 0x04): ignored
+    wr64(0x10000 + 192 + 0, 0x18000);
+    wr64(0x10000 + 192 + 16, 0x38000);
+    wr32(0x10000 + 192 + 24, 0x04);
+
+    std::memset(vol.data() + 0x18000, 'L', 16384);
+    std::memset(vol.data() + 0x1C000, 'L', 16384);
+    std::memset(vol.data() + 0x20000, 'L', 16384);
+    std::memset(vol.data() + 0x30000, 'F', 16384);
+    std::memset(vol.data() + 0x34000, 'P', 16384);
+    std::memset(vol.data() + 0x38000, 'X', 16384);
+
+    auto reader = std::make_shared<DiskReader>();
+    reader->attachMemoryVolume(vol, 512);
+    const auto snaps = discoverRawVssSnapshots(*reader, 0);
+    ASSERT_EQ(snaps.size(), 2u);
+    EXPECT_EQ(snaps[0].sequenceNumber, 1u);
+    EXPECT_EQ(snaps[1].sequenceNumber, 2u);
+
+    VssRawSnapshotVolume olderVol(reader, 0, snaps[0].volumeSizeBytes, snaps[0].blockOverlay);
+    auto fwd = olderVol.read(0x18000, 16);
+    ASSERT_EQ(fwd.size(), 16u);
+    EXPECT_EQ(fwd[0], static_cast<uint8_t>('F')) << "IS_FORWARDER must resolve into newer snapshot store";
+
+    auto inherited = olderVol.read(0x20000, 16);
+    ASSERT_EQ(inherited.size(), 16u);
+    EXPECT_EQ(inherited[0], static_cast<uint8_t>('P')) << "older snapshot must inherit newer snapshot block";
+
+    VssRawSnapshotVolume newerVol(reader, 0, snaps[1].volumeSizeBytes, snaps[1].blockOverlay);
+    auto live = newerVol.read(0x18000, 16);
+    ASSERT_EQ(live.size(), 16u);
+    EXPECT_EQ(live[0], static_cast<uint8_t>('L')) << "NOT_USED (0x04) descriptor must be ignored";
+}
+
+TEST(NtfsDedupWave3, EndToEndRecoveryViaRecoveryEngineMultiRunCkhrZlib) {
+    // Build a complete NTFS image with:
+    //  - Rec 0: $MFT covering cluster 1 (4 records)
+    //  - Rec 1: multi-run .ccc container ("0000004d.00000000.ccc", runs at cluster 4 and cluster 7)
+    //           * Cluster 4 (offset 0..4095): BCHP header (containerId=77) + STMP stream map at +128
+    //           * Cluster 7 (offset 4096..8191): CKHR header (40B) + zlib-compressed plaintext
+    //  - Rec 2: dedup file "report.txt" with IO_REPARSE_TAG_DEDUP TLV v2 pointing to (id=77, off=128, len=48)
+    constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8;
+    std::vector<uint8_t> img(clusterBytes * 12, 0);
+    std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, ss);
+    img[0x0D] = 8;
+    writeLe64(img, 0x30, 1);
+    img[0x40] = 0xF6;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    std::string plainStr;
+    for (int i = 0; i < 40; ++i) plainStr += "NTFS MS-DEDUP end-to-end RecoveryEngine test!\n";
+    std::vector<uint8_t> plainBytes(plainStr.begin(), plainStr.end());
+    uLongf compBound = compressBound(static_cast<uLong>(plainBytes.size()));
+    std::vector<uint8_t> compBytes(compBound);
+    ASSERT_EQ(compress2(compBytes.data(), &compBound,
+                        plainBytes.data(), static_cast<uLong>(plainBytes.size()),
+                        Z_DEFAULT_COMPRESSION), Z_OK);
+    compBytes.resize(static_cast<size_t>(compBound));
+
+    // Rec 0: $MFT
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 256);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t a0 = rec0 + 0x38;
+    writeLe32(img, a0 + 0, 0x80);
+    writeLe32(img, a0 + 4, 72);
+    img[a0 + 8] = 1;
+    writeLe16(img, a0 + 0x20, 0x40);
+    writeLe64(img, a0 + 0x28, clusterBytes);
+    writeLe64(img, a0 + 0x30, clusterBytes);
+    img[a0 + 0x40] = 0x11; img[a0 + 0x41] = 0x01; img[a0 + 0x42] = 0x01;
+    writeLe32(img, a0 + 72, 0xFFFFFFFF);
+
+    // Rec 1: 0000004d.00000000.ccc with TWO non-contiguous runs: LCN 4 (1 cluster), LCN 7 (delta +3, 1 cluster)
+    const size_t rec1 = rec0 + 1024;
+    std::memcpy(img.data() + rec1, "FILE", 4);
+    writeLe16(img, rec1 + 0x14, 0x38);
+    writeLe16(img, rec1 + 0x16, 0x01);
+    writeLe32(img, rec1 + 0x18, 400);
+    writeLe32(img, rec1 + 0x1C, 1024);
+    size_t attr = rec1 + 0x38;
+    const char* cname = "0000004d.00000000.ccc";
+    const size_t clen = std::strlen(cname);
+    const size_t cfn = 66 + clen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + cfn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(cfn));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 5);
+    img[attr + 24 + 64] = static_cast<uint8_t>(clen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < clen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(cname[i]));
+    attr += 24 + cfn;
+    writeLe32(img, attr + 0, 0x80);
+    writeLe32(img, attr + 4, 80);
+    img[attr + 8] = 1;
+    writeLe16(img, attr + 0x20, 0x40);
+    writeLe64(img, attr + 0x28, 2 * clusterBytes);
+    writeLe64(img, attr + 0x30, 2 * clusterBytes);
+    img[attr + 0x40] = 0x11; img[attr + 0x41] = 0x01; img[attr + 0x42] = 0x04; // LCN 4, 1 cluster
+    img[attr + 0x43] = 0x11; img[attr + 0x44] = 0x01; img[attr + 0x45] = 0x03; // LCN 4+3=7, 1 cluster
+    img[attr + 0x46] = 0x00;
+    writeLe32(img, attr + 80, 0xFFFFFFFF);
+
+    // Populate cluster 4: BCHP header + external STMP stream map at +128
+    const size_t c4 = 4 * clusterBytes;
+    std::memcpy(img.data() + c4, "BCHP", 4);
+    writeLe32(img, c4 + 4, 2);
+    writeLe64(img, c4 + 8, 77);
+    writeLe64(img, c4 + 16, 64);
+    writeLe32(img, c4 + 24, 1);
+    const size_t stmpOff = c4 + 128;
+    std::memcpy(img.data() + stmpOff, "STMP", 4);
+    writeLe32(img, stmpOff + 4, 2);
+    writeLe32(img, stmpOff + 8, 1);  // 1 chunk
+    writeLe32(img, stmpOff + 12, 16);
+    writeLe64(img, stmpOff + 16 + 0, 77);   // containerId
+    writeLe64(img, stmpOff + 16 + 8, 4096); // logical offset 4096 -> cluster 7!
+    writeLe32(img, stmpOff + 16 + 16, static_cast<uint32_t>(40 + compBytes.size()));
+    writeLe32(img, stmpOff + 16 + 20, static_cast<uint32_t>(plainBytes.size()));
+    writeLe32(img, stmpOff + 16 + 24, static_cast<uint32_t>(ntfs::DedupCompression::Zlib));
+
+    // Populate cluster 7 (container logical offset 4096): CKHR header + zlib payload
+    const size_t c7 = 7 * clusterBytes;
+    std::memcpy(img.data() + c7, "CKHR", 4);
+    writeLe32(img, c7 + 4, 40);
+    writeLe32(img, c7 + 8, static_cast<uint32_t>(compBytes.size()));
+    writeLe32(img, c7 + 12, static_cast<uint32_t>(plainBytes.size()));
+    writeLe32(img, c7 + 16, static_cast<uint32_t>(ntfs::DedupCompression::Zlib));
+    std::memcpy(img.data() + c7 + 40, compBytes.data(), compBytes.size());
+
+    // Rec 2: report.txt with IO_REPARSE_TAG_DEDUP TLV v2
+    const size_t rec2 = rec0 + 2048;
+    std::memcpy(img.data() + rec2, "FILE", 4);
+    writeLe16(img, rec2 + 0x14, 0x38);
+    writeLe16(img, rec2 + 0x16, 0x01);
+    writeLe32(img, rec2 + 0x18, 400);
+    writeLe32(img, rec2 + 0x1C, 1024);
+    attr = rec2 + 0x38;
+    const char* rname = "report.txt";
+    const size_t rlen = std::strlen(rname);
+    const size_t rfn = 66 + rlen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + rfn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(rfn));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 5);
+    img[attr + 24 + 64] = static_cast<uint8_t>(rlen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < rlen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(rname[i]));
+    attr += 24 + rfn;
+
+    std::vector<uint8_t> rp;
+    auto p16 = [&](uint16_t v) { rp.push_back(uint8_t(v)); rp.push_back(uint8_t(v >> 8)); };
+    auto p32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) rp.push_back(uint8_t(v >> (8 * i))); };
+    auto p64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) rp.push_back(uint8_t(v >> (8 * i))); };
+    p32(ntfs::kReparseTagDedup);
+    p16(static_cast<uint16_t>(12 + 28 + 16));
+    p16(0);
+    p16(0x0102u); p16(0); p32(12); p32(2);
+    p16(0x0002u); p16(0); p32(28); p64(77); p64(128); p32(48);
+    p16(0x0003u); p16(0); p32(16); p64(plainBytes.size());
+
+    writeLe32(img, attr + 0, 0xC0);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + rp.size()));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(rp.size()));
+    writeLe16(img, attr + 20, 24);
+    std::memcpy(img.data() + attr + 24, rp.data(), rp.size());
+    writeLe32(img, attr + 24 + rp.size(), 0xFFFFFFFF);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+
+    FileRecord dedupRec{};
+    std::atomic<bool> running{true};
+    NTFSParser ntfs;
+    ASSERT_TRUE(ntfs.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "report.txt") dedupRec = fr;
+    }, &running, 0, 0, false));
+    ASSERT_EQ(dedupRec.source, "ntfs_dedup");
+    EXPECT_EQ(dedupRec.sizeBytes, plainBytes.size());
+
+    const auto outDir = std::filesystem::temp_directory_path() / "byteback_dedup_wave3_out";
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, dedupRec, outDir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    EXPECT_EQ(res.bytesRecovered, plainBytes.size());
+    std::ifstream in(res.destPath, std::ios::binary);
+    std::vector<uint8_t> recovered((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove_all(outDir, ec);
+    EXPECT_EQ(recovered, plainBytes);
+}
+
+TEST(RecoveryWave3, BtrfsCompressedSubExtentHonorsByteOffsetAndByteCount) {
+    // 16 KiB uncompressed extent compressed with zlib; CoW file references
+    // bytes [4096 .. 4096 + 5000) via run.byteOffset = 4096, run.byteCount = 5000.
+    std::vector<uint8_t> fullPlain(16384);
+    for (size_t i = 0; i < fullPlain.size(); ++i) {
+        fullPlain[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+    }
+    uLongf compLen = compressBound(static_cast<uLong>(fullPlain.size()));
+    std::vector<uint8_t> comp(compLen);
+    ASSERT_EQ(compress2(comp.data(), &compLen,
+                        fullPlain.data(), static_cast<uLong>(fullPlain.size()),
+                        Z_DEFAULT_COMPRESSION), Z_OK);
+    comp.resize(static_cast<size_t>(compLen));
+
+    constexpr uint32_t ss = 512;
+    const uint64_t compSectors = (comp.size() + ss - 1) / ss;
+    std::vector<uint8_t> disk((8 + compSectors + 4) * ss, 0);
+    std::memcpy(disk.data() + 8 * ss, comp.data(), comp.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk), ss);
+
+    FileRecord rec{};
+    rec.id = 1;
+    rec.name = "cow_slice.bin";
+    rec.sizeBytes = 5000;
+    rec.source = "btrfs";
+    FileRecord::DataRun run{};
+    run.startSector = 8;
+    run.sectorCount = compSectors;
+    run.byteOffset = 4096; // skip inside DECOMPRESSED extent
+    run.byteCount = 5000;  // logical sub-extent length
+    run.btrfsCompression = btrfs::kCompressZlib;
+    rec.runs.push_back(run);
+
+    const auto outDir = std::filesystem::temp_directory_path() / "byteback_btrfs_cow_wave3_out";
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, rec, outDir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    EXPECT_EQ(res.bytesRecovered, 5000u);
+    std::ifstream in(res.destPath, std::ios::binary);
+    std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove_all(outDir, ec);
+    ASSERT_EQ(got.size(), 5000u);
+    EXPECT_EQ(std::memcmp(got.data(), fullPlain.data() + 4096, 5000), 0);
+}
+
+TEST(RecoveryWave3, StreamingWofMultiChunkMultiRunRecovery) {
+    // 3 uncompressed verbatim 4 KiB WOF chunks (12 KiB logical) with 4-byte offset table (8B)
+    // stored across TWO non-contiguous runs on DiskReader!
+    constexpr uint32_t ss = 512;
+    std::vector<uint8_t> expected(12288);
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>((i * 29 + 11) & 0xFF);
+
+    std::vector<uint8_t> wofStream;
+    auto push32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) wofStream.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    push32(4096u); // chunk 0 ends at 4096
+    push32(8192u); // chunk 1 ends at 8192 (chunk 2 ends at streamLen - 8 = 12288)
+    wofStream.insert(wofStream.end(), expected.begin(), expected.end());
+
+    // Split wofStream across run 0 (sector 2, 16 sectors = 8192 B) and run 1 (sector 32, 16 sectors)
+    std::vector<uint8_t> disk(64 * ss, 0);
+    std::memcpy(disk.data() + 2 * ss, wofStream.data(), 8192);
+    std::memcpy(disk.data() + 32 * ss, wofStream.data() + 8192, wofStream.size() - 8192);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk), ss);
+
+    FileRecord rec{};
+    rec.id = 1;
+    rec.name = "wof_stream.bin";
+    rec.sizeBytes = expected.size();
+    rec.source = "ntfs_wof";
+    rec.reconstructJson = "{\"ntfs_wof\":0,\"uncompressedSize\":12288,\"compressedSize\":" +
+                          std::to_string(wofStream.size()) + "}";
+    rec.runs.push_back({2, 16});
+    rec.runs.push_back({32, 16});
+
+    const auto outDir = std::filesystem::temp_directory_path() / "byteback_wof_stream_wave3_out";
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, rec, outDir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+    EXPECT_EQ(res.bytesRecovered, expected.size());
+    std::ifstream in(res.destPath, std::ios::binary);
+    std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove_all(outDir, ec);
+    EXPECT_EQ(got, expected);
 }

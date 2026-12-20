@@ -43,19 +43,79 @@ TEST(RefsIntegrity, VerifyRangeExplicit) {
 }
 
 TEST(RefsIntegrity, MetadataPageSelfCheckSlot) {
-    std::vector<uint8_t> page(64, 0);
-    page[0] = 'S';
-    page[1] = 'U';
-    page[2] = 'P';
-    page[3] = 'B';
-    const uint64_t csum = refsCrc64Ecma(page.data(), 48);
-    for (int i = 0; i < 8; ++i) page[48 + i] = static_cast<uint8_t>(csum >> (8 * i));
+    // Real ReFS v3 4 KiB SUPB page with 80-byte metadata block header (blk[2] non-zero at +48!)
+    // and self-reference metadata_block_reference at +200 with CRC64-ECMA (type 2).
+    std::vector<uint8_t> page(4096, 0);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        page[off] = static_cast<uint8_t>(v & 0xFF);
+        page[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) page[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+    auto wr64 = [&](size_t off, uint64_t v) {
+        for (int i = 0; i < 8; ++i) page[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+
+    std::memcpy(page.data(), "SUPB", 4);
+    wr64(32, 30); // blk[0]
+    wr64(48, 99); // blk[2] — must NOT be mistaken for a checksum!
+    // Without selfRefOff/selfRefSize, tryVerifyRefsMetadataPage returns false.
+    int conf = 0;
+    EXPECT_FALSE(tryVerifyRefsMetadataPage(page.data(), page.size(), conf));
+
+    // Populate SUPB selfRefOffset @ +80+40 = +120, selfRefSize @ +80+44 = +124.
+    constexpr size_t kSelfRefOff = 200;
+    wr32(80 + 40, kSelfRefOff);
+    wr32(80 + 44, 48);
+    wr64(kSelfRefOff + 0, 30); // blk[0]
+    // RefsPageChecksum descriptor at selfRef + 32: type=2 (CRC64), dataOff=8, dataSize=8
+    page[kSelfRefOff + 32 + 2] = static_cast<uint8_t>(RefsChecksumType::Crc64Ecma);
+    page[kSelfRefOff + 32 + 3] = 8;
+    wr16(kSelfRefOff + 32 + 4, 8);
+    page[1024] = 0x5A; // body byte beyond offset 48 must also be covered!
+
+    // Compute CRC64-ECMA over entire 4 KiB page with checksum field zeroed.
+    const uint64_t csum = refsCrc64Ecma(page.data(), page.size());
+    wr64(kSelfRefOff + 40, csum);
+
+    ASSERT_TRUE(tryVerifyRefsMetadataPage(page.data(), page.size(), conf));
+    EXPECT_EQ(conf, 95);
+
+    // Corrupting a byte deep in the page (offset 1024) must lower confidence to 35.
+    page[1024] ^= 0xFF;
+    ASSERT_TRUE(tryVerifyRefsMetadataPage(page.data(), page.size(), conf));
+    EXPECT_EQ(conf, 35);
+}
+
+TEST(RefsIntegrity, MetadataPageChkpCrc32cVerification) {
+    // Real ReFS v3 4 KiB CHKP page using CRC32C (type 1, 4 bytes).
+    std::vector<uint8_t> page(4096, 0);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        page[off] = static_cast<uint8_t>(v & 0xFF);
+        page[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) page[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+
+    std::memcpy(page.data(), "CHKP", 4);
+    constexpr size_t kSelfRefOff = 256;
+    wr32(80 + 8, kSelfRefOff);  // CHKP selfRefOffset
+    wr32(80 + 12, 48);          // CHKP selfRefSize
+    page[kSelfRefOff + 32 + 2] = static_cast<uint8_t>(RefsChecksumType::Crc32C);
+    page[kSelfRefOff + 32 + 3] = 8;
+    wr16(kSelfRefOff + 32 + 4, 4);
+    page[2048] = 0xC3;
+
+    const uint32_t crc = refsCrc32c(page.data(), page.size());
+    wr32(kSelfRefOff + 40, crc);
 
     int conf = 0;
     ASSERT_TRUE(tryVerifyRefsMetadataPage(page.data(), page.size(), conf));
     EXPECT_EQ(conf, 95);
 
-    page[10] ^= 0xFF;
+    page[2048] ^= 0x01;
     ASSERT_TRUE(tryVerifyRefsMetadataPage(page.data(), page.size(), conf));
     EXPECT_EQ(conf, 35);
 }

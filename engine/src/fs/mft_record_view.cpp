@@ -98,9 +98,13 @@ std::optional<MftRecordView> getMftRecordView(DiskReader& reader, uint64_t mftRe
     }
 
     const uint64_t volumeStartSector = partitionOffsetBytes / ss;
+    const uint64_t clusterBytes = static_cast<uint64_t>(bps) * spc;
+    const uint32_t readerSpc = (clusterBytes >= ss && (clusterBytes % ss) == 0)
+        ? static_cast<uint32_t>(clusterBytes / ss)
+        : spc;
     const uint64_t recByteOff = mftRef * static_cast<uint64_t>(recBytes);
     uint64_t recOff = partitionOffsetBytes
-        + mftLcn * static_cast<uint64_t>(spc) * bps
+        + mftLcn * clusterBytes
         + recByteOff;
     std::vector<uint8_t> rec(recBytes, 0);
     bool rec0Unread = false;
@@ -108,7 +112,7 @@ std::optional<MftRecordView> getMftRecordView(DiskReader& reader, uint64_t mftRe
     if (loadRec0ForRuns(reader, partitionOffsetBytes, ss, bps, spc, mftLcn, recBytes,
                         boot.data(), rec0, &rec0Unread) &&
         rec0.size() >= recBytes) {
-        auto runs = unnamedDataRunsFromRecord(rec0.data(), recBytes, volumeStartSector, spc);
+        auto runs = unnamedDataRunsFromRecord(rec0.data(), recBytes, volumeStartSector, readerSpc);
         if (!runs.empty()) {
             uint64_t mappedOff = 0;
             if (!readRecordFromRuns(reader, runs, ss, recByteOff, recBytes, rec, mappedOff)) {

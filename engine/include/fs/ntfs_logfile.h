@@ -27,6 +27,20 @@ private:
     std::unordered_map<uint64_t, std::string> byMftRef_;
 };
 
+struct LfsRestartInfo {
+    bool valid = false;
+    uint64_t currentLsn = 0;
+    uint32_t systemPageSize = 4096;
+    uint32_t logPageSize = 4096;
+    uint16_t logPageDataOffset = 0x40;
+    int16_t majorVersion = 1;
+    int16_t minorVersion = 1;
+};
+
+// Parse and USA-fix up a single Windows LFS 'RSTR' restart page in place.
+// Returns false on invalid magic, corrupt USA, or truncated page.
+bool parseLfsRestartPage(uint8_t* page, size_t pageLen, LfsRestartInfo& out);
+
 // Scan $LogFile. When collector is set, hints go there; standalone ntfs_logfile file
 // records are not emitted (restart page still uses callback). Unreadable I/O
 // always emits ntfs_logfile_unread — zero-fill is not a clean/empty journal.

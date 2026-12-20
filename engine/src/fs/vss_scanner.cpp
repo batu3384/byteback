@@ -148,9 +148,12 @@ void scanVssVolumeFilesystem(DiskReader& volumeReader, const VssSnapshotInfo& sn
     switch (kind) {
         case VolumeFsKind::Ntfs: {
             NTFSParser ntfs;
+            // Live Windows VSS shadow volumes carry an intact $MFT; skip raw
+            // full-volume orphan carving so N snapshots do not perform N
+            // redundant full-volume sweeps.
             ntfs.scanAt(volumeReader, [&](const FileRecord& fr) {
                 tagAndEmit(fr, "vss_ntfs");
-            }, isRunning, 0, 0);
+            }, isRunning, 0, 0, /*carveOrphanMft=*/false);
             break;
         }
         case VolumeFsKind::ExFat:

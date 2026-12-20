@@ -456,18 +456,39 @@ std::vector<uint8_t> buildNtfsPathRebuildDisk() {
 std::vector<uint8_t> buildNtfsMftLogfileBoostDisk() {
     constexpr size_t ss = 512;
     constexpr uint32_t spc = 8;
+    constexpr size_t clusterBytes = ss * spc; // 4096
     constexpr uint32_t mftSize = 1024;
-    const size_t mftBase = spc * ss;
+    const size_t mftBase = clusterBytes;       // LCN 1
     const size_t userMft = mftBase + mftSize;
     const size_t logMft = mftBase + 2 * mftSize;
+    const size_t logDataOff = 3 * clusterBytes; // LCN 3
 
-    std::vector<uint8_t> img(logMft + mftSize, 0);
+    std::vector<uint8_t> img(4 * clusterBytes, 0);
     std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, ss);
     img[0x0D] = static_cast<uint8_t>(spc);
     writeLe64(img, 0x30, 1); // $MFT LCN (spec offset)
     img[0x40] = static_cast<uint8_t>(0xF6); // clusters per MFT record (spec offset)
     img[510] = 0x55;
     img[511] = 0xAA;
+
+    // MFT record 0: $MFT covering cluster 1
+    std::memcpy(img.data() + mftBase, "FILE", 4);
+    writeLe16(img, mftBase + 0x14, 0x38);
+    writeLe16(img, mftBase + 0x16, 0x01);
+    writeLe32(img, mftBase + 0x18, 256);
+    writeLe32(img, mftBase + 0x1C, mftSize);
+    size_t a0 = mftBase + 0x38;
+    writeLe32(img, a0 + 0, 0x80);
+    writeLe32(img, a0 + 4, 72);
+    img[a0 + 8] = 1;
+    writeLe16(img, a0 + 0x20, 0x40);
+    writeLe64(img, a0 + 0x28, clusterBytes);
+    writeLe64(img, a0 + 0x30, clusterBytes);
+    img[a0 + 0x40] = 0x11;
+    img[a0 + 0x41] = 0x01;
+    img[a0 + 0x42] = 0x01;
+    writeLe32(img, a0 + 72, 0xFFFFFFFF);
 
     // MFT record 1: lost.doc (matches LogFile hint)
     std::memcpy(img.data() + userMft, "FILE", 4);
@@ -500,29 +521,65 @@ std::vector<uint8_t> buildNtfsMftLogfileBoostDisk() {
     attr += 29;
     writeLe32(img, attr + 0, 0xFFFFFFFF);
 
-    // MFT record 2: $LogFile with RCRD hint for lost.doc
+    // MFT record 2: $LogFile non-resident $DATA -> cluster 3 (real 4 KiB LFS RCRD page)
     std::memcpy(img.data() + logMft, "FILE", 4);
     writeLe16(img, logMft + 0x14, 0x38);
+    writeLe16(img, logMft + 0x16, 0x01);
     writeLe32(img, logMft + 0x18, 256);
     writeLe32(img, logMft + 0x1C, mftSize);
-    std::vector<uint8_t> logPayload(128, 0);
-    std::memcpy(logPayload.data(), "RCRD", 4);
-    const uint16_t clientOff = 32;
-    const uint16_t clientLen = 18;
-    writeLe16(logPayload, 0x10, clientLen);
-    writeLe16(logPayload, 0x12, clientOff);
-    const wchar_t* wname = L"lost.doc";
-    for (size_t i = 0; wname[i] != 0; ++i)
-        writeLe16(logPayload, clientOff + i * 2, static_cast<uint16_t>(wname[i]));
     attr = logMft + 0x38;
     writeLe32(img, attr + 0, 0x80);
-    writeLe32(img, attr + 4, static_cast<uint32_t>(16 + 8 + logPayload.size()));
-    img[attr + 8] = 0;
-    writeLe32(img, attr + 16, static_cast<uint32_t>(logPayload.size()));
-    writeLe16(img, attr + 20, 24);
-    std::memcpy(img.data() + attr + 24, logPayload.data(), logPayload.size());
-    attr += 16 + 8 + logPayload.size();
-    writeLe32(img, attr + 0, 0xFFFFFFFF);
+    writeLe32(img, attr + 4, 72);
+    img[attr + 8] = 1;
+    writeLe16(img, attr + 0x20, 0x40);
+    writeLe64(img, attr + 0x28, clusterBytes);
+    writeLe64(img, attr + 0x30, clusterBytes);
+    img[attr + 0x40] = 0x11;
+    img[attr + 0x41] = 0x01;
+    img[attr + 0x42] = 0x03; // LCN 3
+    writeLe32(img, attr + 72, 0xFFFFFFFF);
+
+    // Real 4 KiB Windows LFS RCRD page at LCN 3 with USA fixup + AddIndexEntryAllocation ("lost.doc")
+    std::memcpy(img.data() + logDataOff, "RCRD", 4);
+    writeLe16(img, logDataOff + 0x04, 0x28); // UsaOffset
+    writeLe16(img, logDataOff + 0x06, 9);    // UsaCount
+    writeLe64(img, logDataOff + 0x08, 101);  // LastLsn
+    writeLe32(img, logDataOff + 0x10, 0x01); // Flags = LOG_PAGE_LOG_RECORD_END
+    writeLe16(img, logDataOff + 0x14, 1);
+    writeLe16(img, logDataOff + 0x16, 1);
+    writeLe64(img, logDataOff + 0x20, 101);  // LastEndLsn
+
+    const uint16_t idxKeyLen = static_cast<uint16_t>(fnValueLen);
+    const uint16_t idxEntryLen = static_cast<uint16_t>((16 + idxKeyLen + 7u) & ~7u);
+    const uint32_t clientLen = 40u + idxEntryLen;
+    const size_t recPos = logDataOff + 0x40;
+    writeLe64(img, recPos + 0x00, 101);       // ThisLsn
+    writeLe32(img, recPos + 0x18, clientLen); // ClientDataLength
+    writeLe32(img, recPos + 0x20, 1);         // RecordType = LfsClientRecord
+    const size_t ntfsPos = recPos + 48;
+    writeLe16(img, ntfsPos + 0x00, 0x0E); // RedoOperation = AddIndexEntryAllocation
+    writeLe16(img, ntfsPos + 0x04, 40);   // RedoOffset
+    writeLe16(img, ntfsPos + 0x06, idxEntryLen);
+    const size_t ePos = ntfsPos + 40;
+    writeLe64(img, ePos + 0, 1); // MFT ref 1
+    writeLe16(img, ePos + 8, idxEntryLen);
+    writeLe16(img, ePos + 10, idxKeyLen);
+    writeLe64(img, ePos + 16, 5); // parent = root
+    img[ePos + 16 + 64] = static_cast<uint8_t>(nameLen);
+    img[ePos + 16 + 65] = 1;
+    for (size_t i = 0; i < nameLen; ++i)
+        writeLe16(img, ePos + 16 + 66 + i * 2, static_cast<uint16_t>(name[i]));
+    writeLe16(img, logDataOff + 0x18, static_cast<uint16_t>((0x40 + 48 + clientLen + 7u) & ~7u));
+    // Encode USA across all 8 x 512-byte sectors of the RCRD page
+    const uint16_t seq = 0x0077;
+    writeLe16(img, logDataOff + 0x28, seq);
+    for (size_t s = 1; s <= 8; ++s) {
+        const size_t tail = logDataOff + s * 512 - 2;
+        const uint16_t orig = static_cast<uint16_t>(img[tail]) |
+                              (static_cast<uint16_t>(img[tail + 1]) << 8);
+        writeLe16(img, logDataOff + 0x28 + s * 2, orig);
+        writeLe16(img, tail, seq);
+    }
     return img;
 }
 
@@ -2697,4 +2754,438 @@ TEST(NtfsParser, EmitsRecordsWhileScanIsStillRunning) {
     EXPECT_TRUE(scanOk);
     EXPECT_EQ(emitted.load(), kRecords);
     EXPECT_TRUE(observedMidScanEmits);
+}
+
+TEST(NtfsParser, OrphanMftRecordNumberLinksPathAndAttributeList) {
+    constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8;
+    std::vector<uint8_t> img(clusterBytes * 16, 0);
+    std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, 512);
+    img[0x0D] = 8;
+    writeLe64(img, 0x30, 1);
+    img[0x40] = 0xF6;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    // Minimal $MFT at cluster 1 (1 cluster = records 0..3)
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 256);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t a0 = rec0 + 0x38;
+    writeLe32(img, a0 + 0, 0x80);
+    writeLe32(img, a0 + 4, 72);
+    img[a0 + 8] = 1;
+    writeLe16(img, a0 + 0x20, 0x40);
+    writeLe64(img, a0 + 0x28, clusterBytes);
+    writeLe64(img, a0 + 0x30, clusterBytes);
+    img[a0 + 0x40] = 0x11;
+    img[a0 + 0x41] = 0x01;
+    img[a0 + 0x42] = 0x01;
+    writeLe32(img, a0 + 72, 0xFFFFFFFF);
+
+    // Orphan directory FILE record at cluster 8 with NTFS 3.1+ mftRecordNumber = 50
+    const size_t odir = 8 * clusterBytes;
+    std::memcpy(img.data() + odir, "FILE", 4);
+    writeLe16(img, odir + 0x04, 0x30); // updateSequenceOffset >= 0x30
+    writeLe16(img, odir + 0x14, 0x38);
+    writeLe16(img, odir + 0x16, 0x02); // deleted directory
+    writeLe32(img, odir + 0x18, 256);
+    writeLe32(img, odir + 0x1C, 1024);
+    writeLe32(img, odir + 0x2C, 50); // mftRecordNumber = 50
+    size_t attr = odir + 0x38;
+    const char* dname = "OrphanDir";
+    const size_t dlen = std::strlen(dname);
+    const size_t dfn = 66 + dlen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + dfn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(dfn));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 5); // parent = root
+    img[attr + 24 + 64] = static_cast<uint8_t>(dlen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < dlen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(dname[i]));
+    writeLe32(img, attr + 24 + dfn, 0xFFFFFFFF);
+
+    // Orphan file base record at cluster 9 with mftRecordNumber = 51, parent = 50,
+    // and $ATTRIBUTE_LIST pointing to orphan extension record 52!
+    const size_t ofile = 9 * clusterBytes;
+    std::memcpy(img.data() + ofile, "FILE", 4);
+    writeLe16(img, ofile + 0x04, 0x30);
+    writeLe16(img, ofile + 0x14, 0x38);
+    writeLe16(img, ofile + 0x16, 0x00); // deleted file
+    writeLe32(img, ofile + 0x18, 400);
+    writeLe32(img, ofile + 0x1C, 1024);
+    writeLe32(img, ofile + 0x2C, 51);
+    attr = ofile + 0x38;
+    const char* fname = "child.txt";
+    const size_t flen = std::strlen(fname);
+    const size_t ffn = 66 + flen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + ffn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(ffn));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 50); // parent = OrphanDir (50)
+    img[attr + 24 + 64] = static_cast<uint8_t>(flen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < flen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(fname[i]));
+    attr += 24 + ffn;
+    writeLe32(img, attr + 0, 0x20); // $ATTRIBUTE_LIST
+    writeLe32(img, attr + 4, 56);
+    writeLe32(img, attr + 16, 26);
+    writeLe16(img, attr + 20, 24);
+    writeLe32(img, attr + 24, 0x80);
+    writeLe16(img, attr + 28, 26);
+    img[attr + 30] = 0;
+    img[attr + 31] = 26;
+    writeLe64(img, attr + 32, 0);
+    writeLe64(img, attr + 40, 52); // extension record 52
+    writeLe32(img, attr + 56, 0xFFFFFFFF);
+
+    // Orphan extension record at cluster 10 with mftRecordNumber = 52, base = 51
+    const size_t oext = 10 * clusterBytes;
+    std::memcpy(img.data() + oext, "FILE", 4);
+    writeLe16(img, oext + 0x04, 0x30);
+    writeLe16(img, oext + 0x14, 0x38);
+    writeLe16(img, oext + 0x16, 0x00);
+    writeLe32(img, oext + 0x18, 256);
+    writeLe32(img, oext + 0x1C, 1024);
+    writeLe64(img, oext + 0x20, 51); // baseRecordReference = 51
+    writeLe32(img, oext + 0x2C, 52); // mftRecordNumber = 52
+    attr = oext + 0x38;
+    writeLe32(img, attr + 0, 0x80);
+    writeLe32(img, attr + 4, 32);
+    writeLe32(img, attr + 16, 6);
+    writeLe16(img, attr + 20, 24);
+    std::memcpy(img.data() + attr + 24, "ext_ok", 6);
+    writeLe32(img, attr + 32, 0xFFFFFFFF);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    FileRecord got{};
+    std::atomic<bool> running{true};
+    NTFSParser ntfs;
+    ASSERT_TRUE(ntfs.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "child.txt") got = fr;
+    }, &running, 0, 0, true));
+
+    EXPECT_EQ(got.path, "/OrphanDir/child.txt");
+    EXPECT_EQ(got.mftRef, 51);
+    ASSERT_EQ(got.residentData.size(), 6u);
+    EXPECT_EQ(std::string(got.residentData.begin(), got.residentData.end()), "ext_ok");
+}
+
+TEST(NtfsParser, Record0AttributeListResolvesFragmentedMftRuns) {
+    constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8;
+    std::vector<uint8_t> img(clusterBytes * 32, 0);
+    std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, 512);
+    img[0x0D] = 8;
+    writeLe64(img, 0x30, 1);
+    img[0x40] = 0xF6;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    // Record 0 ($MFT): has $DATA (VCN 0 -> cluster 1) + $ATTRIBUTE_LIST pointing to ext record 2
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 400);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t attr = rec0 + 0x38;
+    writeLe32(img, attr + 0, 0x20); // $ATTRIBUTE_LIST
+    writeLe32(img, attr + 4, 88);
+    writeLe32(img, attr + 16, 56); // two 28-byte entries
+    writeLe16(img, attr + 20, 24);
+    // Entry 0: $DATA VCN 0 in rec 0
+    writeLe32(img, attr + 24, 0x80);
+    writeLe16(img, attr + 28, 28);
+    writeLe64(img, attr + 32, 0);
+    writeLe64(img, attr + 40, 0);
+    // Entry 1: $DATA VCN 1 in ext rec 2
+    writeLe32(img, attr + 52, 0x80);
+    writeLe16(img, attr + 56, 28);
+    writeLe64(img, attr + 60, 1);
+    writeLe64(img, attr + 68, 2);
+    attr += 88;
+    // Inline $DATA for VCN 0 (cluster 1)
+    writeLe32(img, attr + 0, 0x80);
+    writeLe32(img, attr + 4, 72);
+    img[attr + 8] = 1;
+    writeLe64(img, attr + 16, 0); // startingVCN = 0
+    writeLe16(img, attr + 0x20, 0x40);
+    writeLe64(img, attr + 0x28, 2 * clusterBytes);
+    writeLe64(img, attr + 0x30, 2 * clusterBytes);
+    img[attr + 0x40] = 0x11;
+    img[attr + 0x41] = 0x01;
+    img[attr + 0x42] = 0x01;
+    writeLe32(img, attr + 72, 0xFFFFFFFF);
+
+    // Record 2 (inside cluster 1): extension record for $MFT carrying VCN 1 -> cluster 20
+    const size_t rec2 = rec0 + 2 * 1024;
+    std::memcpy(img.data() + rec2, "FILE", 4);
+    writeLe16(img, rec2 + 0x14, 0x38);
+    writeLe16(img, rec2 + 0x16, 0x01);
+    writeLe32(img, rec2 + 0x18, 256);
+    writeLe32(img, rec2 + 0x1C, 1024);
+    writeLe64(img, rec2 + 0x20, 0); // base = rec 0
+    attr = rec2 + 0x38;
+    writeLe32(img, attr + 0, 0x80);
+    writeLe32(img, attr + 4, 72);
+    img[attr + 8] = 1;
+    writeLe64(img, attr + 16, 1); // startingVCN = 1
+    writeLe16(img, attr + 0x20, 0x40);
+    img[attr + 0x40] = 0x11;
+    img[attr + 0x41] = 0x01;
+    img[attr + 0x42] = 20; // LCN 20
+    writeLe32(img, attr + 72, 0xFFFFFFFF);
+
+    // Record 4 (at cluster 20, first record of second $MFT extent): "ext_mft.txt"
+    const size_t rec4 = 20 * clusterBytes;
+    std::memcpy(img.data() + rec4, "FILE", 4);
+    writeLe16(img, rec4 + 0x14, 0x38);
+    writeLe16(img, rec4 + 0x16, 0x01);
+    writeLe32(img, rec4 + 0x18, 256);
+    writeLe32(img, rec4 + 0x1C, 1024);
+    attr = rec4 + 0x38;
+    const char* name = "ext_mft.txt";
+    const size_t nlen = std::strlen(name);
+    const size_t fnLen = 66 + nlen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + fnLen));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(fnLen));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 5);
+    img[attr + 24 + 64] = static_cast<uint8_t>(nlen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < nlen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(name[i]));
+    writeLe32(img, attr + 24 + fnLen, 0xFFFFFFFF);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    bool foundExtMft = false;
+    std::atomic<bool> running{true};
+    NTFSParser ntfs;
+    ASSERT_TRUE(ntfs.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "ext_mft.txt") foundExtMft = true;
+    }, &running, 0, 0, false));
+    EXPECT_TRUE(foundExtMft) << "Record 0 $ATTRIBUTE_LIST must resolve extension $MFT $DATA runs";
+}
+
+TEST(NtfsParser, NonResidentReparsePointDetectsWofAndDedup) {
+    constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8;
+    std::vector<uint8_t> img(clusterBytes * 8, 0);
+    std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, 512);
+    img[0x0D] = 8;
+    writeLe64(img, 0x30, 1);
+    img[0x40] = 0xF6;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 256);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t attr = rec0 + 0x38;
+    writeLe32(img, attr + 0, 0x80);
+    writeLe32(img, attr + 4, 72);
+    img[attr + 8] = 1;
+    writeLe16(img, attr + 0x20, 0x40);
+    writeLe64(img, attr + 0x28, clusterBytes);
+    writeLe64(img, attr + 0x30, clusterBytes);
+    img[attr + 0x40] = 0x11;
+    img[attr + 0x41] = 0x01;
+    img[attr + 0x42] = 0x01;
+    writeLe32(img, attr + 72, 0xFFFFFFFF);
+
+    // Rec 1: non-resident $REPARSE_POINT with WOF tag at cluster 2
+    auto writeNonResRpFile = [&](size_t recOff, const char* fname, uint8_t lcn) {
+        std::memcpy(img.data() + recOff, "FILE", 4);
+        writeLe16(img, recOff + 0x14, 0x38);
+        writeLe16(img, recOff + 0x16, 0x01);
+        writeLe32(img, recOff + 0x18, 400);
+        writeLe32(img, recOff + 0x1C, 1024);
+        size_t a = recOff + 0x38;
+        const size_t flen = std::strlen(fname);
+        const size_t ffn = 66 + flen * 2;
+        writeLe32(img, a + 0, 0x30);
+        writeLe32(img, a + 4, static_cast<uint32_t>(24 + ffn));
+        writeLe32(img, a + 16, static_cast<uint32_t>(ffn));
+        writeLe16(img, a + 20, 24);
+        writeLe64(img, a + 24, 5);
+        img[a + 24 + 64] = static_cast<uint8_t>(flen);
+        img[a + 24 + 65] = 1;
+        for (size_t i = 0; i < flen; ++i)
+            writeLe16(img, a + 24 + 66 + i * 2, static_cast<uint16_t>(fname[i]));
+        a += 24 + ffn;
+        writeLe32(img, a + 0, 0xC0); // non-resident $REPARSE_POINT
+        writeLe32(img, a + 4, 72);
+        img[a + 8] = 1;
+        writeLe16(img, a + 0x20, 0x40);
+        writeLe64(img, a + 0x28, clusterBytes);
+        writeLe64(img, a + 0x30, 64);
+        img[a + 0x40] = 0x11;
+        img[a + 0x41] = 0x01;
+        img[a + 0x42] = lcn;
+        writeLe32(img, a + 72, 0xFFFFFFFF);
+    };
+
+    writeNonResRpFile(rec0 + 1024, "wof_nr.bin", 2);
+    const size_t wofOff = 2 * clusterBytes;
+    writeLe32(img, wofOff + 0, 0x80000017u); // IO_REPARSE_TAG_WOF
+    writeLe16(img, wofOff + 4, 16);
+    writeLe32(img, wofOff + 8, 1);
+    writeLe32(img, wofOff + 12, 2);
+    writeLe32(img, wofOff + 16, 1);
+    writeLe32(img, wofOff + 20, 0);
+
+    writeNonResRpFile(rec0 + 2048, "dedup_nr.bin", 3);
+    const size_t dedOff = 3 * clusterBytes;
+    writeLe32(img, dedOff + 0, 0x80000013u); // IO_REPARSE_TAG_DEDUP
+    writeLe16(img, dedOff + 4, 48);
+    writeLe32(img, dedOff + 8, 2);
+    writeLe64(img, dedOff + 16, 99);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    std::string wofSrc, dedSrc;
+    std::atomic<bool> running{true};
+    NTFSParser ntfs;
+    ASSERT_TRUE(ntfs.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "wof_nr.bin") wofSrc = fr.source;
+        if (fr.name == "dedup_nr.bin") dedSrc = fr.source;
+    }, &running, 0, 0, false));
+    EXPECT_EQ(wofSrc, "ntfs_wof");
+    EXPECT_EQ(dedSrc, "ntfs_dedup");
+}
+
+TEST(NtfsParser, MftRecordView4KnClusterCalculation) {
+    // 4Kn DiskReader (sectorSize = 4096) with NTFS boot sector bps=512, spc=8 (4096B cluster).
+    // Previously mft_record_view passed raw spc=8 instead of (bps*spc)/sectorSize = 1.
+    auto img = buildNtfsBootMftWalkDisk();
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 4096);
+
+    bool unread = false;
+    auto view = getMftRecordView(reader, 1, 0, &unread);
+    ASSERT_TRUE(view.has_value());
+    EXPECT_FALSE(unread);
+    EXPECT_EQ(view->signature, "FILE");
+    EXPECT_EQ(view->byteOffset, 4096u + 1024u);
+}
+
+TEST(NtfsParser, IndxHintRebuildsPathForWipedParentDirectory) {
+    // MFT record 1: root directory with $INDEX_ROOT containing INDX slack hint
+    // for wiped directory MFT ref 10 ("Archive", parent = 5).
+    // MFT record 2: deleted file "tax.pdf" whose parentMft = 10 (no MFT record 10 exists).
+    // Wiring mftIndex.putIndxHint() before Pass-2 must rebuild path "/Archive/tax.pdf".
+    constexpr size_t ss = 512;
+    constexpr size_t clusterBytes = ss * 8;
+    std::vector<uint8_t> img(clusterBytes * 4, 0);
+    std::memcpy(img.data() + 3, "NTFS    ", 8);
+    writeLe16(img, 0x0B, 512);
+    img[0x0D] = 8;
+    writeLe64(img, 0x30, 1);
+    img[0x40] = 0xF6;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+
+    const size_t rec0 = clusterBytes;
+    std::memcpy(img.data() + rec0, "FILE", 4);
+    writeLe16(img, rec0 + 0x14, 0x38);
+    writeLe16(img, rec0 + 0x16, 0x01);
+    writeLe32(img, rec0 + 0x18, 256);
+    writeLe32(img, rec0 + 0x1C, 1024);
+    size_t a0 = rec0 + 0x38;
+    writeLe32(img, a0 + 0, 0x80);
+    writeLe32(img, a0 + 4, 72);
+    img[a0 + 8] = 1;
+    writeLe16(img, a0 + 0x20, 0x40);
+    writeLe64(img, a0 + 0x28, clusterBytes);
+    writeLe64(img, a0 + 0x30, clusterBytes);
+    img[a0 + 0x40] = 0x11; img[a0 + 0x41] = 0x01; img[a0 + 0x42] = 0x01;
+    writeLe32(img, a0 + 72, 0xFFFFFFFF);
+
+    // Rec 1: directory carrying $INDEX_ROOT (0x90) with entry for MFT ref 10 ("Archive", parent=5)
+    const size_t rec1 = rec0 + 1024;
+    std::memcpy(img.data() + rec1, "FILE", 4);
+    writeLe16(img, rec1 + 0x14, 0x38);
+    writeLe16(img, rec1 + 0x16, 0x03); // in-use dir
+    writeLe32(img, rec1 + 0x18, 400);
+    writeLe32(img, rec1 + 0x1C, 1024);
+    size_t attr = rec1 + 0x38;
+    const char* dname = "Archive";
+    const size_t dlen = std::strlen(dname);
+    const uint16_t keyLen = static_cast<uint16_t>(66 + dlen * 2);
+    const uint16_t entryLen = static_cast<uint16_t>((16 + keyLen + 7u) & ~7u);
+    const uint32_t irValLen = 16u + 16u + entryLen + 16u;
+    writeLe32(img, attr + 0, 0x90); // $INDEX_ROOT
+    writeLe32(img, attr + 4, 24 + irValLen);
+    writeLe32(img, attr + 16, irValLen);
+    writeLe16(img, attr + 20, 24);
+    const size_t ir = attr + 24;
+    writeLe32(img, ir + 0, 0x30); // indexed attr = $FILE_NAME
+    writeLe32(img, ir + 8, 4096); // index block size
+    // Index header at ir + 16
+    writeLe32(img, ir + 16 + 0, 16);                  // firstEntryOff
+    writeLe32(img, ir + 16 + 4, 16u + entryLen + 16u); // usedSize
+    writeLe32(img, ir + 16 + 8, 16u + entryLen + 16u); // allocSize
+    // Entry 0 at ir + 32: childMft=10, parentMft=5, name="Archive"
+    const size_t e0 = ir + 32;
+    writeLe64(img, e0 + 0, 10);
+    writeLe16(img, e0 + 8, entryLen);
+    writeLe16(img, e0 + 10, keyLen);
+    writeLe64(img, e0 + 16, 5);
+    img[e0 + 16 + 64] = static_cast<uint8_t>(dlen);
+    img[e0 + 16 + 65] = 1;
+    for (size_t i = 0; i < dlen; ++i)
+        writeLe16(img, e0 + 16 + 66 + i * 2, static_cast<uint16_t>(dname[i]));
+    // End entry
+    writeLe16(img, e0 + entryLen + 8, 16);
+    writeLe16(img, e0 + entryLen + 12, 0x02);
+    writeLe32(img, attr + 24 + irValLen, 0xFFFFFFFF);
+
+    // Rec 2: deleted file "tax.pdf" whose parent is wiped MFT ref 10
+    const size_t rec2 = rec0 + 2048;
+    std::memcpy(img.data() + rec2, "FILE", 4);
+    writeLe16(img, rec2 + 0x14, 0x38);
+    writeLe16(img, rec2 + 0x16, 0x00); // deleted
+    writeLe32(img, rec2 + 0x18, 256);
+    writeLe32(img, rec2 + 0x1C, 1024);
+    attr = rec2 + 0x38;
+    const char* fname = "tax.pdf";
+    const size_t flen = std::strlen(fname);
+    const size_t ffn = 66 + flen * 2;
+    writeLe32(img, attr + 0, 0x30);
+    writeLe32(img, attr + 4, static_cast<uint32_t>(24 + ffn));
+    writeLe32(img, attr + 16, static_cast<uint32_t>(ffn));
+    writeLe16(img, attr + 20, 24);
+    writeLe64(img, attr + 24, 10); // parent = wiped MFT ref 10
+    img[attr + 24 + 64] = static_cast<uint8_t>(flen);
+    img[attr + 24 + 65] = 1;
+    for (size_t i = 0; i < flen; ++i)
+        writeLe16(img, attr + 24 + 66 + i * 2, static_cast<uint16_t>(fname[i]));
+    writeLe32(img, attr + 24 + ffn, 0xFFFFFFFF);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    std::string rebuiltPath;
+    std::atomic<bool> running{true};
+    NTFSParser ntfs;
+    ASSERT_TRUE(ntfs.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "tax.pdf") rebuiltPath = fr.path;
+    }, &running, 0, 0, false));
+    EXPECT_EQ(rebuiltPath, "/Archive/tax.pdf");
 }

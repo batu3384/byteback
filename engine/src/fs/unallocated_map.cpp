@@ -148,23 +148,25 @@ std::vector<FileRecord::DataRun> ntfsUnnamedDataRuns(const uint8_t* rec, uint32_
     return out;
 }
 
+constexpr uint64_t kBitmapWindowBytes = 4ull << 20; // 4 MiB streaming window
+
 bool readBytesFromRuns(DiskReader& reader, const std::vector<FileRecord::DataRun>& runs,
                        uint64_t offset, uint32_t size, uint8_t* out) {
     if (!out || size == 0) return false;
+    uint32_t ss = reader.getSectorSize();
+    if (ss == 0) ss = 512;
     uint64_t filled = 0;
     uint64_t wantOff = offset;
     for (const auto& run : runs) {
         if (run.startSector == UINT64_MAX) continue;
-        uint64_t runBytes = run.sectorCount * reader.getSectorSize();
+        const uint64_t runBytes = run.sectorCount * static_cast<uint64_t>(ss);
         if (wantOff >= runBytes) {
             wantOff -= runBytes;
             continue;
         }
-        uint32_t ss = reader.getSectorSize();
-        if (ss == 0) ss = 512;
-        uint64_t readOff = run.startSector * ss + wantOff;
-        uint64_t avail = runBytes - wantOff;
-        uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(size - filled, avail));
+        const uint64_t readOff = run.startSector * static_cast<uint64_t>(ss) + wantOff;
+        const uint64_t avail = runBytes - wantOff;
+        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(size - filled, avail));
         if (!readMapBytes(reader, readOff, take, out + filled)) return false;
         filled += take;
         wantOff = 0;
@@ -173,8 +175,98 @@ bool readBytesFromRuns(DiskReader& reader, const std::vector<FileRecord::DataRun
     return filled >= size;
 }
 
+bool readNextFromRuns(DiskReader& reader, const std::vector<FileRecord::DataRun>& runs,
+                      size_t& runIdx, uint64_t& runByteOff, uint32_t size, uint8_t* out) {
+    if (!out || size == 0) return false;
+    uint32_t ss = reader.getSectorSize();
+    if (ss == 0) ss = 512;
+    uint32_t filled = 0;
+    while (filled < size && runIdx < runs.size()) {
+        const auto& run = runs[runIdx];
+        if (run.startSector == UINT64_MAX || run.sectorCount == 0) {
+            ++runIdx;
+            runByteOff = 0;
+            continue;
+        }
+        const uint64_t runBytes = run.sectorCount * static_cast<uint64_t>(ss);
+        if (runByteOff >= runBytes) {
+            ++runIdx;
+            runByteOff = 0;
+            continue;
+        }
+        const uint64_t readOff = run.startSector * static_cast<uint64_t>(ss) + runByteOff;
+        const uint64_t avail = runBytes - runByteOff;
+        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(size - filled, avail));
+        if (!readMapBytes(reader, readOff, take, out + filled)) return false;
+        filled += take;
+        runByteOff += take;
+        if (runByteOff >= runBytes) {
+            ++runIdx;
+            runByteOff = 0;
+        }
+    }
+    return filled == size;
+}
+
+// Scan a contiguous bitmap chunk (LSB-first: bit 0 = clusterBase) and emit
+// unallocated cluster runs mapped to sector ranges. Byte fast paths handle
+// all-allocated (0xFF) and all-free (0x00) bytes without per-bit branching.
+void scanBitmapChunk(const uint8_t* buf, uint64_t clustersInChunk, uint64_t clusterBase,
+                     uint64_t baseDataSector, uint32_t sectorsPerCluster,
+                     uint64_t& runStart, uint64_t& runClusters,
+                     std::vector<SectorRange>& out) {
+    const uint64_t fullBytes = clustersInChunk / 8ull;
+    const uint64_t tailBits = clustersInChunk % 8ull;
+    for (uint64_t byteIdx = 0; byteIdx < fullBytes; ++byteIdx) {
+        const uint8_t b = buf[static_cast<size_t>(byteIdx)];
+        if (b == 0xFFu) {
+            if (runClusters > 0) {
+                pushRange(out, baseDataSector + runStart * sectorsPerCluster,
+                          runClusters * sectorsPerCluster);
+                runClusters = 0;
+                runStart = UINT64_MAX;
+            }
+        } else if (b == 0x00u) {
+            if (runClusters == 0) runStart = clusterBase + byteIdx * 8ull;
+            runClusters += 8ull;
+        } else {
+            const uint64_t byteClusterBase = clusterBase + byteIdx * 8ull;
+            for (uint32_t bit = 0; bit < 8u; ++bit) {
+                const bool allocated = (b & static_cast<uint8_t>(1u << bit)) != 0;
+                if (!allocated) {
+                    if (runClusters == 0) runStart = byteClusterBase + bit;
+                    ++runClusters;
+                } else if (runClusters > 0) {
+                    pushRange(out, baseDataSector + runStart * sectorsPerCluster,
+                              runClusters * sectorsPerCluster);
+                    runClusters = 0;
+                    runStart = UINT64_MAX;
+                }
+            }
+        }
+    }
+    if (tailBits > 0) {
+        const uint8_t b = buf[static_cast<size_t>(fullBytes)];
+        const uint64_t tailClusterBase = clusterBase + fullBytes * 8ull;
+        for (uint64_t bit = 0; bit < tailBits; ++bit) {
+            const bool allocated = (b & static_cast<uint8_t>(1u << bit)) != 0;
+            if (!allocated) {
+                if (runClusters == 0) runStart = tailClusterBase + bit;
+                ++runClusters;
+            } else if (runClusters > 0) {
+                pushRange(out, baseDataSector + runStart * sectorsPerCluster,
+                          runClusters * sectorsPerCluster);
+                runClusters = 0;
+                runStart = UINT64_MAX;
+            }
+        }
+    }
+}
+
 std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
-                                              uint64_t volSizeBytes) {
+                                              uint64_t volSizeBytes,
+                                              bool* bitmapOkOut = nullptr) {
+    if (bitmapOkOut) *bitmapOkOut = false;
     std::vector<SectorRange> out;
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
@@ -191,10 +283,19 @@ std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOf
         return out;
     }
 
+    // Convert NTFS cluster size (bps * spc) into reader sector units so 4Kn
+    // disks (sectorSize=4096, bps=512, spc=8 -> 1) and 512e images of 4Kn
+    // volumes (sectorSize=512, bps=4096, spc=1 -> 8) address exact sectors.
     const uint64_t clusterBytes = static_cast<uint64_t>(bps) * spc;
-    uint64_t volSectors = volSizeBytes > 0 ? volSizeBytes / sectorSize
-                                           : reader.getDiskSize() / sectorSize - volumeStartSector;
-    uint64_t totalClusters = (volSectors + spc - 1) / spc;
+    if (clusterBytes == 0 || clusterBytes < sectorSize || (clusterBytes % sectorSize) != 0) {
+        return out;
+    }
+    const uint32_t sectorsPerCluster = static_cast<uint32_t>(clusterBytes / sectorSize);
+    const uint64_t volBytes = volSizeBytes > 0
+        ? volSizeBytes
+        : (reader.getDiskSize() > volOffsetBytes ? reader.getDiskSize() - volOffsetBytes : 0);
+    const uint64_t totalClusters = volBytes / clusterBytes;
+    if (totalClusters == 0) return out;
 
     auto loadMftRec0 = [&](uint64_t startCluster, std::vector<uint8_t>& rec0) {
         rec0.assign(recBytes, 0);
@@ -210,12 +311,12 @@ std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOf
     std::vector<uint8_t> rec0;
     std::vector<FileRecord::DataRun> mftRuns;
     if (loadMftRec0(mftLcn, rec0)) {
-        mftRuns = ntfsUnnamedDataRuns(rec0.data(), recBytes, volumeStartSector, spc);
+        mftRuns = ntfsUnnamedDataRuns(rec0.data(), recBytes, volumeStartSector, sectorsPerCluster);
     } else if (boot.size() >= 0x40) {
         uint64_t mirrLcn = 0;
         for (int i = 0; i < 8; ++i) mirrLcn |= static_cast<uint64_t>(boot[0x38 + i]) << (8 * i);
         if (mirrLcn > 0 && mirrLcn != mftLcn && loadMftRec0(mirrLcn, rec0))
-            mftRuns = ntfsUnnamedDataRuns(rec0.data(), recBytes, volumeStartSector, spc);
+            mftRuns = ntfsUnnamedDataRuns(rec0.data(), recBytes, volumeStartSector, sectorsPerCluster);
     }
 
     std::vector<uint8_t> rec(recBytes, 0);
@@ -235,16 +336,44 @@ std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOf
     uint16_t usaCnt = hdr[1];
     ntfs::applyUsaFixup(rec.data(), recBytes, sectorSize, usaOff, usaCnt);
 
-    auto runs = ntfsUnnamedDataRuns(rec.data(), recBytes, volumeStartSector, spc);
-    std::vector<uint8_t> bitmap;
+    auto runs = ntfsUnnamedDataRuns(rec.data(), recBytes, volumeStartSector, sectorsPerCluster);
     if (!runs.empty()) {
-        uint64_t bitmapBytes = (totalClusters + 7) / 8;
-        bitmap.resize(static_cast<size_t>(bitmapBytes));
-        if (!readBytesFromRuns(reader, runs, 0, static_cast<uint32_t>(bitmapBytes), bitmap.data())) {
-            return out;
+        const uint64_t bitmapBytes = (totalClusters + 7ull) / 8ull;
+        if (bitmapBytes == 0) return out;
+        std::vector<uint8_t> win(
+            static_cast<size_t>(std::min<uint64_t>(kBitmapWindowBytes, bitmapBytes)));
+        uint64_t runStart = UINT64_MAX;
+        uint64_t runClusters = 0;
+        size_t runIdx = 0;
+        uint64_t runByteOff = 0;
+        uint64_t clusterIdx = 0;
+        uint64_t remainingBytes = bitmapBytes;
+        while (remainingBytes > 0) {
+            const uint32_t chunk =
+                static_cast<uint32_t>(std::min<uint64_t>(kBitmapWindowBytes, remainingBytes));
+            if (!readNextFromRuns(reader, runs, runIdx, runByteOff, chunk, win.data())) {
+                out.clear();
+                return out;
+            }
+            const uint64_t clustersInChunk = std::min<uint64_t>(
+                static_cast<uint64_t>(chunk) * 8ull, totalClusters - clusterIdx);
+            scanBitmapChunk(win.data(), clustersInChunk, clusterIdx, volumeStartSector,
+                            sectorsPerCluster, runStart, runClusters, out);
+            clusterIdx += clustersInChunk;
+            remainingBytes -= chunk;
         }
-    } else {
-        // Resident $DATA fallback for tiny volumes.
+        if (runClusters > 0) {
+            pushRange(out, volumeStartSector + runStart * sectorsPerCluster,
+                      runClusters * sectorsPerCluster);
+        }
+        if (bitmapOkOut) *bitmapOkOut = true;
+        mergeSectorRangesInPlace(out);
+        return out;
+    }
+
+    // Resident $DATA fallback for tiny volumes.
+    std::vector<uint8_t> bitmap;
+    {
 #pragma pack(push, 1)
         struct NTFS_AttributeHeader {
             uint32_t type;
@@ -285,24 +414,17 @@ std::vector<SectorRange> buildNtfsUnallocated(DiskReader& reader, uint64_t volOf
 
     uint64_t runStart = UINT64_MAX;
     uint64_t runClusters = 0;
-    for (uint64_t c = 0; c < totalClusters; ++c) {
-        size_t byteIdx = static_cast<size_t>(c / 8);
-        uint8_t bit = static_cast<uint8_t>(1u << (c % 8));
-        // Missing bitmap bytes are allocated, not free — a short/padded $Bitmap
-        // must not look like a fully unused volume.
-        bool allocated = byteIdx >= bitmap.size() || (bitmap[byteIdx] & bit);
-        if (!allocated) {
-            if (runClusters == 0) runStart = c;
-            runClusters++;
-        } else if (runClusters > 0) {
-            pushRange(out, volumeStartSector + runStart * spc, runClusters * spc);
-            runClusters = 0;
-            runStart = UINT64_MAX;
-        }
-    }
+    const uint64_t coveredClusters = std::min<uint64_t>(
+        totalClusters, static_cast<uint64_t>(bitmap.size()) * 8ull);
+    // Missing bitmap bytes beyond bitmap.size() remain allocated, not free —
+    // a short/padded $Bitmap must not look like a fully unused volume.
+    scanBitmapChunk(bitmap.data(), coveredClusters, 0, volumeStartSector, sectorsPerCluster,
+                    runStart, runClusters, out);
     if (runClusters > 0) {
-        pushRange(out, volumeStartSector + runStart * spc, runClusters * spc);
+        pushRange(out, volumeStartSector + runStart * sectorsPerCluster,
+                  runClusters * sectorsPerCluster);
     }
+    if (bitmapOkOut) *bitmapOkOut = true;
     mergeSectorRangesInPlace(out);
     return out;
 }
@@ -377,11 +499,13 @@ struct FatWindow {
     std::vector<uint8_t> buf;
     uint64_t bufStart = 0;     // table-relative offset of buf[0]
     uint64_t bufLen = 0;
+    bool hadReadError = false;
 
     bool init(DiskReader& r, uint64_t fatBase, uint64_t fatBytes) {
         reader = &r;
         baseOffset = fatBase;
         tableBytes = fatBytes;
+        hadReadError = false;
         if (fatBytes == 0) return false;
         buf.resize(static_cast<size_t>(std::min<uint64_t>(kFatWindowBytes, fatBytes)));
         return !buf.empty();
@@ -396,6 +520,7 @@ struct FatWindow {
             const uint64_t len = std::min<uint64_t>(buf.size(), tableBytes - winStart);
             if (len < (idx - winStart) + need) return nullptr;
             if (!readMapBytes(*reader, baseOffset + winStart, static_cast<uint32_t>(len), buf.data())) {
+                hadReadError = true;
                 return nullptr;
             }
             bufStart = winStart;
@@ -406,7 +531,9 @@ struct FatWindow {
 };
 
 std::vector<SectorRange> buildExFatUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
-                                               uint64_t /*volSizeBytes*/) {
+                                               uint64_t /*volSizeBytes*/,
+                                               bool* bitmapOkOut = nullptr) {
+    if (bitmapOkOut) *bitmapOkOut = false;
     std::vector<SectorRange> out;
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
@@ -428,72 +555,182 @@ std::vector<SectorRange> buildExFatUnallocated(DiskReader& reader, uint64_t volO
     const uint64_t fatStartSector = partitionOffset + bpb->fatOffset;
     const uint64_t dataStartSector = partitionOffset + bpb->clusterHeapOffset;
     const uint64_t clusterBytes = static_cast<uint64_t>(bytesPerSector) * sectorsPerCluster;
+    const uint64_t lastCluster = static_cast<uint64_t>(bpb->clusterCount) + 1ull;
+
+    FatWindow fat;
+    const bool fatReady = fat.init(reader, fatStartSector * static_cast<uint64_t>(bytesPerSector),
+                                   static_cast<uint64_t>(bpb->fatLength) * bytesPerSector);
+    auto readFatEntry = [&](uint64_t cluster) -> uint32_t {
+        if (!fatReady || cluster < 2) return 0xFFFFFFFFu;
+        const uint8_t* p = fat.at(cluster * 4ull);
+        if (!p) return 0xFFFFFFFFu;
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
 
     // Prefer the authoritative exFAT Allocation Bitmap (dentry 0x81 in root dir):
     // contiguous NoFatChain files have FAT[cluster] == 0 and are marked ONLY in
-    // the Allocation Bitmap. Fall back to FAT scan only if 0x81 is absent.
-    if (bpb->rootDirectoryCluster >= 2 && clusterBytes > 0 && clusterBytes <= (32u << 20)) {
+    // the Allocation Bitmap. Stream the bitmap in 4 MiB windows with uint64_t
+    // offsets/lengths so multi-TB exFAT volumes (>64 MiB bitmap) never fall back
+    // to FAT scanning. Fall back to FAT scan ONLY when 0x81 is genuinely absent.
+    if (bpb->rootDirectoryCluster >= 2 && clusterBytes > 0 && clusterBytes <= (32ull << 20)) {
         std::vector<uint8_t> rootBuf(static_cast<size_t>(clusterBytes));
-        const uint64_t rootOff = (dataStartSector + static_cast<uint64_t>(bpb->rootDirectoryCluster - 2) * sectorsPerCluster) * bytesPerSector;
-        if (readMapBytes(reader, rootOff, static_cast<uint32_t>(clusterBytes), rootBuf.data())) {
-            uint32_t bmCluster = 0;
-            uint64_t bmLen = 0;
+        const uint8_t activeFatFlag = static_cast<uint8_t>(bpb->volumeFlags & 0x0001u);
+        uint32_t bmCluster = 0;
+        uint64_t bmLen = 0;
+        bool foundActiveBitmap = false;
+        uint64_t curRootCluster = bpb->rootDirectoryCluster;
+        for (int rootHop = 0; rootHop < 16 && curRootCluster >= 2 && curRootCluster <= lastCluster; ++rootHop) {
+            const uint64_t rootOff =
+                (dataStartSector + (curRootCluster - 2ull) * sectorsPerCluster) *
+                static_cast<uint64_t>(bytesPerSector);
+            if (!readMapBytes(reader, rootOff, static_cast<uint32_t>(clusterBytes), rootBuf.data())) {
+                break;
+            }
+            bool hitEndOfDir = false;
             for (size_t off = 0; off + 32 <= rootBuf.size(); off += 32) {
-                if (rootBuf[off] == 0x00) break;
-                if (rootBuf[off] == 0x81) {
-                    bmCluster = static_cast<uint32_t>(rootBuf[off + 20]) |
-                                (static_cast<uint32_t>(rootBuf[off + 21]) << 8) |
-                                (static_cast<uint32_t>(rootBuf[off + 22]) << 16) |
-                                (static_cast<uint32_t>(rootBuf[off + 23]) << 24);
-                    for (int k = 7; k >= 0; --k) bmLen = (bmLen << 8) | rootBuf[off + 24 + k];
+                if (rootBuf[off] == 0x00) {
+                    hitEndOfDir = true;
                     break;
                 }
-            }
-            const uint64_t needBytes = (static_cast<uint64_t>(bpb->clusterCount) + 7) / 8;
-            if (bmCluster >= 2 && bmLen >= needBytes && needBytes > 0 && needBytes <= (64u << 20)) {
-                std::vector<uint8_t> bm(static_cast<size_t>(needBytes));
-                const uint64_t bmOff = (dataStartSector + static_cast<uint64_t>(bmCluster - 2) * sectorsPerCluster) * bytesPerSector;
-                if (readMapBytes(reader, bmOff, static_cast<uint32_t>(needBytes), bm.data())) {
-                    uint64_t runStartCluster = 0;
-                    uint64_t runLen = 0;
-                    for (uint64_t idx = 0; idx < bpb->clusterCount; ++idx) {
-                        const bool allocated = (bm[static_cast<size_t>(idx / 8)] & (1u << (idx % 8))) != 0;
-                        const uint64_t cluster = idx + 2;
-                        if (!allocated) {
-                            if (runLen == 0) runStartCluster = cluster;
-                            runLen++;
-                        } else if (runLen > 0) {
-                            pushRange(out, dataStartSector + (runStartCluster - 2) * sectorsPerCluster,
-                                      runLen * sectorsPerCluster);
-                            runLen = 0;
+                if (rootBuf[off] == 0x81) {
+                    const uint8_t bmFlags = rootBuf[off + 1];
+                    const uint32_t candCluster =
+                        static_cast<uint32_t>(rootBuf[off + 20]) |
+                        (static_cast<uint32_t>(rootBuf[off + 21]) << 8) |
+                        (static_cast<uint32_t>(rootBuf[off + 22]) << 16) |
+                        (static_cast<uint32_t>(rootBuf[off + 23]) << 24);
+                    uint64_t candLen = 0;
+                    for (int k = 7; k >= 0; --k) candLen = (candLen << 8) | rootBuf[off + 24 + k];
+                    const bool isActive = (bmFlags & 0x01u) == activeFatFlag;
+                    if (bmCluster == 0 || isActive) {
+                        bmCluster = candCluster;
+                        bmLen = candLen;
+                        if (isActive) {
+                            foundActiveBitmap = true;
+                            break;
                         }
                     }
-                    if (runLen > 0) {
-                        pushRange(out, dataStartSector + (runStartCluster - 2) * sectorsPerCluster,
-                                  runLen * sectorsPerCluster);
-                    }
-                    mergeSectorRangesInPlace(out);
-                    return out;
                 }
             }
+            if (foundActiveBitmap || hitEndOfDir) break;
+            const uint32_t nextRoot = readFatEntry(curRootCluster);
+            if (nextRoot < 2 || nextRoot > lastCluster || nextRoot == curRootCluster) break;
+            curRootCluster = nextRoot;
+        }
+
+        const uint64_t needBytes = (static_cast<uint64_t>(bpb->clusterCount) + 7ull) / 8ull;
+        if (bmCluster >= 2 && bmCluster <= lastCluster && bmLen >= needBytes && needBytes > 0) {
+            std::vector<uint8_t> win(
+                static_cast<size_t>(std::min<uint64_t>(kBitmapWindowBytes, needBytes)));
+            uint64_t runStart = UINT64_MAX;
+            uint64_t runClusters = 0;
+            uint64_t clusterIdx = 0;
+            uint64_t remainingBytes = needBytes;
+
+            // Follow the FAT chain if multi-cluster 0x81 is chained in FAT;
+            // otherwise stream contiguously from bmCluster in 4 MiB windows.
+            bool useFatChain = false;
+            if (needBytes > clusterBytes && fatReady) {
+                const uint32_t nextBm = readFatEntry(bmCluster);
+                if (nextBm >= 2 && nextBm <= lastCluster && nextBm != bmCluster) {
+                    useFatChain = true;
+                }
+            }
+
+            bool ok = true;
+            if (useFatChain) {
+                uint64_t curCluster = bmCluster;
+                const uint64_t maxClusters = (needBytes + clusterBytes - 1ull) / clusterBytes;
+                uint64_t visited = 0;
+                while (remainingBytes > 0 && curCluster >= 2 && curCluster <= lastCluster &&
+                       visited < maxClusters) {
+                    // Coalesce contiguous clusters up to kBitmapWindowBytes.
+                    const uint64_t runFirst = curCluster;
+                    uint64_t runBytes = 0;
+                    while (runBytes < kBitmapWindowBytes && runBytes < remainingBytes &&
+                           curCluster >= 2 && curCluster <= lastCluster && visited < maxClusters) {
+                        const uint64_t take = std::min<uint64_t>(clusterBytes, remainingBytes - runBytes);
+                        if (runBytes > 0 && runBytes + take > kBitmapWindowBytes) break;
+                        runBytes += take;
+                        ++visited;
+                        if (runBytes >= remainingBytes) {
+                            curCluster = 0xFFFFFFFFu;
+                            break;
+                        }
+                        const uint32_t nextC = readFatEntry(curCluster);
+                        if (nextC == curCluster + 1) {
+                            curCluster = nextC;
+                        } else {
+                            curCluster = nextC;
+                            break;
+                        }
+                    }
+                    const uint64_t physOff =
+                        (dataStartSector + (runFirst - 2ull) * sectorsPerCluster) *
+                        static_cast<uint64_t>(bytesPerSector);
+                    uint64_t offInRun = 0;
+                    while (offInRun < runBytes) {
+                        const uint32_t chunk = static_cast<uint32_t>(
+                            std::min<uint64_t>(win.size(), runBytes - offInRun));
+                        if (!readMapBytes(reader, physOff + offInRun, chunk, win.data())) {
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t clustersInChunk = std::min<uint64_t>(
+                            static_cast<uint64_t>(chunk) * 8ull,
+                            static_cast<uint64_t>(bpb->clusterCount) - clusterIdx);
+                        scanBitmapChunk(win.data(), clustersInChunk, clusterIdx, dataStartSector,
+                                        sectorsPerCluster, runStart, runClusters, out);
+                        clusterIdx += clustersInChunk;
+                        offInRun += chunk;
+                        remainingBytes -= chunk;
+                    }
+                    if (!ok) break;
+                }
+                if (remainingBytes > 0) ok = false;
+            } else {
+                const uint64_t bmBaseOff =
+                    (dataStartSector + static_cast<uint64_t>(bmCluster - 2u) * sectorsPerCluster) *
+                    static_cast<uint64_t>(bytesPerSector);
+                uint64_t bmOffset = 0;
+                while (remainingBytes > 0) {
+                    const uint32_t chunk = static_cast<uint32_t>(
+                        std::min<uint64_t>(kBitmapWindowBytes, remainingBytes));
+                    if (!readMapBytes(reader, bmBaseOff + bmOffset, chunk, win.data())) {
+                        ok = false;
+                        break;
+                    }
+                    const uint64_t clustersInChunk = std::min<uint64_t>(
+                        static_cast<uint64_t>(chunk) * 8ull,
+                        static_cast<uint64_t>(bpb->clusterCount) - clusterIdx);
+                    scanBitmapChunk(win.data(), clustersInChunk, clusterIdx, dataStartSector,
+                                    sectorsPerCluster, runStart, runClusters, out);
+                    clusterIdx += clustersInChunk;
+                    bmOffset += chunk;
+                    remainingBytes -= chunk;
+                }
+            }
+
+            if (!ok) {
+                // Authoritative 0x81 bitmap existed but could not be read cleanly:
+                // never fall back to FAT scan (which marks NoFatChain live files free).
+                out.clear();
+                return out;
+            }
+            if (runClusters > 0) {
+                pushRange(out, dataStartSector + runStart * sectorsPerCluster,
+                          runClusters * sectorsPerCluster);
+            }
+            if (bitmapOkOut) *bitmapOkOut = true;
+            mergeSectorRangesInPlace(out);
+            return out;
         }
     }
 
-    FatWindow fat;
-    if (!fat.init(reader, fatStartSector * bytesPerSector,
-                  static_cast<uint64_t>(bpb->fatLength) * bytesPerSector)) {
-        return out;
-    }
-    auto readFatEntry = [&](uint64_t cluster) -> uint32_t {
-        if (cluster < 2) return 0xFFFFFFFF;
-        const uint8_t* p = fat.at(cluster * 4);
-        if (!p) return 0xFFFFFFFF;
-        return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t)(p[3] << 24));
-    };
-
+    if (!fatReady) return out;
     uint64_t runStartCluster = 0;
     uint64_t runLen = 0;
-    const uint64_t lastCluster = (uint64_t)bpb->clusterCount + 1;
     for (uint64_t cluster = 2; cluster <= lastCluster; ++cluster) {
         const uint32_t entry = readFatEntry(cluster);
         const bool free = (entry == 0);
@@ -510,6 +747,7 @@ std::vector<SectorRange> buildExFatUnallocated(DiskReader& reader, uint64_t volO
         pushRange(out, dataStartSector + (runStartCluster - 2) * sectorsPerCluster,
                   runLen * sectorsPerCluster);
     }
+    if (bitmapOkOut) *bitmapOkOut = !fat.hadReadError;
     mergeSectorRangesInPlace(out);
     return out;
 }
@@ -559,8 +797,42 @@ struct Ext4_GroupDesc {
 };
 #pragma pack(pop)
 
+bool ext4IsPowerOf(uint64_t v, uint64_t base) {
+    if (v == 0) return false;
+    while (v > 1) {
+        if ((v % base) != 0) return false;
+        v /= base;
+    }
+    return true;
+}
+
+// Linux fs/ext4/balloc.c ext4_bg_has_super(): determines whether block group
+// `group` begins with a backup superblock (shifting a META_BG GDT block by +1).
+bool ext4BgHasSuper(const uint8_t* sbBuf, uint32_t featureCompat, uint32_t featureRoCompat,
+                    uint64_t group) {
+    constexpr uint32_t kExt4FeatureCompatSparseSuper2 = 0x0200u;
+    constexpr uint32_t kExt4FeatureRoCompatSparseSuper = 0x0001u;
+    auto u32le = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    if ((featureCompat & kExt4FeatureCompatSparseSuper2) != 0) {
+        const uint32_t b0 = u32le(sbBuf + 0x25C);
+        const uint32_t b1 = u32le(sbBuf + 0x260);
+        return (group == b0) || (b1 != 0 && group == b1);
+    }
+    if (group == 0) return true;
+    if ((featureRoCompat & kExt4FeatureRoCompatSparseSuper) != 0) {
+        return group == 1 || ext4IsPowerOf(group, 3) || ext4IsPowerOf(group, 5) ||
+               ext4IsPowerOf(group, 7);
+    }
+    return true;
+}
+
 std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOffsetBytes,
-                                                uint64_t /*volSizeBytes*/) {
+                                              uint64_t /*volSizeBytes*/,
+                                              bool* bitmapOkOut = nullptr) {
+    if (bitmapOkOut) *bitmapOkOut = false;
     std::vector<SectorRange> out;
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
@@ -580,8 +852,14 @@ std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOf
     if (blockSize == 0 || (blockSize % sectorSize) != 0) return out;
     const uint32_t sectorsPerBlock = blockSize / sectorSize;
 
-    constexpr uint32_t kExt4FeatureIncompat64Bit = 0x80u;
+    // Linux fs/ext4/ext4.h feature and group-descriptor flags:
+    //   EXT4_BG_INODE_UNINIT = 0x0001, EXT4_BG_BLOCK_UNINIT = 0x0002,
+    //   EXT4_BG_INODE_ZEROED = 0x0004 (inode table zeroed; block bitmap IS live!).
+    constexpr uint32_t kExt4FeatureIncompatMetaBg = 0x0010u;
+    constexpr uint32_t kExt4FeatureIncompat64Bit = 0x0080u;
+    constexpr uint16_t kExt4BgBlockUninit = 0x0002u;
     const bool is64Bit = (sb->s_feature_incompat & kExt4FeatureIncompat64Bit) != 0;
+    const bool hasMetaBg = (sb->s_feature_incompat & kExt4FeatureIncompatMetaBg) != 0;
     auto u16le = [](const uint8_t* p) -> uint16_t {
         return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
     };
@@ -603,42 +881,77 @@ std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOf
     const uint32_t blocksPerGroup = sb->s_blocks_per_group ? sb->s_blocks_per_group : 8192;
     const uint32_t numGroups =
         static_cast<uint32_t>((blocksCount + blocksPerGroup - 1) / blocksPerGroup);
-    const uint64_t gdtBlock = (blockSize == 1024u) ? 2u
-        : (sb->s_first_data_block ? sb->s_first_data_block : 1u);
-    const uint64_t gdtOff = volOffsetBytes + gdtBlock * blockSize;
+    const uint64_t gdtBlock = (blockSize == 1024u) ? 2ull
+        : (sb->s_first_data_block ? static_cast<uint64_t>(sb->s_first_data_block) : 1ull);
+    const uint32_t firstMetaBg = hasMetaBg ? u32le(sbBuf.data() + 0x104) : 0u;
 
     // Read GDT and block bitmaps in full blockSize (sector-aligned) chunks so
     // readSectors succeeds for both 512B and 4Kn sector sizes.
     const uint32_t descsPerBlock = blockSize / descSize;
     if (descsPerBlock == 0) return out;
     std::vector<uint8_t> gdtBlockBuf(blockSize);
-    uint64_t cachedGdtBlk = UINT64_MAX;
+    uint64_t cachedGdtPhysBlk = UINT64_MAX;
     bool cachedGdtOk = false;
     std::vector<uint8_t> bitmapBlockBuf(blockSize);
+    bool sawAnyGroup = false;
+    bool hadUnread = false;
+
     for (uint32_t g = 0; g < numGroups; ++g) {
-        const uint64_t blkIdx = g / descsPerBlock;
+        const uint64_t blkIdx = static_cast<uint64_t>(g) / descsPerBlock;
         const uint32_t inBlkOff = (g % descsPerBlock) * descSize;
-        if (blkIdx != cachedGdtBlk) {
-            cachedGdtBlk = blkIdx;
-            cachedGdtOk = readMapBytes(reader, gdtOff + blkIdx * blockSize, blockSize, gdtBlockBuf.data());
+        uint64_t gdtPhysBlock = gdtBlock + blkIdx;
+        if (hasMetaBg && blkIdx >= firstMetaBg) {
+            // Linux fs/ext4/super.c descriptor_loc(): META_BG places GDT block
+            // `blkIdx` at the start of block group `blkIdx * descsPerBlock`,
+            // offset by +1 when that group carries a backup superblock.
+            const uint64_t metaBgFirstGroup = blkIdx * descsPerBlock;
+            const uint64_t hasSuper =
+                ext4BgHasSuper(sbBuf.data(), sb->s_feature_compat, sb->s_feature_ro_compat,
+                               metaBgFirstGroup)
+                    ? 1ull
+                    : 0ull;
+            gdtPhysBlock = static_cast<uint64_t>(sb->s_first_data_block) +
+                           metaBgFirstGroup * blocksPerGroup + hasSuper;
+        }
+        if (gdtPhysBlock != cachedGdtPhysBlk) {
+            cachedGdtPhysBlk = gdtPhysBlock;
+            cachedGdtOk = readMapBytes(reader, volOffsetBytes + gdtPhysBlock * blockSize,
+                                       blockSize, gdtBlockBuf.data());
         }
         if (!cachedGdtOk || inBlkOff + descSize > blockSize) {
+            hadUnread = true;
             continue;
         }
+        const uint64_t groupBlockStart =
+            static_cast<uint64_t>(sb->s_first_data_block) + static_cast<uint64_t>(g) * blocksPerGroup;
+        if (groupBlockStart >= blocksCount) break;
+        const uint32_t blocksInGroup =
+            static_cast<uint32_t>(std::min<uint64_t>(blocksPerGroup, blocksCount - groupBlockStart));
+
         const uint8_t* gd = gdtBlockBuf.data() + inBlkOff;
+        const uint16_t bgFlags = u16le(gd + 18);
+        if ((bgFlags & kExt4BgBlockUninit) != 0) {
+            // EXT4_BG_BLOCK_UNINIT: block bitmap is uninitialized on disk and
+            // holds no live allocations. Emit the entire group range without
+            // reading the garbage bitmap sector.
+            sawAnyGroup = true;
+            pushRange(out, (volOffsetBytes / sectorSize) + groupBlockStart * sectorsPerBlock,
+                      static_cast<uint64_t>(blocksInGroup) * sectorsPerBlock);
+            continue;
+        }
+
         uint64_t bitmapBlock = u32le(gd + 0);
         if (descSize >= 64u) {
             bitmapBlock |= static_cast<uint64_t>(u32le(gd + 32)) << 32;
         }
         if (bitmapBlock == 0) continue;
 
-        const uint64_t groupBlockStart =
-            static_cast<uint64_t>(sb->s_first_data_block) + static_cast<uint64_t>(g) * blocksPerGroup;
-        if (groupBlockStart >= blocksCount) break;
-        const uint32_t blocksInGroup =
-            static_cast<uint32_t>(std::min<uint64_t>(blocksPerGroup, blocksCount - groupBlockStart));
         const uint64_t bitmapOff = volOffsetBytes + bitmapBlock * blockSize;
-        if (!readMapBytes(reader, bitmapOff, blockSize, bitmapBlockBuf.data())) continue;
+        if (!readMapBytes(reader, bitmapOff, blockSize, bitmapBlockBuf.data())) {
+            hadUnread = true;
+            continue;
+        }
+        sawAnyGroup = true;
 
         uint64_t runStartBlock = UINT64_MAX;
         uint64_t runLen = 0;
@@ -662,12 +975,15 @@ std::vector<SectorRange> buildExt4Unallocated(DiskReader& reader, uint64_t volOf
                       runLen * sectorsPerBlock);
         }
     }
+    if (bitmapOkOut) *bitmapOkOut = sawAnyGroup && !hadUnread;
     mergeSectorRangesInPlace(out);
     return out;
 }
 
 std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
-                                             uint64_t /*volSizeBytes*/) {
+                                             uint64_t /*volSizeBytes*/,
+                                             bool* bitmapOkOut = nullptr) {
+    if (bitmapOkOut) *bitmapOkOut = false;
     std::vector<SectorRange> out;
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
@@ -758,12 +1074,15 @@ std::vector<SectorRange> buildFatUnallocated(DiskReader& reader, uint64_t volOff
     if (runLen > 0) {
         pushRange(out, dataStartSector + (runStartCluster - 2) * spc, runLen * spc);
     }
+    if (bitmapOkOut) *bitmapOkOut = !fat.hadReadError;
     mergeSectorRangesInPlace(out);
     return out;
 }
 
 std::vector<SectorRange> buildVmfsUnallocated(DiskReader& reader, uint64_t volOffsetBytes,
-                                              uint64_t volSizeBytes) {
+                                              uint64_t volSizeBytes,
+                                              bool* bitmapOkOut = nullptr) {
+    if (bitmapOkOut) *bitmapOkOut = false;
     std::vector<SectorRange> out;
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
@@ -778,33 +1097,48 @@ std::vector<SectorRange> buildVmfsUnallocated(DiskReader& reader, uint64_t volOf
         const uint64_t endSector = (absStart + len + sectorSize - 1) / sectorSize;
         if (endSector > startSector) pushRange(out, startSector, endSector - startSector);
     }
+    if (bitmapOkOut) *bitmapOkOut = true;
     mergeSectorRangesInPlace(out);
     return out;
 }
 
-} // namespace
-
-void mergeSectorRanges(std::vector<SectorRange>& ranges) {
-    mergeSectorRangesInPlace(ranges);
-}
-
-std::vector<SectorRange> buildUnallocatedRanges(DiskReader& reader, VolumeFsKind kind,
-                                                uint64_t volumeOffsetBytes,
-                                                uint64_t volumeSizeBytes) {
+bool hasUnallocatedBitmapBuilder(VolumeFsKind kind) {
     switch (kind) {
         case VolumeFsKind::Ntfs:
-            return buildNtfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Fat:
-            return buildFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::ExFat:
-            return buildExFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Ext4:
-            return buildExt4Unallocated(reader, volumeOffsetBytes, volumeSizeBytes);
         case VolumeFsKind::Vmfs:
-            return buildVmfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes);
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::vector<SectorRange> buildUnallocatedRangesWithStatus(DiskReader& reader, VolumeFsKind kind,
+                                                          uint64_t volumeOffsetBytes,
+                                                          uint64_t volumeSizeBytes,
+                                                          bool& bitmapOk) {
+    bitmapOk = false;
+    switch (kind) {
+        case VolumeFsKind::Ntfs:
+            return buildNtfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes, &bitmapOk);
+        case VolumeFsKind::Fat:
+            return buildFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes, &bitmapOk);
+        case VolumeFsKind::ExFat:
+            return buildExFatUnallocated(reader, volumeOffsetBytes, volumeSizeBytes, &bitmapOk);
+        case VolumeFsKind::Ext4:
+            return buildExt4Unallocated(reader, volumeOffsetBytes, volumeSizeBytes, &bitmapOk);
+        case VolumeFsKind::Vmfs:
+            return buildVmfsUnallocated(reader, volumeOffsetBytes, volumeSizeBytes, &bitmapOk);
         case VolumeFsKind::Refs:
         case VolumeFsKind::Apfs:
         case VolumeFsKind::Hfs:
+        case VolumeFsKind::Xfs:
+        case VolumeFsKind::Btrfs:
+        case VolumeFsKind::Zfs:
+        case VolumeFsKind::Ufs:
+        case VolumeFsKind::F2fs:
         case VolumeFsKind::Lvm:
         case VolumeFsKind::Luks:
         case VolumeFsKind::Spaces:
@@ -817,8 +1151,19 @@ std::vector<SectorRange> buildUnallocatedRanges(DiskReader& reader, VolumeFsKind
     return {};
 }
 
-namespace {
 } // namespace
+
+void mergeSectorRanges(std::vector<SectorRange>& ranges) {
+    mergeSectorRangesInPlace(ranges);
+}
+
+std::vector<SectorRange> buildUnallocatedRanges(DiskReader& reader, VolumeFsKind kind,
+                                                uint64_t volumeOffsetBytes,
+                                                uint64_t volumeSizeBytes) {
+    bool bitmapOk = false;
+    return buildUnallocatedRangesWithStatus(reader, kind, volumeOffsetBytes, volumeSizeBytes,
+                                            bitmapOk);
+}
 
 std::vector<SectorRange> collectUnallocatedForScan(DiskReader& reader,
                                                    int64_t partitionStartSector,
@@ -832,6 +1177,7 @@ std::vector<SectorRange> collectUnallocatedForScan(DiskReader& reader,
     if (sectorSize == 0) sectorSize = 512;
 
     std::vector<PartitionInfo> parts;
+    bool fromPartitionTable = false;
     if (partitionStartSector >= 0 && partitionSizeSectors > 0) {
         PartitionInfo p;
         p.startSector = static_cast<uint64_t>(partitionStartSector);
@@ -840,7 +1186,9 @@ std::vector<SectorRange> collectUnallocatedForScan(DiskReader& reader,
     } else {
         PartitionScanner scanner(&reader);
         parts = scanner.parseTables();
-        if (parts.empty()) {
+        if (!parts.empty()) {
+            fromPartitionTable = true;
+        } else {
             PartitionInfo whole;
             whole.startSector = 0;
             whole.sizeInSectors = reader.getDiskSize() / sectorSize;
@@ -848,26 +1196,74 @@ std::vector<SectorRange> collectUnallocatedForScan(DiskReader& reader,
         }
     }
 
+    // Process every discovered partition independently so a supported FS on
+    // Partition 1 (e.g., EFI FAT32) never hides an unsupported/CoW FS or
+    // unreadable bitmap on Partition 2 (APFS, XFS, Btrfs, ZFS, ReFS, F2FS,
+    // UFS, Unknown, or corrupt/unread bitmap).
     for (const auto& part : parts) {
         if (part.sizeInSectors == 0) continue;
-        uint64_t offsetBytes = part.startSector * sectorSize;
-        uint64_t sizeBytes = part.sizeInSectors * sectorSize;
-        VolumeFsKind kind = probeVolumeAt(reader, offsetBytes, sectorSize);
-        auto u = buildUnallocatedRanges(reader, kind, offsetBytes, sizeBytes);
-        out.insert(out.end(), u.begin(), u.end());
-    }
-    // CA-022: empty map — unsupported FS (ReFS/APFS/HFS), unknown FS, corrupt
-    // filesystem, or unread/padded bitmap/FAT — fall back to carving the whole
-    // partition. The previous `sawUnsupported` gate kept the range set empty,
-    // so deep scans on exactly the damaged/unusual volumes this tool exists for
-    // carved zero sectors and still reported 100%. The carver's bounded-emission
-    // policy keeps the fallback from flooding results with phantom records.
-    if (out.empty() && !parts.empty()) {
-        g_unallocatedUsedFallback.store(true, std::memory_order_relaxed);
-        for (const auto& part : parts) {
-            if (part.sizeInSectors > 0) pushRange(out, part.startSector, part.sizeInSectors);
+        const uint64_t offsetBytes = part.startSector * static_cast<uint64_t>(sectorSize);
+        const uint64_t sizeBytes = part.sizeInSectors * static_cast<uint64_t>(sectorSize);
+        const VolumeFsKind kind = probeVolumeAt(reader, offsetBytes, sectorSize);
+        if (hasUnallocatedBitmapBuilder(kind)) {
+            bool bitmapOk = false;
+            auto u = buildUnallocatedRangesWithStatus(reader, kind, offsetBytes, sizeBytes,
+                                                      bitmapOk);
+            if (!u.empty()) {
+                out.insert(out.end(), u.begin(), u.end());
+            } else if (!bitmapOk) {
+                g_unallocatedUsedFallback.store(true, std::memory_order_relaxed);
+                pushRange(out, part.startSector, part.sizeInSectors);
+            }
+        } else {
+            g_unallocatedUsedFallback.store(true, std::memory_order_relaxed);
+            pushRange(out, part.startSector, part.sizeInSectors);
         }
     }
+
+    // Whole-disk table scan: append unpartitioned gaps (> 1 MiB) before,
+    // between, and after partitions so data inside deleted partitions is carved.
+    if (fromPartitionTable) {
+        const uint64_t diskSectors = reader.getDiskSize() / sectorSize;
+        const uint64_t oneMiBSectors = (1024ull * 1024ull) / sectorSize;
+        std::vector<SectorRange> occupied;
+        occupied.reserve(parts.size());
+        for (const auto& part : parts) {
+            if (part.sizeInSectors == 0 || part.startSector >= diskSectors) continue;
+            const uint64_t avail = diskSectors - part.startSector;
+            occupied.push_back({part.startSector, std::min<uint64_t>(part.sizeInSectors, avail)});
+        }
+        mergeSectorRangesInPlace(occupied);
+        if (!occupied.empty()) {
+            const uint64_t tableGuardSectors =
+                (16384ull + 2ull * static_cast<uint64_t>(sectorSize) + sectorSize - 1ull) /
+                sectorSize;
+            if (occupied.front().start > tableGuardSectors) {
+                const uint64_t preGap = occupied.front().start - tableGuardSectors;
+                if (preGap > oneMiBSectors) {
+                    pushRange(out, tableGuardSectors, preGap);
+                }
+            }
+            for (size_t i = 0; i + 1 < occupied.size(); ++i) {
+                const uint64_t endCur = occupied[i].start + occupied[i].count;
+                const uint64_t startNext = occupied[i + 1].start;
+                if (startNext > endCur) {
+                    const uint64_t gap = startNext - endCur;
+                    if (gap > oneMiBSectors) {
+                        pushRange(out, endCur, gap);
+                    }
+                }
+            }
+            const uint64_t endLast = occupied.back().start + occupied.back().count;
+            if (diskSectors > endLast) {
+                const uint64_t tailGap = diskSectors - endLast;
+                if (tailGap > oneMiBSectors) {
+                    pushRange(out, endLast, tailGap);
+                }
+            }
+        }
+    }
+
     mergeSectorRangesInPlace(out);
     return out;
 }

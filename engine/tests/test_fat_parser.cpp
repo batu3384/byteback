@@ -1,9 +1,14 @@
 #include "byteback_fs.h"
 #include "byteback_io.h"
+#include "byteback_recovery.h"
+#include "test_temp_path.h"
 #include "fixtures/volume_fixtures.h"
 #include <gtest/gtest.h>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -542,4 +547,353 @@ TEST(FatParser, CyclicFat32RootChainTerminates) {
     std::atomic<bool> running{true};
     FATParser fat;
     EXPECT_TRUE(fat.scan(reader, [](const FileRecord&) {}, &running));
+}
+
+// ---- Wave 3 Track D regression tests ---------------------------------------
+
+namespace {
+
+uint16_t calcExfatSetChecksum(const uint8_t* entries, size_t byteLen) {
+    uint16_t sum = 0;
+    for (size_t i = 0; i < byteLen; ++i) {
+        if (i == 2 || i == 3) continue;
+        sum = static_cast<uint16_t>(((sum & 1u) ? 0x8000u : 0u) + (sum >> 1) + entries[i]);
+    }
+    return sum;
+}
+
+void writeExfatSet(std::vector<uint8_t>& img, size_t off, const std::string& asciiName,
+                   uint32_t firstCluster, uint64_t dataLen, bool inUse, bool noFatChain,
+                   bool corruptChecksum = false) {
+    uint8_t set[96]{};
+    set[0] = 0x85;
+    set[1] = 2; // stream + 1 name entry (<= 15 chars)
+    set[4] = 0x20; // archive attribute
+    set[32 + 0] = 0xC0;
+    set[32 + 1] = noFatChain ? 0x03 : 0x01; // AllocationPossible | optional NoFatChain
+    set[32 + 3] = static_cast<uint8_t>(asciiName.size());
+    for (int i = 0; i < 8; ++i) set[32 + 8 + i] = static_cast<uint8_t>((dataLen >> (8 * i)) & 0xFF);
+    for (int i = 0; i < 4; ++i) set[32 + 20 + i] = static_cast<uint8_t>((firstCluster >> (8 * i)) & 0xFF);
+    for (int i = 0; i < 8; ++i) set[32 + 24 + i] = static_cast<uint8_t>((dataLen >> (8 * i)) & 0xFF);
+    set[64 + 0] = 0xC1;
+    for (size_t i = 0; i < asciiName.size() && i < 15; ++i) {
+        set[64 + 2 + i * 2] = static_cast<uint8_t>(asciiName[i]);
+        set[64 + 3 + i * 2] = 0;
+    }
+    uint16_t chk = calcExfatSetChecksum(set, sizeof(set));
+    if (corruptChecksum) chk ^= 0x55AAu;
+    set[2] = static_cast<uint8_t>(chk & 0xFF);
+    set[3] = static_cast<uint8_t>(chk >> 8);
+    if (!inUse) {
+        set[0] &= 0x7Fu;
+        set[32] &= 0x7Fu;
+        set[64] &= 0x7Fu;
+    }
+    if (off + sizeof(set) > img.size()) img.resize(off + sizeof(set), 0);
+    std::memcpy(img.data() + off, set, sizeof(set));
+}
+
+} // namespace
+
+TEST(FatParser, FourKnReaderWith512BpsFat16RecoversByteExact) {
+    // 512B-BPS FAT16 volume placed at partition offset 8 * 4096 inside a 4Kn disk.
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    constexpr uint32_t kReaderSec = 4096;
+    constexpr uint64_t kPartOff = 8ull * kReaderSec;
+    const size_t totalBytes = ((kPartOff + fatVol.size() + kReaderSec - 1) / kReaderSec) * kReaderSec;
+    std::vector<uint8_t> disk(totalBytes, 0);
+    std::memcpy(disk.data() + kPartOff, fatVol.data(), fatVol.size());
+
+    // Overwrite TEST.TXT payload at cluster 2 (dataStart = 34 * 512 inside fatVol)
+    const std::string want = "4KN_FAT16_OFFSET_OK!";
+    const size_t rootOff = kPartOff + 33ull * 512;
+    writeLe32(disk, rootOff + 28, static_cast<uint32_t>(want.size()));
+    std::memcpy(disk.data() + kPartOff + 34ull * 512, want.data(), want.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk), kReaderSec);
+
+    FileRecord hit{};
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.source == "fat" && fr.name.find("TEST") != std::string::npos) hit = fr;
+    }, &running, kPartOff));
+    ASSERT_FALSE(hit.name.empty()) << "512B FAT16 on 4Kn disk must not suffer 8x offset shift";
+    ASSERT_FALSE(hit.runs.empty());
+
+    const auto dir = bytebackTestTemp("bb_fat16_4kn_dir");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, hit, dir.string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(got, want);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(FatParser, FourKBpsExFatOn512ReaderRecoversByteExact) {
+    constexpr uint32_t kBps = 4096;
+    constexpr uint32_t kPartOff = 2048 * 512; // 1 MiB partition offset on 512B reader
+    constexpr uint32_t kFatOff = 24;
+    constexpr uint32_t kHeapOff = 32;
+    std::vector<uint8_t> disk(kPartOff + 48 * kBps, 0);
+
+    const size_t bpb = kPartOff;
+    std::memcpy(disk.data() + bpb + 3, "EXFAT   ", 8);
+    disk[bpb + 510] = 0x55;
+    disk[bpb + 511] = 0xAA;
+    writeLe32(disk, bpb + 80, kFatOff);
+    writeLe32(disk, bpb + 84, 4);
+    writeLe32(disk, bpb + 88, kHeapOff);
+    writeLe32(disk, bpb + 92, 16);
+    writeLe32(disk, bpb + 96, 2); // root cluster = 2
+    disk[bpb + 108] = 12; // 4096 bytes/sector
+    disk[bpb + 109] = 0;  // 1 sector/cluster
+    disk[bpb + 110] = 1;
+
+    writeLe32(disk, bpb + kFatOff * kBps + 2 * 4, 0xFFFFFFFFu);
+    writeLe32(disk, bpb + kFatOff * kBps + 3 * 4, 0xFFFFFFFFu);
+
+    const std::string want = "4K_EXFAT_ON_512E_OK!";
+    writeExfatSet(disk, bpb + kHeapOff * kBps, "FOURK.TXT", 3, want.size(), true, false);
+    std::memcpy(disk.data() + bpb + (kHeapOff + 1) * kBps, want.data(), want.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk), 512);
+    FileRecord hit{};
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scanAt(reader, [&](const FileRecord& fr) {
+        if (fr.name == "FOURK.TXT") hit = fr;
+    }, &running, kPartOff));
+    ASSERT_FALSE(hit.runs.empty());
+    EXPECT_EQ(hit.runs[0].startSector, (kPartOff + (kHeapOff + 1) * kBps) / 512u);
+
+    const auto dir = bytebackTestTemp("bb_exfat_4k_on_512_dir");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, hit, dir.string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(got, want);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(FatParser, ExFatSetChecksumAndDeletedNoFatChainBitmapGuard) {
+    constexpr uint32_t ss = 512;
+    constexpr uint32_t fatOff = 24;
+    constexpr uint32_t heapOff = 26;
+    std::vector<uint8_t> img(64 * ss, 0);
+
+    std::memcpy(img.data() + 3, "EXFAT   ", 8);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[108] = 9; // 512B/sec
+    img[109] = 0; // 1 sec/cluster
+    img[110] = 1;
+    writeLe32(img, 80, fatOff);
+    writeLe32(img, 84, 2);
+    writeLe32(img, 88, heapOff);
+    writeLe32(img, 92, 16);
+    writeLe32(img, 96, 2); // root = cluster 2
+    writeLe32(img, fatOff * ss + 2 * 4, 0xFFFFFFFFu);
+    writeLe32(img, fatOff * ss + 3 * 4, 0xFFFFFFFFu); // bitmap cluster
+
+    // Root dir: 0x81 Allocation Bitmap at cluster 3 (2 bytes)
+    size_t de = heapOff * ss;
+    img[de + 0] = 0x81;
+    writeLe32(img, de + 20, 3);
+    writeLe64(img, de + 24, 2);
+    // Bitmap at cluster 3: clusters 2 (root), 3 (bitmap), 4 (GOOD.TXT), 6 (LIVE overlap!) allocated.
+    // Cluster 5 is FREE (bit 3 = 0), cluster 6 is LIVE (bit 4 = 1), cluster 7 is FREE (bit 5 = 0).
+    img[(heapOff + 1) * ss] = static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4));
+
+    // Entry 1: valid SetChecksum live file at cluster 4
+    writeExfatSet(img, de + 32, "GOOD.TXT", 4, 100, true, true, false);
+    // Entry 2: corrupt SetChecksum live file at cluster 6
+    writeExfatSet(img, de + 128, "BADCHK.TXT", 6, 100, true, true, true);
+    // Entry 3: deleted 3-cluster NoFatChain file starting at cluster 5 (1500 bytes -> clusters 5,6,7).
+    // Because cluster 6 is LIVE in the Allocation Bitmap, it must stop after cluster 5 (1 cluster)!
+    writeExfatSet(img, de + 224, "DELNFC.BIN", 5, 1500, false, true, false);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    FileRecord good{}, badChk{}, delNfc{};
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name == "GOOD.TXT") good = fr;
+        if (fr.name == "BADCHK.TXT") badChk = fr;
+        if (fr.name == "DELNFC.BIN") delNfc = fr;
+    }, &running));
+
+    EXPECT_EQ(good.confidence, 100);
+    EXPECT_LE(badChk.confidence, 55) << "corrupt exFAT SetChecksum must reduce confidence";
+    ASSERT_EQ(delNfc.name, "DELNFC.BIN");
+    EXPECT_EQ(delNfc.status, 0);
+    ASSERT_EQ(delNfc.runs.size(), 1u);
+    EXPECT_EQ(delNfc.runs[0].startSector, heapOff + (5u - 2u));
+    EXPECT_EQ(delNfc.runs[0].sectorCount, 1u) << "deleted NoFatChain must stop before live bitmap cluster 6";
+    EXPECT_LE(delNfc.confidence, 35);
+}
+
+TEST(FatParser, ExFatBackupFatUsesFull32BitEntries) {
+    constexpr uint32_t ss = 512;
+    constexpr uint32_t fatOff = 24;
+    constexpr uint32_t fatLen = 2;
+    constexpr uint32_t heapOff = 28;
+    std::vector<uint8_t> img(64 * ss, 0);
+
+    std::memcpy(img.data() + 3, "EXFAT   ", 8);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[108] = 9;
+    img[109] = 0;
+    img[110] = 2; // 2 FATs!
+    writeLe32(img, 80, fatOff);
+    writeLe32(img, 84, fatLen);
+    writeLe32(img, 88, heapOff);
+    writeLe32(img, 92, 16);
+    writeLe32(img, 96, 2);
+
+    // Primary FAT1: root=EOC, deleted file cluster 3 cleared to 0
+    writeLe32(img, fatOff * ss + 2 * 4, 0xFFFFFFFFu);
+    writeLe32(img, fatOff * ss + 3 * 4, 0);
+    // Backup FAT2: full 32-bit exFAT chain 3 -> 5 -> 0xFFFFFFF8
+    const size_t fat2 = (fatOff + fatLen) * ss;
+    writeLe32(img, fat2 + 2 * 4, 0xFFFFFFFFu);
+    writeLe32(img, fat2 + 3 * 4, 5);
+    writeLe32(img, fat2 + 5 * 4, 0xFFFFFFF8u);
+
+    writeExfatSet(img, heapOff * ss, "CHAIN.BIN", 3, 900, false, false, false);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    FileRecord hit{};
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name == "CHAIN.BIN") hit = fr;
+    }, &running));
+    ASSERT_EQ(hit.runs.size(), 2u) << "backup exFAT FAT2 chain 3->5 must restore both clusters";
+    EXPECT_EQ(hit.runs[0].startSector, heapOff + (3u - 2u));
+    EXPECT_EQ(hit.runs[1].startSector, heapOff + (5u - 2u));
+}
+
+TEST(FatParser, QuickFormatFat32CarvesOrphanSubdir) {
+    constexpr uint32_t ss = 512;
+    constexpr uint32_t reserved = 1;
+    constexpr uint32_t fatSectors = 2;
+    constexpr uint32_t dataSectors = 65530;
+    const uint32_t totalSectors = reserved + fatSectors + dataSectors;
+    std::vector<uint8_t> img(static_cast<size_t>(totalSectors) * ss, 0);
+
+    const uint32_t fatStart = reserved;
+    const uint32_t dataStart = fatStart + fatSectors;
+    img[0] = 0xEB; img[1] = 0x3C; img[2] = 0x90;
+    writeLe16(img, 0x0B, static_cast<uint16_t>(ss));
+    img[0x0D] = 1;
+    writeLe16(img, 0x0E, static_cast<uint16_t>(reserved));
+    img[0x10] = 1;
+    writeLe16(img, 0x11, 0);
+    writeLe32(img, 0x20, totalSectors);
+    writeLe32(img, 0x24, fatSectors);
+    writeLe32(img, 0x2C, 2); // root cluster = 2 (empty after quick format)
+    std::memcpy(img.data() + 0x52, "FAT32   ", 8);
+
+    // Quick format: only root cluster 2 is EOC; cluster 5 (orphan subdir) & cluster 8 (file) are 0!
+    writeLe32(img, fatStart * ss + 2 * 4, 0x0FFFFFFFu);
+
+    // Unallocated orphan subdirectory at cluster 5
+    const size_t dirOff = static_cast<size_t>(dataStart + (5 - 2)) * ss;
+    std::memcpy(img.data() + dirOff, ".          ", 11);
+    img[dirOff + 11] = 0x10;
+    writeLe16(img, dirOff + 26, 5);
+    std::memcpy(img.data() + dirOff + 32, "..         ", 11);
+    img[dirOff + 32 + 11] = 0x10;
+    writeLe16(img, dirOff + 32 + 26, 0);
+
+    // LFN + 8.3 entry for "Report.txt" pointing to cluster 8
+    const uint8_t sn[11] = {'R','E','P','O','R','T',' ',' ','T','X','T'};
+    const uint16_t lfnChars[13] = {'R','e','p','o','r','t','.','t','x','t', 0, 0xFFFF, 0xFFFF};
+    writeFatLfnEntry(img, dirOff + 64, 0x41, fatLfnChecksum(sn), lfnChars, false);
+    std::memcpy(img.data() + dirOff + 96, sn, 11);
+    img[dirOff + 96 + 11] = 0x20;
+    writeLe16(img, dirOff + 96 + 26, 8);
+    writeLe32(img, dirOff + 96 + 28, 128);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    FileRecord hit{};
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scan(reader, [&](const FileRecord& fr) {
+        if (fr.source == "fat_orphan_dir" && fr.name == "Report.txt") hit = fr;
+    }, &running));
+    ASSERT_EQ(hit.name, "Report.txt");
+    EXPECT_EQ(hit.path, "/OrphanDir_5/Report.txt");
+    EXPECT_EQ(hit.status, 0);
+    ASSERT_FALSE(hit.runs.empty());
+    EXPECT_EQ(hit.runs[0].startSector, dataStart + (8u - 2u));
+}
+
+TEST(FatParser, QuickFormatExFatCarvesValidOrphanDirAndRejectsCorruptChecksum) {
+    constexpr uint32_t ss = 512;
+    constexpr uint32_t fatOff = 24;
+    constexpr uint32_t heapOff = 26;
+    std::vector<uint8_t> img(64 * ss, 0);
+
+    std::memcpy(img.data() + 3, "EXFAT   ", 8);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[108] = 9;
+    img[109] = 0;
+    img[110] = 1;
+    writeLe32(img, 80, fatOff);
+    writeLe32(img, 84, 2);
+    writeLe32(img, 88, heapOff);
+    writeLe32(img, 92, 16);
+    writeLe32(img, 96, 2);
+    writeLe32(img, fatOff * ss + 2 * 4, 0xFFFFFFFFu);
+    writeLe32(img, fatOff * ss + 3 * 4, 0xFFFFFFFFu);
+
+    // Quick-formatted root dir with only Allocation Bitmap (clusters 2 & 3 allocated)
+    img[heapOff * ss + 0] = 0x81;
+    writeLe32(img, heapOff * ss + 20, 3);
+    writeLe64(img, heapOff * ss + 24, 2);
+    img[(heapOff + 1) * ss] = 0x03; // clusters 2 & 3 allocated; clusters 6,7,9 free
+
+    // Cluster 6: valid SetChecksum orphan directory -> MUST be carved
+    writeExfatSet(img, (heapOff + (6 - 2)) * ss, "Archive.zip", 9, 256, true, true, false);
+    // Cluster 7: CORRUPT SetChecksum fake directory -> MUST be rejected
+    writeExfatSet(img, (heapOff + (7 - 2)) * ss, "Fake.bin", 10, 256, true, true, true);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+    FileRecord carved{};
+    bool sawFake = false;
+    std::atomic<bool> running{true};
+    FATParser fat;
+    ASSERT_TRUE(fat.scan(reader, [&](const FileRecord& fr) {
+        if (fr.source == "exfat_orphan_dir" && fr.name == "Archive.zip") carved = fr;
+        if (fr.name == "Fake.bin") sawFake = true;
+    }, &running));
+
+    ASSERT_EQ(carved.name, "Archive.zip");
+    EXPECT_EQ(carved.path, "/OrphanDir_6/Archive.zip");
+    EXPECT_EQ(carved.status, 0);
+    ASSERT_FALSE(carved.runs.empty());
+    EXPECT_EQ(carved.runs[0].startSector, heapOff + (9u - 2u));
+    EXPECT_FALSE(sawFake) << "orphan exFAT directory with invalid SetChecksum must be rejected";
 }

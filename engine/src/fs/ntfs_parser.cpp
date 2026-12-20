@@ -1,6 +1,5 @@
 #include "byteback_fs.h"
 #include "byteback_memory.h"
-#include "db/runs_codec.h"
 #include "fs/ntfs_util.h"
 #include "fs/ntfs_logfile.h"
 #include "fs/ntfs_path_rebuild.h"
@@ -46,6 +45,8 @@ struct MFT_RecordHeader {
     uint32_t allocatedSize;
     uint64_t baseRecordReference;
     uint16_t nextAttributeId;
+    uint16_t padding2A;
+    uint32_t mftRecordNumber; // NTFS 3.1+ when updateSequenceOffset >= 0x30
 };
 
 struct NTFS_AttributeHeader {
@@ -305,7 +306,8 @@ void harvestAttrListEntries(const uint8_t* p, size_t n, std::vector<uint64_t>& r
         if (eLen < 26 || pos + eLen > n) break;
         const uint64_t eRef = ntfs::u64le(p + pos + 16) & 0x0000FFFFFFFFFFFFULL;
         if ((eType == ntfs::ATTR_DATA || eType == ntfs::ATTR_EA ||
-             eType == ntfs::ATTR_REPARSE_POINT) &&
+             eType == ntfs::ATTR_REPARSE_POINT ||
+             eType == ntfs::ATTR_LOGGED_UTILITY_STREAM) &&
             eRef != 0 && eNameLen < 255) {
             if (std::find(refs.begin(), refs.end(), eRef) == refs.end())
                 refs.push_back(eRef);
@@ -895,6 +897,107 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     std::vector<ScanRange> ranges;
     std::vector<MftByteRange> mftByteRanges;
     if (mftStartCluster > 0) {
+        auto collectUnnamedDataSegments = [&](const uint8_t* rec, uint32_t recSize,
+                                              std::vector<std::pair<uint64_t, std::vector<FileRecord::DataRun>>>& segs) {
+            if (!rec || recSize < 64) return;
+            const auto* hdr = reinterpret_cast<const MFT_RecordHeader*>(rec);
+            uint32_t attrOffset = hdr->firstAttributeOffset;
+            while (attrOffset + sizeof(NTFS_AttributeHeader) <= recSize) {
+                const auto* attr = reinterpret_cast<const NTFS_AttributeHeader*>(rec + attrOffset);
+                if (attr->type == ntfs::ATTR_END_MARKER || attr->length == 0) break;
+                if (attr->length < sizeof(NTFS_AttributeHeader)) break;
+                if (static_cast<uint64_t>(attrOffset) + attr->length > recSize) break;
+                if (attr->type == ntfs::ATTR_DATA && attr->nonResidentFlag != 0 && attr->nameLength == 0) {
+                    if (attrOffset + sizeof(NTFS_AttributeHeader) + sizeof(NTFS_NonResidentHeader) <= recSize) {
+                        const auto* nonRes = reinterpret_cast<const NTFS_NonResidentHeader*>(
+                            rec + attrOffset + sizeof(NTFS_AttributeHeader));
+                        size_t curPos = attrOffset + nonRes->dataRunOffset;
+                        const size_t attrLimit = std::min<size_t>(attrOffset + attr->length, recSize);
+                        int64_t prevLcn = 0;
+                        FileRecord::DataRun run;
+                        bool sparse = false;
+                        std::vector<FileRecord::DataRun> local;
+                        while (decodeNextNtfsRun(rec, attrLimit, curPos, prevLcn,
+                                                 volumeStartSector, sectorsPerCluster, run, sparse)) {
+                            if (!sparse && run.sectorCount > 0) local.push_back(run);
+                        }
+                        if (!local.empty()) segs.emplace_back(nonRes->startingVCN, std::move(local));
+                    }
+                }
+                attrOffset += attr->length;
+            }
+        };
+
+        auto collectAttrListDataRefs = [&](const uint8_t* rec, uint32_t recSize,
+                                           std::vector<uint64_t>& extRefs) {
+            if (!rec || recSize < 64) return;
+            const auto* hdr = reinterpret_cast<const MFT_RecordHeader*>(rec);
+            uint32_t attrOffset = hdr->firstAttributeOffset;
+            auto harvestMftDataRefs = [&](const uint8_t* p, size_t n) {
+                size_t pos = 0;
+                while (pos + 26 <= n && extRefs.size() < 4096) {
+                    const uint32_t eType = ntfs::u32le(p + pos);
+                    const uint16_t eLen = ntfs::u16le(p + pos + 4);
+                    const uint8_t eNameLen = p[pos + 6];
+                    if (eLen < 26 || pos + eLen > n) break;
+                    const uint64_t eRef = ntfs::u64le(p + pos + 16) & 0x0000FFFFFFFFFFFFULL;
+                    if (eType == ntfs::ATTR_DATA && eNameLen == 0 && eRef != 0) {
+                        if (std::find(extRefs.begin(), extRefs.end(), eRef) == extRefs.end())
+                            extRefs.push_back(eRef);
+                    }
+                    pos += eLen;
+                }
+            };
+            while (attrOffset + sizeof(NTFS_AttributeHeader) <= recSize) {
+                const auto* attr = reinterpret_cast<const NTFS_AttributeHeader*>(rec + attrOffset);
+                if (attr->type == ntfs::ATTR_END_MARKER || attr->length == 0) break;
+                if (attr->length < sizeof(NTFS_AttributeHeader)) break;
+                if (static_cast<uint64_t>(attrOffset) + attr->length > recSize) break;
+                if (attr->type == ntfs::ATTR_ATTRIBUTE_LIST) {
+                    if (attr->nonResidentFlag == 0 &&
+                        attrOffset + sizeof(NTFS_AttributeHeader) + sizeof(NTFS_ResidentAttributeHeader) <= recSize) {
+                        const auto* resAttr = reinterpret_cast<const NTFS_ResidentAttributeHeader*>(
+                            rec + attrOffset + sizeof(NTFS_AttributeHeader));
+                        const size_t valOff = static_cast<size_t>(attrOffset) + resAttr->valueOffset;
+                        const size_t valLen = resAttr->valueLength;
+                        if (valLen > 0 && valOff + valLen <= recSize) {
+                            harvestMftDataRefs(rec + valOff, valLen);
+                        }
+                    } else if (attr->nonResidentFlag != 0 &&
+                               attrOffset + sizeof(NTFS_AttributeHeader) + sizeof(NTFS_NonResidentHeader) <= recSize) {
+                        const auto* nonRes = reinterpret_cast<const NTFS_NonResidentHeader*>(
+                            rec + attrOffset + sizeof(NTFS_AttributeHeader));
+                        size_t curPos = attrOffset + nonRes->dataRunOffset;
+                        const size_t attrLimit = std::min<size_t>(attrOffset + attr->length, recSize);
+                        int64_t prevLcn = 0;
+                        FileRecord::DataRun run;
+                        bool sparse = false;
+                        constexpr uint32_t kMaxRec0AttrList = 64u * 1024u;
+                        std::vector<uint8_t> alBlob;
+                        while (alBlob.size() < kMaxRec0AttrList &&
+                               decodeNextNtfsRun(rec, attrLimit, curPos, prevLcn,
+                                                 volumeStartSector, sectorsPerCluster, run, sparse)) {
+                            if (sparse || run.sectorCount == 0 || run.sectorCount > UINT64_MAX / sectorSize) continue;
+                            const uint64_t want = std::min<uint64_t>(
+                                run.sectorCount * static_cast<uint64_t>(sectorSize),
+                                kMaxRec0AttrList - alBlob.size());
+                            const size_t base = alBlob.size();
+                            alBlob.resize(base + static_cast<size_t>(want));
+                            if (!readComplete(reader.readSectors(run.startSector * sectorSize,
+                                                                 static_cast<uint32_t>(want),
+                                                                 alBlob.data() + base),
+                                              want)) {
+                                alBlob.resize(base);
+                                break;
+                            }
+                        }
+                        if (!alBlob.empty()) harvestMftDataRefs(alBlob.data(), alBlob.size());
+                    }
+                }
+                attrOffset += attr->length;
+            }
+        };
+
         auto loadRunsFromRec0 = [&](uint64_t startCluster, bool* unread) {
             std::vector<uint8_t> rec0(mftRecordBytes, 0);
             uint64_t rec0Off = partitionOffsetBytes +
@@ -908,12 +1011,76 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 ntfs::applyUsaFixup(rec0.data(), mftRecordBytes, sectorSize,
                                     ntfs::u16le(rec0.data() + 4), ntfs::u16le(rec0.data() + 6));
             }
-            auto runs = unnamedDataRunsFromRecord(rec0.data(), mftRecordBytes, volumeStartSector,
-                                                  sectorsPerCluster);
-            for (const auto& r : runs) {
-                if (r.startSector != UINT64_MAX && r.sectorCount > 0) {
-                    ranges.push_back({r.startSector, r.sectorCount});
-                    mftByteRanges.push_back({r.startSector * sectorSize, r.sectorCount * sectorSize});
+            std::vector<std::pair<uint64_t, std::vector<FileRecord::DataRun>>> vcnSegs;
+            collectUnnamedDataSegments(rec0.data(), mftRecordBytes, vcnSegs);
+
+            // Support Record 0 $ATTRIBUTE_LIST when $MFT itself is heavily fragmented
+            // and spills its $DATA runs into extension MFT records.
+            std::vector<uint64_t> extRefs;
+            collectAttrListDataRefs(rec0.data(), mftRecordBytes, extRefs);
+            if (!extRefs.empty()) {
+                std::unordered_set<uint64_t> loadedRefs;
+                loadedRefs.insert(0);
+                for (int passIdx = 0; passIdx < 16; ++passIdx) {
+                    std::stable_sort(vcnSegs.begin(), vcnSegs.end(),
+                                     [](const auto& a, const auto& b) { return a.first < b.first; });
+                    bool progress = false;
+                    for (uint64_t extRef : extRefs) {
+                        if (loadedRefs.count(extRef)) continue;
+                        const uint64_t targetByte = extRef * static_cast<uint64_t>(mftRecordBytes);
+                        // Map targetByte through the $MFT runs discovered so far.
+                        uint64_t acc = 0;
+                        uint64_t absOff = UINT64_MAX;
+                        for (const auto& seg : vcnSegs) {
+                            for (const auto& r : seg.second) {
+                                const uint64_t rb = r.sectorCount * static_cast<uint64_t>(sectorSize);
+                                if (targetByte >= acc && targetByte + mftRecordBytes <= acc + rb) {
+                                    absOff = r.startSector * static_cast<uint64_t>(sectorSize) +
+                                             (targetByte - acc);
+                                    break;
+                                }
+                                acc += rb;
+                            }
+                            if (absOff != UINT64_MAX) break;
+                        }
+                        if (absOff == UINT64_MAX && vcnSegs.empty()) {
+                            // Bootstrap fallback when rec0 has no inline $DATA runs at all:
+                            // extension record sits near the start of $MFT.
+                            absOff = rec0Off + targetByte;
+                        }
+                        if (absOff == UINT64_MAX) continue;
+                        std::vector<uint8_t> extRec(mftRecordBytes, 0);
+                        if (!readComplete(reader.readBytes(absOff, mftRecordBytes, extRec.data()),
+                                          mftRecordBytes)) {
+                            mftUnread = true;
+                            loadedRefs.insert(extRef);
+                            continue;
+                        }
+                        loadedRefs.insert(extRef);
+                        if (std::memcmp(extRec.data(), "FILE", 4) != 0) continue;
+                        if (mftRecordBytes >= 8) {
+                            ntfs::applyUsaFixup(extRec.data(), mftRecordBytes, sectorSize,
+                                                ntfs::u16le(extRec.data() + 4),
+                                                ntfs::u16le(extRec.data() + 6));
+                        }
+                        const size_t before = vcnSegs.size();
+                        collectUnnamedDataSegments(extRec.data(), mftRecordBytes, vcnSegs);
+                        if (vcnSegs.size() > before) progress = true;
+                    }
+                    if (!progress) break;
+                }
+            }
+
+            std::stable_sort(vcnSegs.begin(), vcnSegs.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::unordered_set<uint64_t> seenVcn;
+            for (const auto& seg : vcnSegs) {
+                if (!seenVcn.insert(seg.first).second) continue;
+                for (const auto& r : seg.second) {
+                    if (r.startSector != UINT64_MAX && r.sectorCount > 0) {
+                        ranges.push_back({r.startSector, r.sectorCount});
+                        mftByteRanges.push_back({r.startSector * sectorSize, r.sectorCount * sectorSize});
+                    }
                 }
             }
             return !ranges.empty();
@@ -1069,16 +1236,31 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 // orphan pass re-scans the live MFT zone, so every record the
                 // main pass indexed must be skipped here or it would emit a
                 // second time.
-                const uint64_t mftRec = mftRecFromAbsByte(absByte);
-                if (pass.orphan && mftRec != UINT64_MAX && mftEntries.count(mftRec)) continue;
+                const uint64_t mftRecFromPos = mftRecFromAbsByte(absByte);
+                if (pass.orphan && mftRecFromPos != UINT64_MAX && mftEntries.count(mftRecFromPos)) continue;
 
-                if (mftRec != UINT64_MAX)
+                // NTFS 3.1+ stores the record's own 32-bit MFT record number at +0x2C
+                // when updateSequenceOffset >= 0x30. Reading it for orphan FILE records
+                // lets them link cleanly into mftIndex (path rebuild) and $ATTRIBUTE_LIST
+                // extension lookups without colliding with live MFT entries.
+                uint64_t mftRec = mftRecFromPos;
+                bool mftRecFromHeader = false;
+                if (mftRec == UINT64_MAX && recordSize >= 0x30) {
+                    const auto* fixedHdr = reinterpret_cast<const MFT_RecordHeader*>(recordBuf.data());
+                    if (fixedHdr->updateSequenceOffset >= 0x30 && fixedHdr->mftRecordNumber > 0) {
+                        mftRec = fixedHdr->mftRecordNumber;
+                        mftRecFromHeader = true;
+                    }
+                }
+
+                uint64_t key = UINT64_MAX;
+                if (mftRec != UINT64_MAX && (!mftRecFromHeader || !mftEntries.count(mftRec))) {
+                    key = mftRec;
                     mftIndex.putFileRecord(mftRec, parsed.parentMft, parsed.filename,
                                            inUse, isDirectory);
-
-                const uint64_t key = (mftRec != UINT64_MAX)
-                    ? mftRec
-                    : (absByte | kOrphanEntryKeyBit);
+                } else {
+                    key = absByte | kOrphanEntryKeyBit;
+                }
                 if (mftEntries.count(key)) continue; // duplicate sighting: first wins
 
                 if (!parsed.i30AllocRuns.empty()) {
@@ -1100,8 +1282,6 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 entry.byteLen = recordSize;
                 entry.mftRef = mftRec;
                 entry.flags = parsed.flags;
-                const std::string packed = serializeRuns(parsed.dataRuns);
-                entry.packedRuns.assign(packed.begin(), packed.end());
                 mftEntries.emplace(key, std::move(entry));
 
                 pass1NameSeq += 1 + parsed.adsEntries.size();
@@ -1170,6 +1350,56 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         }
     }
 
+    // Walk allocated $INDEX_ALLOCATION ($I30) B-tree streams in batched 1 MiB
+    // windows BEFORE Pass-2 and wire $I30 / INDX slack hints into mftIndex so
+    // Pass-2 path rebuild recovers paths through wiped/reused parent directories.
+    bool i30Unread = false;
+    for (const auto& stream : i30Allocs) {
+        if (isRunning && !(*isRunning)) break;
+        uint32_t recBytes = stream.recBytes ? stream.recBytes : 4096u;
+        if (recBytes < 512 || recBytes > 65536) recBytes = 4096;
+        if (sectorSize == 0 || recBytes % sectorSize != 0) continue;
+        const uint32_t batchRecs = std::max<uint32_t>(1u, (1024u * 1024u) / recBytes);
+        const uint32_t batchBytes = batchRecs * recBytes;
+        std::vector<uint8_t> win(batchBytes);
+        for (const auto& run : stream.runs) {
+            if (isRunning && !(*isRunning)) break;
+            if (run.startSector == UINT64_MAX || run.sectorCount == 0) continue;
+            const uint64_t runBytes = static_cast<uint64_t>(run.sectorCount) * sectorSize;
+            uint64_t pos = 0;
+            while (pos + recBytes <= runBytes) {
+                if (isRunning && !(*isRunning)) break;
+                const uint64_t availRecs = (runBytes - pos) / recBytes;
+                const uint32_t nRecs = static_cast<uint32_t>(
+                    std::min<uint64_t>(static_cast<uint64_t>(batchRecs), availRecs));
+                const uint32_t wantBytes = nRecs * recBytes;
+                if (!readComplete(reader.readSectors(run.startSector * sectorSize + pos, wantBytes, win.data()), wantBytes)) {
+                    i30Unread = true;
+                    for (uint32_t k = 0; k < nRecs; ++k) {
+                        if (isRunning && !(*isRunning)) break;
+                        const uint64_t recOff = run.startSector * sectorSize + pos + static_cast<uint64_t>(k) * recBytes;
+                        if (!readComplete(reader.readSectors(recOff, recBytes, win.data()), recBytes)) {
+                            i30Unread = true;
+                            continue;
+                        }
+                        auto hints = ntfs::parseIndxRecord(win.data(), recBytes, sectorSize);
+                        i30Hints.insert(i30Hints.end(), hints.begin(), hints.end());
+                    }
+                } else {
+                    for (uint32_t k = 0; k < nRecs; ++k) {
+                        uint8_t* recPtr = win.data() + static_cast<size_t>(k) * recBytes;
+                        auto hints = ntfs::parseIndxRecord(recPtr, recBytes, sectorSize);
+                        i30Hints.insert(i30Hints.end(), hints.begin(), hints.end());
+                    }
+                }
+                pos += wantBytes;
+            }
+        }
+    }
+    for (const auto& h : i30Hints) {
+        mftIndex.putIndxHint(h.childMft, h.parentMft, h.name);
+    }
+
     // ------------------------------------------------------------------
     // FAZ 1.1 (C1-C5): Pass-2 streaming emit. Walk the compact index in a
     // deterministic (key/ino-sorted) order, re-read each record's bytes, and
@@ -1232,7 +1462,7 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     auto emitWithThumbcache = [&](const FileRecord& fr) {
         callback(fr);
         if (isRunning && !(*isRunning)) return;
-        if (fr.status == 0) {
+        if (fr.source != "ntfs_thumbcache" && !fr.name.empty()) {
             ntfs::emitThumbcacheThumbnails(reader, fr, thumbcacheId, callback, isRunning);
         }
     };
@@ -1333,10 +1563,10 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             }
             harvestEaEntries(blob.data(), blob.size(), parsed.eaEntries);
         }
-        if (parsed.reparsePrintName.empty() && !parsed.reparseRuns.empty()) {
+        auto applyNonResidentReparse = [&](const std::vector<FileRecord::DataRun>& rpRuns) {
             constexpr uint32_t kMaxRp = 64 * 1024;
             std::vector<uint8_t> blob;
-            for (const auto& run : parsed.reparseRuns) {
+            for (const auto& run : rpRuns) {
                 if (run.startSector == UINT64_MAX || run.sectorCount == 0 ||
                     run.sectorCount > UINT64_MAX / sectorSize ||
                     run.startSector > UINT64_MAX / sectorSize) continue;
@@ -1353,8 +1583,22 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                     break;
                 }
             }
-            if (!blob.empty())
-                parsed.reparsePrintName = reparsePrintNameFromValue(blob.data(), blob.size());
+            if (!blob.empty()) {
+                if (parsed.reparsePrintName.empty())
+                    parsed.reparsePrintName = reparsePrintNameFromValue(blob.data(), blob.size());
+                if (!parsed.wofInfo.valid) {
+                    const auto wof = ntfs::parseWofReparsePoint(blob.data(), blob.size());
+                    if (wof.valid) parsed.wofInfo = wof;
+                }
+                if (!parsed.dedupInfo.valid) {
+                    const auto ded = ntfs::parseDedupReparsePoint(blob.data(), blob.size());
+                    if (ded.valid) parsed.dedupInfo = ded;
+                }
+            }
+        };
+        if (parsed.reparsePrintName.empty() && !parsed.wofInfo.valid && !parsed.dedupInfo.valid &&
+            !parsed.reparseRuns.empty()) {
+            applyNonResidentReparse(parsed.reparseRuns);
         }
         if (!parsed.attrListDataRefs.empty()) {
             struct VcnRuns {
@@ -1402,6 +1646,19 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                 }
                 if (parsed.reparsePrintName.empty() && !extParsed.reparsePrintName.empty())
                     parsed.reparsePrintName = std::move(extParsed.reparsePrintName);
+                if (!parsed.wofInfo.valid && extParsed.wofInfo.valid)
+                    parsed.wofInfo = extParsed.wofInfo;
+                if (!parsed.dedupInfo.valid && extParsed.dedupInfo.valid)
+                    parsed.dedupInfo = std::move(extParsed.dedupInfo);
+                if (parsed.reparsePrintName.empty() && !parsed.wofInfo.valid &&
+                    !parsed.dedupInfo.valid && !extParsed.reparseRuns.empty()) {
+                    applyNonResidentReparse(extParsed.reparseRuns);
+                }
+                if (extParsed.dataEfs) parsed.dataEfs = true;
+                if (parsed.efsMetaBytes.empty() && !extParsed.efsMetaBytes.empty())
+                    parsed.efsMetaBytes = std::move(extParsed.efsMetaBytes);
+                if (parsed.efsMetaRuns.empty() && !extParsed.efsMetaRuns.empty())
+                    parsed.efsMetaRuns = std::move(extParsed.efsMetaRuns);
             }
             if (!mergedRuns.empty()) {
                 std::stable_sort(mergedRuns.begin(), mergedRuns.end(),
@@ -1506,7 +1763,8 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             std::string json = "{\"ntfs_dedup\":{\"containerId\":" +
                 std::to_string(parsed.dedupInfo.containerId) +
                 ",\"streamMapOff\":" + std::to_string(parsed.dedupInfo.streamMapOffset) +
-                ",\"streamMapLen\":" + std::to_string(parsed.dedupInfo.streamMapLength);
+                ",\"streamMapLen\":" + std::to_string(parsed.dedupInfo.streamMapLength) +
+                ",\"partOff\":" + std::to_string(partitionOffsetBytes);
             if (!parsed.dedupInfo.inlineStreamMap.empty() && parsed.dedupInfo.inlineStreamMap.size() <= 8192u) {
                 json += ",\"inlineHex\":\"" +
                     toHexBytes(parsed.dedupInfo.inlineStreamMap.data(), parsed.dedupInfo.inlineStreamMap.size()) + "\"";
@@ -1667,35 +1925,6 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         callback(fr);
     }
 
-    // $INDEX_ALLOCATION ($I30) INDX records. Names that live only in the
-    // B-tree (not resident INDEX_ROOT) plus INDX slack. Unreferenced INDX
-    // clusters are not walked (see OrphanIndxMagicDoesNotEmitI30).
-    bool i30Unread = false;
-    for (const auto& stream : i30Allocs) {
-        if (isRunning && !(*isRunning)) break;
-        uint32_t recBytes = stream.recBytes ? stream.recBytes : 4096u;
-        if (recBytes < 512 || recBytes > 65536) recBytes = 4096;
-        if (sectorSize == 0 || recBytes % sectorSize != 0) continue;
-        std::vector<uint8_t> rec(recBytes);
-        for (const auto& run : stream.runs) {
-            if (isRunning && !(*isRunning)) break;
-            if (run.startSector == UINT64_MAX || run.sectorCount == 0) continue;
-            const uint64_t runBytes = static_cast<uint64_t>(run.sectorCount) * sectorSize;
-            uint64_t pos = 0;
-            while (pos + recBytes <= runBytes) {
-                if (isRunning && !(*isRunning)) break;
-                if (!readComplete(reader.readSectors(run.startSector * sectorSize + pos, recBytes, rec.data()), recBytes)) {
-                    i30Unread = true;
-                    pos += recBytes;
-                    continue;
-                }
-                auto hints = ntfs::parseIndxRecord(rec.data(), recBytes, sectorSize);
-                i30Hints.insert(i30Hints.end(), hints.begin(), hints.end());
-                pos += recBytes;
-            }
-        }
-    }
-
     ownedMftDataSectors.finalize();
     SectorIntervalSet ownedI30;
     for (const auto& stream : i30Allocs) {
@@ -1720,91 +1949,15 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     if (recBytes < 512 || recBytes > 65536) recBytes = 4096;
     const uint32_t recSectors = (sectorSize != 0 && recBytes % sectorSize == 0)
         ? recBytes / sectorSize : 0;
-    if (recSectors != 0) {
-        // Batched sequential 1 MiB reads instead of 4 KiB syscall-per-cluster,
-        // capped to 64 MiB of unallocated space so Quick Scan never stalls on
-        // multi-TB volumes while still scanning small/medium images completely.
-        const uint64_t kMaxIndxWalkBytes = 64ull * 1024 * 1024;
-        const uint64_t kMaxIndxWalkSectors = kMaxIndxWalkBytes / sectorSize;
-        const uint32_t batchRecs = std::max<uint32_t>(1u, (1024u * 1024u) / recBytes);
-        const uint32_t batchSectors = batchRecs * recSectors;
-        std::vector<uint8_t> batchBuf(static_cast<size_t>(batchRecs) * recBytes);
-        uint64_t walkedSectors = 0;
-
-        auto walkRange = [&](uint64_t start, uint64_t count) {
-            if (recSectors == 0 || count < recSectors) return;
-            uint64_t s = start;
-            if (s % recSectors) s += recSectors - (s % recSectors);
-            const uint64_t end = start + count;
-            while (s + recSectors <= end && walkedSectors < kMaxIndxWalkSectors) {
-                if (isRunning && !(*isRunning)) break;
-                const uint64_t availRecs = (end - s) / recSectors;
-                const uint64_t budgetRecs = std::max<uint64_t>(1ull, (kMaxIndxWalkSectors - walkedSectors) / recSectors);
-                const uint32_t nRecs = static_cast<uint32_t>(
-                    std::min<uint64_t>({static_cast<uint64_t>(batchRecs), availRecs, budgetRecs}));
-                const uint32_t wantBytes = nRecs * recBytes;
-                const auto res = reader.readSectors(s * sectorSize, wantBytes, batchBuf.data());
-                if (!readComplete(res, wantBytes)) {
-                    i30Unread = true;
-                    // Fall back per-record for partial bad sectors inside this chunk.
-                    for (uint32_t k = 0; k < nRecs; ++k) {
-                        if (isRunning && !(*isRunning)) break;
-                        const uint64_t sec = s + static_cast<uint64_t>(k) * recSectors;
-                        if (ownedI30.contains(sec)) continue;
-                        if (!readComplete(reader.readSectors(sec * sectorSize, recBytes, batchBuf.data()), recBytes)) {
-                            i30Unread = true;
-                            continue;
-                        }
-                        if (std::memcmp(batchBuf.data(), "INDX", 4) != 0) continue;
-                        auto hints = ntfs::parseIndxRecord(batchBuf.data(), recBytes, sectorSize);
-                        for (auto& h : hints) h.indxStartSector = sec;
-                        unallocI30Hints.insert(unallocI30Hints.end(), hints.begin(), hints.end());
-                    }
-                } else {
-                    for (uint32_t k = 0; k < nRecs; ++k) {
-                        const uint64_t sec = s + static_cast<uint64_t>(k) * recSectors;
-                        if (ownedI30.contains(sec)) continue;
-                        uint8_t* recPtr = batchBuf.data() + static_cast<size_t>(k) * recBytes;
-                        if (std::memcmp(recPtr, "INDX", 4) != 0) continue;
-                        auto hints = ntfs::parseIndxRecord(recPtr, recBytes, sectorSize);
-                        for (auto& h : hints) h.indxStartSector = sec;
-                        unallocI30Hints.insert(unallocI30Hints.end(), hints.begin(), hints.end());
-                    }
-                }
-                const uint64_t stepSectors = static_cast<uint64_t>(nRecs) * recSectors;
-                s += stepSectors;
-                walkedSectors += stepSectors;
-            }
-            if (s + recSectors <= end && walkedSectors >= kMaxIndxWalkSectors) {
-                i30Unread = true;
-            }
-        };
-        uint64_t volBytes = partitionSizeBytes;
-        if (volBytes == 0 && scanEndSector > volumeStartSector)
-            volBytes = (scanEndSector - volumeStartSector) * sectorSize;
-        auto ranges = buildUnallocatedRanges(reader, VolumeFsKind::Ntfs,
-                                             partitionOffsetBytes, volBytes);
-        if (!ranges.empty()) {
-            unallocWalk = ranges;
-            for (const auto& r : ranges) {
-                if (walkedSectors >= kMaxIndxWalkSectors || (isRunning && !(*isRunning))) break;
-                walkRange(r.start, r.count);
-            }
-        } else {
-            uint64_t volSectors = scanEndSector > volumeStartSector
-                ? scanEndSector - volumeStartSector : 0;
-            const uint64_t cap = std::min<uint64_t>(volSectors, kMaxIndxWalkSectors);
-            if (volSectors > cap) i30Unread = true;
-            unallocWalk.push_back({volumeStartSector, cap});
-            walkRange(volumeStartSector, cap);
-        }
-    }
 
     std::unordered_set<std::string> i30Seen;
     int64_t i30Id = 800000;
     auto emitI30Hint = [&](const ntfs::IndexNameHint& h, const char* source) -> bool {
         if (h.name.empty() || h.childMft == 0) return false;
-        const bool unseen = !mftIndex.hasRecord(h.childMft);
+        // Check mftEntries (real FILE records) rather than mftIndex.hasRecord()
+        // so putIndxHint() enriches directory path reconstruction without
+        // suppressing emission of INDX-only recovered filenames.
+        const bool unseen = (mftEntries.count(h.childMft) == 0);
         const bool reuse = !unseen && mftIndex.recordName(h.childMft) != h.name;
         if (!unseen && !reuse) return false;
         const std::string key = std::to_string(h.childMft) + "\n" + h.name;
@@ -1922,10 +2075,94 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         fr.runs.push_back({foundStart, needSectors});
         callback(fr);
     };
-    for (const auto& h : i30Hints) emitI30Hint(h, "ntfs_i30");
-    for (const auto& h : unallocI30Hints) {
-        if (emitI30Hint(h, "ntfs_i30_unalloc")) tryI30CarveBind(h);
+
+    auto flushUnallocBatch = [&]() {
+        for (const auto& h : unallocI30Hints) {
+            if (isRunning && !(*isRunning)) break;
+            if (emitI30Hint(h, "ntfs_i30_unalloc")) tryI30CarveBind(h);
+        }
+        unallocI30Hints.clear();
+    };
+
+    if (recSectors != 0) {
+        // Stream ALL unallocated ranges in bounded 1 MiB sequential windows (no 64 MiB cap),
+        // wiring every discovered INDX entry into mftIndex and flushing hints in bounded batches.
+        const uint32_t batchRecs = std::max<uint32_t>(1u, (1024u * 1024u) / recBytes);
+        std::vector<uint8_t> batchBuf(static_cast<size_t>(batchRecs) * recBytes);
+        constexpr size_t kMaxBufferedHints = 16384u;
+
+        uint64_t volBytes = partitionSizeBytes;
+        if (volBytes == 0 && scanEndSector > volumeStartSector)
+            volBytes = (scanEndSector - volumeStartSector) * sectorSize;
+        auto unallocRanges = buildUnallocatedRanges(reader, VolumeFsKind::Ntfs,
+                                                    partitionOffsetBytes, volBytes);
+        if (!unallocRanges.empty()) {
+            unallocWalk = std::move(unallocRanges);
+        } else {
+            uint64_t volSectors = scanEndSector > volumeStartSector
+                ? scanEndSector - volumeStartSector : 0;
+            if (volSectors > 0) unallocWalk.push_back({volumeStartSector, volSectors});
+        }
+
+        auto walkRange = [&](uint64_t start, uint64_t count) {
+            if (recSectors == 0 || count < recSectors) return;
+            uint64_t s = start;
+            if (s % recSectors) s += recSectors - (s % recSectors);
+            const uint64_t end = start + count;
+            while (s + recSectors <= end) {
+                if (isRunning && !(*isRunning)) break;
+                const uint64_t availRecs = (end - s) / recSectors;
+                const uint32_t nRecs = static_cast<uint32_t>(
+                    std::min<uint64_t>(static_cast<uint64_t>(batchRecs), availRecs));
+                const uint32_t wantBytes = nRecs * recBytes;
+                const auto res = reader.readSectors(s * sectorSize, wantBytes, batchBuf.data());
+                if (!readComplete(res, wantBytes)) {
+                    i30Unread = true;
+                    for (uint32_t k = 0; k < nRecs; ++k) {
+                        if (isRunning && !(*isRunning)) break;
+                        const uint64_t sec = s + static_cast<uint64_t>(k) * recSectors;
+                        if (ownedI30.contains(sec)) continue;
+                        if (!readComplete(reader.readSectors(sec * sectorSize, recBytes, batchBuf.data()), recBytes)) {
+                            i30Unread = true;
+                            continue;
+                        }
+                        if (std::memcmp(batchBuf.data(), "INDX", 4) != 0) continue;
+                        auto hints = ntfs::parseIndxRecord(batchBuf.data(), recBytes, sectorSize);
+                        for (auto& h : hints) {
+                            h.indxStartSector = sec;
+                            mftIndex.putIndxHint(h.childMft, h.parentMft, h.name);
+                            unallocI30Hints.push_back(std::move(h));
+                        }
+                    }
+                } else {
+                    for (uint32_t k = 0; k < nRecs; ++k) {
+                        const uint64_t sec = s + static_cast<uint64_t>(k) * recSectors;
+                        if (ownedI30.contains(sec)) continue;
+                        uint8_t* recPtr = batchBuf.data() + static_cast<size_t>(k) * recBytes;
+                        if (std::memcmp(recPtr, "INDX", 4) != 0) continue;
+                        auto hints = ntfs::parseIndxRecord(recPtr, recBytes, sectorSize);
+                        for (auto& h : hints) {
+                            h.indxStartSector = sec;
+                            mftIndex.putIndxHint(h.childMft, h.parentMft, h.name);
+                            unallocI30Hints.push_back(std::move(h));
+                        }
+                    }
+                }
+                if (unallocI30Hints.size() >= kMaxBufferedHints) {
+                    flushUnallocBatch();
+                }
+                s += static_cast<uint64_t>(nRecs) * recSectors;
+            }
+        };
+
+        for (const auto& r : unallocWalk) {
+            if (isRunning && !(*isRunning)) break;
+            walkRange(r.start, r.count);
+        }
     }
+
+    for (const auto& h : i30Hints) emitI30Hint(h, "ntfs_i30");
+    flushUnallocBatch();
 
     if (i30Unread) {
         FileRecord fr{};

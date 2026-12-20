@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <array>
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -105,16 +106,65 @@ namespace byteback {
 
 
 namespace {
-// CA-002 fix: convert a FAT/exFAT cluster chain into physical sector runs.
-// The chain math (EOC/bad thresholds, cycle guard, sector mapping) lives in
-// fs/fat_chain.cpp and is unit-tested; this adapter only reads FAT entries
-// off the disk and translates run shapes.
-std::vector<FileRecord::DataRun> buildRunsFromChain(
-    DiskReader& reader, uint64_t fatStartSector, uint32_t bytesPerSector,
-    int fatBits, uint32_t firstCluster, uint32_t sectorsPerCluster,
-    uint64_t dataStartSector, size_t maxClusters, bool* chainUnread = nullptr) {
 
-    // Cache the most recent FAT sector across cluster hops in this chain.
+uint16_t fatLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t fatLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t fatLe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+// Convert a byte span [byteOff, byteOff + byteLen) into a reader-sector DataRun.
+// Preserves byteOffset and byteCount whenever bps != readerSecSize produces
+// sub-sector starts or non-multiple lengths (e.g. 512B FAT clusters on 4Kn).
+FileRecord::DataRun makeFatSectorRun(uint64_t byteOff, uint64_t byteLen, uint32_t readerSecSize) {
+    if (readerSecSize == 0) readerSecSize = 512;
+    FileRecord::DataRun r{};
+    r.startSector = byteOff / readerSecSize;
+    const uint64_t skip = byteOff % readerSecSize;
+    const uint64_t need = byteLen + skip;
+    r.sectorCount = (need + readerSecSize - 1) / readerSecSize;
+    if (r.sectorCount == 0 && byteLen > 0) r.sectorCount = 1;
+    if (skip > 0 || (byteLen % readerSecSize) != 0) {
+        r.byteOffset = skip;
+        r.byteCount = byteLen;
+    }
+    return r;
+}
+
+// MS exFAT Specification Section 6.3.3.2 EntrySetChecksum.
+// For deleted entry sets (0x05/0x40/0x41), exFAT clears bit 7 on byte 0 of
+// each 32-byte entry without recomputing SetChecksum; pass forceInUseBit=true
+// to restore bit 7 when validating deleted sets.
+uint16_t computeExfatSetChecksum(const uint8_t* entries, size_t byteLen, bool forceInUseBit) {
+    uint16_t checksum = 0;
+    for (size_t i = 0; i < byteLen; ++i) {
+        if (i == 2 || i == 3) continue; // skip SetChecksum field in 0x85 entry
+        uint8_t b = entries[i];
+        if (forceInUseBit && (i % 32u) == 0u) b = static_cast<uint8_t>(b | 0x80u);
+        checksum = static_cast<uint16_t>(((checksum & 1u) ? 0x8000u : 0u) + (checksum >> 1) + b);
+    }
+    return checksum;
+}
+
+// CA-002 fix: convert a FAT/exFAT cluster chain into reader-sector runs using
+// exact byte offsets so bps != reader.getSectorSize() (e.g. 512B on 4Kn or
+// 4K FAT on 512e) never shifts offsets by 8x.
+std::vector<FileRecord::DataRun> buildRunsFromChain(
+    DiskReader& reader, uint64_t fatStartBytes, uint32_t bytesPerSector,
+    int fatBits, uint32_t firstCluster, uint64_t clusterBytes,
+    uint64_t dataStartBytes, uint32_t readerSecSize, size_t maxClusters,
+    bool* chainUnread = nullptr) {
+
+    if (readerSecSize == 0) readerSecSize = 512;
     uint64_t cachedFatSec = UINT64_MAX;
     std::vector<uint8_t> sec(bytesPerSector);
     std::vector<uint8_t> nextSec(bytesPerSector);
@@ -122,56 +172,69 @@ std::vector<FileRecord::DataRun> buildRunsFromChain(
 
     fat::FatEntryReader readEntry = [&](uint32_t cluster) -> uint32_t {
         if (bytesPerSector < 4) return fat::kFatUnread;
-        uint64_t byteOffset = (fatBits == 12) ? (uint64_t)cluster * 3 / 2
-                          : (fatBits == 16) ? (uint64_t)cluster * 2
-                          : (uint64_t)cluster * 4;
-        uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
-        uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
+        const uint64_t byteOffset = (fatBits == 12) ? (static_cast<uint64_t>(cluster) * 3 / 2)
+                                  : (fatBits == 16) ? (static_cast<uint64_t>(cluster) * 2)
+                                                    : (static_cast<uint64_t>(cluster) * 4);
+        const uint64_t fatSecIdx = byteOffset / bytesPerSector;
+        const uint32_t off = static_cast<uint32_t>(byteOffset % bytesPerSector);
         if (fatBits >= 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
         if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
-        if (sector != cachedFatSec) {
-            auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
+        if (fatSecIdx != cachedFatSec) {
+            auto res = reader.readBytes(fatStartBytes + fatSecIdx * bytesPerSector,
+                                        bytesPerSector, sec.data());
             if (!readComplete(res, bytesPerSector)) {
                 cachedFatSec = UINT64_MAX;
                 return fat::kFatUnread;
             }
-            cachedFatSec = sector;
+            cachedFatSec = fatSecIdx;
         }
-        if (fatBits == 64) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
-        if (fatBits == 32) return ((uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) | ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24)) & 0x0FFFFFFFu;
-        if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
+        if (fatBits == 64) return fatLe32(sec.data() + off);
+        if (fatBits == 32) return fatLe32(sec.data() + off) & 0x0FFFFFFFu;
+        if (fatBits == 16) return fatLe16(sec.data() + off);
         // FAT12: a 12-bit entry can straddle the last byte of one sector and byte 0 of the next.
         uint8_t b0 = sec[off];
         uint8_t b1 = 0;
         if (off + 1 < bytesPerSector) {
             b1 = sec[off + 1];
         } else {
-            if (sector + 1 != cachedNextSec) {
-                auto nextRes = reader.readSectors((sector + 1) * bytesPerSector, bytesPerSector, nextSec.data());
+            if (fatSecIdx + 1 != cachedNextSec) {
+                auto nextRes = reader.readBytes(fatStartBytes + (fatSecIdx + 1) * bytesPerSector,
+                                                bytesPerSector, nextSec.data());
                 if (!readComplete(nextRes, bytesPerSector)) {
                     cachedNextSec = UINT64_MAX;
                     return fat::kFatUnread;
                 }
-                cachedNextSec = sector + 1;
+                cachedNextSec = fatSecIdx + 1;
             }
             b1 = nextSec[0];
         }
-        uint32_t v = (uint32_t)b0 | ((uint32_t)b1 << 8);
-        return (cluster & 1) ? (v >> 4) : (v & 0xFFF);
+        const uint32_t v = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8);
+        return (cluster & 1u) ? (v >> 4) : (v & 0xFFFu);
     };
 
     bool unread = false;
+    // Pass spc=1, dataStart=0 so ChainRun yields exact 0-based cluster indices,
+    // allowing contiguous clusters to coalesce cleanly before reader-sector conversion.
     auto chain = fat::chainRuns(std::move(readEntry), fatBits, firstCluster,
-                                sectorsPerCluster, dataStartSector, maxClusters, &unread);
+                                1u, 0ull, maxClusters, &unread);
     if (chainUnread && unread) *chainUnread = true;
-    std::vector<FileRecord::DataRun> runs;
-    runs.reserve(chain.size());
-    for (const auto& r : chain) {
-        if (!runs.empty() && runs.back().startSector + runs.back().sectorCount == r.startSector) {
-            runs.back().sectorCount += r.sectorCount;
+
+    std::vector<std::pair<uint64_t, uint64_t>> clusSpans;
+    clusSpans.reserve(chain.size());
+    for (const auto& c : chain) {
+        if (!clusSpans.empty() && clusSpans.back().first + clusSpans.back().second == c.startSector) {
+            clusSpans.back().second += c.sectorCount;
         } else {
-            runs.push_back({r.startSector, r.sectorCount});
+            clusSpans.push_back({c.startSector, c.sectorCount});
         }
+    }
+
+    std::vector<FileRecord::DataRun> runs;
+    runs.reserve(clusSpans.size());
+    for (const auto& sp : clusSpans) {
+        const uint64_t segByteOff = dataStartBytes + sp.first * clusterBytes;
+        const uint64_t segBytes = sp.second * clusterBytes;
+        runs.push_back(makeFatSectorRun(segByteOff, segBytes, readerSecSize));
     }
     return runs;
 }
@@ -207,55 +270,56 @@ std::string fatCategoryForName(const std::string& name) {
     return "Other";
 }
 
-uint64_t fatRunBytes(const std::vector<FileRecord::DataRun>& runs, uint32_t bytesPerSector) {
+uint64_t fatRunBytes(const std::vector<FileRecord::DataRun>& runs, uint32_t readerSecSize) {
+    if (readerSecSize == 0) readerSecSize = 512;
     uint64_t n = 0;
-    for (const auto& r : runs) n += r.sectorCount * bytesPerSector;
+    for (const auto& r : runs) n += dataRunPayloadBytes(r, readerSecSize, r.byteOffset);
     return n;
 }
 
-uint32_t readFatEntry(DiskReader& reader, uint64_t fatStartSector, uint32_t bytesPerSector,
+uint32_t readFatEntry(DiskReader& reader, uint64_t fatStartBytes, uint32_t bytesPerSector,
                       int fatBits, uint32_t cluster) {
     if (cluster < 2 || bytesPerSector < 4) return 0;
-    uint64_t byteOffset = (fatBits == 12) ? (uint64_t)cluster * 3 / 2
-                      : (fatBits == 16) ? (uint64_t)cluster * 2
-                      : (uint64_t)cluster * 4;
-    uint64_t sector = fatStartSector + byteOffset / bytesPerSector;
-    uint32_t off = (uint32_t)(byteOffset % bytesPerSector);
+    const uint64_t byteOffset = (fatBits == 12) ? (static_cast<uint64_t>(cluster) * 3 / 2)
+                              : (fatBits == 16) ? (static_cast<uint64_t>(cluster) * 2)
+                                                : (static_cast<uint64_t>(cluster) * 4);
+    const uint64_t fatSecIdx = byteOffset / bytesPerSector;
+    const uint32_t off = static_cast<uint32_t>(byteOffset % bytesPerSector);
     if (fatBits >= 32 && off + 4 > bytesPerSector) return fat::kFatUnread;
     if (fatBits == 16 && off + 2 > bytesPerSector) return fat::kFatUnread;
     std::vector<uint8_t> sec(bytesPerSector);
-    auto res = reader.readSectors(sector * bytesPerSector, bytesPerSector, sec.data());
+    auto res = reader.readBytes(fatStartBytes + fatSecIdx * bytesPerSector, bytesPerSector, sec.data());
     if (!readComplete(res, bytesPerSector)) return fat::kFatUnread;
-    if (fatBits == 64) return (uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
-                              ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24);
-    if (fatBits == 32) return ((uint32_t)sec[off] | ((uint32_t)sec[off+1] << 8) |
-                               ((uint32_t)sec[off+2] << 16) | ((uint32_t)sec[off+3] << 24)) & 0x0FFFFFFFu;
-    if (fatBits == 16) return (uint32_t)((uint16_t)sec[off] | ((uint16_t)sec[off+1] << 8));
+    if (fatBits == 64) return fatLe32(sec.data() + off);
+    if (fatBits == 32) return fatLe32(sec.data() + off) & 0x0FFFFFFFu;
+    if (fatBits == 16) return fatLe16(sec.data() + off);
     uint8_t b0 = sec[off];
     uint8_t b1 = 0;
     if (off + 1 < bytesPerSector) {
         b1 = sec[off + 1];
     } else {
         std::vector<uint8_t> nextSec(bytesPerSector);
-        auto nextRes = reader.readSectors((sector + 1) * bytesPerSector, bytesPerSector, nextSec.data());
+        auto nextRes = reader.readBytes(fatStartBytes + (fatSecIdx + 1) * bytesPerSector,
+                                        bytesPerSector, nextSec.data());
         if (!readComplete(nextRes, bytesPerSector)) return fat::kFatUnread;
         b1 = nextSec[0];
     }
-    uint32_t v = (uint32_t)b0 | ((uint32_t)b1 << 8);
-    return (cluster & 1) ? (v >> 4) : (v & 0xFFF);
+    const uint32_t v = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8);
+    return (cluster & 1u) ? (v >> 4) : (v & 0xFFFu);
 }
 
 bool fatFirstClusterFreed(uint32_t fatVal, int fatBits) {
     if (fatVal == fat::kFatUnread) return false;
+    if (fatBits == 64) return fatVal == 0;
     if (fatBits == 32) return (fatVal & 0x0FFFFFFFu) == 0;
     if (fatBits == 16) return (fatVal & 0xFFFFu) == 0;
     return (fatVal & 0xFFFu) == 0;
 }
 
-void applyFatDeletedChainHint(FileRecord& fr, uint64_t fileSize, uint32_t bytesPerSector, bool deleted) {
+void applyFatDeletedChainHint(FileRecord& fr, uint64_t fileSize, uint32_t readerSecSize, bool deleted) {
     if (!deleted || fileSize == 0) return;
-    const uint64_t covered = fatRunBytes(fr.runs, bytesPerSector);
-    if (covered + bytesPerSector < fileSize) {
+    const uint64_t covered = fatRunBytes(fr.runs, readerSecSize);
+    if (covered + readerSecSize < fileSize) {
         fr.confidence = std::min(fr.confidence, 35);
     }
 }
@@ -264,6 +328,7 @@ void setRunsFromChain(FileRecord& fr, std::vector<FileRecord::DataRun> runs) {
     fr.runs = std::move(runs);
     if (fr.runs.empty()) return;
     fr.startSector = fr.runs.front().startSector;
+    fr.startByteOffset = fr.runs.front().byteOffset;
     uint64_t end = fr.startSector;
     for (const auto& r : fr.runs) {
         const uint64_t runEnd = r.startSector + r.sectorCount;
@@ -272,30 +337,30 @@ void setRunsFromChain(FileRecord& fr, std::vector<FileRecord::DataRun> runs) {
     fr.endSector = end;
 }
 
-bool clusterStartsNewFile(DiskReader& reader, uint64_t startSector, uint32_t bytesPerSector) {
-    if (bytesPerSector < 8) return false;
-    std::vector<uint8_t> sec(bytesPerSector);
-    auto res = reader.readSectors(startSector * bytesPerSector, bytesPerSector, sec.data());
-    if (ioUnread(res, 8)) return true;
-    if (sec[0] == 0xFF && sec[1] == 0xD8) return true;
-    if (sec[0] == 0x89 && sec[1] == 'P' && sec[2] == 'N' && sec[3] == 'G') return true;
-    if (sec[0] == 'P' && sec[1] == 'K') return true;
-    if (sec[0] == '%' && sec[1] == 'P' && sec[2] == 'D' && sec[3] == 'F') return true;
+bool clusterStartsNewFile(DiskReader& reader, uint64_t byteOff) {
+    uint8_t hdr[8]{};
+    auto res = reader.readBytes(byteOff, sizeof(hdr), hdr);
+    if (ioUnread(res, sizeof(hdr))) return true;
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8) return true;
+    if (hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' && hdr[3] == 'G') return true;
+    if (hdr[0] == 'P' && hdr[1] == 'K') return true;
+    if (hdr[0] == '%' && hdr[1] == 'P' && hdr[2] == 'D' && hdr[3] == 'F') return true;
     return false;
 }
 
-bool applyBackupFatChain(FileRecord& fr, DiskReader& reader, uint64_t fatStartSector,
-                         uint32_t fatSizeSectors, uint8_t numFats, uint32_t bytesPerSector,
-                         int fatBits, uint32_t firstCluster, uint32_t sectorsPerCluster,
-                         uint64_t dataStartSector, uint64_t fileSize, bool* unread) {
-    if (numFats < 2 || fatSizeSectors == 0 || fileSize == 0) return false;
+bool applyBackupFatChain(FileRecord& fr, DiskReader& reader, uint64_t fatStartBytes,
+                         uint64_t fatSizeBytes, uint8_t numFats, uint32_t bytesPerSector,
+                         int fatBits, uint32_t firstCluster, uint64_t clusterBytes,
+                         uint64_t dataStartBytes, uint32_t readerSecSize, uint64_t fileSize,
+                         bool* unread) {
+    if (numFats < 2 || fatSizeBytes == 0 || fileSize == 0) return false;
     for (uint8_t i = 1; i < numFats; ++i) {
         bool u = false;
         auto runs = buildRunsFromChain(reader,
-                                       fatStartSector + static_cast<uint64_t>(i) * fatSizeSectors,
-                                       bytesPerSector, fatBits, firstCluster, sectorsPerCluster,
-                                       dataStartSector, 1u << 20, &u);
-        if (fatRunBytes(runs, bytesPerSector) < fileSize) continue;
+                                       fatStartBytes + static_cast<uint64_t>(i) * fatSizeBytes,
+                                       bytesPerSector, fatBits, firstCluster, clusterBytes,
+                                       dataStartBytes, readerSecSize, 1u << 20, &u);
+        if (fatRunBytes(runs, readerSecSize) < fileSize) continue;
         setRunsFromChain(fr, std::move(runs));
         if (u && unread) *unread = true;
         return true;
@@ -305,29 +370,55 @@ bool applyBackupFatChain(FileRecord& fr, DiskReader& reader, uint64_t fatStartSe
 
 // Deleted dirent still names firstCluster + size; FAT often already 0. chainRuns
 // then stops after one cluster. Contiguous undelete from the first cluster,
-// but stop before a cluster that looks like a different file (JPEG SOI, etc)
-// OR a cluster still ALLOCATED in the FAT — it belongs to a live file and
-// gluing it in would mix another file's content into this recovery.
-void fillDeletedFatRuns(FileRecord& fr, DiskReader& reader, uint64_t fatStartSector,
-                        uint32_t firstCluster, uint64_t fileSize, uint32_t sectorsPerCluster,
-                        uint64_t dataStartSector, uint32_t bytesPerSector, int fatBits) {
-    if (firstCluster < 2 || fileSize == 0 || sectorsPerCluster == 0 || bytesPerSector == 0) return;
-    const uint64_t clusterBytes = static_cast<uint64_t>(sectorsPerCluster) * bytesPerSector;
+// stopping before a cluster that looks like a different file (JPEG SOI, etc)
+// OR a cluster still ALLOCATED in the FAT or exFAT Allocation Bitmap.
+void fillDeletedFatRuns(FileRecord& fr, DiskReader& reader, uint64_t fatStartBytes,
+                        uint32_t firstCluster, uint64_t fileSize, uint64_t clusterBytes,
+                        uint64_t dataStartBytes, uint32_t bytesPerSector, uint32_t readerSecSize,
+                        int fatBits,
+                        const std::function<bool(uint32_t)>& isBitmapAllocated = nullptr) {
+    if (firstCluster < 2 || fileSize == 0 || clusterBytes == 0 || bytesPerSector == 0) return;
     uint64_t nClus = (fileSize + clusterBytes - 1) / clusterBytes;
     if (nClus == 0) nClus = 1;
     if (nClus > (1u << 20)) nClus = 1u << 20;
+    if (isBitmapAllocated && isBitmapAllocated(firstCluster)) {
+        fr.runs.clear();
+        fr.confidence = std::min(fr.confidence, 25);
+        return;
+    }
     uint64_t keep = 1;
     for (uint64_t i = 1; i < nClus; ++i) {
         const uint32_t cl = firstCluster + static_cast<uint32_t>(i);
-        const uint32_t fatVal = readFatEntry(reader, fatStartSector, bytesPerSector, fatBits, cl);
+        if (isBitmapAllocated && isBitmapAllocated(cl)) break; // live cluster in bitmap
+        const uint32_t fatVal = readFatEntry(reader, fatStartBytes, bytesPerSector, fatBits, cl);
         if (fatVal != fat::kFatUnread && fatVal != 0) break; // allocated to a live file
-        const uint64_t sec = dataStartSector + static_cast<uint64_t>(cl - 2) * sectorsPerCluster;
-        if (clusterStartsNewFile(reader, sec, bytesPerSector)) break;
+        const uint64_t byteOff = dataStartBytes + static_cast<uint64_t>(cl - 2) * clusterBytes;
+        if (clusterStartsNewFile(reader, byteOff)) break;
         keep = i + 1;
     }
-    const uint64_t startSec = dataStartSector + static_cast<uint64_t>(firstCluster - 2) * sectorsPerCluster;
-    setRunsFromChain(fr, {{startSec, keep * sectorsPerCluster}});
+    const uint64_t startByteOff = dataStartBytes + static_cast<uint64_t>(firstCluster - 2) * clusterBytes;
+    setRunsFromChain(fr, {makeFatSectorRun(startByteOff, keep * clusterBytes, readerSecSize)});
 }
+
+bool validFatShortNameChars(const uint8_t name[11], bool deleted) {
+    const int start = deleted ? 1 : 0;
+    bool anyNonSpace = false;
+    for (int i = start; i < 11; ++i) {
+        const uint8_t c = name[i];
+        if (c == ' ') continue;
+        if (c < 0x20 || c == 0x7F || c == '"' || c == '*' || c == '/' || c == ':' ||
+            c == '<' || c == '>' || c == '?' || c == '\\' || c == '|') {
+            return false;
+        }
+        anyNonSpace = true;
+    }
+    return anyNonSpace;
+}
+
+constexpr uint64_t kMaxOrphanScanClusters = 131072ull;
+constexpr uint64_t kMaxOrphanScanBytes = 512ull * 1024 * 1024;
+constexpr size_t kMaxOrphanFiles = 65536u;
+
 } // namespace
 
 FATParser::FATParser() {}
@@ -475,103 +566,110 @@ bool FATParser::scanAt(byteback::DiskReader& reader, FileSystemParser::FileRecor
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
 
-    // The internal parseFAT/parseExFAT routines work in partition-relative
-    // SECTOR units; convert the caller-supplied byte offset once here.
-    uint64_t partitionOffset = partitionOffsetBytes / sectorSize;
-
-    std::vector<uint8_t> buffer(sectorSize);
-
-    auto res = reader.readSectors(partitionOffset * sectorSize, sectorSize, buffer.data());
-    if (!readComplete(res, sectorSize)) return false;
+    std::vector<uint8_t> buffer(512);
+    auto res = reader.readBytes(partitionOffsetBytes, 512, buffer.data());
+    if (!readComplete(res, 512)) return false;
 
     auto looksExfat = [](const uint8_t* b) {
         return std::memcmp(b + 3, "EXFAT   ", 8) == 0;
     };
-    if (looksExfat(buffer.data())) {
-        parseExFAT(reader, partitionOffset, callback, isRunning);
-    } else {
-        std::vector<uint8_t> backup(sectorSize);
-        const uint64_t backupSec = partitionOffset + 12;
-        if (readComplete(reader.readSectors(backupSec * sectorSize, sectorSize, backup.data()),
-                         sectorSize) &&
-            looksExfat(backup.data())) {
-            parseExFAT(reader, partitionOffset, callback, isRunning);
-        } else {
-            parseFAT(reader, partitionOffset, callback, isRunning);
+    bool isExfat = looksExfat(buffer.data());
+    if (!isExfat) {
+        const uint32_t probeStrides[3] = {sectorSize, 512u, 4096u};
+        std::vector<uint8_t> backup(512);
+        for (uint32_t stride : probeStrides) {
+            const uint64_t backupByteOff = partitionOffsetBytes + 12ull * stride;
+            if (readComplete(reader.readBytes(backupByteOff, 512, backup.data()), 512) &&
+                looksExfat(backup.data())) {
+                isExfat = true;
+                break;
+            }
         }
+    }
+    if (isExfat) {
+        parseExFAT(reader, partitionOffsetBytes, callback, isRunning);
+    } else {
+        parseFAT(reader, partitionOffsetBytes, callback, isRunning);
     }
     return true;
 }
 
-void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset, FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning) {
-    uint32_t sectorSize = reader.getSectorSize();
-    if (sectorSize == 0) sectorSize = 512;
-    std::vector<uint8_t> buffer(sectorSize);
-    auto loadBpb = [&](uint64_t absSector) {
-        return readComplete(reader.readSectors(absSector * sectorSize, sectorSize, buffer.data()),
-                            sectorSize);
+void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffsetBytes, FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning) {
+    uint32_t readerSecSize = reader.getSectorSize();
+    if (readerSecSize == 0) readerSecSize = 512;
+    std::vector<uint8_t> buffer(512);
+    auto loadBpbAtBytes = [&](uint64_t absByteOff) {
+        return readComplete(reader.readBytes(absByteOff, 512, buffer.data()), 512);
     };
-    if (!loadBpb(partitionOffset)) return;
+    if (!loadBpbAtBytes(partitionOffsetBytes)) return;
 
     auto bpbOk = [&]() {
         const auto* b = reinterpret_cast<const FAT_BPB*>(buffer.data());
         const uint16_t bps = b->bytesPerSector;
-        return bps != 0 && (bps & (bps - 1)) == 0 && b->sectorsPerCluster != 0;
+        return bps >= 512 && bps <= 4096 && (bps & (bps - 1)) == 0 && b->sectorsPerCluster != 0;
     };
     if (!bpbOk()) {
         uint16_t backupSec = reinterpret_cast<const FAT_BPB*>(buffer.data())->bkBootSec;
         if (backupSec == 0 || backupSec > 256) backupSec = 6;
-        if (backupSec == 0 || !loadBpb(partitionOffset + backupSec) || !bpbOk()) return;
+        bool restored = false;
+        const uint32_t strides[3] = {512u, readerSecSize, 4096u};
+        for (uint32_t stride : strides) {
+            if (loadBpbAtBytes(partitionOffsetBytes + static_cast<uint64_t>(backupSec) * stride) &&
+                bpbOk()) {
+                restored = true;
+                break;
+            }
+        }
+        if (!restored) return;
     }
 
     FAT_BPB* bpb = reinterpret_cast<FAT_BPB*>(buffer.data());
-    
-    uint16_t bps = bpb->bytesPerSector;
-    if (bps < 512 || bps > 4096 || (bps & (bps - 1)) != 0) return; // Invalid BPS
-    if (bpb->sectorsPerCluster == 0) return; // div-by-zero on malformed BPB
-    
-    uint32_t rootDirSectors = ((bpb->rootEntryCount * 32) + (bps - 1)) / bps;
-    uint32_t fatSize = (bpb->fatSize16 != 0) ? bpb->fatSize16 : bpb->fatSize32;
+
+    const uint16_t bps = bpb->bytesPerSector;
+    if (bps < 512 || bps > 4096 || (bps & (bps - 1)) != 0) return;
+    if (bpb->sectorsPerCluster == 0) return;
+
+    const uint32_t rootDirSectors = ((bpb->rootEntryCount * 32u) + (bps - 1u)) / bps;
+    const uint32_t fatSize = (bpb->fatSize16 != 0) ? bpb->fatSize16 : bpb->fatSize32;
     if (fatSize == 0) return;
-    
-    uint64_t fatStartSector = partitionOffset + bpb->reservedSectorCount;
-    uint64_t rootDirStartSector = fatStartSector + (static_cast<uint64_t>(bpb->numFATs) * fatSize);
-    uint64_t dataStartSector = rootDirStartSector + rootDirSectors;
-    
-    uint64_t totalSectors = (bpb->totalSectors16 != 0) ? bpb->totalSectors16 : bpb->totalSectors32;
-    uint64_t overheadSectors = static_cast<uint64_t>(bpb->reservedSectorCount) +
-                               static_cast<uint64_t>(bpb->numFATs) * fatSize + rootDirSectors;
+
+    const uint64_t fatStartBytes = partitionOffsetBytes + static_cast<uint64_t>(bpb->reservedSectorCount) * bps;
+    const uint64_t fatBytes = static_cast<uint64_t>(fatSize) * bps;
+    const uint64_t rootDirStartBytes = fatStartBytes + static_cast<uint64_t>(bpb->numFATs) * fatBytes;
+    const uint64_t rootDirBytes = static_cast<uint64_t>(rootDirSectors) * bps;
+    const uint64_t dataStartBytes = rootDirStartBytes + rootDirBytes;
+    const uint64_t clusterBytes = static_cast<uint64_t>(bpb->sectorsPerCluster) * bps;
+
+    const uint64_t totalSectors = (bpb->totalSectors16 != 0) ? bpb->totalSectors16 : bpb->totalSectors32;
+    const uint64_t overheadSectors = static_cast<uint64_t>(bpb->reservedSectorCount) +
+                                     static_cast<uint64_t>(bpb->numFATs) * fatSize + rootDirSectors;
     if (totalSectors <= overheadSectors) return;
-    uint64_t dataSectors = totalSectors - overheadSectors;
-    uint64_t countOfClusters = dataSectors / bpb->sectorsPerCluster;
-    
+    const uint64_t dataSectors = totalSectors - overheadSectors;
+    const uint64_t countOfClusters = dataSectors / bpb->sectorsPerCluster;
+
     const bool isFat32 = countOfClusters >= 65525;
     const int volumeFatBits = isFat32 ? 32 : ((countOfClusters < 4085) ? 12 : 16);
     const uint32_t eocFloor = (volumeFatBits == 32) ? 0x0FFFFFF8u
                             : (volumeFatBits == 16) ? 0xFFF8u : 0xFF8u;
     bool chainUnread = false;
-    
+
     // {cluster, directory path} — path context rides with the cluster so
     // nested files emit real paths instead of a flattened "/".
     std::vector<std::pair<uint32_t, std::string>> dirClusters;
     if (isFat32) {
         dirClusters.push_back({bpb->rootCluster, ""});
     } else {
-        // Parse FAT16 root dir sequentially. Long File Name (LFN) entries
-        // precede their 8.3 short entry in reverse ordinal order; we buffer
-        // them and validate via checksum when the short entry arrives.
-        std::vector<uint8_t> rootBuf(rootDirSectors * bps);
-        auto rootRes = reader.readSectors(rootDirStartSector * bps, rootDirSectors * bps, rootBuf.data());
+        // Parse FAT12/16 fixed root directory sequentially.
+        std::vector<uint8_t> rootBuf(static_cast<size_t>(rootDirBytes));
+        auto rootRes = reader.readBytes(rootDirStartBytes, static_cast<uint32_t>(rootDirBytes), rootBuf.data());
         if (!readComplete(rootRes, rootBuf.size())) {
-            emitFatDirUnread(callback, rootDirStartSector);
+            emitFatDirUnread(callback, rootDirStartBytes / readerSecSize);
             return;
         }
 
-        // LFN accumulation state. Indexed by ordinal so fragments reassemble in
-        // forward order regardless of how many 13-char segments were needed.
         LfnAcc lfn;
 
-        for (uint32_t offset = 0; offset < rootBuf.size(); offset += 32) {
+        for (uint32_t offset = 0; offset + 32 <= rootBuf.size(); offset += 32) {
             FAT_DirEntry* entry = reinterpret_cast<FAT_DirEntry*>(rootBuf.data() + offset);
             if (entry->name[0] == 0x00) break;
 
@@ -585,7 +683,7 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
             if ((entry->attr & 0x08) != 0 && (entry->attr & 0x10) == 0) {
                 int volStatus = deleted ? 0 : 1;
                 if (deleted) entry->name[0] = '_';
-                emitFatVolumeLabel(callback, entry->name, rootDirStartSector, volStatus);
+                emitFatVolumeLabel(callback, entry->name, rootDirStartBytes / readerSecSize, volStatus);
                 lfn.clear();
                 continue;
             }
@@ -607,45 +705,46 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
             if (entry->attr & 0x10) {
                 if (name != "." && name != "..") dirClusters.push_back({firstCluster, "/" + name});
             } else {
-                // CA-002: emit real sector runs from the FAT chain instead of
-                // leaking the raw cluster number into startSector.
                 int fatBits = (countOfClusters < 4085) ? 12 : 16;
                 bool thisUnread = false;
-                const uint64_t clusterBytes = static_cast<uint64_t>(bps) * bpb->sectorsPerCluster;
                 const size_t needClusters = clusterBytes > 0
                     ? std::max<size_t>(65536u, static_cast<size_t>((static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes) + 16u)
                     : 65536u;
-                auto runs16 = buildRunsFromChain(reader, fatStartSector, bps, fatBits,
-                                                 firstCluster, bpb->sectorsPerCluster,
-                                                 dataStartSector, needClusters, &thisUnread);
+                auto runs16 = buildRunsFromChain(reader, fatStartBytes, bps, fatBits,
+                                                 firstCluster, clusterBytes,
+                                                 dataStartBytes, readerSecSize, needClusters, &thisUnread);
                 FileRecord fr;
-                fr.id = -1; // Will be set by DB
+                fr.id = -1;
                 fr.parentId = 0;
                 fr.name = name;
                 fr.extension = fatExtension(name);
                 fr.sizeBytes = entry->fileSize;
-                fr.startSector = runs16.empty()
-                    ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
-                    : runs16.front().startSector;
-                const uint64_t needClus = clusterBytes > 0
-                    ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
-                    : 0;
-                fr.endSector = fr.startSector + needClus * bpb->sectorsPerCluster;
-                fr.runs = std::move(runs16);
+                if (!runs16.empty()) {
+                    setRunsFromChain(fr, std::move(runs16));
+                } else {
+                    const uint64_t fallbackOff = dataStartBytes +
+                        static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2u) - 2u) * clusterBytes;
+                    const uint64_t needClus = clusterBytes > 0
+                        ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
+                        : 0;
+                    fr.startSector = fallbackOff / readerSecSize;
+                    fr.startByteOffset = fallbackOff % readerSecSize;
+                    fr.endSector = (fallbackOff + needClus * clusterBytes + readerSecSize - 1) / readerSecSize;
+                }
                 fr.path = "/" + name;
                 fr.status = status;
                 fr.confidence = confidence;
-                if (deleted && fatRunBytes(fr.runs, bps) < entry->fileSize &&
-                    fatFirstClusterFreed(readFatEntry(reader, fatStartSector, bps, fatBits, firstCluster), fatBits)) {
-                    if (!applyBackupFatChain(fr, reader, fatStartSector, fatSize, bpb->numFATs, bps,
-                                             fatBits, firstCluster, bpb->sectorsPerCluster,
-                                             dataStartSector, entry->fileSize, &thisUnread)) {
-                        fillDeletedFatRuns(fr, reader, fatStartSector, firstCluster,
-                                           entry->fileSize, bpb->sectorsPerCluster,
-                                           dataStartSector, bps, fatBits);
+                if (deleted && fatRunBytes(fr.runs, readerSecSize) < entry->fileSize &&
+                    fatFirstClusterFreed(readFatEntry(reader, fatStartBytes, bps, fatBits, firstCluster), fatBits)) {
+                    if (!applyBackupFatChain(fr, reader, fatStartBytes, fatBytes, bpb->numFATs, bps,
+                                             fatBits, firstCluster, clusterBytes,
+                                             dataStartBytes, readerSecSize, entry->fileSize, &thisUnread)) {
+                        fillDeletedFatRuns(fr, reader, fatStartBytes, firstCluster,
+                                           entry->fileSize, clusterBytes,
+                                           dataStartBytes, bps, readerSecSize, fatBits);
                     }
                 }
-                applyFatDeletedChainHint(fr, entry->fileSize, bps, deleted);
+                applyFatDeletedChainHint(fr, entry->fileSize, readerSecSize, deleted);
                 if (thisUnread) {
                     chainUnread = true;
                     fr.confidence = std::min(fr.confidence, 35);
@@ -658,70 +757,60 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
             }
         }
     }
-    
-    // Traverse cluster-backed directories for FAT12, FAT16 subdirectories, and FAT32.
-    if (!dirClusters.empty()) {
-        bool dirUnread = false;
-        // Cache recently read FAT sectors (up to 512 sectors = 256 KiB) to avoid
-        // repeated 512B disk reads on every cluster hop.
-        std::unordered_map<uint64_t, std::vector<uint8_t>> fatSectorCache;
-        auto readCachedFatSector = [&](uint64_t fatSector) -> const std::vector<uint8_t>* {
-            auto cacheIt = fatSectorCache.find(fatSector);
-            if (cacheIt == fatSectorCache.end()) {
-                if (fatSectorCache.size() >= 512) fatSectorCache.clear();
-                std::vector<uint8_t> secBuf(bps);
-                if (!readComplete(reader.readSectors(fatSector * static_cast<uint64_t>(bps), bps, secBuf.data()), bps)) {
-                    dirUnread = true;
-                    return nullptr;
-                }
-                cacheIt = fatSectorCache.emplace(fatSector, std::move(secBuf)).first;
-            }
-            return &cacheIt->second;
-        };
-        auto getNextCluster = [&](uint32_t cluster) -> uint32_t {
-            if (cluster < 2) return eocFloor;
-            const uint64_t fatOffset = (volumeFatBits == 12) ? (static_cast<uint64_t>(cluster) * 3 / 2)
-                                     : (volumeFatBits == 16) ? (static_cast<uint64_t>(cluster) * 2)
-                                                             : (static_cast<uint64_t>(cluster) * 4);
-            const uint64_t fatSector = fatStartSector + (fatOffset / bps);
-            const uint32_t entOffset = static_cast<uint32_t>(fatOffset % bps);
-            const auto* sec = readCachedFatSector(fatSector);
-            if (!sec) return eocFloor;
-            if (volumeFatBits == 32) {
-                if (entOffset + 4 > bps) return eocFloor;
-                uint32_t next = 0;
-                std::memcpy(&next, sec->data() + entOffset, sizeof(next));
-                return next & 0x0FFFFFFFu;
-            }
-            if (volumeFatBits == 16) {
-                if (entOffset + 2 > bps) return eocFloor;
-                return static_cast<uint32_t>((*sec)[entOffset]) |
-                       (static_cast<uint32_t>((*sec)[entOffset + 1]) << 8);
-            }
-            uint8_t b0 = (*sec)[entOffset];
-            uint8_t b1 = 0;
-            if (entOffset + 1 < bps) {
-                b1 = (*sec)[entOffset + 1];
-            } else {
-                const auto* nextSec = readCachedFatSector(fatSector + 1);
-                if (!nextSec) return eocFloor;
-                b1 = (*nextSec)[0];
-            }
-            const uint32_t v = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8);
-            return (cluster & 1u) ? (v >> 4) : (v & 0xFFFu);
-        };
-        
-        uint32_t bytesPerCluster = bpb->sectorsPerCluster * bps;
-        std::vector<uint8_t> clusterBuf(bytesPerCluster);
 
-        // LFN fragments can span cluster boundaries within a single directory,
-        // so the accumulation state lives outside the per-cluster loop.
+    // Shared cached FAT reader for cluster-backed directories & orphan carving.
+    bool dirUnread = false;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> fatSectorCache;
+    auto readCachedFatSector = [&](uint64_t fatSecIdx, bool markUnread) -> const std::vector<uint8_t>* {
+        auto cacheIt = fatSectorCache.find(fatSecIdx);
+        if (cacheIt == fatSectorCache.end()) {
+            if (fatSectorCache.size() >= 512) fatSectorCache.clear();
+            std::vector<uint8_t> secBuf(bps);
+            if (!readComplete(reader.readBytes(fatStartBytes + fatSecIdx * static_cast<uint64_t>(bps),
+                                               bps, secBuf.data()), bps)) {
+                if (markUnread) dirUnread = true;
+                return nullptr;
+            }
+            cacheIt = fatSectorCache.emplace(fatSecIdx, std::move(secBuf)).first;
+        }
+        return &cacheIt->second;
+    };
+    auto getNextCluster = [&](uint32_t cluster, bool markUnread = true) -> uint32_t {
+        if (cluster < 2) return eocFloor;
+        const uint64_t fatOffset = (volumeFatBits == 12) ? (static_cast<uint64_t>(cluster) * 3 / 2)
+                                 : (volumeFatBits == 16) ? (static_cast<uint64_t>(cluster) * 2)
+                                                         : (static_cast<uint64_t>(cluster) * 4);
+        const uint64_t fatSecIdx = fatOffset / bps;
+        const uint32_t entOffset = static_cast<uint32_t>(fatOffset % bps);
+        const auto* sec = readCachedFatSector(fatSecIdx, markUnread);
+        if (!sec) return eocFloor;
+        if (volumeFatBits == 32) {
+            if (entOffset + 4 > bps) return eocFloor;
+            return fatLe32(sec->data() + entOffset) & 0x0FFFFFFFu;
+        }
+        if (volumeFatBits == 16) {
+            if (entOffset + 2 > bps) return eocFloor;
+            return fatLe16(sec->data() + entOffset);
+        }
+        uint8_t b0 = (*sec)[entOffset];
+        uint8_t b1 = 0;
+        if (entOffset + 1 < bps) {
+            b1 = (*sec)[entOffset + 1];
+        } else {
+            const auto* nextSec = readCachedFatSector(fatSecIdx + 1, markUnread);
+            if (!nextSec) return eocFloor;
+            b1 = (*nextSec)[0];
+        }
+        const uint32_t v = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8);
+        return (cluster & 1u) ? (v >> 4) : (v & 0xFFFu);
+    };
+
+    std::unordered_set<uint32_t> visitedDirs;
+    const uint32_t bytesPerCluster = static_cast<uint32_t>(clusterBytes);
+    if (!dirClusters.empty() && bytesPerCluster >= 32) {
+        std::vector<uint8_t> clusterBuf(bytesPerCluster);
         LfnAcc lfn32;
 
-        // A cyclic FAT chain (corrupt/deliberate) must not loop this walk
-        // forever: remember the clusters of the chain we are already in, and
-        // never enter a directory cluster we processed before.
-        std::unordered_set<uint32_t> visitedDirs;
         while (!dirClusters.empty()) {
             if (isRunning && !(*isRunning)) break;
             const auto [currentCluster, curPath] = dirClusters.back();
@@ -733,15 +822,16 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
             while (clus >= 2 && clus < eocFloor) {
                 if (isRunning && !(*isRunning)) break;
                 if (!chainSeen.insert(clus).second) break;
-                uint64_t sec = dataStartSector + static_cast<uint64_t>(clus - 2) * bpb->sectorsPerCluster;
-                auto clusRes = reader.readSectors(sec * static_cast<uint64_t>(bps), bytesPerCluster, clusterBuf.data());
+                visitedDirs.insert(clus);
+                const uint64_t clusByteOff = dataStartBytes + static_cast<uint64_t>(clus - 2) * clusterBytes;
+                auto clusRes = reader.readBytes(clusByteOff, bytesPerCluster, clusterBuf.data());
                 if (!readComplete(clusRes, bytesPerCluster)) {
                     dirUnread = true;
                     clus = getNextCluster(clus);
                     continue;
                 }
 
-                for (uint32_t offset = 0; offset < bytesPerCluster; offset += 32) {
+                for (uint32_t offset = 0; offset + 32 <= bytesPerCluster; offset += 32) {
                     FAT_DirEntry* entry = reinterpret_cast<FAT_DirEntry*>(clusterBuf.data() + offset);
                     if (entry->name[0] == 0x00) break;
 
@@ -755,7 +845,7 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
                     if ((entry->attr & 0x08) != 0 && (entry->attr & 0x10) == 0) {
                         int volStatus = deleted ? 0 : 1;
                         if (deleted) entry->name[0] = '_';
-                        emitFatVolumeLabel(callback, entry->name, sec, volStatus);
+                        emitFatVolumeLabel(callback, entry->name, clusByteOff / readerSecSize, volStatus);
                         lfn32.clear();
                         continue;
                     }
@@ -781,43 +871,46 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
                         if (firstCluster >= 2) dirClusters.push_back({firstCluster, curPath + "/" + name});
                     } else {
                         bool thisUnread = false;
-                        const uint64_t clusterBytes = static_cast<uint64_t>(bps) * bpb->sectorsPerCluster;
                         const size_t needClusters = clusterBytes > 0
                             ? std::min<size_t>(
                                   std::max<size_t>(65536u, static_cast<size_t>((static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes) + 16u),
                                   std::max<size_t>(65536u, static_cast<size_t>(countOfClusters)))
                             : 65536u;
-                        auto runs32 = buildRunsFromChain(reader, fatStartSector, bps, volumeFatBits,
-                                                         firstCluster, bpb->sectorsPerCluster,
-                                                         dataStartSector, needClusters, &thisUnread);
+                        auto runs32 = buildRunsFromChain(reader, fatStartBytes, bps, volumeFatBits,
+                                                         firstCluster, clusterBytes,
+                                                         dataStartBytes, readerSecSize, needClusters, &thisUnread);
                         FileRecord fr;
                         fr.id = -1;
                         fr.parentId = 0;
                         fr.name = name;
                         fr.extension = fatExtension(name);
                         fr.sizeBytes = entry->fileSize;
-                        fr.startSector = runs32.empty()
-                            ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2) - 2) * bpb->sectorsPerCluster
-                            : runs32.front().startSector;
-                        const uint64_t needClus = clusterBytes > 0
-                            ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
-                            : 0;
-                        fr.endSector = fr.startSector + needClus * bpb->sectorsPerCluster;
-                        fr.runs = std::move(runs32);
+                        if (!runs32.empty()) {
+                            setRunsFromChain(fr, std::move(runs32));
+                        } else {
+                            const uint64_t fallbackOff = dataStartBytes +
+                                static_cast<uint64_t>(std::max<uint32_t>(firstCluster, 2u) - 2u) * clusterBytes;
+                            const uint64_t needClus = clusterBytes > 0
+                                ? (static_cast<uint64_t>(entry->fileSize) + clusterBytes - 1) / clusterBytes
+                                : 0;
+                            fr.startSector = fallbackOff / readerSecSize;
+                            fr.startByteOffset = fallbackOff % readerSecSize;
+                            fr.endSector = (fallbackOff + needClus * clusterBytes + readerSecSize - 1) / readerSecSize;
+                        }
                         fr.path = curPath + "/" + name;
                         fr.status = status;
                         fr.confidence = confidence;
-                        if (deleted && fatRunBytes(fr.runs, bps) < entry->fileSize &&
-                            fatFirstClusterFreed(readFatEntry(reader, fatStartSector, bps, volumeFatBits, firstCluster), volumeFatBits)) {
-                            if (!applyBackupFatChain(fr, reader, fatStartSector, fatSize, bpb->numFATs, bps,
-                                                     volumeFatBits, firstCluster, bpb->sectorsPerCluster,
-                                                     dataStartSector, entry->fileSize, &thisUnread)) {
-                                fillDeletedFatRuns(fr, reader, fatStartSector, firstCluster,
-                                                   entry->fileSize, bpb->sectorsPerCluster,
-                                                   dataStartSector, bps, volumeFatBits);
+                        if (deleted && fatRunBytes(fr.runs, readerSecSize) < entry->fileSize &&
+                            fatFirstClusterFreed(readFatEntry(reader, fatStartBytes, bps, volumeFatBits, firstCluster), volumeFatBits)) {
+                            if (!applyBackupFatChain(fr, reader, fatStartBytes, fatBytes, bpb->numFATs, bps,
+                                                     volumeFatBits, firstCluster, clusterBytes,
+                                                     dataStartBytes, readerSecSize, entry->fileSize, &thisUnread)) {
+                                fillDeletedFatRuns(fr, reader, fatStartBytes, firstCluster,
+                                                   entry->fileSize, clusterBytes,
+                                                   dataStartBytes, bps, readerSecSize, volumeFatBits);
                             }
                         }
-                        applyFatDeletedChainHint(fr, entry->fileSize, bps, deleted);
+                        applyFatDeletedChainHint(fr, entry->fileSize, readerSecSize, deleted);
                         if (thisUnread) {
                             chainUnread = true;
                             fr.confidence = std::min(fr.confidence, 35);
@@ -832,27 +925,133 @@ void FATParser::parseFAT(byteback::DiskReader& reader, uint64_t partitionOffset,
 
                 clus = getNextCluster(clus);
             }
-            // A directory boundary invalidates any half-collected LFN chain.
             lfn32.clear();
         }
-        if (dirUnread) emitFatDirUnread(callback, dataStartSector);
+        if (dirUnread) emitFatDirUnread(callback, dataStartBytes / readerSecSize);
     }
-    if (chainUnread) emitFatChainUnread(callback, fatStartSector);
+
+    // Quick-Format Orphan Subdirectory Carving (FAT32): bounded cluster-aligned
+    // pass over unallocated data clusters detecting valid ".          " / "..         "
+    // subdirectory headers and emitting recovered files under /OrphanDir_<cluster>/...
+    if (isFat32 && bytesPerCluster >= 96 && countOfClusters > 0) {
+        const uint64_t diskSize = reader.getDiskSize();
+        const uint64_t maxDiskClus = (diskSize > dataStartBytes)
+            ? (diskSize - dataStartBytes) / clusterBytes
+            : countOfClusters;
+        const uint64_t maxByBytes = kMaxOrphanScanBytes / clusterBytes;
+        const uint64_t scanLimit = std::min<uint64_t>(
+            std::min<uint64_t>(countOfClusters, maxDiskClus),
+            std::min<uint64_t>(kMaxOrphanScanClusters, std::max<uint64_t>(1ull, maxByBytes)));
+        const uint64_t chunkClusters = std::max<uint64_t>(1ull, (1ull << 20) / clusterBytes);
+        std::vector<uint8_t> chunkBuf(static_cast<size_t>(chunkClusters * clusterBytes));
+        size_t orphanEmitted = 0;
+
+        for (uint64_t baseIdx = 0; baseIdx < scanLimit && orphanEmitted < kMaxOrphanFiles;
+             baseIdx += chunkClusters) {
+            if (isRunning && !(*isRunning)) break;
+            const uint64_t takeClus = std::min<uint64_t>(chunkClusters, scanLimit - baseIdx);
+            const uint32_t readLen = static_cast<uint32_t>(takeClus * clusterBytes);
+            const uint64_t chunkOff = dataStartBytes + baseIdx * clusterBytes;
+            if (!readComplete(reader.readBytes(chunkOff, readLen, chunkBuf.data()), readLen)) {
+                continue;
+            }
+            for (uint64_t k = 0; k < takeClus && orphanEmitted < kMaxOrphanFiles; ++k) {
+                const uint32_t clus = static_cast<uint32_t>(2ull + baseIdx + k);
+                if (visitedDirs.count(clus)) continue;
+                const uint8_t* cdata = chunkBuf.data() + static_cast<size_t>(k * clusterBytes);
+                // Fast reject: check "." and ".." directory entries at offsets 0 and 32.
+                if (std::memcmp(cdata, ".          ", 11) != 0) continue;
+                if (std::memcmp(cdata + 32, "..         ", 11) != 0) continue;
+                const auto* e0 = reinterpret_cast<const FAT_DirEntry*>(cdata);
+                const auto* e1 = reinterpret_cast<const FAT_DirEntry*>(cdata + 32);
+                if ((e0->attr & 0x10) == 0 || (e0->attr & 0x08) != 0 || e0->attr == 0x0F || e0->fileSize != 0) continue;
+                if ((e1->attr & 0x10) == 0 || (e1->attr & 0x08) != 0 || e1->attr == 0x0F || e1->fileSize != 0) continue;
+                const uint32_t dotClus = e0->fstClusLO | (static_cast<uint32_t>(e0->fstClusHI) << 16);
+                const uint32_t dotDotClus = e1->fstClusLO | (static_cast<uint32_t>(e1->fstClusHI) << 16);
+                if (dotClus < 2 || dotClus >= countOfClusters + 2) continue;
+                if (dotDotClus >= countOfClusters + 2) continue;
+                // Only carve unallocated clusters (FAT entry == 0).
+                const uint32_t fatVal = getNextCluster(clus, false);
+                if (fatVal != 0) continue;
+
+                LfnAcc orphanLfn;
+                const std::string dirPrefix = "/OrphanDir_" + std::to_string(clus);
+                for (uint32_t offset = 64; offset + 32 <= bytesPerCluster && orphanEmitted < kMaxOrphanFiles;
+                     offset += 32) {
+                    FAT_DirEntry entCopy{};
+                    std::memcpy(&entCopy, cdata + offset, sizeof(entCopy));
+                    if (entCopy.name[0] == 0x00) break;
+                    const bool deleted = (entCopy.name[0] == 0xE5);
+                    if (entCopy.attr == 0x0F) {
+                        orphanLfn.add(reinterpret_cast<const FAT_LFNEntry*>(&entCopy), deleted);
+                        continue;
+                    }
+                    if ((entCopy.attr & 0xC0) != 0 || (entCopy.attr & 0x08) != 0) {
+                        orphanLfn.clear();
+                        continue;
+                    }
+                    if (!validFatShortNameChars(entCopy.name, deleted)) {
+                        orphanLfn.clear();
+                        continue;
+                    }
+                    std::string lfnName = orphanLfn.resolve(entCopy.name, deleted);
+                    orphanLfn.clear();
+                    if (deleted) entCopy.name[0] = '_';
+                    std::string name = lfnName.empty() ? formatFATName(entCopy.name) : lfnName;
+                    if (name.empty() || name == "." || name == "..") continue;
+                    if (entCopy.attr & 0x10) continue; // subdirectory entry; its own cluster will be carved
+                    const uint32_t firstCluster =
+                        entCopy.fstClusLO | (static_cast<uint32_t>(entCopy.fstClusHI) << 16);
+                    if (firstCluster >= countOfClusters + 2) continue;
+                    if (entCopy.fileSize > 0 && firstCluster < 2) continue;
+
+                    FileRecord fr;
+                    fr.id = -1;
+                    fr.parentId = 0;
+                    fr.name = name;
+                    fr.extension = fatExtension(name);
+                    fr.sizeBytes = entCopy.fileSize;
+                    fr.path = dirPrefix + "/" + name;
+                    fr.status = 0;
+                    fr.confidence = 55;
+                    fr.category = fatCategoryForName(name);
+                    fr.source = "fat_orphan_dir";
+                    fr.createdAt = fat::dosTimestampToUnix(entCopy.crtDate, entCopy.crtTime);
+                    fr.modifiedAt = fat::dosTimestampToUnix(entCopy.wrtDate, entCopy.wrtTime);
+                    if (firstCluster >= 2 && entCopy.fileSize > 0) {
+                        fillDeletedFatRuns(fr, reader, fatStartBytes, firstCluster,
+                                           entCopy.fileSize, clusterBytes,
+                                           dataStartBytes, bps, readerSecSize, volumeFatBits);
+                        applyFatDeletedChainHint(fr, entCopy.fileSize, readerSecSize, true);
+                    }
+                    callback(fr);
+                    ++orphanEmitted;
+                }
+            }
+        }
+    }
+
+    if (chainUnread) emitFatChainUnread(callback, fatStartBytes / readerSecSize);
 }
 
-void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffset, FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning) {
-    uint32_t sectorSize = reader.getSectorSize();
-    if (sectorSize == 0) sectorSize = 512;
-    std::vector<uint8_t> buffer(sectorSize);
-    auto loadExfatBpb = [&](uint64_t absSector) {
-        return readComplete(reader.readSectors(absSector * sectorSize, sectorSize, buffer.data()),
-                            sectorSize);
+void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffsetBytes, FileSystemParser::FileRecordCallback callback, std::atomic<bool>* isRunning) {
+    uint32_t readerSecSize = reader.getSectorSize();
+    if (readerSecSize == 0) readerSecSize = 512;
+    std::vector<uint8_t> buffer(512);
+    auto loadExfatBpbAtBytes = [&](uint64_t absByteOff) {
+        return readComplete(reader.readBytes(absByteOff, 512, buffer.data()), 512) &&
+               std::memcmp(buffer.data() + 3, "EXFAT   ", 8) == 0;
     };
-    if (!loadExfatBpb(partitionOffset) || std::memcmp(buffer.data() + 3, "EXFAT   ", 8) != 0) {
-        if (!loadExfatBpb(partitionOffset + 12) ||
-            std::memcmp(buffer.data() + 3, "EXFAT   ", 8) != 0) {
-            return;
+    if (!loadExfatBpbAtBytes(partitionOffsetBytes)) {
+        bool restored = false;
+        const uint32_t strides[3] = {readerSecSize, 512u, 4096u};
+        for (uint32_t stride : strides) {
+            if (loadExfatBpbAtBytes(partitionOffsetBytes + 12ull * stride)) {
+                restored = true;
+                break;
+            }
         }
+        if (!restored) return;
     }
 
     ExFAT_BPB* bpb = reinterpret_cast<ExFAT_BPB*>(buffer.data());
@@ -865,30 +1064,95 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         return;
     }
 
-    uint32_t bytesPerSector = 1u << bpb->bytesPerSectorShift;
-    uint32_t bytesPerCluster = bytesPerSector << bpb->sectorsPerClusterShift;
+    const uint32_t bytesPerSector = 1u << bpb->bytesPerSectorShift;
+    const uint32_t bytesPerCluster = bytesPerSector << bpb->sectorsPerClusterShift;
+    const uint64_t clusterBytes = static_cast<uint64_t>(bytesPerCluster);
 
-    uint64_t fatStartSector = partitionOffset + bpb->fatOffset;
-    uint64_t dataStartSector = partitionOffset + bpb->clusterHeapOffset;
+    const uint64_t fatStartBytes = partitionOffsetBytes + static_cast<uint64_t>(bpb->fatOffset) * bytesPerSector;
+    const uint64_t fatBytes = static_cast<uint64_t>(bpb->fatLength) * bytesPerSector;
+    const uint64_t dataStartBytes = partitionOffsetBytes + static_cast<uint64_t>(bpb->clusterHeapOffset) * bytesPerSector;
     bool dirUnread = false;
     bool chainUnread = false;
 
-    auto getNextCluster = [&](uint32_t cluster) -> uint32_t {
-        if (cluster < 2) return 0xFFFFFFFF;
-        uint64_t fatOffset = static_cast<uint64_t>(cluster) * 4;
-        uint64_t fatSector = fatStartSector + (fatOffset / bytesPerSector);
-        uint32_t entOffset = static_cast<uint32_t>(fatOffset % bytesPerSector);
-
-        std::vector<uint8_t> secBuf(bytesPerSector);
-        if (!readComplete(reader.readSectors(fatSector * bytesPerSector, bytesPerSector, secBuf.data()),
-                          bytesPerSector)) {
-            dirUnread = true;
-            return 0xFFFFFFFF;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> fatCache;
+    auto getNextCluster = [&](uint32_t cluster, bool markUnread = true) -> uint32_t {
+        if (cluster < 2) return 0xFFFFFFFFu;
+        const uint64_t fatOffset = static_cast<uint64_t>(cluster) * 4;
+        const uint64_t fatSecIdx = fatOffset / bytesPerSector;
+        const uint32_t entOffset = static_cast<uint32_t>(fatOffset % bytesPerSector);
+        if (entOffset + 4 > bytesPerSector) return 0xFFFFFFFFu;
+        auto it = fatCache.find(fatSecIdx);
+        if (it == fatCache.end()) {
+            if (fatCache.size() >= 512) fatCache.clear();
+            std::vector<uint8_t> secBuf(bytesPerSector);
+            if (!readComplete(reader.readBytes(fatStartBytes + fatSecIdx * bytesPerSector,
+                                               bytesPerSector, secBuf.data()), bytesPerSector)) {
+                if (markUnread) dirUnread = true;
+                return 0xFFFFFFFFu;
+            }
+            it = fatCache.emplace(fatSecIdx, std::move(secBuf)).first;
         }
-
-        return *reinterpret_cast<uint32_t*>(secBuf.data() + entOffset);
+        return fatLe32(it->second.data() + entOffset);
     };
-    
+
+    // Pre-scan the root directory for the exFAT Allocation Bitmap (0x81) so
+    // deleted NoFatChain files and orphan carving never swallow live clusters.
+    std::vector<uint8_t> allocBitmap;
+    {
+        std::vector<uint8_t> rootProbe(bytesPerCluster);
+        std::unordered_set<uint32_t> bmpRootSeen;
+        uint32_t rclus = bpb->rootDirectoryCluster;
+        bool foundBitmap = false;
+        while (!foundBitmap && rclus >= 2 && rclus <= 0xFFFFFFF6u &&
+               bmpRootSeen.size() < 256 && bmpRootSeen.insert(rclus).second) {
+            const uint64_t cOff = dataStartBytes + static_cast<uint64_t>(rclus - 2) * clusterBytes;
+            if (!readComplete(reader.readBytes(cOff, bytesPerCluster, rootProbe.data()), bytesPerCluster)) {
+                break;
+            }
+            for (uint32_t off = 0; off + 32 <= bytesPerCluster; off += 32) {
+                const uint8_t* e = rootProbe.data() + off;
+                if (e[0] == 0x00) { foundBitmap = true; break; }
+                if (e[0] == 0x81u && (e[1] & 0x01u) == 0u) {
+                    const uint32_t bmpFirst = fatLe32(e + 20);
+                    const uint64_t bmpLen = fatLe64(e + 24);
+                    constexpr uint64_t kMaxBitmapBytes = 64ull * 1024 * 1024;
+                    if (bmpFirst >= 2 && bmpLen > 0 && bmpLen <= kMaxBitmapBytes) {
+                        allocBitmap.assign(static_cast<size_t>(bmpLen), 0);
+                        uint64_t copied = 0;
+                        uint32_t bc = bmpFirst;
+                        std::unordered_set<uint32_t> bmpSeen;
+                        while (copied < bmpLen && bc >= 2 && bc <= 0xFFFFFFF6u &&
+                               bmpSeen.insert(bc).second) {
+                            const uint32_t take = static_cast<uint32_t>(
+                                std::min<uint64_t>(clusterBytes, bmpLen - copied));
+                            const uint64_t bOff = dataStartBytes + static_cast<uint64_t>(bc - 2) * clusterBytes;
+                            if (!readComplete(reader.readBytes(bOff, take,
+                                                               allocBitmap.data() + static_cast<size_t>(copied)), take)) {
+                                allocBitmap.clear();
+                                break;
+                            }
+                            copied += take;
+                            if (copied >= bmpLen) break;
+                            const uint32_t nxt = getNextCluster(bc, false);
+                            bc = (nxt >= 2 && nxt <= 0xFFFFFFF6u) ? nxt : (bc + 1u);
+                        }
+                    }
+                    foundBitmap = true;
+                    break;
+                }
+            }
+            rclus = getNextCluster(rclus, false);
+        }
+    }
+
+    auto isBitmapAllocated = [&](uint32_t clus) -> bool {
+        if (allocBitmap.empty() || clus < 2) return false;
+        const uint64_t idx = static_cast<uint64_t>(clus - 2);
+        const size_t byteIdx = static_cast<size_t>(idx / 8u);
+        if (byteIdx >= allocBitmap.size()) return false;
+        return (allocBitmap[byteIdx] & (1u << (idx % 8u))) != 0;
+    };
+
     struct DirJob {
         uint32_t cluster = 0;
         std::string path;
@@ -898,13 +1162,12 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
     std::vector<DirJob> dirJobs = {{ bpb->rootDirectoryCluster, "/", false, 0 }};
     std::vector<uint8_t> clusterBuf(bytesPerCluster);
 
-    // exFAT entry-set state: match members by SetChecksum (offset 2) so unrelated
-    // deleted/allocated entries between fragments do not break reassembly.
     struct ExfatPending {
         bool active = false;
         bool isDir = false;
         bool inUse = true;
         bool noFatChain = false;
+        uint8_t secondaryCount = 0;
         uint64_t created = 0;
         uint64_t modified = 0;
         uint32_t firstCluster = 0;
@@ -913,6 +1176,7 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         uint16_t setChecksum = 0;
         bool haveStream = false;
         std::vector<uint16_t> name;
+        std::vector<uint8_t> rawEntries;
     } pending;
 
     auto dosTimestampToUnix = [](uint16_t date, uint16_t time) -> int64_t {
@@ -925,7 +1189,6 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
             return;
         }
         std::string name = ntfs::utf16leToUtf8(pending.name.data(), pending.name.size());
-        // sanitize: strip separators/control chars (same policy as NTFS names)
         for (char& c : name) {
             unsigned char uc = static_cast<unsigned char>(c);
             if (uc < 0x20 || c == '/' || c == '\\' || c == ':') c = '_';
@@ -933,6 +1196,14 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         if (name.empty()) {
             pending = ExfatPending{};
             return;
+        }
+
+        bool checksumValid = false;
+        if (pending.secondaryCount >= 2 &&
+            pending.rawEntries.size() == static_cast<size_t>(1u + pending.secondaryCount) * 32u) {
+            const uint16_t expectedChk = computeExfatSetChecksum(
+                pending.rawEntries.data(), pending.rawEntries.size(), !pending.inUse);
+            checksumValid = (expectedChk == pending.setChecksum);
         }
 
         if (pending.isDir) {
@@ -945,29 +1216,41 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
             }
         } else {
             bool thisUnread = false;
-            const uint32_t spc = (1u << bpb->sectorsPerClusterShift);
             std::vector<FileRecord::DataRun> runsex;
-            const uint64_t needClus = (bytesPerCluster > 0 && pending.dataLength > 0)
-                ? (pending.dataLength + bytesPerCluster - 1) / bytesPerCluster
+            const uint64_t needClus = (clusterBytes > 0 && pending.dataLength > 0)
+                ? (pending.dataLength + clusterBytes - 1) / clusterBytes
                 : 0;
+            bool firstClusOverwritten = false;
             if (pending.noFatChain && pending.firstCluster >= 2 && needClus > 0) {
                 const uint64_t maxAvail = (bpb->clusterCount > 0 && pending.firstCluster >= 2 &&
                                            pending.firstCluster - 2 < bpb->clusterCount)
                     ? static_cast<uint64_t>(bpb->clusterCount - (pending.firstCluster - 2))
                     : needClus;
-                const uint64_t clusCount = std::min<uint64_t>(needClus, maxAvail);
+                uint64_t clusCount = std::min<uint64_t>(needClus, maxAvail);
+                if (!pending.inUse && !allocBitmap.empty()) {
+                    // Deleted NoFatChain file: stop before any live cluster in Allocation Bitmap.
+                    uint64_t safeClus = 0;
+                    for (uint64_t i = 0; i < clusCount; ++i) {
+                        const uint32_t cl = pending.firstCluster + static_cast<uint32_t>(i);
+                        if (isBitmapAllocated(cl)) {
+                            if (i == 0) firstClusOverwritten = true;
+                            break;
+                        }
+                        safeClus = i + 1;
+                    }
+                    clusCount = safeClus;
+                }
                 if (clusCount > 0) {
-                    FileRecord::DataRun r;
-                    r.startSector = dataStartSector + static_cast<uint64_t>(pending.firstCluster - 2) * spc;
-                    r.sectorCount = clusCount * spc;
-                    runsex.push_back(r);
+                    const uint64_t segByteOff = dataStartBytes +
+                        static_cast<uint64_t>(pending.firstCluster - 2) * clusterBytes;
+                    runsex.push_back(makeFatSectorRun(segByteOff, clusCount * clusterBytes, readerSecSize));
                 }
             } else {
                 const size_t maxClus = std::max<size_t>(1u << 20, static_cast<size_t>(needClus) + 16u);
                 // fatBits=64 selects exFAT's full 32-bit unmasked FAT entries (EOC >= 0xFFFFFFF8).
-                runsex = buildRunsFromChain(reader, fatStartSector, bytesPerSector, 64,
-                                            pending.firstCluster, spc,
-                                            dataStartSector, maxClus, &thisUnread);
+                runsex = buildRunsFromChain(reader, fatStartBytes, bytesPerSector, 64,
+                                            pending.firstCluster, clusterBytes,
+                                            dataStartBytes, readerSecSize, maxClus, &thisUnread);
             }
             FileRecord fr;
             fr.id = -1;
@@ -975,27 +1258,32 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
             fr.name = name;
             fr.extension = fatExtension(name);
             fr.sizeBytes = pending.dataLength;
-            fr.startSector = runsex.empty()
-                ? dataStartSector + static_cast<uint64_t>(std::max<uint32_t>(pending.firstCluster, 2) - 2) * spc
-                : runsex.front().startSector;
-            fr.endSector = fr.startSector + needClus * spc;
-            fr.runs = std::move(runsex);
+            if (!runsex.empty()) {
+                setRunsFromChain(fr, std::move(runsex));
+            } else {
+                const uint64_t fallbackOff = dataStartBytes +
+                    static_cast<uint64_t>(std::max<uint32_t>(pending.firstCluster, 2u) - 2u) * clusterBytes;
+                fr.startSector = fallbackOff / readerSecSize;
+                fr.startByteOffset = fallbackOff % readerSecSize;
+                fr.endSector = (fallbackOff + needClus * clusterBytes + readerSecSize - 1) / readerSecSize;
+            }
             fr.path = currentPath;
             fr.status = pending.inUse ? 1 : 0;
-            fr.confidence = pending.inUse ? 100 : 70;
-            if (!pending.inUse && !pending.noFatChain && fatRunBytes(fr.runs, bytesPerSector) < pending.dataLength) {
+            fr.confidence = pending.inUse ? (checksumValid ? 100 : 55) : (checksumValid ? 70 : 45);
+            if (firstClusOverwritten) fr.confidence = std::min(fr.confidence, 25);
+            if (!pending.inUse && !pending.noFatChain && fatRunBytes(fr.runs, readerSecSize) < pending.dataLength) {
                 const uint32_t fatVal = getNextCluster(pending.firstCluster);
                 if (fatVal == 0) {
-                    if (!applyBackupFatChain(fr, reader, fatStartSector, bpb->fatLength, bpb->numFats,
-                                             bytesPerSector, 32, pending.firstCluster, spc,
-                                             dataStartSector, pending.dataLength, &thisUnread)) {
-                        fillDeletedFatRuns(fr, reader, fatStartSector, pending.firstCluster,
-                                           pending.dataLength, spc, dataStartSector,
-                                           bytesPerSector, 32);
+                    if (!applyBackupFatChain(fr, reader, fatStartBytes, fatBytes, bpb->numFats,
+                                             bytesPerSector, 64, pending.firstCluster, clusterBytes,
+                                             dataStartBytes, readerSecSize, pending.dataLength, &thisUnread)) {
+                        fillDeletedFatRuns(fr, reader, fatStartBytes, pending.firstCluster,
+                                           pending.dataLength, clusterBytes, dataStartBytes,
+                                           bytesPerSector, readerSecSize, 64, isBitmapAllocated);
                     }
                 }
             }
-            applyFatDeletedChainHint(fr, pending.dataLength, bytesPerSector, !pending.inUse);
+            applyFatDeletedChainHint(fr, pending.dataLength, readerSecSize, !pending.inUse);
             if (thisUnread) {
                 chainUnread = true;
                 fr.confidence = std::min(fr.confidence, 35);
@@ -1016,11 +1304,9 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         }
     };
 
-    // Same cyclic-chain guards as the FAT32 walk: a corrupt FAT that loops a
-    // directory chain (or two directories pointing at each other) must not
-    // spin this loop forever.
     std::unordered_set<uint32_t> visitedDirs;
     while (!dirJobs.empty()) {
+        if (isRunning && !(*isRunning)) break;
         DirJob job = dirJobs.back();
         dirJobs.pop_back();
         if (!visitedDirs.insert(job.cluster).second) continue;
@@ -1028,16 +1314,18 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
 
         std::unordered_set<uint32_t> chainSeen;
         uint32_t clus = job.cluster;
-        const uint64_t dirMaxClus = (job.noFatChain && bytesPerCluster > 0 && job.dataLength > 0)
-            ? (job.dataLength + bytesPerCluster - 1) / bytesPerCluster
+        const uint64_t dirMaxClus = (job.noFatChain && clusterBytes > 0 && job.dataLength > 0)
+            ? (job.dataLength + clusterBytes - 1) / clusterBytes
             : 0;
         uint64_t dirClusIdx = 0;
-        while (clus >= 2 && clus <= 0xFFFFFFF6) {
+        while (clus >= 2 && clus <= 0xFFFFFFF6u) {
+            if (isRunning && !(*isRunning)) break;
             if (!chainSeen.insert(clus).second) break;
             if (job.noFatChain && dirMaxClus > 0 && dirClusIdx >= dirMaxClus) break;
+            visitedDirs.insert(clus);
             ++dirClusIdx;
-            uint64_t sec = dataStartSector + static_cast<uint64_t>(clus - 2) * (1ull << bpb->sectorsPerClusterShift);
-            auto clusRes = reader.readSectors(sec * bytesPerSector, bytesPerCluster, clusterBuf.data());
+            const uint64_t clusByteOff = dataStartBytes + static_cast<uint64_t>(clus - 2) * clusterBytes;
+            auto clusRes = reader.readBytes(clusByteOff, bytesPerCluster, clusterBuf.data());
             if (!readComplete(clusRes, bytesPerCluster)) {
                 dirUnread = true;
                 clus = job.noFatChain ? (clus + 1) : getNextCluster(clus);
@@ -1057,15 +1345,13 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                 uint8_t typeCode = type & 0x7F;
                 bool inUse = (type & 0x80) != 0;
 
-                // Allocation bitmap (0x81/0x01), up-case table (0x82/0x02).
                 if (typeCode == 0x03) {
                     uint8_t nch = e[1];
                     if (nch > 11) nch = 11;
                     if (nch > 0) {
                         std::vector<uint16_t> u(nch);
                         for (uint8_t i = 0; i < nch; ++i)
-                            u[i] = static_cast<uint16_t>(e[2 + i * 2]) |
-                                   (static_cast<uint16_t>(e[3 + i * 2]) << 8);
+                            u[i] = fatLe16(e + 2 + i * 2);
                         const std::string label = ntfs::utf16leToUtf8(u.data(), nch);
                         if (!label.empty()) {
                             FileRecord fr;
@@ -1086,44 +1372,33 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
                 }
 
                 if (typeCode == 0x05) {
-                    uint16_t newChk = static_cast<uint16_t>(e[2]) | (static_cast<uint16_t>(e[3]) << 8);
+                    uint16_t newChk = fatLe16(e + 2);
                     emitPending(currentPath);
                     pending.active = true;
                     pending.inUse = inUse;
+                    pending.secondaryCount = e[1];
                     pending.setChecksum = newChk;
                     pending.haveStream = false;
                     pending.name.clear();
-                    uint16_t attr = static_cast<uint16_t>(e[4]) | (static_cast<uint16_t>(e[5]) << 8);
+                    pending.rawEntries.assign(e, e + 32);
+                    uint16_t attr = fatLe16(e + 4);
                     pending.isDir = (attr & 0x10) != 0;
-                    pending.created = dosTimestampToUnix(
-                        static_cast<uint16_t>(e[8]) | (static_cast<uint16_t>(e[9]) << 8),
-                        static_cast<uint16_t>(e[10]) | (static_cast<uint16_t>(e[11]) << 8));
-                    pending.modified = dosTimestampToUnix(
-                        static_cast<uint16_t>(e[12]) | (static_cast<uint16_t>(e[13]) << 8),
-                        static_cast<uint16_t>(e[14]) | (static_cast<uint16_t>(e[15]) << 8));
+                    pending.created = dosTimestampToUnix(fatLe16(e + 8), fatLe16(e + 10));
+                    pending.modified = dosTimestampToUnix(fatLe16(e + 12), fatLe16(e + 14));
                 } else if (typeCode == 0x40 && pending.active &&
                            (!pending.haveStream || inUse == pending.inUse)) {
-                    // File Stream Extension dentry (0xC0 in-use / 0x40 deleted).
-                    // GeneralSecondaryFlags is byte 1 (bit 1 = NoFatChain),
-                    // FileNameLength is byte 3, FirstCluster 20..23, DataLength
-                    // (LE64) 24..31.
                     pending.noFatChain = (e[1] & 0x02) != 0;
                     pending.nameLength = e[3];
-                    pending.firstCluster = static_cast<uint32_t>(e[20]) |
-                                           (static_cast<uint32_t>(e[21]) << 8) |
-                                           (static_cast<uint32_t>(e[22]) << 16) |
-                                           (static_cast<uint32_t>(e[23]) << 24);
-                    uint64_t len = 0;
-                    for (int i = 7; i >= 0; --i) len = (len << 8) | e[24 + i];
-                    pending.dataLength = len;
+                    pending.firstCluster = fatLe32(e + 20);
+                    pending.dataLength = fatLe64(e + 24);
                     pending.haveStream = true;
+                    pending.rawEntries.insert(pending.rawEntries.end(), e, e + 32);
                     maybeEmitCompleteSet(currentPath);
                 } else if (typeCode == 0x41 && pending.active) {
-                    // File Name dentry (0xC1/0x41): 15 UTF-16LE chars at byte 2.
+                    pending.rawEntries.insert(pending.rawEntries.end(), e, e + 32);
                     for (int i = 0; i < 15; ++i) {
                         if (pending.nameLength > 0 && pending.name.size() >= pending.nameLength) break;
-                        uint16_t ch = static_cast<uint16_t>(e[2 + i * 2]) |
-                                      (static_cast<uint16_t>(e[3 + i * 2]) << 8);
+                        uint16_t ch = fatLe16(e + 2 + i * 2);
                         if (ch == 0) break;
                         pending.name.push_back(ch);
                     }
@@ -1134,8 +1409,175 @@ void FATParser::parseExFAT(byteback::DiskReader& reader, uint64_t partitionOffse
         }
         emitPending(currentPath);
     }
-    if (dirUnread) emitFatDirUnread(callback, dataStartSector);
-    if (chainUnread) emitFatChainUnread(callback, fatStartSector);
+
+    // Quick-Format Orphan Subdirectory Carving (exFAT): bounded cluster-aligned
+    // scan over unallocated data clusters detecting SetChecksum-valid 0x85/0xC0/0xC1
+    // (or deleted 0x05/0x40/0x41) orphan directory clusters.
+    if (bytesPerCluster >= 96) {
+        const uint64_t diskSize = reader.getDiskSize();
+        const uint64_t maxDiskClus = (diskSize > dataStartBytes)
+            ? (diskSize - dataStartBytes) / clusterBytes
+            : 0ull;
+        const uint64_t totalClus = bpb->clusterCount > 0
+            ? std::min<uint64_t>(bpb->clusterCount, maxDiskClus)
+            : maxDiskClus;
+        const uint64_t maxByBytes = kMaxOrphanScanBytes / clusterBytes;
+        const uint64_t scanLimit = std::min<uint64_t>(
+            totalClus, std::min<uint64_t>(kMaxOrphanScanClusters, std::max<uint64_t>(1ull, maxByBytes)));
+        const uint64_t chunkClusters = std::max<uint64_t>(1ull, (1ull << 20) / clusterBytes);
+        std::vector<uint8_t> chunkBuf(static_cast<size_t>(chunkClusters * clusterBytes));
+        size_t orphanEmitted = 0;
+
+        for (uint64_t baseIdx = 0; baseIdx < scanLimit && orphanEmitted < kMaxOrphanFiles;
+             baseIdx += chunkClusters) {
+            if (isRunning && !(*isRunning)) break;
+            const uint64_t takeClus = std::min<uint64_t>(chunkClusters, scanLimit - baseIdx);
+            const uint32_t readLen = static_cast<uint32_t>(takeClus * clusterBytes);
+            const uint64_t chunkOff = dataStartBytes + baseIdx * clusterBytes;
+            if (!readComplete(reader.readBytes(chunkOff, readLen, chunkBuf.data()), readLen)) {
+                continue;
+            }
+            for (uint64_t k = 0; k < takeClus && orphanEmitted < kMaxOrphanFiles; ++k) {
+                const uint32_t clus = static_cast<uint32_t>(2ull + baseIdx + k);
+                if (visitedDirs.count(clus)) continue;
+                if (isBitmapAllocated(clus)) continue;
+                const uint8_t* cdata = chunkBuf.data() + static_cast<size_t>(k * clusterBytes);
+                const uint8_t b0 = cdata[0];
+                if (b0 != 0x85u && b0 != 0x05u && b0 != 0x81u && b0 != 0x82u &&
+                    b0 != 0x83u && b0 != 0x03u) {
+                    continue;
+                }
+                if (getNextCluster(clus, false) != 0) continue;
+
+                const std::string dirPrefix = "/OrphanDir_" + std::to_string(clus);
+                uint32_t off = 0;
+                bool sawValidSet = false;
+                while (off + 32 <= bytesPerCluster && orphanEmitted < kMaxOrphanFiles) {
+                    const uint8_t* e = cdata + off;
+                    const uint8_t t = e[0];
+                    if (t == 0x00u) break;
+                    if (t == 0x81u || t == 0x82u || t == 0x83u || t == 0x01u || t == 0x02u || t == 0x03u) {
+                        off += 32;
+                        continue;
+                    }
+                    if (t != 0x85u && t != 0x05u) {
+                        if (!sawValidSet) break;
+                        off += 32;
+                        continue;
+                    }
+                    const bool inUse = (t == 0x85u);
+                    const uint8_t secCount = e[1];
+                    const uint32_t setBytes = static_cast<uint32_t>(1u + secCount) * 32u;
+                    if (secCount < 2 || secCount > 18 || off + setBytes > bytesPerCluster) {
+                        if (!sawValidSet) break;
+                        off += 32;
+                        continue;
+                    }
+                    const uint8_t expectedStreamType = inUse ? 0xC0u : 0x40u;
+                    const uint8_t expectedNameType = inUse ? 0xC1u : 0x41u;
+                    const uint8_t* stream = cdata + off + 32;
+                    if (stream[0] != expectedStreamType) {
+                        if (!sawValidSet) break;
+                        off += 32;
+                        continue;
+                    }
+                    bool namesMatchType = true;
+                    for (uint8_t ni = 1; ni < secCount; ++ni) {
+                        if (cdata[off + (1u + ni) * 32u] != expectedNameType) {
+                            namesMatchType = false;
+                            break;
+                        }
+                    }
+                    if (!namesMatchType) {
+                        if (!sawValidSet) break;
+                        off += 32;
+                        continue;
+                    }
+                    const uint16_t storedChk = fatLe16(e + 2);
+                    const uint16_t calcChk = computeExfatSetChecksum(e, setBytes, !inUse);
+                    if (calcChk != storedChk) {
+                        if (!sawValidSet) break;
+                        off += 32;
+                        continue;
+                    }
+
+                    const uint8_t nameLen = stream[3];
+                    const uint32_t firstClus = fatLe32(stream + 20);
+                    const uint64_t validDataLen = fatLe64(stream + 8);
+                    const uint64_t dataLen = fatLe64(stream + 24);
+                    if (nameLen == 0 || nameLen > static_cast<uint32_t>(secCount - 1u) * 15u ||
+                        validDataLen > dataLen ||
+                        (firstClus != 0 && (firstClus < 2 || (bpb->clusterCount > 0 && firstClus - 2 >= bpb->clusterCount)))) {
+                        off += setBytes;
+                        continue;
+                    }
+
+                    std::vector<uint16_t> utf16;
+                    utf16.reserve(nameLen);
+                    for (uint8_t ni = 1; ni < secCount && utf16.size() < nameLen; ++ni) {
+                        const uint8_t* ne = cdata + off + (1u + ni) * 32u;
+                        for (int ci = 0; ci < 15 && utf16.size() < nameLen; ++ci) {
+                            const uint16_t ch = fatLe16(ne + 2 + ci * 2);
+                            if (ch == 0) break;
+                            utf16.push_back(ch);
+                        }
+                    }
+                    std::string name = ntfs::utf16leToUtf8(utf16.data(), utf16.size());
+                    for (char& c : name) {
+                        unsigned char uc = static_cast<unsigned char>(c);
+                        if (uc < 0x20 || c == '/' || c == '\\' || c == ':') c = '_';
+                    }
+                    if (name.empty()) {
+                        off += setBytes;
+                        continue;
+                    }
+                    sawValidSet = true;
+                    const uint16_t attr = fatLe16(e + 4);
+                    if ((attr & 0x10u) == 0u) {
+                        FileRecord fr;
+                        fr.id = -1;
+                        fr.parentId = 0;
+                        fr.name = name;
+                        fr.extension = fatExtension(name);
+                        fr.sizeBytes = dataLen;
+                        fr.path = dirPrefix + "/" + name;
+                        fr.status = 0;
+                        fr.confidence = 55;
+                        fr.category = fatCategoryForName(name);
+                        fr.source = "exfat_orphan_dir";
+                        fr.createdAt = dosTimestampToUnix(fatLe16(e + 8), fatLe16(e + 10));
+                        fr.modifiedAt = dosTimestampToUnix(fatLe16(e + 12), fatLe16(e + 14));
+                        if (firstClus >= 2 && dataLen > 0) {
+                            const uint64_t needClus = (dataLen + clusterBytes - 1) / clusterBytes;
+                            const uint64_t maxAvail = (bpb->clusterCount > 0 && firstClus - 2 < bpb->clusterCount)
+                                ? static_cast<uint64_t>(bpb->clusterCount - (firstClus - 2))
+                                : needClus;
+                            const uint64_t lim = std::min<uint64_t>(needClus, maxAvail);
+                            uint64_t safeClus = 0;
+                            for (uint64_t ci = 0; ci < lim; ++ci) {
+                                const uint32_t c = firstClus + static_cast<uint32_t>(ci);
+                                if (isBitmapAllocated(c)) break;
+                                if (getNextCluster(c, false) != 0) break;
+                                safeClus = ci + 1;
+                            }
+                            if (safeClus > 0) {
+                                const uint64_t segByteOff = dataStartBytes +
+                                    static_cast<uint64_t>(firstClus - 2) * clusterBytes;
+                                setRunsFromChain(fr, {makeFatSectorRun(segByteOff, safeClus * clusterBytes, readerSecSize)});
+                            }
+                            applyFatDeletedChainHint(fr, dataLen, readerSecSize, true);
+                        }
+                        callback(fr);
+                        ++orphanEmitted;
+                    }
+                    off += setBytes;
+                }
+            }
+        }
+    }
+
+    if (dirUnread) emitFatDirUnread(callback, dataStartBytes / readerSecSize);
+    if (chainUnread) emitFatChainUnread(callback, fatStartBytes / readerSecSize);
 }
 
 } // namespace byteback

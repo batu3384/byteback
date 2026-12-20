@@ -52,8 +52,13 @@ bool hasVssHeader(const uint8_t* blk, size_t len, uint32_t expectedType) {
     return ver == 1u && recType == expectedType;
 }
 
+struct SnapshotLayer {
+    std::map<uint64_t, uint64_t> direct;     // origOff -> storeOff
+    std::map<uint64_t, uint64_t> forwarders; // origOff -> target origOff (flags & 0x01 IS_FORWARDER)
+};
+
 void parseStoreBlockList(DiskReader& reader, uint64_t volumeOffsetBytes,
-                         uint64_t startListOff, std::map<uint64_t, uint64_t>& overlayOut) {
+                         uint64_t startListOff, SnapshotLayer& layerOut) {
     const uint64_t diskSize = reader.getDiskSize();
     std::unordered_set<uint64_t> visited;
     uint64_t curOff = startListOff;
@@ -78,19 +83,75 @@ void parseStoreBlockList(DiskReader& reader, uint64_t volumeOffsetBytes,
             const uint64_t relStoreOff = rdLe64(e + 8);
             const uint64_t storeOff = rdLe64(e + 16);
             const uint32_t flags = rdLe32(e + 24);
-            (void)relStoreOff;
-            if (origOff == 0 && storeOff == 0 && flags == 0) continue;
-            // Per libvshadow: bit 0x01 = forwarder block, bit 0x02 = overlay/in-store,
-            // bit 0x04 = not-used / ignored.
+            if (origOff == 0 && relStoreOff == 0 && storeOff == 0 && flags == 0) continue;
+            // Per libvshadow: bit 0x01 = IS_FORWARDER (storeOff == 0, relStoreOff = target origOff),
+            // bit 0x02 = overlay/in-store, bit 0x04 = NOT_USED / ignored.
             if ((flags & 0x04u) != 0) continue;
-            if (storeOff == 0 || (origOff % kVssBlockSize) != 0) continue;
-            if (storeOff > UINT64_MAX - volumeOffsetBytes) continue;
-            const uint64_t absStoreOff = volumeOffsetBytes + storeOff;
-            if (kVssBlockSize > diskSize || absStoreOff > diskSize - kVssBlockSize) continue;
-            overlayOut[origOff] = storeOff;
+            if ((origOff % kVssBlockSize) != 0) continue;
+
+            if ((flags & 0x01u) != 0) {
+                if ((relStoreOff % kVssBlockSize) != 0 || relStoreOff == origOff) continue;
+                if (relStoreOff > UINT64_MAX - volumeOffsetBytes) continue;
+                const uint64_t absTarget = volumeOffsetBytes + relStoreOff;
+                if (kVssBlockSize > diskSize || absTarget > diskSize - kVssBlockSize) continue;
+                layerOut.direct.erase(origOff);
+                layerOut.forwarders[origOff] = relStoreOff;
+            } else {
+                if (storeOff == 0) continue;
+                if (storeOff > UINT64_MAX - volumeOffsetBytes) continue;
+                const uint64_t absStoreOff = volumeOffsetBytes + storeOff;
+                if (kVssBlockSize > diskSize || absStoreOff > diskSize - kVssBlockSize) continue;
+                layerOut.forwarders.erase(origOff);
+                layerOut.direct[origOff] = storeOff;
+            }
         }
         curOff = nextOff;
     }
+}
+
+// Resolve an original block offset through the layered snapshot chain starting at
+// `startIdx` (oldest -> newer), following IS_FORWARDER chains with cycle protection.
+bool resolveBlockLayered(const std::vector<SnapshotLayer>& layers, size_t startIdx,
+                         uint64_t origOff, uint64_t volumeOffsetBytes, uint64_t diskSize,
+                         uint64_t& resolvedStoreOff) {
+    uint64_t curOff = origOff;
+    size_t curLayer = startIdx;
+    bool forwarded = false;
+    std::unordered_set<uint64_t> seen;
+    seen.insert(origOff);
+
+    for (int hop = 0; hop < 32; ++hop) {
+        bool didForward = false;
+        for (size_t k = curLayer; k < layers.size(); ++k) {
+            auto dit = layers[k].direct.find(curOff);
+            if (dit != layers[k].direct.end()) {
+                resolvedStoreOff = dit->second;
+                return true;
+            }
+            auto fit = layers[k].forwarders.find(curOff);
+            if (fit != layers[k].forwarders.end()) {
+                const uint64_t nextOff = fit->second;
+                if (!seen.insert(nextOff).second) return false; // cycle guard
+                curOff = nextOff;
+                curLayer = k;
+                forwarded = true;
+                didForward = true;
+                break;
+            }
+        }
+        if (!didForward) {
+            if (forwarded) {
+                if (curOff > UINT64_MAX - volumeOffsetBytes) return false;
+                if (kVssBlockSize > diskSize || volumeOffsetBytes + curOff > diskSize - kVssBlockSize) {
+                    return false;
+                }
+                resolvedStoreOff = curOff;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -159,31 +220,60 @@ std::vector<RawVssSnapshot> discoverRawVssSnapshots(DiskReader& reader,
         curCat = nextCat;
     }
 
+    struct SnapAndLayer {
+        RawVssSnapshot snap;
+        SnapshotLayer layer;
+    };
+    std::vector<SnapAndLayer> items;
+    items.reserve(byGuid.size());
     for (const auto& kv : byGuid) {
         const auto& sm = kv.second;
         if (sm.blockListOff == 0) continue;
-        RawVssSnapshot snap;
-        snap.storeGuidHex = kv.first;
-        snap.sequenceNumber = sm.seq;
-        snap.volumeSizeBytes = sm.volumeSize;
-        snap.creationTimeUnix = sm.createdUnix;
-        snap.storeBlockListOffset = sm.blockListOff;
-        snap.storeHeaderOffset = sm.storeHdrOff;
-        parseStoreBlockList(reader, volumeOffsetBytes, sm.blockListOff, snap.blockOverlay);
-        snapshots.push_back(std::move(snap));
+        SnapAndLayer item;
+        item.snap.storeGuidHex = kv.first;
+        item.snap.sequenceNumber = sm.seq;
+        item.snap.volumeSizeBytes = sm.volumeSize;
+        item.snap.creationTimeUnix = sm.createdUnix;
+        item.snap.storeBlockListOffset = sm.blockListOff;
+        item.snap.storeHeaderOffset = sm.storeHdrOff;
+        parseStoreBlockList(reader, volumeOffsetBytes, sm.blockListOff, item.layer);
+        items.push_back(std::move(item));
     }
 
-    std::sort(snapshots.begin(), snapshots.end(), [](const RawVssSnapshot& a, const RawVssSnapshot& b) {
-        return a.sequenceNumber < b.sequenceNumber;
+    std::sort(items.begin(), items.end(), [](const SnapAndLayer& a, const SnapAndLayer& b) {
+        return a.snap.sequenceNumber < b.snap.sequenceNumber;
     });
 
-    // Per libvshadow overlay semantics: older snapshots inherit pre-modification blocks
-    // saved by newer snapshots when the newer snapshot didn't already overwrite that block.
+    std::vector<SnapshotLayer> layers;
+    layers.reserve(items.size());
+    snapshots.reserve(items.size());
+    for (auto& item : items) {
+        snapshots.push_back(std::move(item.snap));
+        layers.push_back(std::move(item.layer));
+    }
+
+    // Layered bottom-up resolution (newest -> oldest):
+    //   1) Apply this snapshot's own direct overlay blocks.
+    //   2) Resolve this snapshot's IS_FORWARDER entries via layered lookup across
+    //      [i .. N-1] (preserving forwarder precedence over newer snapshot writes).
+    //   3) Linear-time sorted merge from ONLY immediate parent snapshot (i + 1),
+    //      replacing the previous O(S^2 * B) triple-nested map copy loop.
     for (size_t i = snapshots.size(); i-- > 0;) {
-        for (size_t j = i + 1; j < snapshots.size(); ++j) {
-            for (const auto& kv : snapshots[j].blockOverlay) {
-                if (snapshots[i].blockOverlay.find(kv.first) == snapshots[i].blockOverlay.end()) {
-                    snapshots[i].blockOverlay[kv.first] = kv.second;
+        auto& dst = snapshots[i].blockOverlay;
+        dst = layers[i].direct;
+        for (const auto& fkv : layers[i].forwarders) {
+            uint64_t resolved = 0;
+            if (resolveBlockLayered(layers, i, fkv.first, volumeOffsetBytes, diskSize, resolved)) {
+                dst[fkv.first] = resolved;
+            }
+        }
+        if (i + 1 < snapshots.size()) {
+            const auto& parent = snapshots[i + 1].blockOverlay;
+            auto it = dst.begin();
+            for (const auto& kv : parent) {
+                while (it != dst.end() && it->first < kv.first) ++it;
+                if (it == dst.end() || it->first != kv.first) {
+                    dst.emplace_hint(it, kv.first, kv.second);
                 }
             }
         }

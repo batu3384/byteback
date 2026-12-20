@@ -98,14 +98,12 @@ uint64_t xlateBlock(const RefsLayout& fs, uint64_t vblk, bool& ok) {
     }
     const uint64_t bandId = vblk / fs.bandBlocks;
     const uint64_t within = vblk % fs.bandBlocks;
-    for (const auto& b : fs.bands) {
-        if (b.virtBase == bandId) {
-            if (within < b.len) {
-                ok = true;
-                return b.physStart + within;
-            }
-            break;
-        }
+    auto it = std::lower_bound(
+        fs.bands.begin(), fs.bands.end(), bandId,
+        [](const RefsLayout::Band& b, uint64_t id) { return b.virtBase < id; });
+    if (it != fs.bands.end() && it->virtBase == bandId && within < it->len) {
+        ok = true;
+        return it->physStart + within;
     }
     ok = false;
     return 0;
@@ -334,6 +332,8 @@ struct RefsFileEntry {
     std::string dirPath;
     uint64_t sizeBytes = 0;
     uint64_t objId = 0;
+    int64_t createdAt = 0;
+    int64_t modifiedAt = 0;
     std::vector<FileRecord::DataRun> runs;
     std::vector<uint8_t> resident;
     std::vector<RefsAdsStream> adsStreams;
@@ -342,12 +342,24 @@ struct RefsFileEntry {
 };
 
 // Parse the attribute records of a file-values embedded ministore node.
-// Fills size/resident/runs for one file. Units in data run records are
+// Fills timestamps/size/resident/runs for one file. Units in data run records are
 // metadata blocks; physical block numbers translate through containers.
 void parseFileAttributes(const RefsLayout& fs, const uint8_t* nodeData, size_t nodeLen,
                          RefsFileEntry& out) {
     RefsNode node;
     if (!parseMinistoreNode(nodeData, nodeLen, fs.majorVer == 3, node)) return;
+    if (node.headerData && node.headerDataLen >= 32) {
+        // ReFS file_values header: 4 Windows FILETIME timestamps at +0..+24:
+        //   +0 creationTime, +8 lastModificationTime,
+        //   +16 entryModificationTime (metadata change), +24 lastAccessTime.
+        const uint64_t createFt = readLe64(node.headerData + 0);
+        const uint64_t modFt    = readLe64(node.headerData + 8);
+        const uint64_t mftModFt = readLe64(node.headerData + 16);
+        const uint64_t accessFt = readLe64(node.headerData + 24);
+        (void)accessFt;
+        out.createdAt  = ntfs::filetimeToUnix(createFt);
+        out.modifiedAt = ntfs::filetimeToUnix(modFt != 0 ? modFt : mftModFt);
+    }
     if (node.headerData && node.headerDataLen >= 72) {
         // File values header: data size @64, allocated size @72 — the byte
         // size of the unnamed $DATA stream.
@@ -520,6 +532,19 @@ void collectContainers(const RefsLayout& fs, const RefsBlockRef& containerRoot, 
         if (len == 0) return;
         mutableFs.bands.push_back({bandId, physStart, len});
     });
+    std::sort(mutableFs.bands.begin(), mutableFs.bands.end(),
+              [](const RefsLayout::Band& a, const RefsLayout::Band& b) {
+                  return a.virtBase < b.virtBase;
+              });
+    // Derive container band stride in blocks from Container Table metadata:
+    // band 0's power-of-2 length (e.g. 0x4000 blocks = 64 MiB at 4 KiB clusters)
+    // reflects the real volume container size without trusting VBR boot code bytes.
+    for (const auto& b : mutableFs.bands) {
+        if (b.virtBase == 0 && b.len >= 0x400u && (b.len & (b.len - 1u)) == 0) {
+            mutableFs.bandBlocks = b.len;
+            break;
+        }
+    }
 }
 
 void scanMetadataPageForEntries(const uint8_t* page, size_t pageSize, uint64_t pageOffsetBytes,
@@ -639,9 +664,9 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
         fs.logicalBlockSize = clusterSize == 4096 ? 16384 : static_cast<uint32_t>(clusterSize);
         fs.metaHeaderSize = 80;
         fs.blockRefSize = 48;
-        const uint64_t bandBytes = readLe64(boot.data() + 64);
-        // Container band size in blocks; default 0x4000 blocks when absent.
-        fs.bandBlocks = bandBytes != 0 ? bandBytes / clusterSize : 0x4000;
+        // Container band size in blocks: default 0x4000 (refined from Container Table
+        // metadata in collectContainers); never read x86 boot code bytes at boot+64.
+        fs.bandBlocks = 0x4000;
     }
 
     std::vector<uint8_t> supb;
@@ -720,6 +745,35 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             collectObjects(xfs, cp.treeRefs[0], blockCount, st.objects);
             static constexpr uint64_t kRefsRootDirectoryId = 0x600;
             walkDirectory(xfs, st, kRefsRootDirectoryId, "/", 0);
+
+            // Pre-index MS-DEDUP .ccc containers from this checkpoint (multi-run & resident).
+            std::vector<ntfs::DedupContainerSource> dedupContainers;
+            for (const auto& cand : st.files) {
+                if (cand.runs.empty() && cand.resident.empty()) continue;
+                const bool isCcc = cand.name.size() >= 4 &&
+                    cand.name[cand.name.size() - 4] == '.' &&
+                    (cand.name[cand.name.size() - 3] | 0x20) == 'c' &&
+                    (cand.name[cand.name.size() - 2] | 0x20) == 'c' &&
+                    (cand.name[cand.name.size() - 1] | 0x20) == 'c';
+                if (!isCcc && cand.dirPath.find("Dedup") == std::string::npos) continue;
+                ntfs::DedupContainerSource cs;
+                cs.runs = cand.runs;
+                cs.resident = cand.resident;
+                uint8_t hdrBuf[64]{};
+                bool haveHdr = false;
+                if (cs.resident.size() >= 64u) {
+                    std::memcpy(hdrBuf, cs.resident.data(), 64u);
+                    haveHdr = true;
+                } else if (!cs.runs.empty()) {
+                    haveHdr = ntfs::readBytesFromRuns(reader, cs.runs, 0, 64u, hdrBuf);
+                }
+                if (haveHdr) {
+                    const auto chdr = ntfs::parseDedupContainerHeader(hdrBuf, sizeof(hdrBuf));
+                    if (chdr.valid) cs.containerId = chdr.containerId;
+                }
+                dedupContainers.push_back(std::move(cs));
+            }
+
             for (auto& fe : st.files) {
                 const std::string fullPath = fe.dirPath + fe.name;
                 if (emittedPaths.count(fullPath)) continue;
@@ -734,45 +788,76 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                     fr.extension = fe.name.substr(dot + 1);
                 }
                 fr.sizeBytes = fe.sizeBytes;
+                fr.createdAt = fe.createdAt;
+                fr.modifiedAt = fe.modifiedAt;
                 fr.runs = fe.runs;
                 fr.residentData = std::move(fe.resident);
-                fr.status = 0;
+                // Live checkpoint entries exist (status = 1); older/stale checkpoint
+                // entries represent deleted/superseded files (status = 0).
+                fr.status = firstPass ? 1 : 0;
                 fr.confidence = firstPass ? 85 : 48;
                 fr.category = "Document";
                 fr.source = fe.dedupInfo.valid
                                 ? (firstPass ? "refs_dedup" : "refs_dedup_stale")
                                 : (firstPass ? "refs_file" : "refs_file_stale");
-                if (fe.dedupInfo.valid && fr.residentData.empty() && !fe.dedupInfo.inlineStreamMap.empty()) {
+                if (fe.dedupInfo.valid && fr.residentData.empty() && !dedupContainers.empty()) {
                     std::vector<ntfs::DedupChunkRef> chunks;
-                    if (ntfs::parseDedupStreamMap(fe.dedupInfo.inlineStreamMap.data(),
-                                                  fe.dedupInfo.inlineStreamMap.size(), chunks)) {
-                        std::vector<uint8_t> rebuilt;
-                        for (const auto& ch : chunks) {
-                            for (const auto& cand : st.files) {
-                                if (cand.runs.empty() && cand.resident.empty()) continue;
-                                if (cand.name.find(".ccc") == std::string::npos &&
-                                    cand.dirPath.find("Dedup") == std::string::npos) continue;
-                                if (!cand.resident.empty()) {
-                                    if (ch.offsetInContainer + ch.compressedSize <= cand.resident.size()) {
-                                        rebuilt.insert(rebuilt.end(),
-                                                       cand.resident.begin() + static_cast<ptrdiff_t>(ch.offsetInContainer),
-                                                       cand.resident.begin() + static_cast<ptrdiff_t>(ch.offsetInContainer + ch.compressedSize));
-                                        break;
-                                    }
-                                } else {
-                                    std::vector<uint8_t> cbuf(ch.compressedSize);
-                                    const uint64_t off = cand.runs[0].startSector * sectorSize + ch.offsetInContainer;
-                                    if (reader.readBytes(off, ch.compressedSize, cbuf.data()).success) {
-                                        rebuilt.insert(rebuilt.end(), cbuf.begin(), cbuf.end());
-                                        break;
-                                    }
-                                }
+                    if (!fe.dedupInfo.inlineStreamMap.empty()) {
+                        ntfs::parseDedupStreamMap(fe.dedupInfo.inlineStreamMap.data(),
+                                                  fe.dedupInfo.inlineStreamMap.size(), chunks);
+                    } else if (fe.dedupInfo.streamMapLength > 0 &&
+                               fe.dedupInfo.streamMapLength <= (16u << 20)) {
+                        const ntfs::DedupContainerSource* mapCont = nullptr;
+                        for (const auto& c : dedupContainers) {
+                            if (c.containerId == fe.dedupInfo.containerId && fe.dedupInfo.containerId != 0) {
+                                mapCont = &c;
+                                break;
                             }
                         }
-                        if (!rebuilt.empty()) {
-                            if (fe.sizeBytes > 0 && rebuilt.size() > fe.sizeBytes) {
-                                rebuilt.resize(static_cast<size_t>(fe.sizeBytes));
+                        if (!mapCont) mapCont = &dedupContainers[0];
+                        std::vector<uint8_t> rawMap(fe.dedupInfo.streamMapLength);
+                        bool gotMap = false;
+                        if (!mapCont->resident.empty()) {
+                            if (fe.dedupInfo.streamMapOffset <= mapCont->resident.size() &&
+                                fe.dedupInfo.streamMapLength <= mapCont->resident.size() - fe.dedupInfo.streamMapOffset) {
+                                std::memcpy(rawMap.data(),
+                                            mapCont->resident.data() + static_cast<size_t>(fe.dedupInfo.streamMapOffset),
+                                            fe.dedupInfo.streamMapLength);
+                                gotMap = true;
                             }
+                        } else if (!mapCont->runs.empty()) {
+                            gotMap = ntfs::readBytesFromRuns(reader, mapCont->runs,
+                                                             fe.dedupInfo.streamMapOffset,
+                                                             fe.dedupInfo.streamMapLength,
+                                                             rawMap.data());
+                        }
+                        if (gotMap) {
+                            if (rawMap.size() >= 24 &&
+                                (std::memcmp(rawMap.data(), "CKHR", 4) == 0 ||
+                                 std::memcmp(rawMap.data(), "Ckhr", 4) == 0)) {
+                                std::vector<uint8_t> decMap;
+                                if (ntfs::decompressDedupChunk(rawMap.data(), rawMap.size(), 0, 0, decMap)) {
+                                    rawMap = std::move(decMap);
+                                }
+                            }
+                            ntfs::parseDedupStreamMap(rawMap.data(), rawMap.size(), chunks);
+                        }
+                    }
+                    if (!chunks.empty()) {
+                        constexpr size_t kMaxResidentRebuilt = 16u << 20;
+                        std::vector<uint8_t> rebuilt;
+                        bool overflow = false;
+                        const bool ok = ntfs::reconstructDedupFileStreaming(
+                            reader, chunks, dedupContainers, fe.sizeBytes,
+                            [&](const uint8_t* data, size_t len) -> bool {
+                                if (rebuilt.size() + len > kMaxResidentRebuilt) {
+                                    overflow = true;
+                                    return false;
+                                }
+                                rebuilt.insert(rebuilt.end(), data, data + len);
+                                return true;
+                            });
+                        if (ok && !overflow && !rebuilt.empty()) {
                             fr.residentData = std::move(rebuilt);
                         }
                     }
@@ -807,9 +892,9 @@ bool RefsParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
     // --- fallback: linear probe when the checkpoint walk emitted nothing ---
     if (!emittedTreeFiles && blockCount > 0) {
-        if (!supbUnread) {
-            uint64_t chkOff = readLe32(supb.data() + 32);
-            if (chkOff + 16 <= supb.size()) {
+        if (!supbUnread && supb.size() >= fs.metaHeaderSize + 36) {
+            uint64_t chkOff = readLe32(supb.data() + fs.metaHeaderSize + 32);
+            if (chkOff >= fs.metaHeaderSize && chkOff + 8 <= supb.size()) {
                 uint64_t chkBlock = readLe64(supb.data() + chkOff);
                 if (chkBlock > 0 && chkBlock < blockCount) {
                     walkMinistoreNodeProbe(reader, partitionOffsetBytes, clusterSize, blockCount,

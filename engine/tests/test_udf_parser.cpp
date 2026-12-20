@@ -701,3 +701,224 @@ TEST(Udf, RecoversOrphanViaMetadataBitmap) {
     EXPECT_EQ(got, std::string("orphan udf\n"));
     std::filesystem::remove_all(dir);
 }
+
+TEST(Udf, LongAdMultiExtentDirectoryWalksAllExtents) {
+    auto img = buildMinimalUdf();
+    constexpr uint32_t kRoot = 41;
+    constexpr uint32_t kDirExt0 = 42;
+    constexpr uint32_t kDirExt1 = 46;
+    constexpr uint32_t kFile1 = 44;
+    constexpr uint32_t kFile2 = 45;
+
+    // Two inline files at LBN 44 ("FIRST.TXT") and LBN 45 ("SECOND.TXT")
+    auto plantInlineFile = [&](uint32_t lbn, const char* txt) {
+        uint8_t* fe = img.data() + lbn * kBs;
+        std::memset(fe, 0, kBs);
+        const uint32_t n = static_cast<uint32_t>(std::strlen(txt));
+        fe[16 + 11] = 5;
+        wrLe16(fe + 16 + 18, 3); // AD_IN_ICB
+        wrLe16(fe + 48, 1);
+        wrLe64(fe + 56, n);
+        wrLe32(fe + 172, n);
+        std::memcpy(fe + 176, txt, n);
+        sealTag(fe, 261, lbn, kBs);
+    };
+    plantInlineFile(kFile1, "first-ext\n");
+    plantInlineFile(kFile2, "second-ext\n");
+
+    // Extent 0 at LBN 42: parent FID + FIRST.TXT (TagLocation = 42)
+    uint8_t* ext0 = img.data() + kDirExt0 * kBs;
+    std::memset(ext0, 0, kBs);
+    plantFid(ext0 + 0, kDirExt0, 8, kRoot, nullptr);
+    plantFid(ext0 + 40, kDirExt0, 0, kFile1, "FIRST.TXT");
+
+    // Extent 1 at LBN 46: SECOND.TXT (TagLocation = 46)
+    uint8_t* ext1 = img.data() + kDirExt1 * kBs;
+    std::memset(ext1, 0, kBs);
+    plantFid(ext1 + 0, kDirExt1, 0, kFile2, "SECOND.TXT");
+
+    // Root directory FE at LBN 41 using long_ad (flags & 7 == 1) with 2 extents
+    uint8_t* root = img.data() + kRoot * kBs;
+    std::memset(root, 0, kBs);
+    root[16 + 11] = 4;
+    wrLe16(root + 16 + 18, 1); // long_ad!
+    wrLe16(root + 48, 1);
+    wrLe64(root + 56, 2u * kBs);
+    wrLe32(root + 172, 32); // 2 x 16B long_ad
+    plantLongAd(root + 176, kBs, kDirExt0, 0);
+    plantLongAd(root + 192, kBs, kDirExt1, 0);
+    sealTag(root, 261, kRoot, kBs);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    bool sawFirst = false, sawSecond = false;
+    std::atomic<bool> running{true};
+    UdfParser udf;
+    ASSERT_TRUE(udf.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name == "FIRST.TXT") sawFirst = true;
+        if (fr.name == "SECOND.TXT") sawSecond = true;
+    }, &running));
+    EXPECT_TRUE(sawFirst);
+    EXPECT_TRUE(sawSecond) << "multi-extent long_ad UDF directory must traverse all extents";
+}
+
+TEST(Udf, AllocationExtentDescriptorTag258AndSparseRunsRecoverByteExact) {
+    auto img = buildMinimalUdf(true);
+    constexpr uint32_t kFile = 43;
+    constexpr uint32_t kData0 = 44;
+    constexpr uint32_t kAed = 45;
+    constexpr uint32_t kData1 = 46;
+    const uint64_t totalLen = static_cast<uint64_t>(kBs) + kBs + 16u;
+
+    std::memset(img.data() + kData0 * kBs, 'A', kBs);
+    std::memset(img.data() + kData1 * kBs, 'B', 16);
+
+    // Tag 258 Allocation Extent Descriptor at LBN 45 pointing to kData1 (16 bytes)
+    uint8_t* aed = img.data() + kAed * kBs;
+    std::memset(aed, 0, kBs);
+    wrLe32(aed + 16, kFile); // PreviousAllocationExtentLocation
+    wrLe32(aed + 20, 8);     // LengthOfAllocationDescriptors (1 short_ad)
+    wrLe32(aed + 24, 16);    // typ=0, len=16
+    wrLe32(aed + 28, kData1);
+    sealTag(aed, 258, kAed, 32);
+
+    // File FE at LBN 43: [typ=0 2048B @44], [typ=2 2048B sparse], [typ=3 AED @45]
+    uint8_t* fe = img.data() + kFile * kBs;
+    std::memset(fe, 0, kBs);
+    fe[16 + 11] = 5;
+    wrLe16(fe + 16 + 18, 0); // short_ad
+    wrLe16(fe + 48, 1);
+    wrLe64(fe + 56, totalLen);
+    wrLe32(fe + 172, 24); // 3 x 8B short_ad
+    wrLe32(fe + 176, kBs);                   // AD 0: typ=0 recorded
+    wrLe32(fe + 180, kData0);
+    wrLe32(fe + 184, (2u << 30) | kBs);      // AD 1: typ=2 sparse unallocated zero hole
+    wrLe32(fe + 188, 0);
+    wrLe32(fe + 192, (3u << 30) | kBs);      // AD 2: typ=3 AED continuation
+    wrLe32(fe + 196, kAed);
+    sealTag(fe, 261, kFile, kBs);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    FileRecord hit;
+    std::atomic<bool> running{true};
+    UdfParser udf;
+    ASSERT_TRUE(udf.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name == "HELLO.TXT") hit = fr;
+    }, &running));
+    ASSERT_EQ(hit.runs.size(), 3u);
+    EXPECT_EQ(hit.runs[1].startSector, UINT64_MAX) << "UDF typ=2 extent must emit UINT64_MAX sparse zero run";
+
+    const auto dir = bytebackTestTemp("bb_udf_aed_sparse_dir");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, hit, dir.string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), static_cast<size_t>(totalLen));
+    EXPECT_EQ(got.substr(0, kBs), std::string(kBs, 'A'));
+    EXPECT_EQ(got.substr(kBs, kBs), std::string(kBs, '\0'));
+    EXPECT_EQ(got.substr(2u * kBs, 16), std::string(16, 'B'));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(Udf, DeletedFidEmitsStatusZeroWithUdfDeletedSource) {
+    auto img = buildMinimalUdf();
+    constexpr uint32_t kRoot = 41;
+    constexpr uint32_t kFile = 43;
+
+    // Plant parent FID + deleted FID "HELLO.TXT" (chars=0x04) + deleted FID "VANISHED.TXT" (cleared ICB)
+    uint8_t parentFid[64]{}, delFid[64]{}, vanishedFid[64]{};
+    plantFid(parentFid, kRoot, 8, kRoot, nullptr);
+    plantFid(delFid, kRoot, 0x04, kFile, "HELLO.TXT");
+    // Build VANISHED.TXT FID with cleared ICB (len=0)
+    plantFid(vanishedFid, kRoot, 0x04, 0, "VANISHED.TXT");
+    wrLe32(vanishedFid + 20, 0); // zero ICB length
+    const uint16_t vanishedLen = static_cast<uint16_t>((38 + 1 + 12 + 3) & ~3);
+    sealTag(vanishedFid, 257, kRoot, vanishedLen);
+
+    constexpr uint16_t kParentLen = 40;
+    constexpr uint16_t kDelLen = 48;
+    uint8_t* root = img.data() + kRoot * kBs;
+    wrLe64(root + 56, kParentLen + kDelLen + vanishedLen);
+    wrLe32(root + 172, kParentLen + kDelLen + vanishedLen);
+    std::memcpy(root + 176, parentFid, kParentLen);
+    std::memcpy(root + 176 + kParentLen, delFid, kDelLen);
+    std::memcpy(root + 176 + kParentLen + kDelLen, vanishedFid, vanishedLen);
+    sealTag(root, 261, kRoot, kBs);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    FileRecord delHit{}, vanHit{};
+    std::atomic<bool> running{true};
+    UdfParser udf;
+    ASSERT_TRUE(udf.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name == "HELLO.TXT") delHit = fr;
+        if (fr.name == "VANISHED.TXT") vanHit = fr;
+    }, &running));
+
+    ASSERT_EQ(delHit.name, "HELLO.TXT");
+    EXPECT_EQ(delHit.status, 0);
+    EXPECT_EQ(delHit.source, "udf_deleted");
+    EXPECT_EQ(std::string(delHit.residentData.begin(), delHit.residentData.end()), "hello udf\n");
+
+    ASSERT_EQ(vanHit.name, "VANISHED.TXT");
+    EXPECT_EQ(vanHit.status, 0);
+    EXPECT_EQ(vanHit.source, "udf_deleted");
+}
+
+TEST(Udf, SpaceBitmapDescriptor24ByteHeaderSkippedInMetaOrphans) {
+    auto img = buildMinimalUdfWithMetadata();
+    constexpr uint32_t kMetaData = 210;
+    constexpr uint32_t kBmpFe = 52;
+    constexpr uint32_t kVds = 32;
+    const char payload[] = "orphan sbd\n";
+    const uint32_t payloadLen = static_cast<uint32_t>(std::strlen(payload));
+
+    uint8_t* orphan = img.data() + (kMetaData + 2) * kBs;
+    orphan[16 + 11] = 5;
+    wrLe16(orphan + 16 + 18, 3);
+    wrLe16(orphan + 48, 1);
+    wrLe64(orphan + 56, payloadLen);
+    wrLe32(orphan + 172, payloadLen);
+    std::memcpy(orphan + 176, payload, payloadLen);
+    sealTag(orphan, 261, 2, kBs);
+
+    // Metadata Bitmap File with a real 24-byte Tag 264 Space Bitmap Descriptor header:
+    // Header byte 0 is 0x08 (bit 3, NOT bit 2!), while byte 24 (real bitmap[0]) is 0x04 (bit 2 = LBN 2!).
+    uint8_t sbd[25]{};
+    wrLe32(sbd + 16, 4); // NumberOfBits = 4
+    wrLe32(sbd + 20, 1); // NumberOfBytes = 1
+    sbd[24] = 0x04;      // ONLY bit 2 (LBN 2) set
+    sealTag(sbd, 264, 0, 25);
+
+    uint8_t* bmp = img.data() + kBmpFe * kBs;
+    bmp[16 + 11] = 252;
+    wrLe16(bmp + 16 + 18, 3);
+    wrLe16(bmp + 48, 1);
+    wrLe64(bmp + 56, sizeof(sbd));
+    wrLe32(bmp + 172, sizeof(sbd));
+    std::memcpy(bmp + 176, sbd, sizeof(sbd));
+    sealTag(bmp, 261, kBmpFe, kBs);
+
+    uint8_t* lvd = img.data() + (kVds + 2) * kBs;
+    wrLe32(lvd + 440 + 6 + 48, kBmpFe);
+    sealTag(lvd, 6, kVds + 2, kBs);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    FileRecord hit;
+    std::atomic<bool> running{true};
+    UdfParser udf;
+    ASSERT_TRUE(udf.scan(reader, [&](const FileRecord& fr) {
+        if (fr.source == "udf_meta_orphan") hit = fr;
+    }, &running));
+    ASSERT_EQ(hit.name, "UDF_LBN2") << "24-byte SBD header must be skipped so bit 2 aligns to LBN 2";
+    EXPECT_EQ(hit.status, 0);
+    EXPECT_EQ(std::string(hit.residentData.begin(), hit.residentData.end()), payload);
+}

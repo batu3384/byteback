@@ -799,3 +799,36 @@ TEST(Iso9660, RockRidgeCeContinuesTf) {
     }, &running));
     EXPECT_EQ(got, 1577923200) << "Rock Ridge CE TF MODIFY must override ISO recording date";
 }
+
+TEST(Iso9660, FourKnMultiExtentSetsPerRunByteOffsetAndRecoversByteExact) {
+    // buildMultiExtentIso places extent 1 at odd LBA 21 (21*2048 = 10*4096 + 2048)
+    // and extent 2 at odd LBA 23 (23*2048 = 11*4096 + 2048). On a 4Kn disk,
+    // BOTH runs must carry run.byteOffset == 2048 so RecoveryEngine reads the
+    // exact second half of each 4096-byte physical sector.
+    auto img = buildMultiExtentIso();
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 4096);
+    FileRecord hit;
+    std::atomic<bool> running{true};
+    Iso9660Parser iso;
+    ASSERT_TRUE(iso.scan(reader, [&](const FileRecord& fr) {
+        if (fr.name.find("HELLO") != std::string::npos) hit = fr;
+    }, &running));
+    ASSERT_EQ(hit.runs.size(), 2u);
+    EXPECT_EQ(hit.runs[0].byteOffset, 2048u);
+    EXPECT_EQ(hit.runs[1].byteOffset, 2048u);
+
+    const auto dir = bytebackTestTemp("bb_iso_4kn_multiext_dir");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    RecoveryEngine engine;
+    auto res = engine.recoverFile(reader, hit, dir.string());
+    ASSERT_TRUE(res.success) << res.error;
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(got, std::string("hello iso\n"));
+    std::filesystem::remove_all(dir);
+}

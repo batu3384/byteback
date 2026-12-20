@@ -90,10 +90,10 @@ uint32_t wofChunkSize(WofAlgorithm alg) {
     }
 }
 
-// MS-XCA §2.2 XPRESS Huffman decompression (512-symbol canonical Huffman tree,
-// 256-byte nibble table followed by 16-bit LE bit-buffer stream).
-bool xpressHuffmanDecompress(const uint8_t* src, size_t srcLen,
-                             uint8_t* dst, size_t dstLen) {
+namespace {
+
+bool xpressHuffmanDecompressPure(const uint8_t* src, size_t srcLen,
+                                 uint8_t* dst, size_t dstLen) {
     if (!src || !dst || dstLen == 0) return false;
     if (srcLen < 256) return false;
 
@@ -219,6 +219,20 @@ bool xpressHuffmanDecompress(const uint8_t* src, size_t srcLen,
         }
     }
     return outPos == dstLen;
+}
+
+} // namespace
+
+// MS-XCA §2.2 XPRESS Huffman decompression (512-symbol canonical Huffman tree,
+// 256-byte nibble table followed by 16-bit LE bit-buffer stream).
+bool xpressHuffmanDecompress(const uint8_t* src, size_t srcLen,
+                             uint8_t* dst, size_t dstLen) {
+    if (xpressHuffmanDecompressPure(src, srcLen, dst, dstLen)) return true;
+#ifdef _WIN32
+    return winRtlDecompress(4u /* COMPRESSION_FORMAT_XPRESS_HUFF */, src, srcLen, dst, dstLen);
+#else
+    return false;
+#endif
 }
 
 // Pure C++ WIM/WOF CompactOS LZX-32K chunk decompressor (32 KiB window, 30 pos slots).
@@ -529,7 +543,7 @@ bool decompressWofStream(const uint8_t* wofData, size_t wofLen,
                          std::vector<uint8_t>& out) {
     out.clear();
     const uint32_t chunkSz = wofChunkSize(alg);
-    if (!wofData || chunkSz == 0 || uncompressedSize == 0 || uncompressedSize > (512ull << 20)) {
+    if (!wofData || chunkSz == 0 || uncompressedSize == 0 || uncompressedSize > (64ull << 30)) {
         return false;
     }
 
@@ -537,6 +551,7 @@ bool decompressWofStream(const uint8_t* wofData, size_t wofLen,
     const bool wideOffsets = (uncompressedSize >= (4ull << 30));
     const size_t entryBytes = wideOffsets ? 8u : 4u;
     const uint64_t tableEntries = numChunks > 0 ? (numChunks - 1ull) : 0ull;
+    if (tableEntries > UINT64_MAX / entryBytes) return false;
     const uint64_t tableBytes = tableEntries * entryBytes;
     if (tableBytes > wofLen) return false;
 

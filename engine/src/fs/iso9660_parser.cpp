@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint32_t kIsoSec = 2048;
 constexpr int kMaxDepth = 32;
-constexpr size_t kMaxFiles = 65536;
+constexpr size_t kMaxFiles = 1000000;
 constexpr uint32_t kMaxDirBytes = 4u * 1024u * 1024u;
 
 uint16_t rdBoth16(const uint8_t* p) {
@@ -104,7 +104,7 @@ bool looksJolietSvd(const uint8_t* p, size_t n) {
 bool readVolumeDesc(DiskReader& reader, uint64_t partOff, uint8_t typeWanted, bool joliet, uint8_t* out) {
     for (uint32_t s = 16; s < 32; ++s) {
         const uint64_t off = partOff + static_cast<uint64_t>(s) * kIsoSec;
-        if (!readComplete(reader.readSectors(off, kIsoSec, out), kIsoSec)) continue;
+        if (!readComplete(reader.readBytes(off, kIsoSec, out), kIsoSec)) continue;
         if (out[0] == 255 && std::memcmp(out + 1, "CD001", 5) == 0) break;
         if (joliet) {
             if (looksJolietSvd(out, kIsoSec)) return true;
@@ -284,7 +284,12 @@ void emitFile(FileSystemParser::FileRecordCallback& cb, const std::string& paren
     fr.startByteOffset = byteOff % sectorSize;
     fr.endSector = (byteOff + (size ? size - 1 : 0)) / sectorSize;
     const uint64_t need = size + fr.startByteOffset;
-    fr.runs.push_back({fr.startSector, (need + sectorSize - 1) / sectorSize});
+    FileRecord::DataRun run{};
+    run.startSector = fr.startSector;
+    run.sectorCount = (need + sectorSize - 1) / sectorSize;
+    run.byteCount = size;
+    run.byteOffset = fr.startByteOffset;
+    fr.runs.push_back(run);
     if (resident && residentLen) {
         const uint32_t n = std::min(residentLen, size);
         fr.residentData.assign(resident, resident + n);
@@ -336,7 +341,12 @@ void emitStitched(Walk& w, const std::string& parent, const std::string& name,
         const uint64_t need = static_cast<uint64_t>(e.second) + skip;
         uint64_t secCount = (need + w.sectorSize - 1) / w.sectorSize;
         if (secCount == 0) continue;
-        fr.runs.push_back({startSec, secCount, e.second});
+        FileRecord::DataRun run{};
+        run.startSector = startSec;
+        run.sectorCount = secCount;
+        run.byteCount = e.second;
+        run.byteOffset = skip;
+        fr.runs.push_back(run);
         if (first) {
             fr.startSector = startSec;
             fr.startByteOffset = skip;
@@ -457,7 +467,7 @@ void emitElTorito(Walk& w) {
     uint32_t catalogLba = 0;
     for (uint32_t s = 16; s < 32; ++s) {
         const uint64_t off = w.partOff + static_cast<uint64_t>(s) * kIsoSec;
-        if (!readComplete(w.reader->readSectors(off, kIsoSec, desc), kIsoSec)) continue;
+        if (!readComplete(w.reader->readBytes(off, kIsoSec, desc), kIsoSec)) continue;
         if (desc[0] == 255 && std::memcmp(desc + 1, "CD001", 5) == 0) break;
         if (!looksElTorito(desc, kIsoSec)) continue;
         catalogLba = rdBoth32(desc + 71);
