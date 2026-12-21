@@ -1,6 +1,7 @@
 #include "fs/hfs_catalog.h"
 #include "byteback_fs.h"
 #include "forensic/audit_logger.h"
+#include <zlib.h>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -14,8 +15,15 @@ namespace {
 
 constexpr size_t kHfsCatalogForkOff = 272;
 constexpr size_t kHfsExtentsForkOff = 192;
+constexpr size_t kHfsAttributesForkOff = 352;
+constexpr size_t kHfsPlusCatalogFileSize = 248; // Apple TN1150 HFSPlusCatalogFile
 constexpr uint16_t kHfsDataForkType = 0;
 constexpr uint16_t kHfsResourceForkType = 0xFF;
+constexpr uint32_t kHfsAttrInlineData = 0x10u;
+constexpr uint32_t kHfsHardLinkFileType = 0x686C6E6Bu; // 'hlnk'
+constexpr uint32_t kHfsPlusCreator = 0x6866732Bu;      // 'hfs+'
+constexpr uint32_t kHfsDecmpfsMagic = 0x636D7066u;     // "fpmc" LE
+constexpr uint64_t kMaxHfsDecmpfsResident = 64ull * 1024 * 1024;
 
 uint16_t be16(const uint8_t* p) {
     return static_cast<uint16_t>((p[0] << 8) | p[1]);
@@ -30,6 +38,269 @@ uint64_t be64(const uint8_t* p) {
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
     return v;
+}
+
+uint16_t le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t le64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+bool decompressHfsLzvn(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                       size_t expectedLen) {
+    if (expectedLen > kMaxHfsDecmpfsResident) return false;
+    out.assign(expectedLen, 0);
+    size_t sp = 0;
+    size_t dp = 0;
+    size_t dPrev = 0;
+
+    while (sp < srcLen) {
+        const uint8_t opc = src[sp];
+        if (opc == 0x06u) break; // eos
+        if (opc == 0x0Eu || opc == 0x16u) { // nop
+            ++sp;
+            continue;
+        }
+        if ((opc >= 0x70u && opc <= 0x7Fu) || (opc >= 0xD0u && opc <= 0xDFu) ||
+            opc == 0x1Eu || opc == 0x26u || opc == 0x2Eu || opc == 0x36u || opc == 0x3Eu) {
+            return false; // udef
+        }
+        if (opc == 0xE0u) { // lrg_l
+            if (sp + 2 > srcLen) return false;
+            const size_t L = static_cast<size_t>(src[sp + 1]) + 16u;
+            sp += 2;
+            if (sp + L > srcLen || dp + L > expectedLen) return false;
+            if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+            sp += L;
+            dp += L;
+            continue;
+        }
+        if (opc >= 0xE1u && opc <= 0xEFu) { // sml_l
+            const size_t L = static_cast<size_t>(opc & 0x0Fu);
+            sp += 1;
+            if (sp + L > srcLen || dp + L > expectedLen) return false;
+            if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+            sp += L;
+            dp += L;
+            continue;
+        }
+        if (opc == 0xF0u) { // lrg_m
+            if (sp + 2 > srcLen) return false;
+            const size_t M = static_cast<size_t>(src[sp + 1]) + 16u;
+            sp += 2;
+            if (dPrev == 0 || dPrev > dp || dp + M > expectedLen) return false;
+            for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - dPrev + k];
+            dp += M;
+            continue;
+        }
+        if (opc >= 0xF1u) { // sml_m
+            const size_t M = static_cast<size_t>(opc & 0x0Fu);
+            sp += 1;
+            if (dPrev == 0 || dPrev > dp || dp + M > expectedLen) return false;
+            for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - dPrev + k];
+            dp += M;
+            continue;
+        }
+
+        size_t L = 0;
+        size_t M = 0;
+        size_t D = 0;
+        if (opc >= 0xA0u && opc <= 0xBFu) { // med_d
+            if (sp + 3 > srcLen) return false;
+            const uint16_t opc23 = le16(src + sp + 1);
+            L = static_cast<size_t>((opc >> 3) & 0x03u);
+            M = static_cast<size_t>(((opc & 0x07u) << 2) | (opc23 & 0x03u)) + 3u;
+            D = static_cast<size_t>(opc23 >> 2);
+            sp += 3;
+        } else if ((opc & 0x07u) == 0x06u) { // pre_d
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = dPrev;
+            sp += 1;
+        } else if ((opc & 0x07u) == 0x07u) { // lrg_d
+            if (sp + 3 > srcLen) return false;
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = static_cast<size_t>(le16(src + sp + 1));
+            sp += 3;
+        } else { // sml_d
+            if (sp + 2 > srcLen) return false;
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = (static_cast<size_t>(opc & 0x07u) << 8) | static_cast<size_t>(src[sp + 1]);
+            sp += 2;
+        }
+
+        if (sp + L > srcLen || dp + L > expectedLen) return false;
+        if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+        sp += L;
+        dp += L;
+        dPrev = D;
+        if (D == 0 || D > dp || dp + M > expectedLen) return false;
+        for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - D + k];
+        dp += M;
+    }
+
+    if (dp != expectedLen) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool decompressHfsZlib(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                       size_t expectedLen) {
+    if (!src || srcLen == 0 || expectedLen > kMaxHfsDecmpfsResident) return false;
+    out.assign(expectedLen, 0);
+    if (expectedLen == 0) return true;
+    z_stream strm{};
+    if (inflateInit(&strm) != Z_OK) {
+        out.clear();
+        return false;
+    }
+    strm.next_in = const_cast<Bytef*>(src);
+    strm.avail_in = static_cast<uInt>(std::min<size_t>(srcLen, static_cast<size_t>(UINT32_MAX)));
+    strm.next_out = out.data();
+    strm.avail_out = static_cast<uInt>(expectedLen);
+    int ret = Z_OK;
+    while (ret == Z_OK && strm.avail_out > 0) {
+        ret = inflate(&strm, Z_FINISH);
+        if (ret == Z_BUF_ERROR) break;
+    }
+    const size_t produced = static_cast<size_t>(strm.total_out);
+    inflateEnd(&strm);
+    if ((ret != Z_STREAM_END && produced != expectedLen) || produced != expectedLen) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool decompressHfsDecmpfs(const std::vector<uint8_t>& decmpfsAttr,
+                          const std::vector<uint8_t>* rsrcFork,
+                          uint64_t& uncompSizeOut,
+                          std::vector<uint8_t>& out,
+                          bool& usedRsrcOut) {
+    out.clear();
+    uncompSizeOut = 0;
+    usedRsrcOut = false;
+    if (decmpfsAttr.size() < 16) return false;
+    if (le32(decmpfsAttr.data()) != kHfsDecmpfsMagic) return false;
+    const uint32_t compType = le32(decmpfsAttr.data() + 4);
+    const uint64_t uncompSize = le64(decmpfsAttr.data() + 8);
+    uncompSizeOut = uncompSize;
+    if (uncompSize == 0) return true;
+    if (uncompSize > kMaxHfsDecmpfsResident) return false;
+
+    const uint8_t* payload = decmpfsAttr.data() + 16;
+    const size_t payloadLen = decmpfsAttr.size() - 16;
+
+    if (compType == 3u) { // inline zlib (or 0xFF raw)
+        if (payloadLen == 0) return false;
+        if (payload[0] == 0xFFu) {
+            if (payloadLen < 1u + uncompSize) return false;
+            out.assign(payload + 1, payload + 1 + static_cast<size_t>(uncompSize));
+            return true;
+        }
+        return decompressHfsZlib(payload, payloadLen, out, static_cast<size_t>(uncompSize));
+    }
+
+    if (compType == 7u) { // inline LZVN (or 0x06 raw)
+        if (payloadLen == 0) return false;
+        if (payload[0] == 0x06u) {
+            if (payloadLen < 1u + uncompSize) return false;
+            out.assign(payload + 1, payload + 1 + static_cast<size_t>(uncompSize));
+            return true;
+        }
+        return decompressHfsLzvn(payload, payloadLen, out, static_cast<size_t>(uncompSize));
+    }
+
+    if (compType == 4u && rsrcFork && rsrcFork->size() >= 20) {
+        const uint8_t* r = rsrcFork->data();
+        const uint32_t dataOff = be32(r);
+        if (dataOff < 16u || static_cast<uint64_t>(dataOff) + 4ull > rsrcFork->size()) return false;
+        const uint32_t rsrcEntryLen = be32(r + dataOff);
+        if (rsrcEntryLen < 4u ||
+            static_cast<uint64_t>(dataOff) + 4ull + rsrcEntryLen > rsrcFork->size()) return false;
+        const uint8_t* base = r + dataOff + 4u;
+        const uint32_t numChunks = le32(base);
+        const uint64_t expectedChunks = (uncompSize + 65535ull) / 65536ull;
+        if (numChunks == 0 || numChunks != expectedChunks ||
+            4ull + static_cast<uint64_t>(numChunks) * 8ull > rsrcEntryLen) return false;
+        out.reserve(static_cast<size_t>(uncompSize));
+        for (uint32_t c = 0; c < numChunks; ++c) {
+            const uint32_t cOff = le32(base + 4u + static_cast<size_t>(c) * 8u);
+            const uint32_t cLen = le32(base + 8u + static_cast<size_t>(c) * 8u);
+            if (cLen == 0 || static_cast<uint64_t>(cOff) + cLen > rsrcEntryLen) {
+                out.clear();
+                return false;
+            }
+            const size_t chunkWant = static_cast<size_t>(
+                std::min<uint64_t>(65536ull, uncompSize - out.size()));
+            const uint8_t* cPtr = base + cOff;
+            if (cPtr[0] == 0xFFu) {
+                if (cLen < 1u + chunkWant) { out.clear(); return false; }
+                out.insert(out.end(), cPtr + 1, cPtr + 1 + chunkWant);
+            } else {
+                std::vector<uint8_t> tmp;
+                if (!decompressHfsZlib(cPtr, cLen, tmp, chunkWant)) { out.clear(); return false; }
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+        }
+        usedRsrcOut = (out.size() == uncompSize);
+        return usedRsrcOut;
+    }
+
+    if (compType == 8u && rsrcFork && rsrcFork->size() >= 8) {
+        const uint64_t expectedChunks = (uncompSize + 65535ull) / 65536ull;
+        const uint64_t tableBytes = (expectedChunks + 1ull) * 4ull;
+        const uint8_t* base = rsrcFork->data();
+        size_t baseLen = rsrcFork->size();
+        uint32_t firstOff = le32(base);
+        if (firstOff != tableBytes && baseLen >= 20) {
+            const uint32_t dataOff = be32(base);
+            if (dataOff >= 16u && static_cast<uint64_t>(dataOff) + 4ull <= baseLen) {
+                const uint32_t rlen = be32(base + dataOff);
+                if (rlen >= 8u && static_cast<uint64_t>(dataOff) + 4ull + rlen <= baseLen &&
+                    le32(base + dataOff + 4u) == tableBytes) {
+                    base += dataOff + 4u;
+                    baseLen = rlen;
+                    firstOff = le32(base);
+                }
+            }
+        }
+        if (firstOff != tableBytes || tableBytes > baseLen) return false;
+        out.reserve(static_cast<size_t>(uncompSize));
+        for (uint64_t c = 0; c < expectedChunks; ++c) {
+            const uint32_t cStart = le32(base + static_cast<size_t>(c) * 4u);
+            const uint32_t cEnd = le32(base + static_cast<size_t>(c + 1) * 4u);
+            if (cEnd <= cStart || cEnd > baseLen) { out.clear(); return false; }
+            const uint32_t cLen = cEnd - cStart;
+            const size_t chunkWant = static_cast<size_t>(
+                std::min<uint64_t>(65536ull, uncompSize - out.size()));
+            const uint8_t* cPtr = base + cStart;
+            if (cPtr[0] == 0x06u && cLen == 1u + chunkWant) {
+                out.insert(out.end(), cPtr + 1, cPtr + 1 + chunkWant);
+            } else {
+                std::vector<uint8_t> tmp;
+                if (!decompressHfsLzvn(cPtr, cLen, tmp, chunkWant)) { out.clear(); return false; }
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+        }
+        usedRsrcOut = (out.size() == uncompSize);
+        return usedRsrcOut;
+    }
+
+    return false;
 }
 
 int64_t hfsDateToUnix(uint32_t hfs) {
@@ -100,6 +371,28 @@ void forkToRuns(const HfsFork& fork, uint32_t blockSize, uint64_t partitionOffse
     }
 }
 
+struct HfsPrivateInode {
+    uint32_t backingFileId = 0;
+    HfsFork dataFork;
+    HfsFork rsrcFork;
+    bool haveData = false;
+    bool haveRsrc = false;
+    int64_t createdAt = 0;
+    int64_t modifiedAt = 0;
+};
+
+struct HfsHardLinkPending {
+    uint32_t fileId = 0;
+    uint32_t parentId = 0;
+    std::string name;
+    std::string fullPath;
+    uint32_t inodeNum = 0;
+    int64_t createdAt = 0;
+    int64_t modifiedAt = 0;
+    bool unused = false;
+    bool fromJournal = false;
+};
+
 struct CatalogCtx {
     DiskReader* reader = nullptr;
     uint64_t partitionOffset = 0;
@@ -111,16 +404,24 @@ struct CatalogCtx {
     std::unordered_set<uint32_t> seenFileIds;
     HfsFork catalogFileFork;
     HfsFork extentsFileFork;
+    HfsFork attributesFileFork;
     bool hasExtentsFile = false;
+    bool hasAttributesFile = false;
     bool catalogForkMapped = false;
     uint32_t catalogNodeSize = 4096;
     bool extentsForkMapped = false;
     uint32_t extentsNodeSize = 4096;
+    bool attributesForkMapped = false;
+    uint32_t attributesNodeSize = 4096;
     int fileCount = 0;
     int maxFiles = 0;
     bool emittedLimit = false;
     bool catalogUnread = false;
     bool emittedVolName = false;
+    uint32_t privateDataFolderId = 0;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> decmpfsAttrs;
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, HfsPrivateInode>> privateInodesByParent;
+    std::vector<HfsHardLinkPending> pendingHardLinks;
     // ponytail: visited sets stop cycles/fanout at the source; the global
     // budget remains only as a memory guard for genuinely huge trees.
     // Catalog nodes persist; extent nodes reset per file (the shared
@@ -128,9 +429,28 @@ struct CatalogCtx {
     size_t nodesVisited = 0;
     std::unordered_set<uint32_t> visitedNodes;
     std::unordered_set<uint32_t> extentWalkNodes;
+    std::unordered_set<uint32_t> attrWalkNodes;
 };
 
 constexpr size_t kHfsMaxNodeVisits = 1u << 20;
+
+bool isHfsPrivateDataName(const std::string& name) {
+    static const std::string kPrivateName("\0\0\0\0HFS+ Private Data", 21);
+    return name == kPrivateName;
+}
+
+bool parsePrivateInodeName(const std::string& name, uint32_t& inodeNumOut) {
+    if (name.size() <= 5 || name.compare(0, 5, "iNode") != 0) return false;
+    uint64_t val = 0;
+    for (size_t i = 5; i < name.size(); ++i) {
+        const char ch = name[i];
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10u + static_cast<uint64_t>(ch - '0');
+        if (val > UINT32_MAX) return false;
+    }
+    inodeNumOut = static_cast<uint32_t>(val);
+    return true;
+}
 
 bool walkExtentNode(CatalogCtx& ctx, uint32_t block, int depth,
                     uint32_t fileId, uint16_t forkType, HfsFork& fork);
@@ -160,6 +480,124 @@ bool readForkNode(DiskReader& reader, uint64_t partitionOffset, uint32_t blockSi
         cursor += extBytes;
     }
     return filled >= nodeSize;
+}
+
+bool appendOverflowExtents(CatalogCtx& ctx, uint32_t fileId, uint16_t forkType, HfsFork& fork);
+
+bool readForkBytes(CatalogCtx& ctx, uint32_t fileId, uint16_t forkType, HfsFork& fork,
+                   std::vector<uint8_t>& out) {
+    out.clear();
+    if (fork.logicalSize == 0 || fork.logicalSize > kMaxHfsDecmpfsResident) return false;
+    appendOverflowExtents(ctx, fileId, forkType, fork);
+    out.assign(static_cast<size_t>(fork.logicalSize), 0);
+    uint64_t copied = 0;
+    for (const auto& e : fork.extents) {
+        if (copied >= fork.logicalSize) break;
+        if (e.blockCount == 0) continue;
+        const uint64_t extBytes = static_cast<uint64_t>(e.blockCount) * ctx.blockSize;
+        const uint64_t take = std::min<uint64_t>(extBytes, fork.logicalSize - copied);
+        const uint64_t diskOff = ctx.partitionOffset + static_cast<uint64_t>(e.startBlock) * ctx.blockSize;
+        auto res = ctx.reader->readBytes(diskOff, static_cast<uint32_t>(take),
+                                         out.data() + static_cast<size_t>(copied));
+        if (!readComplete(res, take)) {
+            out.clear();
+            return false;
+        }
+        copied += take;
+    }
+    return copied == fork.logicalSize;
+}
+
+void parseAttrRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen) {
+    // Apple TN1150 HFSPlusAttrKey:
+    //   keyLength u16 @0, pad u16 @2, fileID u32 @4, startBlock u32 @8,
+    //   attrNameLen u16 @12 (UTF-16 chars), attrName[attrNameLen] @14
+    if (recLen < 16) return;
+    const uint16_t keyLen = be16(rec);
+    if (keyLen < 12 || static_cast<size_t>(2) + keyLen > recLen) return;
+    const uint32_t fileId = be32(rec + 4);
+    const uint32_t startBlock = be32(rec + 8);
+    if (fileId == 0 || startBlock != 0) return;
+    const uint16_t attrNameLen = be16(rec + 12);
+    if (attrNameLen == 0 || static_cast<uint32_t>(12) + static_cast<uint32_t>(attrNameLen) * 2u > keyLen) {
+        return;
+    }
+    const std::string attrName = utf16BeToUtf8(rec + 14, attrNameLen);
+    if (attrName != "com.apple.decmpfs") return;
+
+    const uint8_t* val = rec + 2 + keyLen;
+    const uint16_t valLen = static_cast<uint16_t>(recLen - (2 + keyLen));
+    // HFSPlusAttrData: recordType u32 @0 (0x10 = inline), reserved[2] @4, attrSize u32 @12, attrData @16
+    if (valLen < 16 || be32(val) != kHfsAttrInlineData) return;
+    const uint32_t attrSize = be32(val + 12);
+    if (attrSize < 16 || static_cast<uint64_t>(16) + attrSize > valLen) return;
+    ctx.decmpfsAttrs[fileId].assign(val + 16, val + 16 + attrSize);
+}
+
+bool walkAttributesNode(CatalogCtx& ctx, uint32_t block, int depth) {
+    if (ctx.isRunning && !(*ctx.isRunning)) return false;
+    if (depth > 24) return true;
+    if (!ctx.attrWalkNodes.insert(block).second) return true;
+    if (++ctx.nodesVisited > kHfsMaxNodeVisits) return false;
+
+    std::vector<uint8_t> node;
+    const uint32_t nsz = ctx.attributesForkMapped ? ctx.attributesNodeSize : ctx.blockSize;
+    const bool readOk = ctx.attributesForkMapped
+        ? readForkNode(*ctx.reader, ctx.partitionOffset, ctx.blockSize, ctx.attributesFileFork, block, nsz, node)
+        : readAt(*ctx.reader, ctx.partitionOffset + static_cast<uint64_t>(block) * ctx.blockSize, nsz, node);
+    if (!readOk || node.size() < 14) return true;
+
+    const uint8_t kind = node[8];
+    const uint16_t numRecords = be16(node.data() + 10);
+    if (numRecords == 0 || !hfsOffsetTableFits(nsz, numRecords)) return true;
+
+    std::vector<uint16_t> offsets(numRecords + 1);
+    const size_t offTable = nsz - static_cast<size_t>(numRecords + 1) * 2;
+    for (uint16_t i = 0; i <= numRecords; ++i) {
+        offsets[i] = be16(node.data() + offTable + i * 2);
+    }
+
+    if (kind == 0xFF) {
+        for (uint16_t i = 0; i < numRecords; ++i) {
+            const uint16_t start = offsets[i];
+            const uint16_t end = offsets[i + 1];
+            if (end <= start || end > nsz) continue;
+            parseAttrRecord(ctx, node.data() + start, static_cast<uint16_t>(end - start));
+        }
+        return true;
+    }
+
+    if (kind == 0) {
+        for (uint16_t i = 0; i < numRecords; ++i) {
+            const uint16_t start = offsets[i];
+            const uint16_t end = offsets[i + 1];
+            if (end <= start + 4 || end > nsz) continue;
+            const uint32_t child = be32(node.data() + end - 4);
+            if (!walkAttributesNode(ctx, child, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+void loadAttributesDecmpfs(CatalogCtx& ctx) {
+    if (!ctx.hasAttributesFile || ctx.attributesFileFork.extents.empty()) return;
+    uint32_t root = ctx.attributesFileFork.extents.front().startBlock;
+    ctx.attributesForkMapped = false;
+    ctx.attributesNodeSize = ctx.blockSize;
+    std::vector<uint8_t> hdr0;
+    if (readAt(*ctx.reader, ctx.partitionOffset + static_cast<uint64_t>(root) * ctx.blockSize,
+               ctx.blockSize, hdr0) &&
+        hdr0.size() >= 36 && hdr0[8] == 1) {
+        const uint32_t rn = be32(hdr0.data() + 16);
+        const uint16_t ns = be16(hdr0.data() + 32);
+        if (rn > 0 && ns >= 512 && ns <= 65536) {
+            ctx.attributesForkMapped = true;
+            ctx.attributesNodeSize = ns;
+            root = rn;
+        }
+    }
+    ctx.attrWalkNodes.clear();
+    walkAttributesNode(ctx, root, 0);
 }
 
 bool appendOverflowExtents(CatalogCtx& ctx, uint32_t fileId, uint16_t forkType, HfsFork& fork) {
@@ -341,7 +779,12 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
     };
 
     auto registerFolderRecord = [&](uint32_t folderId) {
-        if (folderId != 0) ctx.paths[folderId] = fullPath;
+        if (folderId != 0) {
+            ctx.paths[folderId] = fullPath;
+            if (isHfsPrivateDataName(name)) {
+                ctx.privateDataFolderId = folderId;
+            }
+        }
         if (parentId == 1 && !name.empty() && !ctx.emittedVolName && ctx.callback) {
             FileRecord fr;
             fr.id = -1;
@@ -384,10 +827,15 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
     // File record (recType == 2).
     if (name.empty()) return true;
     const bool useTn1150 = ctx.catalogForkMapped ||
-        (valLen >= 88 + 80 && be32(val + 8) != 0 && be32(val + 12) != 0 && be64(val + 88) > 0 && be64(val + 92) == 0);
+        (valLen >= kHfsPlusCatalogFileSize && be32(val + 8) != 0) ||
+        (valLen >= 88 + 80 && be32(val + 8) != 0 && be32(val + 12) != 0 &&
+         be64(val + 88) > 0 && be64(val + 92) == 0);
     const size_t fileIdOff = useTn1150 ? 8u : 12u;
     const size_t createOff = useTn1150 ? 12u : 16u;
     const size_t modOff = useTn1150 ? 16u : 20u;
+    const size_t inodeNumOff = useTn1150 ? 44u : 48u;
+    const size_t fdTypeOff = useTn1150 ? 48u : 52u;
+    const size_t fdCreatorOff = useTn1150 ? 52u : 56u;
     const size_t dataForkOff = useTn1150 ? 88u : 92u;
     const size_t rsrcForkOff = useTn1150 ? 168u : 172u;
     if (valLen < dataForkOff + 80) return true;
@@ -397,9 +845,95 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
     const bool haveData = parseFork(val + dataForkOff, dataFork);
     HfsFork rsrcFork;
     const bool haveRsrc = valLen >= rsrcForkOff + 80 && parseFork(val + rsrcForkOff, rsrcFork);
-    if (!haveData && !haveRsrc) return true;
     const int64_t createdAt = (valLen >= createOff + 4) ? hfsDateToUnix(be32(val + createOff)) : 0;
     const int64_t modifiedAt = (valLen >= modOff + 4) ? hfsDateToUnix(be32(val + modOff)) : 0;
+
+    // Hard-link entry: Finder fileType == 'hlnk' and fileCreator == 'hfs+' with
+    // permissions.special.iNodeNum pointing into "\0\0\0\0HFS+ Private Data/iNode<N>".
+    if (valLen >= fdCreatorOff + 4 &&
+        be32(val + fdTypeOff) == kHfsHardLinkFileType &&
+        be32(val + fdCreatorOff) == kHfsPlusCreator) {
+        const uint32_t inodeNum = be32(val + inodeNumOff);
+        if (inodeNum != 0) {
+            ctx.pendingHardLinks.push_back(
+                {fileId, parentId, name, fullPath, inodeNum, createdAt, modifiedAt, unused, fromJournal});
+            ctx.seenFileIds.insert(fileId);
+            return true;
+        }
+    }
+
+    // Backing inode file inside "\0\0\0\0HFS+ Private Data" (named "iNode<decimal>").
+    uint32_t privInodeNum = 0;
+    if (parsePrivateInodeName(name, privInodeNum) &&
+        (haveData || haveRsrc || ctx.decmpfsAttrs.count(fileId) != 0)) {
+        HfsPrivateInode pin;
+        pin.backingFileId = fileId;
+        pin.dataFork = dataFork;
+        pin.rsrcFork = rsrcFork;
+        pin.haveData = haveData;
+        pin.haveRsrc = haveRsrc;
+        pin.createdAt = createdAt;
+        pin.modifiedAt = modifiedAt;
+        ctx.privateInodesByParent[parentId][privInodeNum] = std::move(pin);
+        if (ctx.privateDataFolderId != 0 && parentId == ctx.privateDataFolderId) {
+            ctx.seenFileIds.insert(fileId);
+            return true;
+        }
+    }
+
+    auto emitDecmpfsIfPresent = [&](uint32_t attrFileId, HfsFork& rf, bool rfPresent,
+                                    uint32_t recParentId, const std::string& recName,
+                                    const std::string& recPath, int64_t cAt, int64_t mAt,
+                                    bool isUnused, bool isJournal, bool& consumedRsrc) -> bool {
+        consumedRsrc = false;
+        auto dit = ctx.decmpfsAttrs.find(attrFileId);
+        if (dit == ctx.decmpfsAttrs.end()) return false;
+        std::vector<uint8_t> rsrcBytes;
+        const std::vector<uint8_t>* rsrcPtr = nullptr;
+        if (rfPresent && readForkBytes(ctx, attrFileId, kHfsResourceForkType, rf, rsrcBytes)) {
+            rsrcPtr = &rsrcBytes;
+        }
+        uint64_t uncompSize = 0;
+        std::vector<uint8_t> inflated;
+        bool usedRsrc = false;
+        if (!decompressHfsDecmpfs(dit->second, rsrcPtr, uncompSize, inflated, usedRsrc)) {
+            return false;
+        }
+        if (ctx.maxFiles > 0 && ctx.fileCount >= ctx.maxFiles) return true;
+        FileRecord fr;
+        fr.id = -1;
+        fr.parentId = recParentId;
+        fr.name = recName;
+        auto dot = recName.find_last_of('.');
+        fr.extension = (dot != std::string::npos && dot + 1 < recName.size())
+            ? recName.substr(dot + 1) : "";
+        fr.path = recPath;
+        fr.sizeBytes = uncompSize;
+        fr.residentData = std::move(inflated);
+        if (isJournal) {
+            fr.status = 0;
+            fr.confidence = 50;
+            fr.source = kHfsJournalSource;
+        } else if (isUnused) {
+            fr.status = 0;
+            fr.confidence = 48;
+            fr.source = kHfsCatalogUnusedSource;
+        } else {
+            fr.status = 1;
+            fr.confidence = 85;
+            fr.source = "hfs_catalog";
+        }
+        fr.category = "File";
+        fr.createdAt = cAt;
+        fr.modifiedAt = mAt;
+        (*ctx.callback)(fr);
+        ++ctx.fileCount;
+        consumedRsrc = usedRsrc;
+        return true;
+    };
+
+    const bool hasDecmpfsAttr = ctx.decmpfsAttrs.count(fileId) != 0;
+    if (!haveData && !haveRsrc && !hasDecmpfsAttr) return true;
 
     auto emitFork = [&](HfsFork& fork, uint16_t forkType, const std::string& recName,
                         const std::string& recPath) {
@@ -445,10 +979,110 @@ bool parseCatalogRecord(CatalogCtx& ctx, const uint8_t* rec, uint16_t recLen, bo
         ++ctx.fileCount;
     };
 
-    if (haveData) emitFork(dataFork, kHfsDataForkType, name, fullPath);
-    if (haveRsrc) emitFork(rsrcFork, kHfsResourceForkType, name + ".rsrc", fullPath + ".rsrc");
+    bool consumedRsrc = false;
+    const bool emittedDecmpfs = hasDecmpfsAttr &&
+        emitDecmpfsIfPresent(fileId, rsrcFork, haveRsrc, parentId, name, fullPath,
+                             createdAt, modifiedAt, unused, fromJournal, consumedRsrc);
+    if (!emittedDecmpfs && haveData) emitFork(dataFork, kHfsDataForkType, name, fullPath);
+    if (haveRsrc && !consumedRsrc) emitFork(rsrcFork, kHfsResourceForkType, name + ".rsrc", fullPath + ".rsrc");
     ctx.seenFileIds.insert(fileId);
     return true;
+}
+
+void resolvePendingHardLinks(CatalogCtx& ctx) {
+    if (ctx.pendingHardLinks.empty() || !ctx.callback) return;
+    const std::unordered_map<uint32_t, HfsPrivateInode>* privMap = nullptr;
+    if (ctx.privateDataFolderId != 0) {
+        auto it = ctx.privateInodesByParent.find(ctx.privateDataFolderId);
+        if (it != ctx.privateInodesByParent.end()) privMap = &it->second;
+    }
+    auto findInode = [&](uint32_t inodeNum) -> HfsPrivateInode* {
+        if (privMap) {
+            auto it = ctx.privateInodesByParent[ctx.privateDataFolderId].find(inodeNum);
+            if (it != ctx.privateInodesByParent[ctx.privateDataFolderId].end()) return &it->second;
+        }
+        for (auto& kv : ctx.privateInodesByParent) {
+            auto it = kv.second.find(inodeNum);
+            if (it != kv.second.end()) return &it->second;
+        }
+        return nullptr;
+    };
+
+    for (const auto& hl : ctx.pendingHardLinks) {
+        if (ctx.maxFiles > 0 && ctx.fileCount >= ctx.maxFiles) break;
+        HfsPrivateInode* pin = findInode(hl.inodeNum);
+        if (!pin) continue;
+
+        const uint32_t attrOwner = ctx.decmpfsAttrs.count(pin->backingFileId)
+            ? pin->backingFileId
+            : hl.fileId;
+        auto dit = ctx.decmpfsAttrs.find(attrOwner);
+        if (dit != ctx.decmpfsAttrs.end()) {
+            std::vector<uint8_t> rsrcBytes;
+            const std::vector<uint8_t>* rsrcPtr = nullptr;
+            HfsFork rCopy = pin->rsrcFork;
+            if (pin->haveRsrc &&
+                readForkBytes(ctx, pin->backingFileId, kHfsResourceForkType, rCopy, rsrcBytes)) {
+                rsrcPtr = &rsrcBytes;
+            }
+            uint64_t uncompSize = 0;
+            std::vector<uint8_t> inflated;
+            bool usedRsrc = false;
+            if (decompressHfsDecmpfs(dit->second, rsrcPtr, uncompSize, inflated, usedRsrc)) {
+                FileRecord fr;
+                fr.id = -1;
+                fr.parentId = hl.parentId;
+                fr.name = hl.name;
+                auto dot = hl.name.find_last_of('.');
+                fr.extension = (dot != std::string::npos && dot + 1 < hl.name.size())
+                    ? hl.name.substr(dot + 1) : "";
+                fr.path = hl.fullPath;
+                fr.sizeBytes = uncompSize;
+                fr.residentData = std::move(inflated);
+                fr.status = (hl.fromJournal || hl.unused) ? 0 : 1;
+                fr.confidence = hl.fromJournal ? 50 : (hl.unused ? 48 : 85);
+                fr.source = hl.fromJournal ? kHfsJournalSource
+                          : (hl.unused ? kHfsCatalogUnusedSource : "hfs_catalog");
+                fr.category = "File";
+                fr.createdAt = hl.createdAt ? hl.createdAt : pin->createdAt;
+                fr.modifiedAt = hl.modifiedAt ? hl.modifiedAt : pin->modifiedAt;
+                (*ctx.callback)(fr);
+                ++ctx.fileCount;
+                continue;
+            }
+        }
+
+        if (pin->haveData) {
+            HfsFork dCopy = pin->dataFork;
+            appendOverflowExtents(ctx, pin->backingFileId, kHfsDataForkType, dCopy);
+            FileRecord fr;
+            fr.id = -1;
+            fr.parentId = hl.parentId;
+            fr.name = hl.name;
+            auto dot = hl.name.find_last_of('.');
+            fr.extension = (dot != std::string::npos && dot + 1 < hl.name.size())
+                ? hl.name.substr(dot + 1) : "";
+            fr.path = hl.fullPath;
+            fr.sizeBytes = dCopy.logicalSize;
+            forkToRuns(dCopy, ctx.blockSize, ctx.partitionOffset, ctx.sectorSize, fr.runs);
+            if (!fr.runs.empty()) {
+                fr.startSector = fr.runs.front().startSector;
+                uint64_t end = fr.startSector;
+                for (const auto& r : fr.runs) end = std::max(end, r.startSector + r.sectorCount);
+                fr.endSector = end;
+            }
+            fr.status = (hl.fromJournal || hl.unused) ? 0 : 1;
+            fr.confidence = hl.fromJournal ? 50 : (hl.unused ? 48 : 85);
+            fr.source = hl.fromJournal ? kHfsJournalSource
+                      : (hl.unused ? kHfsCatalogUnusedSource : "hfs_catalog");
+            fr.category = "File";
+            fr.createdAt = hl.createdAt ? hl.createdAt : pin->createdAt;
+            fr.modifiedAt = hl.modifiedAt ? hl.modifiedAt : pin->modifiedAt;
+            (*ctx.callback)(fr);
+            ++ctx.fileCount;
+        }
+    }
+    ctx.pendingHardLinks.clear();
 }
 
 bool scanUnusedLeafSlack(CatalogCtx& ctx, const uint8_t* node, uint32_t blockSize,
@@ -461,9 +1095,27 @@ bool scanUnusedLeafSlack(CatalogCtx& ctx, const uint8_t* node, uint32_t blockSiz
     size_t p = usedEnd;
     while (p + 10 < offTable) {
         const uint8_t* rec = node + p;
-        uint16_t keyLen = be16(rec);
-        const size_t recLen = static_cast<size_t>(2) + keyLen + 92 + 80;
-        if (keyLen < 6 || p + recLen > offTable) {
+        const uint16_t keyLen = be16(rec);
+        if (keyLen < 6 || keyLen > 516) {
+            p += 2;
+            continue;
+        }
+        const uint16_t nameLen = be16(rec + 6);
+        const bool keyShapeOk =
+            (static_cast<uint32_t>(6) + static_cast<uint32_t>(nameLen) * 2u == keyLen) ||
+            (static_cast<uint32_t>(6) + nameLen == keyLen);
+        if (!keyShapeOk) {
+            p += 2;
+            continue;
+        }
+        // TN1150 standard HFSPlusCatalogFile size is 248 bytes (88B header + 80B dataFork + 80B rsrcFork).
+        size_t valSize = kHfsPlusCatalogFileSize;
+        if (!ctx.catalogForkMapped && p + static_cast<size_t>(2) + keyLen + valSize > offTable &&
+            p + static_cast<size_t>(2) + keyLen + 172u <= offTable) {
+            valSize = 172u; // legacy synthetic fixture near tail of node
+        }
+        const size_t recLen = static_cast<size_t>(2) + keyLen + valSize;
+        if (p + recLen > offTable) {
             p += 2;
             continue;
         }
@@ -552,27 +1204,60 @@ uint32_t appleJournalCksum(const uint8_t* p, uint32_t n, uint32_t ckOff) {
     return ~cksum;
 }
 
-bool readJournalSlice(DiskReader& reader, uint64_t journalAbs, uint64_t jSize, uint32_t jhdrSize,
-                      uint64_t pos, uint32_t n, std::vector<uint8_t>& out) {
-    if (n == 0 || jSize <= jhdrSize) return false;
-    out.assign(n, 0);
-    uint32_t got = 0;
-    while (got < n) {
-        if (pos >= jSize) {
-            if (pos < jhdrSize) return false;
-            pos = jhdrSize + (pos - jSize);
+// Bounded 1 MiB streaming window reader over circular HFS+ journals of arbitrary size.
+class HfsJournalWindow {
+public:
+    HfsJournalWindow(DiskReader& reader, uint64_t journalAbs, uint64_t jSize, uint32_t jhdrSize)
+        : reader_(reader), journalAbs_(journalAbs), jSize_(jSize), jhdrSize_(jhdrSize) {}
+
+    bool readSlice(uint64_t pos, uint32_t n, std::vector<uint8_t>& out) {
+        if (n == 0 || jSize_ <= jhdrSize_) return false;
+        const uint64_t ringLen = jSize_ - jhdrSize_;
+        out.assign(n, 0);
+        uint32_t got = 0;
+        while (got < n) {
+            if (pos >= jSize_) {
+                if (pos < jhdrSize_) return false;
+                pos = jhdrSize_ + ((pos - jhdrSize_) % ringLen);
+            }
+            if (pos < jhdrSize_ || pos >= jSize_) return false;
+            const uint64_t room = jSize_ - pos;
+            const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(room, n - got));
+
+            if (!hasWindow_ || pos < winStart_ || pos >= winStart_ + winLen_) {
+                const uint32_t loadLen = static_cast<uint32_t>(
+                    std::min<uint64_t>(kWindowBytes, jSize_ - pos));
+                winBuf_.resize(loadLen);
+                auto res = reader_.readBytes(journalAbs_ + pos, loadLen, winBuf_.data());
+                if (!readComplete(res, loadLen)) {
+                    hasWindow_ = false;
+                    return false;
+                }
+                winStart_ = pos;
+                winLen_ = loadLen;
+                hasWindow_ = true;
+            }
+            const uint64_t inWin = pos - winStart_;
+            const uint32_t take = static_cast<uint32_t>(
+                std::min<uint64_t>(want, winLen_ - inWin));
+            std::memcpy(out.data() + got, winBuf_.data() + static_cast<size_t>(inWin), take);
+            got += take;
+            pos += take;
         }
-        if (pos < jhdrSize || pos >= jSize) return false;
-        const uint64_t room = jSize - pos;
-        const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(room, n - got));
-        std::vector<uint8_t> part;
-        if (!readAt(reader, journalAbs + pos, chunk, part)) return false;
-        std::memcpy(out.data() + got, part.data(), chunk);
-        got += chunk;
-        pos += chunk;
+        return true;
     }
-    return true;
-}
+
+private:
+    static constexpr uint32_t kWindowBytes = 1u << 20; // 1 MiB bounded window
+    DiskReader& reader_;
+    uint64_t journalAbs_ = 0;
+    uint64_t jSize_ = 0;
+    uint32_t jhdrSize_ = 0;
+    std::vector<uint8_t> winBuf_;
+    uint64_t winStart_ = 0;
+    uint32_t winLen_ = 0;
+    bool hasWindow_ = false;
+};
 
 void parseJournalCatalogNode(CatalogCtx& ctx, const uint8_t* node, uint32_t nodeSize) {
     if (nodeSize < 14 || node[8] != 0xFF) return;
@@ -598,8 +1283,6 @@ void replayHfsJournal(CatalogCtx& ctx, const uint8_t* hdrSector) {
     constexpr uint32_t kJiNeedInit = 0x00000004;
     constexpr uint32_t kJnlMagic = 0x4A4E4C78;
     constexpr uint32_t kJnlEndian = 0x12345678;
-    constexpr uint64_t kMaxJournal = 16ull * 1024 * 1024;
-    constexpr int kMaxTxn = 64;
 
     if ((be32(hdrSector + 4) & kJournaledMask) == 0) return;
     const uint32_t jibBlock = be32(hdrSector + 12);
@@ -612,10 +1295,13 @@ void replayHfsJournal(CatalogCtx& ctx, const uint8_t* hdrSector) {
     if ((flags & kJiInFs) == 0 || (flags & kJiOtherDev) != 0 || (flags & kJiNeedInit) != 0) return;
     const uint64_t jRel = be64(jib.data() + 36);
     const uint64_t jSize = be64(jib.data() + 44);
-    if (jSize < 512 || jSize > kMaxJournal) return;
+    if (jSize < 512) return;
+
+    const uint64_t journalAbs = ctx.partitionOffset + jRel;
+    const uint64_t diskBytes = ctx.reader->getDiskSize();
+    if (diskBytes > 0 && (journalAbs >= diskBytes || jSize > diskBytes - journalAbs)) return;
 
     std::vector<uint8_t> hdr;
-    const uint64_t journalAbs = ctx.partitionOffset + jRel;
     if (!readAt(*ctx.reader, journalAbs, 512, hdr)) return;
 
     bool be = true;
@@ -637,36 +1323,45 @@ void replayHfsJournal(CatalogCtx& ctx, const uint8_t* hdrSector) {
     if (start == end) return;
     if (start < jhdrSize || start >= size || end < jhdrSize || end > size) return;
 
+    // Stream-scan arbitrary-size journals (32-512 MiB+) through a bounded 1 MiB window.
+    HfsJournalWindow win(*ctx.reader, journalAbs, size, jhdrSize);
+    const uint64_t ringLen = size - jhdrSize;
+    std::unordered_set<uint64_t> visitedPos;
+    uint64_t bytesWalked = 0;
     uint64_t pos = start;
-    for (int txn = 0; txn < kMaxTxn && pos != end; ++txn) {
+    std::vector<uint8_t> bl;
+    std::vector<uint8_t> block;
+    while (pos != end && bytesWalked < ringLen) {
         if (ctx.isRunning && !(*ctx.isRunning)) return;
-        std::vector<uint8_t> bl;
-        if (!readJournalSlice(*ctx.reader, journalAbs, size, jhdrSize, pos, blhdrSize, bl)) return;
+        if (!visitedPos.insert(pos).second) return;
+        if (!win.readSlice(pos, blhdrSize, bl)) return;
         if (jnl32(bl.data() + 8, be) != appleJournalCksum(bl.data(), blhdrSize, 8)) return;
         const uint16_t maxBlocks = jnl16(bl.data(), be);
         const uint16_t numBlocks = jnl16(bl.data() + 2, be);
         const uint32_t bytesUsed = jnl32(bl.data() + 4, be);
         if (maxBlocks < 2 || numBlocks < 2 || numBlocks > maxBlocks) return;
         if (static_cast<uint32_t>(16 + numBlocks * 16) > blhdrSize) return;
-        if (bytesUsed < blhdrSize) return;
+        if (bytesUsed < blhdrSize || bytesUsed > ringLen) return;
 
         uint64_t dataPos = pos + blhdrSize;
         for (uint16_t i = 1; i < numBlocks; ++i) {
             const uint8_t* info = bl.data() + 16 + i * 16;
             const uint32_t bsize = jnl32(info + 8, be);
             if (bsize == 0 || bsize > 65536) return;
-            std::vector<uint8_t> block;
-            if (!readJournalSlice(*ctx.reader, journalAbs, size, jhdrSize, dataPos, bsize, block)) return;
+            if (!win.readSlice(dataPos, bsize, block)) return;
             parseJournalCatalogNode(ctx, block.data(), bsize);
             dataPos += bsize;
         }
 
+        bytesWalked += bytesUsed;
         const uint64_t nextBl = jnl64(bl.data() + 16, be);
         if (nextBl != 0) {
+            if (nextBl < jhdrSize || nextBl >= size) return;
             pos = nextBl;
         } else {
             pos += bytesUsed;
-            if (pos >= size) pos = jhdrSize + (pos - size);
+            if (pos == end) break;
+            if (pos >= size) pos = jhdrSize + ((pos - jhdrSize) % ringLen);
         }
     }
 }
@@ -724,6 +1419,15 @@ bool scanHfsPlusCatalog(DiskReader& reader, uint64_t partitionOffsetBytes,
         ctx.extentsFileFork = std::move(extentsFork);
     }
 
+    HfsFork attributesFork;
+    if (hdrSector.size() >= kHfsAttributesForkOff + 80 &&
+        parseFork(hdrSector.data() + kHfsAttributesForkOff, attributesFork) &&
+        !attributesFork.extents.empty()) {
+        ctx.hasAttributesFile = true;
+        ctx.attributesFileFork = std::move(attributesFork);
+        loadAttributesDecmpfs(ctx);
+    }
+
     uint32_t rootBlock = catalogFork.extents.front().startBlock;
     // Check Node 0 of the catalog file: real HFS+ volumes start with a
     // kBTHeaderNode (kind == 1) whose BTHeaderRec specifies rootNode and nodeSize.
@@ -740,7 +1444,9 @@ bool scanHfsPlusCatalog(DiskReader& reader, uint64_t partitionOffsetBytes,
         }
     }
     const bool ok = walkCatalogNode(ctx, rootBlock, 0);
+    resolvePendingHardLinks(ctx);
     replayHfsJournal(ctx, hdrSector.data());
+    resolvePendingHardLinks(ctx);
     if (ctx.catalogUnread && ctx.callback) {
         FileRecord sentinel{};
         sentinel.id = -1;

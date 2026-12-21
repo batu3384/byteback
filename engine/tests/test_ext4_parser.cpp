@@ -359,3 +359,122 @@ TEST(Ext4Parser, RejectsInodeSizeBelow128Bytes) {
     Ext4Parser ext4;
     EXPECT_FALSE(ext4.scan(reader, [](const FileRecord&) {}, &running));
 }
+
+TEST(Ext4Parser, ZeroedEhEntriesRecoversSurvivingExtentLeaves) {
+    auto img = byteback::testfix::buildExt4Volume();
+    constexpr uint32_t bs = 1024;
+    // Deleted inode 14: links=0, dtime!=0, eh_magic=0xF30A, eh_entries=0 (zeroed on unlink),
+    // yet surviving Ext4_Extent[0] in i_block[3..5] still points to block 20!
+    const size_t ino14 = 5 * bs + 13 * 128;
+    writeLe16Local(img, ino14 + 0x00, 0x81A4);       // S_IFREG
+    writeLe32Local(img, ino14 + 0x04, 16);           // size = 16
+    writeLe32Local(img, ino14 + 0x14, 1700000100u);  // i_dtime != 0
+    writeLe16Local(img, ino14 + 0x1A, 0);            // i_links_count = 0
+    writeLe32Local(img, ino14 + 0x20, 0x80000);      // EXT4_EXTENTS_FL
+    writeLe16Local(img, ino14 + 0x28, 0xF30A);       // eh_magic
+    writeLe16Local(img, ino14 + 0x2A, 0);            // eh_entries = 0 (truncated header!)
+    writeLe16Local(img, ino14 + 0x2C, 4);            // eh_max
+    writeLe16Local(img, ino14 + 0x2E, 0);            // eh_depth = 0
+    // Surviving extent leaf at +0x34: ee_block=0, ee_len=1, ee_start_hi=0, ee_start_lo=20
+    writeLe32Local(img, ino14 + 0x34, 0);
+    writeLe16Local(img, ino14 + 0x38, 1);
+    writeLe16Local(img, ino14 + 0x3A, 0);
+    writeLe32Local(img, ino14 + 0x3C, 20);
+
+    // Negative check: deleted inode 15 has eh_entries=0 and out-of-bounds physBlock=999999 -> must NOT emit runs.
+    const size_t ino15 = 5 * bs + 14 * 128;
+    writeLe16Local(img, ino15 + 0x00, 0x81A4);
+    writeLe32Local(img, ino15 + 0x04, 16);
+    writeLe32Local(img, ino15 + 0x14, 1700000100u);
+    writeLe16Local(img, ino15 + 0x1A, 0);
+    writeLe32Local(img, ino15 + 0x20, 0x80000);
+    writeLe16Local(img, ino15 + 0x28, 0xF30A);
+    writeLe16Local(img, ino15 + 0x2A, 0);
+    writeLe16Local(img, ino15 + 0x2C, 4);
+    writeLe16Local(img, ino15 + 0x2E, 0);
+    writeLe32Local(img, ino15 + 0x34, 0);
+    writeLe16Local(img, ino15 + 0x38, 1);
+    writeLe16Local(img, ino15 + 0x3A, 0);
+    writeLe32Local(img, ino15 + 0x3C, 999999);
+
+    std::memcpy(img.data() + 20 * bs, "SURVIVING_EXTENT", 16);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+
+    FileRecord orphan14;
+    bool found14 = false;
+    bool found15 = false;
+    std::atomic<bool> running{true};
+    Ext4Parser ext4;
+    ASSERT_TRUE(ext4.scan(reader, [&](const FileRecord& fr) {
+        if (fr.path == "/Lost/inode_14") {
+            orphan14 = fr;
+            found14 = true;
+        }
+        if (fr.path == "/Lost/inode_15") found15 = true;
+    }, &running));
+
+    ASSERT_TRUE(found14) << "orphan deleted inode with zeroed eh_entries and valid surviving leaf must emit under /Lost/inode_14";
+    EXPECT_EQ(orphan14.status, 0);
+    EXPECT_EQ(orphan14.source, "ext4_orphan");
+    EXPECT_EQ(orphan14.sizeBytes, 16u);
+    ASSERT_FALSE(orphan14.runs.empty());
+    EXPECT_EQ(orphan14.runs[0].startSector, (20u * bs) / 512u);
+    EXPECT_FALSE(found15) << "out-of-bounds physBlock in zeroed eh_entries must be rejected";
+}
+
+TEST(Ext4Parser, MetaBgLoadsGroupDescriptorFromMetaGroup) {
+    // 1 KiB blocks, 32-byte descriptors -> 32 descriptors per GDT block.
+    // Enable EXT4_FEATURE_INCOMPAT_META_BG (0x10) with s_first_meta_bg = 1
+    // and SPARSE_SUPER (0x01) over 33 block groups (group 32 is the start of
+    // meta-BG 1, whose descriptor block lives at block 1 + 32*8 = 257).
+    auto img = byteback::testfix::buildExt4Volume();
+    constexpr uint32_t bs = 1024;
+    constexpr uint32_t bpg = 8;
+    constexpr uint32_t ipg = 16;
+    constexpr uint32_t totalGroups = 33;
+    constexpr uint32_t totalBlocks = 1 + totalGroups * bpg + 16; // 281 blocks
+    img.resize(totalBlocks * bs, 0);
+
+    // Update superblock at +1024:
+    writeLe32Local(img, bs + 0x00, totalGroups * ipg); // s_inodes_count
+    writeLe32Local(img, bs + 0x04, totalBlocks);       // s_blocks_count_lo
+    writeLe32Local(img, bs + 0x60, 0x0010u);           // s_feature_incompat = META_BG
+    writeLe32Local(img, bs + 0x64, 0x0001u);           // s_feature_ro_compat = SPARSE_SUPER
+    writeLe32Local(img, bs + 0x104, 1u);               // s_first_meta_bg = 1
+
+    // Group 32 is NOT a power of 3/5/7 so under SPARSE_SUPER it has NO backup
+    // superblock; its meta-BG descriptor block is at grpFirstBlk = 1 + 32*8 = 257.
+    const uint32_t metaGdtBlk = 1 + 32 * bpg; // 257
+    const uint32_t grp32ItableBlk = 260;
+    const uint32_t grp32DataBlk = 264;
+    writeLe32Local(img, metaGdtBlk * bs + 8, grp32ItableBlk); // gd[32].bg_inode_table_lo
+
+    // Place deleted orphan regular file at inode (32 * 16 + 1) = 513 in group 32!
+    const size_t ino513 = grp32ItableBlk * bs + 0 * 128;
+    writeLe16Local(img, ino513 + 0x00, 0x81A4);
+    writeLe32Local(img, ino513 + 0x04, 14);
+    writeLe32Local(img, ino513 + 0x14, 1700000200u); // deleted
+    writeLe16Local(img, ino513 + 0x1A, 0);
+    writeLe32Local(img, ino513 + 0x28, grp32DataBlk);
+    std::memcpy(img.data() + grp32DataBlk * bs, "META_BG_GRP_32", 14);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img));
+
+    FileRecord hit;
+    bool found = false;
+    std::atomic<bool> running{true};
+    Ext4Parser ext4;
+    ASSERT_TRUE(ext4.scan(reader, [&](const FileRecord& fr) {
+        if (fr.path == "/Lost/inode_513") {
+            hit = fr;
+            found = true;
+        }
+    }, &running));
+
+    ASSERT_TRUE(found) << "META_BG descriptor in block group 32 must be loaded";
+    ASSERT_FALSE(hit.runs.empty());
+    EXPECT_EQ(hit.runs[0].startSector, (grp32DataBlk * bs) / 512u);
+}

@@ -3,25 +3,27 @@
 // Read-only ZFS (OpenZFS) recovery parser.
 //
 // Implemented from the OpenZFS 2.2.x on-disk layout (sys/spa.h, sys/dnode.h,
-// sys/zap_impl.h, sys/zap_leaf.h, sys/sa_impl.h, sys/dmu_objset.h):
+// sys/zap_impl.h, sys/zap_leaf.h, sys/sa_impl.h, sys/dmu_objset.h, sys/zio_crypt.h,
+// sys/dsl_crypt.h):
 //  - vdev labels L0..L3 (256 KiB each), nvlist is XDR big-endian
 //  - uberblock ring 128 KiB at +128 KiB in the label, slots 1 KiB apart,
 //    magic 0x00BAB10C; highest valid ub_txg wins
-//  - blkptr_t 128 bytes: dva[3] (asize/vdev/offset in 512-byte units),
-//    blk_prop bit fields (lsize@0, psize@16, compress@32, embedded@39,
-//    type@48, level@56, byteorder@63)
+//  - blkptr_t 128 bytes: dva[3], blk_prop, blk_pad[2], blk_phys_birth,
+//    blk_birth, blk_fill (high 32 bits = BP_GET_IV2 when encrypted),
+//    blk_cksum[4] (zc_word[0]=salt, zc_word[1]=iv[0..7], zc_word[2..3]=16B MAC)
 //  - physical byte = 4 MiB + (dva_offset << 9) for single-device vdevs
 //  - MOS: uberblock -> objset -> object 0 ZAP "root_dataset" -> dsl_dir ->
-//    dsl_dataset -> ds_bp -> ZPL objset -> master node ZAP "ROOT"
+//    dsl_crypto_key (when encrypted) + dsl_dataset -> ds_bp -> ZPL objset ->
+//    master node ZAP "ROOT"
+//  - OpenZFS native encryption: PBKDF2-HMAC-SHA256 wrapping key -> AES-GCM/CCM
+//    dsl_crypto_key unwrap -> per-block RFC 5869 HKDF-SHA512 key derivation ->
+//    AES-128/192/256-GCM/CCM decryption with AAD for DMU_OT_DNODE metadata blocks
 //  - micro-ZAP (ZBT_MICRO) and fat-ZAP (ZBT_HEADER + leaf chunks) directories
 //  - ZPL attributes through SA (system attributes) bonus buffer layouts
 //
-// RAID-Z1/Z2 stripes are assembled through ZfsRaidzVolume (stripe translation
-// plus P/Q parity rebuild); mirrors serve the first readable copy. zstd
-// compression, embedded blkptrs, gang blocks, big-endian pools and
-// native-encrypted datasets are reported but not read.
-//
-// lzjb, lz4, gzip and zle decompression are implemented in-process.
+// RAID-Z1/Z2/Z3 stripes are assembled through ZfsRaidzVolume; mirrors serve the
+// first readable copy. lzjb, lz4, gzip, zle and zstd decompression are
+// implemented in-process.
 
 #include "byteback_io.h"
 
@@ -64,6 +66,19 @@ enum Checksum : uint8_t {
     kSumFletcher2, kSumFletcher4, kSumSha256,
 };
 
+// OpenZFS zio_crypt_t cipher suites (sys/zio_crypt.h)
+enum CryptSuite : uint64_t {
+    kCryptInherit = 0,
+    kCryptOn = 1,
+    kCryptOff = 2,
+    kCryptAes128Ccm = 3,
+    kCryptAes192Ccm = 4,
+    kCryptAes256Ccm = 5,
+    kCryptAes128Gcm = 6,
+    kCryptAes192Gcm = 7,
+    kCryptAes256Gcm = 8,
+};
+
 struct Uberblock {
     uint64_t txg = 0;
     uint64_t timestamp = 0;
@@ -85,12 +100,14 @@ struct Blkptr {
     bool embedded = false;
     bool encrypted = false;
     bool authenticated = false;
+    bool dedup = false;
     bool byteSwapped = false;
     uint64_t birth = 0;
     uint64_t fill = 0;
-    uint8_t cryptSalt[8]{};  // OpenZFS blk_pad[0] when BP_IS_ENCRYPTED
-    uint8_t cryptIv[12]{};   // OpenZFS blk_dva[2] (12 bytes) when BP_IS_ENCRYPTED
-    uint64_t cksum[4]{};     // cksum[2..3] holds 16-byte AEAD MAC when BP_IS_ENCRYPTED
+    uint8_t cryptSalt[8]{};  // OpenZFS zc_word[0] (or dva[2] low 64 bits) when BP_IS_ENCRYPTED
+    uint8_t cryptIv[12]{};   // OpenZFS zc_word[1] + BP_GET_IV2 (or dva[2] hi32 + blk_pad[0])
+    uint8_t cryptMac[16]{};  // OpenZFS blk_cksum.zc_word[2..3] (bytes 112..127)
+    uint64_t cksum[4]{};     // blk_cksum.zc_word[0..3]
 };
 
 // Multi-vdev pool descriptor: maps top-level vdev id -> (reader, partition start).
@@ -100,34 +117,123 @@ struct ZfsVdevSource {
     uint64_t partStart = 0;
 };
 
-// OpenZFS native encryption dataset key (AES-128/192/256 GCM or CCM).
+// OpenZFS native encryption dataset key (AES-128/192/256 GCM or CCM) with RAII DSE-proof scrubbing.
 struct ZfsCryptoKey {
-    std::vector<uint8_t> key; // 16, 24, or 32 bytes
-    bool useCcm = false;      // false = AES-GCM (OpenZFS default), true = AES-CCM
+    std::vector<uint8_t> key;       // 16, 24, or 32 bytes (master key or direct block key)
+    std::vector<uint8_t> hmacKey;   // optional 64-byte HMAC-SHA512 key from dsl_crypto_key
+    bool useCcm = false;            // false = AES-GCM (OpenZFS default), true = AES-CCM
+    bool derivePerBlockKey = true;  // true = HKDF-SHA512(key, bp.cryptSalt, "ZFS encryption key")
+
+    ZfsCryptoKey() = default;
+    ZfsCryptoKey(std::vector<uint8_t> k, bool ccm = false, bool derivePerBlock = true)
+        : key(std::move(k)), useCcm(ccm), derivePerBlockKey(derivePerBlock) {}
+    ZfsCryptoKey(const ZfsCryptoKey&) = default;
+    ZfsCryptoKey& operator=(const ZfsCryptoKey&) = default;
+    ZfsCryptoKey(ZfsCryptoKey&& other) noexcept
+        : key(std::move(other.key)), hmacKey(std::move(other.hmacKey)),
+          useCcm(other.useCcm), derivePerBlockKey(other.derivePerBlockKey) {
+        other.useCcm = false;
+        other.derivePerBlockKey = true;
+    }
+    ZfsCryptoKey& operator=(ZfsCryptoKey&& other) noexcept {
+        if (this != &other) {
+            scrub();
+            key = std::move(other.key);
+            hmacKey = std::move(other.hmacKey);
+            useCcm = other.useCcm;
+            derivePerBlockKey = other.derivePerBlockKey;
+            other.useCcm = false;
+            other.derivePerBlockKey = true;
+        }
+        return *this;
+    }
+    ~ZfsCryptoKey() { scrub(); }
+
+    void scrub() {
+        if (!key.empty()) {
+            volatile uint8_t* p = key.data();
+            for (size_t i = 0; i < key.size(); ++i) p[i] = 0;
+            key.clear();
+        }
+        if (!hmacKey.empty()) {
+            volatile uint8_t* p = hmacKey.data();
+            for (size_t i = 0; i < hmacKey.size(); ++i) p[i] = 0;
+            hmacKey.clear();
+        }
+    }
 };
 
+// Parsed MOS dsl_crypto_key ZAP object metadata.
+struct DslCryptoKeyInfo {
+    bool valid = false;
+    uint64_t cryptoObj = 0;
+    uint64_t cryptSuite = kCryptAes256Gcm; // DSL_CRYPTO_KEY_CRYPT (3..8)
+    uint64_t iterations = 350000;         // DSL_CRYPTO_KEY_ITERS / pbkdf2iters
+    uint8_t salt[8]{};                    // DSL_CRYPTO_KEY_SALT / pbkdf2salt
+    bool hasSalt = false;
+    uint8_t iv[12]{};                     // DSL_CRYPTO_KEY_IV
+    uint8_t mac[16]{};                    // DSL_CRYPTO_KEY_MAC
+    std::vector<uint8_t> wrappedMasterKey; // DSL_CRYPTO_KEY_MASTER_KEY(_1)
+    std::vector<uint8_t> wrappedHmacKey;   // DSL_CRYPTO_KEY_HMAC_KEY(_1)
+};
+
+// Pure-C++ FIPS 180-4 SHA-512, RFC 2104 HMAC-SHA512, and RFC 5869 HKDF-SHA512.
+bool sha512(const uint8_t* data, size_t len, uint8_t digestOut[64]);
+bool hmacSha512(const uint8_t* key, size_t keyLen,
+                const uint8_t* msg, size_t msgLen, uint8_t macOut[64]);
+bool hkdfSha512(const uint8_t* ikm, size_t ikmLen,
+                const uint8_t* salt, size_t saltLen,
+                const uint8_t* info, size_t infoLen,
+                uint8_t* okmOut, size_t okmLen);
+
 // Derive an OpenZFS dataset wrapping key from passphrase + 8-byte salt + iterations
-// using PBKDF2-HMAC-SHA1 (matches OpenZFS libzfs_crypto.c).
+// using PBKDF2-HMAC-SHA256.
 bool deriveZfsPassphraseKey(const std::string& passphrase, const uint8_t salt[8],
                             uint32_t iterations, size_t keyBytes,
                             std::vector<uint8_t>& keyOut);
 
+// Unwrap a MOS dsl_crypto_key (wrappedMasterKey + wrappedHmacKey) using passphrase
+// (PBKDF2-HMAC-SHA256) or raw hex wrapping key via AES-GCM or AES-CCM. Fails closed on MAC mismatch.
+bool unwrapDslCryptoKey(const DslCryptoKeyInfo& dslKey, const std::string& secret,
+                        ZfsCryptoKey& keyOut);
+
 // Parse a user-supplied ZFS unlock secret into a ZfsCryptoKey:
-// accepts raw hex key (32/48/64 hex chars, optional "ccm:" prefix for AES-CCM)
-// or derives a 256-bit key from a passphrase using PBKDF2-HMAC-SHA1 (default
+// accepts raw hex key (32/48/64 hex chars, optional "ccm:"/"gcm:" prefix)
+// or derives a 256-bit key from a passphrase using PBKDF2-HMAC-SHA256 (default
 // 350000 iters, or custom "iters=N:passphrase").
 bool parseZfsSecretToKey(const std::string& secret, const uint8_t salt[8],
                          ZfsCryptoKey& out);
 
 // Probe whether a ZFS pool/dataset at [partStart, partStart+partSize) uses
-// OpenZFS native encryption (BP_IS_ENCRYPTED or org.zfsonlinux:encryption feature).
+// OpenZFS native encryption (BP_IS_ENCRYPTED, dsl_dir crypto_key_obj, or encryption feature).
 bool isZfsDatasetEncrypted(DiskReader& reader, uint64_t partStart, uint64_t partSize);
 
-// Decrypt & authenticate one OpenZFS native-encrypted block (AES-128/192/256 GCM or CCM)
-// using the blkptr's 12-byte IV (blk_dva[2]) and 16-byte MAC (cksum[2..3]).
+// Encode OpenZFS encryption parameters (salt, 96-bit IV, 128-bit MAC) into a raw 128-byte blkptr_t.
+// useDva2Layout=false writes standard OpenZFS zc_word[0]/zc_word[1]/BP_SET_IV2/zc_word[2..3];
+// useDva2Layout=true writes dva[2] low64=salt, dva[2] hi32 + blk_pad[0]=iv, zc_word[2..3]=mac.
+void encodeEncryptedBlkptrCryptoParams(uint8_t raw[128], const uint8_t salt[8],
+                                       const uint8_t iv[12], const uint8_t mac[16],
+                                       bool useDva2Layout = false);
+
+// Decrypt & authenticate one OpenZFS native-encrypted block (AES-128/192/256 GCM or CCM).
+// Derives per-block key via HKDF-SHA512(key.key, bp.cryptSalt, "ZFS encryption key") when
+// key.derivePerBlockKey is true, and verifies 16-byte MAC in bp.cryptMac with optional AAD.
 bool zfsDecryptBlock(const Blkptr& bp, const ZfsCryptoKey& key,
                      const uint8_t* cipher, size_t cipherLen,
-                     std::vector<uint8_t>& plainOut);
+                     std::vector<uint8_t>& plainOut,
+                     const uint8_t* aad = nullptr, size_t aadLen = 0);
+
+// Encrypt & authenticate one OpenZFS DMU_OT_DNODE block with AAD over unencrypted dnode
+// headers/blkptrs/spill-ptrs and AEAD encryption over encrypted dnode bonus buffers.
+bool zfsEncryptDnodeBlock(const Blkptr& bp, const ZfsCryptoKey& key,
+                          const uint8_t* plainBlock, size_t blockLen,
+                          std::vector<uint8_t>& cipherOut, uint8_t macOut[16]);
+
+// Decrypt & authenticate one OpenZFS DMU_OT_DNODE block verifying AAD over all unencrypted
+// dnode headers/blkptrs/spill-ptrs and decrypting encrypted bonus buffers.
+bool zfsDecryptDnodeBlock(const Blkptr& bp, const ZfsCryptoKey& key,
+                          const uint8_t* rawBlock, size_t blockLen,
+                          std::vector<uint8_t>& plainOut);
 
 void decodeBlkptr(const uint8_t raw[128], Blkptr& out);
 
@@ -158,10 +264,12 @@ bool lzjbDecompress(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen
 // Fletcher4 over little-endian 64-bit words (ZFS on-disk form).
 void fletcher4(const uint8_t* data, size_t len, uint64_t out[4]);
 
-// ZAP directory entry: name -> value (usually object id).
+// ZAP directory/attribute entry: name -> uint64 value + optional full raw byte array.
 struct ZapEntry {
     std::string name;
     uint64_t value = 0; // first uint64 of the value
+    std::vector<uint8_t> rawValue; // full raw bytes for fat-ZAP arrays (e.g. dsl_crypto_key)
+    uint8_t intLen = 8;
 };
 
 class ZfsVolume; // fwd — the readable object graph
@@ -179,6 +287,7 @@ struct ZfsNode {
     int64_t crtimeSec = 0;
     bool isDir = false;
     bool deleted = false;
+    bool encrypted = false;
     struct Run {
         uint64_t vdevId = 0;     // top-level vdev id (0 for single-vdev)
         uint64_t physByte = 0;   // vdev-relative (or linear pool) byte offset of the block
@@ -188,6 +297,7 @@ struct ZfsNode {
         uint8_t codec = 0;       // Compress values; 3=lzjb 4=lz4 supported
     };
     std::vector<Run> runs;
+    std::vector<uint8_t> decryptedData; // Authenticated plaintext bytes for encrypted files (<= 64 MiB)
     bool unsupportedCodec = false;
     bool checksumBad = false;
 };
@@ -212,14 +322,47 @@ ZfsWalkResult walkZfsMultiVdev(const std::vector<ZfsVdevSource>& vdevs,
                                uint64_t primaryPartSize,
                                const ZfsCryptoKey* cryptoKey = nullptr);
 
+// Multi-vdev native-encrypted ZFS pool walk using a passphrase or hex wrapping key:
+// reads MOS dsl_crypto_key ZAP object, unwraps (masterKey, hmacKey), and decrypts all blocks.
+ZfsWalkResult walkZfsMultiVdevWithSecret(const std::vector<ZfsVdevSource>& vdevs,
+                                         uint64_t primaryPartSize,
+                                         const std::string& secret);
+
 // Walk the best TXG plus older surviving TXG uberblocks; nodes that only
 // exist in an older transaction are emitted with deleted=true.
 ZfsWalkResult walkZfsWithHistory(DiskReader& reader, uint64_t partStart, uint64_t partSize);
 
 // Decompress one physical block image into `out` (resized to outLogical).
-// codec: 2=lzjb, 3=lz4. Exposed for the recovery-time run reader.
+// codec: 3=lzjb, 15=lz4, 5..13=gzip, 14=zle, 16=zstd. Exposed for the recovery-time run reader.
 bool zfsInflateBlock(uint8_t codec, const uint8_t* in, size_t inSize,
                      std::vector<uint8_t>& out, size_t outLogical);
+
+// On-demand streaming decrypted volume for an encrypted ZFS file: maps logical
+// offsets to authenticated, decrypted, decompressed ZFS blocks without buffering
+// the whole file in RAM. Scrubs its ZfsCryptoKey in destructor.
+class ZfsDecryptedVolume final : public VirtualVolume {
+public:
+    struct BlockMapEntry {
+        uint64_t fileOffset = 0;
+        Blkptr bp;
+    };
+
+    ZfsDecryptedVolume(std::vector<ZfsVdevSource> vdevs,
+                       ZfsCryptoKey key,
+                       std::vector<BlockMapEntry> blocks,
+                       uint64_t fileSize);
+    ~ZfsDecryptedVolume() override;
+
+    std::vector<uint8_t> read(size_t offset, size_t length) const override;
+    uint64_t capacity() const override { return fileSize_; }
+    std::string resumeKey() const override { return "zfs-decrypted"; }
+
+private:
+    std::vector<ZfsVdevSource> vdevs_;
+    ZfsCryptoKey key_;
+    std::vector<BlockMapEntry> blocks_;
+    uint64_t fileSize_ = 0;
+};
 
 // ---- RAID-Z ---------------------------------------------------------------
 

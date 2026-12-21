@@ -11,6 +11,21 @@ namespace apfs {
 
 namespace {
 
+void scrubMem(void* p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) vp[i] = 0;
+}
+
+struct ScopedScrub {
+    void* ptr;
+    size_t len;
+    ScopedScrub(void* p, size_t n) : ptr(p), len(n) {}
+    ~ScopedScrub() { scrubMem(ptr, len); }
+    ScopedScrub(const ScopedScrub&) = delete;
+    ScopedScrub& operator=(const ScopedScrub&) = delete;
+};
+
 uint16_t le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
@@ -27,13 +42,15 @@ void xtsTweakFromSector(uint64_t sector, uint8_t tweak[16]) {
 void cryptKeybagBlocks(uint8_t* data, size_t size, uint64_t startBlock,
                        uint32_t blockSize, const uint8_t uuid[16], bool encrypt) {
     if (blockSize == 0) blockSize = 4096;
-    uint8_t key32[32];
+    uint8_t key32[32]{};
+    ScopedScrub scrubKey(key32, sizeof(key32));
     std::memcpy(key32, uuid, 16);
     std::memcpy(key32 + 16, uuid, 16);
     // Tweak = 512-byte unit number relative to container start, even on 4k media.
     uint64_t uno = startBlock * (blockSize / 512);
+    uint8_t tweak[16]{};
+    ScopedScrub scrubTweak(tweak, sizeof(tweak));
     for (size_t k = 0; k + 512 <= size; k += 512, ++uno) {
-        uint8_t tweak[16];
         xtsTweakFromSector(uno, tweak);
         crypto::xtsAes128Crypt(key32, tweak, data + k, data + k, 512, encrypt);
     }
@@ -185,7 +202,8 @@ bool decodeVekBlob(const uint8_t* der, size_t len, VekBlob& out) {
 bool unwrapKekWithPassword(const std::string& password, const KekBlob& blob,
                            uint8_t kekOut[32], size_t& kekLenOut) {
     if (blob.iterations == 0 || blob.iterations > 100000000) return false;
-    uint8_t dk[32];
+    uint8_t dk[32]{};
+    ScopedScrub scrubDk(dk, sizeof(dk));
     crypto::pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(password.data()), password.size(),
                              blob.salt, sizeof(blob.salt), static_cast<uint32_t>(blob.iterations),
                              dk, sizeof(dk));
@@ -198,8 +216,11 @@ bool unwrapKekWithPassword(const std::string& password, const KekBlob& blob,
         // Password change after CoreStorage migration can leave a 256-bit wrap
         // under a 128-bit-keyed KEK — retry with the other width before failing.
         if (!crypto::aesKwpUnwrap(dk, keyBytes == 16 ? 32 : 16, blob.wrappedKek.data(),
-                                  blob.wrappedKek.size(), kekOut, 32, &outLen))
+                                  blob.wrappedKek.size(), kekOut, 32, &outLen)) {
+            scrubMem(kekOut, 32);
+            kekLenOut = 0;
             return false;
+        }
     }
     // A migrated KEK can be zero-padded to 32 bytes; trim the zero tail.
     if (outLen == 32) {
@@ -209,33 +230,45 @@ bool unwrapKekWithPassword(const std::string& password, const KekBlob& blob,
         }
         if (tailZero) outLen = 16;
     }
+    if (outLen != 16 && outLen != 32) {
+        scrubMem(kekOut, 32);
+        kekLenOut = 0;
+        return false;
+    }
     kekLenOut = outLen;
-    return outLen == 16 || outLen == 32;
+    return true;
 }
 
 bool unwrapVek(const VekBlob& blob, const uint8_t* kek, size_t kekLen, uint8_t vekOut[32]) {
-    std::memset(vekOut, 0, 32);
+    scrubMem(vekOut, 32);
     const bool cs = (blob.flags & 0x2) != 0;
     size_t outLen = 0;
     if (cs) {
         // CoreStorage 128-bit VEK: wrap key is the first 16 bytes of the KEK.
         const size_t useLen = kekLen >= 16 ? 16 : kekLen;
         if (!crypto::aesKwpUnwrap(kek, useLen, blob.wrappedVek.data(), blob.wrappedVek.size(),
-                                  vekOut, 32, &outLen) || outLen != 16)
+                                  vekOut, 32, &outLen) || outLen != 16) {
+            scrubMem(vekOut, 32);
             return false;
+        }
         // Extend to the 256-bit XTS key: SHA256(vek || uuid), first 16 bytes.
-        uint8_t buf[32];
+        uint8_t buf[32]{};
+        ScopedScrub scrubBuf(buf, sizeof(buf));
         std::memcpy(buf, vekOut, 16);
         std::memcpy(buf + 16, blob.uuid, 16);
-        uint8_t hash[32];
+        uint8_t hash[32]{};
+        ScopedScrub scrubHash(hash, sizeof(hash));
         crypto::sha256(buf, sizeof(buf), hash);
         std::memcpy(vekOut + 16, hash, 16);
         return true;
     }
     if (!crypto::aesKwpUnwrap(kek, kekLen, blob.wrappedVek.data(), blob.wrappedVek.size(),
-                              vekOut, 32, &outLen))
+                              vekOut, 32, &outLen) ||
+        (outLen != 16 && outLen != 32)) {
+        scrubMem(vekOut, 32);
         return false;
-    return outLen == 16 || outLen == 32;
+    }
+    return true;
 }
 
 namespace {

@@ -130,21 +130,24 @@ const VmfsDialectOffsets* dialectForVmfs5() { return &kVmfs5Dialect; }
 const VmfsDialectOffsets* dialectForVmfs6() { return &kVmfs6Dialect; }
 
 // ---- block-ID bitfield helpers ------------------------------------------------
+// VMFS-5 stores 32-bit block IDs; VMFS-6 stores 64-bit block IDs in FD blocks[]
+// and pointer blocks. Widening the helpers to uint64_t preserves exact VMFS-5
+// bit masks while supporting >2^26 FB/LFB items on VMFS-6 datastores.
 
-inline uint32_t blkType(uint32_t id) { return id & 0x7; }
-inline uint32_t fbItem(uint32_t id) { return (id & 0xFFFFFFC0u) >> 6; }
-inline uint32_t fbFlags(uint32_t id) { return (id & 0x38u) >> 3; }
-inline bool fbTbz(uint32_t id) { return (fbFlags(id) & 4u) != 0; }
-inline uint32_t fbBuild(uint32_t item) { return (item << 6) | kBlkFb; }
+inline uint32_t blkType(uint64_t id) { return static_cast<uint32_t>(id & 0x7ull); }
+inline uint64_t fbItem(uint64_t id) { return id >> 6; }
+inline uint32_t fbFlags(uint64_t id) { return static_cast<uint32_t>((id & 0x38ull) >> 3); }
+inline bool fbTbz(uint64_t id) { return (fbFlags(id) & 4u) != 0; }
+inline uint64_t fbBuild(uint64_t item) { return (item << 6) | kBlkFb; }
 
-inline uint32_t sbEntry(uint32_t id) { return (id & 0x0FFFFFC0u) >> 6; }
-inline uint32_t sbItem(uint32_t id) {
-    return ((id & 0xF0000000u) >> 28) | (((id & 0x18u) >> 3) << 4);
+inline uint32_t sbEntry(uint64_t id) { return static_cast<uint32_t>((id & 0x0FFFFFC0ull) >> 6); }
+inline uint32_t sbItem(uint64_t id) {
+    return static_cast<uint32_t>(((id & 0xF0000000ull) >> 28) | (((id & 0x18ull) >> 3) << 4));
 }
-inline uint32_t pbEntry(uint32_t id) { return (id & 0x0FFFFFC0u) >> 6; }
-inline uint32_t pbItem(uint32_t id) { return (id & 0xF0000000u) >> 28; }
-inline uint32_t fdEntry(uint32_t id) { return (id & 0x003FFFC0u) >> 6; }
-inline uint32_t fdItem(uint32_t id) { return (id & 0xFFC00000u) >> 22; }
+inline uint32_t pbEntry(uint64_t id) { return static_cast<uint32_t>((id & 0x0FFFFFC0ull) >> 6); }
+inline uint32_t pbItem(uint64_t id) { return static_cast<uint32_t>((id & 0xF0000000ull) >> 28); }
+inline uint32_t fdEntry(uint64_t id) { return static_cast<uint32_t>((id & 0x003FFFC0ull) >> 6); }
+inline uint32_t fdItem(uint64_t id) { return static_cast<uint32_t>((id & 0xFFC00000ull) >> 22); }
 inline uint32_t fdBuild(uint32_t entry, uint32_t item) {
     return ((entry << 6) & 0x003FFFC0u) | ((item << 22) & 0xFFC00000u) | kBlkFd;
 }
@@ -170,7 +173,7 @@ struct Inode {
     uint64_t blkCount = 0;
     int64_t mtime = 0;
     uint32_t zla = 0;
-    std::array<uint32_t, 256> blocks{};
+    std::array<uint64_t, 256> blocks{};
     std::vector<uint8_t> inlineContent;
     uint64_t fdcLogicalPos = 0;
 };
@@ -235,7 +238,7 @@ struct RunFilter {
 };
 
 struct PbCache {
-    uint32_t id = 0;
+    uint64_t id = 0;
     bool loaded = false;
     std::vector<uint8_t> data;
 };
@@ -256,9 +259,17 @@ bool decodeInode(const uint8_t* buf, size_t len, const VmfsDialectOffsets& d, In
     if (out.zla == d.inlineZla) {
         const uint64_t n64 = std::min<uint64_t>(out.size, d.fdSize - d.fdContentOff);
         out.inlineContent.assign(buf + d.fdContentOff, buf + d.fdContentOff + static_cast<size_t>(n64));
+    } else if (d.isVmfs6) {
+        for (uint32_t i = 0; i < d.fdBlockCount; ++i) {
+            const size_t off = static_cast<size_t>(d.fdBlockArrayOff) + static_cast<size_t>(i) * 8u;
+            if (off + 8u > len) break;
+            out.blocks[i] = Le64(buf + off);
+        }
     } else {
         for (uint32_t i = 0; i < d.fdBlockCount; ++i) {
-            out.blocks[i] = Le32(buf + d.fdBlockArrayOff + i * 4);
+            const size_t off = static_cast<size_t>(d.fdBlockArrayOff) + static_cast<size_t>(i) * 4u;
+            if (off + 4u > len) break;
+            out.blocks[i] = Le32(buf + off);
         }
     }
     return true;
@@ -278,9 +289,16 @@ bool systemMetaName(const std::string& n) {
 
 void appendRun(std::vector<std::pair<uint64_t, uint64_t>>& out, uint64_t off, uint64_t len) {
     if (len == 0) return;
-    if (!out.empty() && out.back().first + out.back().second == off) {
-        out.back().second += len;
-        return;
+    if (!out.empty()) {
+        if (off == UINT64_MAX && out.back().first == UINT64_MAX) {
+            out.back().second += len;
+            return;
+        }
+        if (off != UINT64_MAX && out.back().first != UINT64_MAX &&
+            out.back().first + out.back().second == off) {
+            out.back().second += len;
+            return;
+        }
     }
     out.emplace_back(off, len);
 }
@@ -386,7 +404,7 @@ struct VmfsParser::Impl {
 
     uint64_t lfbSize() const { return kVmfs6LfbSize; }
 
-    bool blockIdAt(const Inode& inode, uint64_t pos, uint32_t& id, int depth,
+    bool blockIdAt(const Inode& inode, uint64_t pos, uint64_t& id, int depth,
                    PbCache& cache, const RunFilter* filter, bool applyFilter) {
         id = 0;
         if (depth > kMaxResolveDepth || inode.blkSize == 0) return false;
@@ -394,7 +412,7 @@ struct VmfsParser::Impl {
         if (blkIndex64 > UINT32_MAX) return false;
         const uint32_t blkIndex = static_cast<uint32_t>(blkIndex64);
         const uint32_t ztype = zlaType(inode.zla);
-        if (ztype == kBlkFb || ztype == kBlkSb) {
+        if (ztype == kBlkFb || ztype == kBlkSb || (dialect->isVmfs6 && ztype == kBlkLfb)) {
             if (blkIndex >= dialect->fdBlockCount) return false;
             id = inode.blocks[blkIndex];
             return true;
@@ -404,12 +422,13 @@ struct VmfsParser::Impl {
             return true;
         }
         if (ztype != kBlkPb) return false;
-        if (!pbc.valid || pbc.header.dataSize < 4 || (pbc.header.dataSize % 4) != 0) return false;
-        const uint32_t ptrsPerPb = pbc.header.dataSize / 4;
+        const uint32_t ptrBytes = dialect->isVmfs6 ? 8u : 4u;
+        if (!pbc.valid || pbc.header.dataSize < ptrBytes || (pbc.header.dataSize % ptrBytes) != 0) return false;
+        const uint32_t ptrsPerPb = pbc.header.dataSize / ptrBytes;
         const uint32_t pbIndex = blkIndex / ptrsPerPb;
         const uint32_t subIndex = blkIndex % ptrsPerPb;
         if (pbIndex >= dialect->fdBlockCount) return false;
-        const uint32_t pbId = inode.blocks[pbIndex];
+        const uint64_t pbId = inode.blocks[pbIndex];
         if (pbId == 0) return true; // sparse pointer-block slot
         if (blkType(pbId) != kBlkPb) return false;
 
@@ -437,7 +456,9 @@ struct VmfsParser::Impl {
             cache.id = pbId;
             cache.loaded = true;
         }
-        id = Le32(cache.data.data() + static_cast<size_t>(subIndex) * 4);
+        id = dialect->isVmfs6
+                 ? Le64(cache.data.data() + static_cast<size_t>(subIndex) * 8u)
+                 : static_cast<uint64_t>(Le32(cache.data.data() + static_cast<size_t>(subIndex) * 4u));
         return true;
     }
 
@@ -459,7 +480,7 @@ struct VmfsParser::Impl {
             if (inode.blkSize == 0) return false;
             const uint64_t inBlock = cur % inode.blkSize;
             const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(inode.blkSize - inBlock, len - done));
-            uint32_t id = 0;
+            uint64_t id = 0;
             if (!blockIdAt(inode, cur, id, depth, cache, nullptr, false)) return false;
             const uint32_t type = fbTbz(id) ? kBlkNone : blkType(id);
             if (type == kBlkNone) {
@@ -657,7 +678,8 @@ struct VmfsParser::Impl {
 
         if (!loadBitmapFile(fbbId, kBitmapMagicFbb, fbb)) return false;
         if (!loadBitmapFile(pbcId, kBitmapMagicPbc, pbc)) return false;
-        if ((pbc.header.dataSize % 4) != 0) return false;
+        const uint32_t ptrBytes = dialect->isVmfs6 ? 8u : 4u;
+        if ((pbc.header.dataSize % ptrBytes) != 0) return false;
         if (!loadBitmapFile(sbcId, kBitmapMagicSbc, sbc)) return false;
         if (sbc.header.dataSize != subblockSize) return false;
 
@@ -677,28 +699,24 @@ struct VmfsParser::Impl {
             const uint64_t cur = pos + done;
             if (inode.blkSize == 0) return false;
             const uint64_t inBlock = cur % inode.blkSize;
-            const uint64_t chunk64 = std::min<uint64_t>(inode.blkSize - inBlock, len - done);
-            if (chunk64 > UINT32_MAX) return false;
-            const uint32_t chunk = static_cast<uint32_t>(chunk64);
-            uint32_t id = 0;
+            const uint64_t chunk = std::min<uint64_t>(inode.blkSize - inBlock, len - done);
+            uint64_t id = 0;
             if (!blockIdAt(inode, cur, id, depth, cache, filter, applyFilter)) return false;
             const uint32_t type = fbTbz(id) ? kBlkNone : blkType(id);
             if (type == kBlkNone) {
                 // Preserve sparse / TBZ (To-Be-Zeroed) blocks in thin VMDKs so later runs do not shift.
-                if (!out.empty() && out.back().first == UINT64_MAX) {
-                    out.back().second += chunk;
-                } else {
-                    out.emplace_back(UINT64_MAX, chunk);
-                }
+                appendRun(out, UINT64_MAX, chunk);
                 done += chunk;
                 continue;
             }
-            if (type == kBlkFb) {
-                const uint32_t item = fbItem(id);
+            if (type == kBlkFb || (dialect->isVmfs6 && type == kBlkLfb)) {
+                const bool isLfb = (type == kBlkLfb);
+                const uint64_t unitBlk = isLfb ? lfbSize() : blockSize;
+                const uint64_t item = fbItem(id);
                 bool skip = false;
                 if (applyFilter && filter && filter->stats) {
                     ++filter->stats->dataTotal;
-                    if (filter->fbb) {
+                    if (!isLfb && filter->fbb) {
                         if (filter->fbb->freeAt(item)) ++filter->stats->dataFree;
                         else {
                             ++filter->stats->dataReused;
@@ -709,11 +727,11 @@ struct VmfsParser::Impl {
                     }
                 }
                 if (!skip) {
-                    if (mulOverflows(item, blockSize) || addOverflows(dataOffset, item * blockSize) ||
-                        addOverflows(dataOffset + item * blockSize, inBlock)) {
+                    if (mulOverflows(item, unitBlk) || addOverflows(dataOffset, item * unitBlk) ||
+                        addOverflows(dataOffset + item * unitBlk, inBlock)) {
                         return false;
                     }
-                    appendRun(out, dataOffset + item * blockSize + inBlock, chunk);
+                    appendRun(out, dataOffset + item * unitBlk + inBlock, chunk);
                 }
             } else if (type == kBlkSb) {
                 if (!sbc.valid) return false;

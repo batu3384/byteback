@@ -16,12 +16,13 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace byteback {
 namespace {
 
-// ---- big-endian field readers ----------------------------------------------
+// ---- big-endian & little-endian field readers -------------------------------
 
 inline uint16_t Be16(const uint8_t* p) {
     return static_cast<uint16_t>((p[0] << 8) | p[1]);
@@ -32,6 +33,16 @@ inline uint32_t Be32(const uint8_t* p) {
 }
 inline uint64_t Be64(const uint8_t* p) {
     return (static_cast<uint64_t>(Be32(p)) << 32) | Be32(p + 4);
+}
+inline uint16_t Le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+inline uint32_t Le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint64_t Le64(const uint8_t* p) {
+    return static_cast<uint64_t>(Le32(p)) | (static_cast<uint64_t>(Le32(p + 4)) << 32);
 }
 inline bool IsPow2(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
 inline uint8_t Log2Exact(uint64_t v) { uint8_t l = 0; while ((v >>= 1) != 0) ++l; return l; }
@@ -75,12 +86,22 @@ constexpr uint16_t kModeDir = 0x4000;
 constexpr uint16_t kModeReg = 0x8000;
 
 // struct xfs_dsb field offsets (BE): sb_magicnum@0, sb_blocksize@4, sb_dblocks@8,
-// sb_rootino@56, sb_agblocks@84, sb_agcount@88, sb_versionnum@100, sb_inodesize@104,
-// sb_blocklog@120, sb_sectlog@121, sb_inodelog@122, sb_inopblog@123, sb_agblklog@124,
-// sb_dirblklog@192.
+// sb_logstart@48, sb_rootino@56, sb_agblocks@84, sb_agcount@88, sb_logblocks@96,
+// sb_versionnum@100, sb_inodesize@104, sb_blocklog@120, sb_sectlog@121,
+// sb_inodelog@122, sb_inopblog@123, sb_agblklog@124, sb_dirblklog@192.
+constexpr size_t kSbLogstartOff = 48;
+constexpr size_t kSbLogblocksOff = 96;
 constexpr size_t kSbDirblklogOff = 192;
 constexpr uint16_t kSbVersionNumBits = 0x000F;   // XFS_SB_VERSION_NUMBITS
 constexpr uint16_t kSbVersionDirV2Bit = 0x2000;  // XFS_SB_VERSION_DIRV2BIT
+
+// XFS internal journal (xlog) constants (linux/fs/xfs/libxfs/xfs_log_format.h).
+constexpr uint32_t kXlogHeaderMagic = 0xFEEDBABEu;
+constexpr uint16_t kXfsLiInode = 0x123Bu;
+constexpr uint32_t kXfsIlogCore = 0x001u;
+constexpr uint32_t kXfsIlogDext = 0x004u;
+constexpr uint32_t kXfsIlogDbroot = 0x008u;
+constexpr uint64_t kMaxXlogScanBytes = 16ull << 20;
 
 // struct xfs_dinode offsets (BE): di_magic@0, di_mode@2, di_version@4, di_format@5,
 // di_size@56, di_nextents@76, di_forkoff@82. Data fork: offsetof(xfs_dinode, di_crc)=100
@@ -106,6 +127,73 @@ struct DirEntryRef {
     std::string name;
     uint64_t ino = 0;
 };
+
+struct SlackCandidate {
+    std::string parentPath;
+    std::string name;
+    uint64_t ino = 0;
+};
+
+bool ValidInodeNumber(const XfsSuperblock& sb, uint64_t ino) {
+    if (ino == 0) return false;
+    const uint32_t aginoBits = static_cast<uint32_t>(sb.agblklog) + static_cast<uint32_t>(sb.inopblog);
+    if (aginoBits == 0 || aginoBits >= 64 || sb.agcount == 0 || sb.agblocks == 0) return false;
+    const uint64_t agno = ino >> aginoBits;
+    if (agno >= sb.agcount) return false;
+    const uint64_t agino = ino & ((1ull << aginoBits) - 1);
+    const uint64_t agbno = agino >> sb.inopblog;
+    return agbno < sb.agblocks;
+}
+
+inline bool FsbToByteOffset(const XfsSuperblock& sb, uint64_t fsb, uint64_t& outBytes);
+
+// Convert sorted XFS extents into partition-relative byte runs, preserving
+// sparse holes (e.startoff > logicalBlock) and preallocated unwritten extents
+// (e.unwritten != 0) as UINT64_MAX sparse sentinel runs.
+void BuildRunsFromExtents(const XfsSuperblock& sb, std::vector<Extent>& exts,
+                          std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+    runs.clear();
+    if (sb.blocksize == 0 || exts.empty()) return;
+    std::sort(exts.begin(), exts.end(),
+              [](const Extent& a, const Extent& b) { return a.startoff < b.startoff; });
+
+    auto pushSparse = [&](uint64_t bytes) {
+        if (bytes == 0) return;
+        if (!runs.empty() && runs.back().first == UINT64_MAX) {
+            runs.back().second += bytes;
+        } else {
+            runs.emplace_back(UINT64_MAX, bytes);
+        }
+    };
+
+    uint64_t logicalBlock = 0;
+    for (const Extent& e : exts) {
+        if (e.count == 0) continue;
+        if (e.startoff > logicalBlock) {
+            const uint64_t holeBlocks = e.startoff - logicalBlock;
+            if (holeBlocks <= UINT64_MAX / sb.blocksize) {
+                pushSparse(holeBlocks * sb.blocksize);
+            }
+            logicalBlock = e.startoff;
+        }
+        const uint64_t extBytes = (e.count <= UINT64_MAX / sb.blocksize)
+                                      ? (e.count * sb.blocksize)
+                                      : 0;
+        if (e.unwritten) {
+            pushSparse(extBytes);
+            logicalBlock = std::max<uint64_t>(logicalBlock, e.startoff + e.count);
+            continue;
+        }
+        uint64_t byteOff = 0;
+        if (!FsbToByteOffset(sb, e.startblock, byteOff)) {
+            pushSparse(extBytes);
+            logicalBlock = std::max<uint64_t>(logicalBlock, e.startoff + e.count);
+            continue;
+        }
+        runs.emplace_back(byteOff, extBytes);
+        logicalBlock = std::max<uint64_t>(logicalBlock, e.startoff + e.count);
+    }
+}
 
 // Decoded xfs_dinode core + data fork window.
 struct InodeView {
@@ -205,6 +293,7 @@ struct WalkCtx {
     bool dirUnread = false;       // a dir data block failed/padded; not an empty listing
     bool inodeUnread = false;     // an inode body failed/padded; not a missing file
     bool bmapUnread = false;      // a bmap btree block failed/padded; not empty extents
+    std::vector<SlackCandidate> slackCandidates;
 };
 
 // ---- B+tree data fork (format 3) --------------------------------------------
@@ -305,6 +394,32 @@ bool ValidName(const uint8_t* p, size_t n) {
     return true;
 }
 
+// Strict printable UTF-8 filename validator for slack carving inside 0xFFFF
+// unused directory regions so random binary residue is rejected.
+bool ValidUtf8PrintableName(const uint8_t* p, size_t n) {
+    if (n == 0 || n > 255) return false;
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c = p[i];
+        if (c < 0x20 || c == 0x7F || c == '/') return false;
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        if (c >= 0xC2 && c <= 0xDF) need = 1;
+        else if (c >= 0xE0 && c <= 0xEF) need = 2;
+        else if (c >= 0xF0 && c <= 0xF4) need = 3;
+        else return false;
+        if (i + need >= n) return false;
+        for (size_t k = 1; k <= need; ++k) {
+            if ((p[i + k] & 0xC0u) != 0x80u) return false;
+        }
+        i += 1 + need;
+    }
+    return true;
+}
+
 // Shortform dir (xfs_dinode format LOCAL): xfs_dir2_sf_hdr {count u8, i8count u8,
 // parent BE64-or-BE32 (10-byte hdr when i8count>0, else 6)}; entries are byte-packed:
 // namelen u8, offset BE16, name, [filetype u8 on v5], ino BE64/BE32 after the name
@@ -342,8 +457,8 @@ void CollectSfEntries(const WalkCtx& ctx, const uint8_t* fork, size_t forkLen, u
 // [+1 dir3]+2)). Freed regions start with freetag 0xFFFF + length BE16.
 // blockDir (XD2B/XDB3) blocks additionally end with the xfs_dir2_leaf_entry table
 // plus xfs_dir2_block_tail {count BE32, stale BE32} in the last 8 bytes.
-void ParseDirBlock(const uint8_t* b, uint32_t len, bool blockDir, bool dir3,
-                   std::vector<DirEntryRef>* out) {
+void ParseDirBlock(const XfsSuperblock& sb, const uint8_t* b, uint32_t len, bool blockDir, bool dir3,
+                   std::vector<DirEntryRef>* out, std::vector<DirEntryRef>* slackOut) {
     uint32_t dataEnd = len;
     if (blockDir) {
         if (len < 8) return;
@@ -359,6 +474,45 @@ void ParseDirBlock(const uint8_t* b, uint32_t len, bool blockDir, bool dir3,
         if (Be16(b + pos) == kDirDataFreeTag) { // xfs_dir2_data_unused
             const uint16_t flen = Be16(b + pos + 2);
             if (flen < 8 || pos + flen > dataEnd) break;
+            if (slackOut && flen >= 16) {
+                const uint32_t freeEnd = pos + flen;
+                uint32_t scanStart = pos + 4;
+                // Case 1: single deleted entry at `pos` where XFS overwrote only
+                // bytes 0..3 with {0xFFFF, flen}, leaving low 32 bits of ino @+4,
+                // namelen @+8, and name @+9 intact.
+                {
+                    const uint64_t ino32 = Be32(b + pos + 4);
+                    const uint8_t nlen = b[pos + 8];
+                    const size_t entsize = Round8(9 + nlen + (dir3 ? 1u : 0u) + 2u);
+                    if (nlen > 0 && entsize <= flen && ValidInodeNumber(sb, ino32) &&
+                        ValidUtf8PrintableName(b + pos + 9, nlen) &&
+                        (!dir3 || b[pos + 9 + nlen] <= 7u)) {
+                        std::string nm(reinterpret_cast<const char*>(b + pos + 9), nlen);
+                        if (nm != "." && nm != "..") {
+                            slackOut->push_back({std::move(nm), ino32});
+                            scanStart = pos + static_cast<uint32_t>(entsize);
+                        }
+                    }
+                }
+                // Case 2: intact deleted xfs_dir2_data_entry records inside the
+                // slack tail of a coalesced 0xFFFF region (full be64 ino @+0).
+                for (uint32_t s = scanStart; s + 16 <= freeEnd;) {
+                    const uint64_t ino = Be64(b + s);
+                    const uint8_t nlen = b[s + 8];
+                    const size_t entsize = Round8(9 + nlen + (dir3 ? 1u : 0u) + 2u);
+                    if (nlen > 0 && s + entsize <= freeEnd && ValidInodeNumber(sb, ino) &&
+                        ValidUtf8PrintableName(b + s + 9, nlen) &&
+                        (!dir3 || b[s + 9 + nlen] <= 7u)) {
+                        std::string nm(reinterpret_cast<const char*>(b + s + 9), nlen);
+                        if (nm != "." && nm != "..") {
+                            slackOut->push_back({std::move(nm), ino});
+                            s += static_cast<uint32_t>(entsize);
+                            continue;
+                        }
+                    }
+                    s += 4;
+                }
+            }
             pos += flen;
             continue;
         }
@@ -379,7 +533,8 @@ void ParseDirBlock(const uint8_t* b, uint32_t len, bool blockDir, bool dir3,
 // 0xd2ff/0x3df1/0x3dff and node 0xfebe/0x3ebe in xfs_da_blkinfo.magic @8, and the
 // XD2F/XDF3 free-index blocks) hold no entries, so skipping them and scanning the
 // data blocks covers block, leaf, node and data dir formats uniformly.
-void CollectDirEntries(WalkCtx& ctx, std::vector<Extent> runs, std::vector<DirEntryRef>* out) {
+void CollectDirEntries(WalkCtx& ctx, std::vector<Extent> runs,
+                       std::vector<DirEntryRef>* out, std::vector<DirEntryRef>* slackOut) {
     std::sort(runs.begin(), runs.end(),
               [](const Extent& a, const Extent& b) { return a.startoff < b.startoff; });
     runs.erase(std::remove_if(runs.begin(), runs.end(),
@@ -407,10 +562,10 @@ void CollectDirEntries(WalkCtx& ctx, std::vector<Extent> runs, std::vector<DirEn
         }
         const uint32_t magic = Be32(buf.data());
         switch (magic) {
-            case kDir2BlockMagic: ParseDirBlock(buf.data(), blkBytes, true, false, out); break;
-            case kDir2DataMagic: ParseDirBlock(buf.data(), blkBytes, false, false, out); break;
-            case kDir3BlockMagic: ParseDirBlock(buf.data(), blkBytes, true, true, out); break;
-            case kDir3DataMagic: ParseDirBlock(buf.data(), blkBytes, false, true, out); break;
+            case kDir2BlockMagic: ParseDirBlock(ctx.sb, buf.data(), blkBytes, true, false, out, slackOut); break;
+            case kDir2DataMagic: ParseDirBlock(ctx.sb, buf.data(), blkBytes, false, false, out, slackOut); break;
+            case kDir3BlockMagic: ParseDirBlock(ctx.sb, buf.data(), blkBytes, true, true, out, slackOut); break;
+            case kDir3DataMagic: ParseDirBlock(ctx.sb, buf.data(), blkBytes, false, true, out, slackOut); break;
             default: break; // leaf/node/free/zero: index or unknown, no entries here
         }
     }
@@ -434,32 +589,55 @@ void WalkInode(WalkCtx& ctx, uint64_t ino, const std::string& path,
 
     std::vector<Extent> exts;
     ExtentsForInode(ctx, v, &exts);
-    std::sort(exts.begin(), exts.end(),
-              [](const Extent& a, const Extent& b) { return a.startoff < b.startoff; });
     std::vector<std::pair<uint64_t, uint64_t>> runs;
-    for (const Extent& e : exts) {
-        if (e.count == 0) continue;
-        uint64_t byteOff = 0;
-        if (!FsbToByteOffset(ctx.sb, e.startblock, byteOff)) continue;
-        runs.emplace_back(byteOff, e.count * ctx.sb.blocksize);
-    }
+    BuildRunsFromExtents(ctx.sb, exts, runs);
 
     const uint16_t fmt = v.mode & 0xF000;
     if (fmt == kModeDir) {
         cb(path.empty() ? "/" : path, ino, v.size, true, runs, confidence, v.mtime);
         if (!ctx.dirOk) return;
         std::vector<DirEntryRef> entries;
+        std::vector<DirEntryRef> slackEntries;
         if (v.format == kFmtLocal) {
             CollectSfEntries(ctx, v.fork, v.forkLen, v.size, &entries);
         } else if (v.format == kFmtExtents || v.format == kFmtBtree) {
-            CollectDirEntries(ctx, std::move(exts), &entries);
+            CollectDirEntries(ctx, std::move(exts), &entries, &slackEntries);
         } // else: unknown dir format, no entries (honest)
+        for (const DirEntryRef& s : slackEntries) {
+            if (ctx.slackCandidates.size() < 65536u) {
+                ctx.slackCandidates.push_back({path, s.name, s.ino});
+            }
+        }
         for (const DirEntryRef& e : entries) {
             WalkInode(ctx, e.ino, path + "/" + e.name, cb, visited, depth + 1);
         }
     } else if (fmt == kModeReg) {
         cb(path, ino, v.size, false, runs, confidence, v.mtime);
     } // symlinks/devices/etc. are out of scope for the file walk
+}
+
+void ResolveSlackCandidates(WalkCtx& ctx, const XfsParser::FileCallback& cb,
+                            std::set<uint64_t>* visited) {
+    for (const SlackCandidate& cand : ctx.slackCandidates) {
+        if (visited->count(cand.ino)) continue; // already live (e.g. renamed)
+        std::vector<uint8_t> raw;
+        if (!ReadInodeAt(*ctx.reader, ctx.partOffset, ctx.sb, cand.ino, &raw)) continue;
+        const InodeView v = DecodeInode(raw);
+        if (!v.ok) continue;
+        const uint16_t fmt = v.mode & 0xF000;
+        const bool isReg = (fmt == kModeReg) || (v.mode == 0 && (v.size > 0 || v.nextents > 0));
+        if (!isReg) continue;
+        std::vector<Extent> exts;
+        ExtentsForInode(ctx, v, &exts);
+        std::vector<std::pair<uint64_t, uint64_t>> runs;
+        BuildRunsFromExtents(ctx.sb, exts, runs);
+        visited->insert(cand.ino);
+        std::string rel = cand.parentPath;
+        if (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+        const std::string outPath = std::string(kXfsUnlinkedPathPrefix) +
+                                    (rel.empty() ? cand.name : (rel + "/" + cand.name));
+        cb(outPath, cand.ino, v.size, false, runs, 50, v.mtime);
+    }
 }
 
 void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint64_t>* visited) {
@@ -498,12 +676,7 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
                         std::vector<Extent> exts;
                         ExtentsForInode(ctx, v, &exts);
                         std::vector<std::pair<uint64_t, uint64_t>> runs;
-                        for (const Extent& e : exts) {
-                            if (e.count == 0) continue;
-                            uint64_t byteOff = 0;
-                            if (!FsbToByteOffset(ctx.sb, e.startblock, byteOff)) continue;
-                            runs.emplace_back(byteOff, e.count * ctx.sb.blocksize);
-                        }
+                        BuildRunsFromExtents(ctx.sb, exts, runs);
                         const std::string name = "inode-" + std::to_string(ino);
                         cb(std::string(kXfsUnlinkedPathPrefix) + name, ino, v.size, false, runs, 48, v.mtime);
                     }
@@ -512,6 +685,178 @@ void WalkUnlinked(WalkCtx& ctx, const XfsParser::FileCallback& cb, std::set<uint
                 agino = next;
             }
         }
+    }
+}
+
+// Bounded non-destructive scan of internal XFS journal (sb_logstart / sb_logblocks).
+// Parses 0xFEEDBABE xlog_rec_header records and XFS_LI_INODE (0x123B) logged inode
+// cores + extent lists to recover deleted files whose on-disk inodes were zeroed.
+void WalkXlog(WalkCtx& ctx, uint64_t logStartFsb, uint32_t logBlocks,
+              const XfsParser::FileCallback& cb, std::set<uint64_t>* visited) {
+    if (logStartFsb == 0 || logBlocks == 0 || ctx.sb.blocksize == 0) return;
+    uint64_t logBaseOff = 0;
+    if (!FsbToByteOffset(ctx.sb, logStartFsb, logBaseOff)) return;
+    const uint64_t diskSize = ctx.reader->getDiskSize();
+    if (ctx.partOffset + logBaseOff >= diskSize) return;
+    const uint64_t avail = diskSize - (ctx.partOffset + logBaseOff);
+    const uint64_t rawLogBytes = static_cast<uint64_t>(logBlocks) * ctx.sb.blocksize;
+    const uint64_t logBytes = std::min<uint64_t>(std::min<uint64_t>(rawLogBytes, avail), kMaxXlogScanBytes);
+    if (logBytes < 1024) return;
+
+    struct LoggedInode {
+        uint64_t size = 0;
+        int64_t mtime = 0;
+        std::vector<Extent> exts;
+    };
+    std::unordered_map<uint64_t, LoggedInode> logged;
+
+    constexpr uint32_t kBbSize = 512;
+    uint8_t hdr[kBbSize]{};
+    uint64_t pos = 0;
+    while (pos + kBbSize <= logBytes) {
+        if (!readComplete(ctx.reader->readBytes(ctx.partOffset + logBaseOff + pos, kBbSize, hdr), kBbSize)) {
+            pos += kBbSize;
+            continue;
+        }
+        if (Be32(hdr) != kXlogHeaderMagic) {
+            pos += kBbSize;
+            continue;
+        }
+        const uint32_t hCycle = Be32(hdr + 4);
+        const uint32_t hVersion = Be32(hdr + 8);
+        const uint32_t hLen = Be32(hdr + 12);
+        if ((hVersion != 1 && hVersion != 2) || hLen == 0 || (hLen % kBbSize) != 0 || hLen > (256u << 10)) {
+            pos += kBbSize;
+            continue;
+        }
+        const uint32_t extraHdrSectors = (hVersion == 2 && hLen > 32768u) ? ((hLen - 1u) / 32768u) : 0u;
+        if (extraHdrSectors > 8u) {
+            pos += kBbSize;
+            continue;
+        }
+        const uint32_t hdrBytes = (1u + extraHdrSectors) * kBbSize;
+        if (pos + hdrBytes + hLen > logBytes) break;
+
+        std::vector<uint8_t> extHdrs(extraHdrSectors * kBbSize, 0);
+        if (extraHdrSectors > 0 &&
+            !readComplete(ctx.reader->readBytes(ctx.partOffset + logBaseOff + pos + kBbSize,
+                                                extraHdrSectors * kBbSize, extHdrs.data()),
+                          extraHdrSectors * kBbSize)) {
+            pos += kBbSize;
+            continue;
+        }
+        std::vector<uint8_t> payload(hLen, 0);
+        if (!readComplete(ctx.reader->readBytes(ctx.partOffset + logBaseOff + pos + hdrBytes,
+                                                hLen, payload.data()),
+                          hLen)) {
+            pos += hdrBytes + hLen;
+            continue;
+        }
+
+        // Restore original first 4 bytes of each 512-byte sector stamped with h_cycle.
+        if (hCycle != 0) {
+            const uint32_t numSectors = hLen / kBbSize;
+            for (uint32_t s = 0; s < numSectors; ++s) {
+                uint8_t* secPtr = payload.data() + static_cast<size_t>(s) * kBbSize;
+                if (Be32(secPtr) != hCycle) continue;
+                const uint8_t* orig4 = nullptr;
+                if (s < 64u) {
+                    orig4 = hdr + 44u + static_cast<size_t>(s) * 4u;
+                } else {
+                    const uint32_t extIdx = (s / 64u) - 1u;
+                    const uint32_t slot = s % 64u;
+                    if (extIdx < extraHdrSectors) {
+                        orig4 = extHdrs.data() + static_cast<size_t>(extIdx) * kBbSize + 4u +
+                                static_cast<size_t>(slot) * 4u;
+                    }
+                }
+                if (orig4) std::memcpy(secPtr, orig4, 4);
+            }
+        }
+
+        // Parse xlog_op_header sequence (12 bytes each: oh_tid@0, oh_len@4, oh_clientid@8, oh_flags@9).
+        struct LogOp {
+            uint32_t tid = 0;
+            const uint8_t* data = nullptr;
+            uint32_t len = 0;
+        };
+        std::vector<LogOp> ops;
+        size_t opPos = 0;
+        while (opPos + 12 <= payload.size()) {
+            const uint32_t tid = Be32(payload.data() + opPos);
+            const uint32_t len = Be32(payload.data() + opPos + 4);
+            opPos += 12;
+            if (len > payload.size() - opPos) break;
+            ops.push_back({tid, payload.data() + opPos, len});
+            opPos += len;
+        }
+
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const LogOp& op = ops[i];
+            if (op.len < 52) continue;
+            const bool ilfLe = (Le16(op.data) == kXfsLiInode);
+            const bool ilfBe = (!ilfLe && Be16(op.data) == kXfsLiInode);
+            if (!ilfLe && !ilfBe) continue;
+
+            const uint32_t ilfFields = ilfBe ? Be32(op.data + 4) : Le32(op.data + 4);
+            const uint16_t ilfDsize = ilfBe ? Be16(op.data + 10) : Le16(op.data + 10);
+            const size_t inoOff = (op.len >= 56) ? 16u : 12u;
+            const uint64_t ilfIno = ilfBe ? Be64(op.data + inoOff) : Le64(op.data + inoOff);
+            if (!ValidInodeNumber(ctx.sb, ilfIno) || (ilfFields & kXfsIlogCore) == 0) continue;
+            if (i + 1 >= ops.size() || ops[i + 1].tid != op.tid) continue;
+
+            const LogOp& coreOp = ops[i + 1];
+            if (coreOp.len < 96) continue;
+            const bool coreBe = (Be16(coreOp.data) == kInodeMagic);
+            const bool coreLe = (!coreBe && Le16(coreOp.data) == kInodeMagic);
+            if (!coreBe && !coreLe) continue;
+
+            const uint16_t mode = coreBe ? Be16(coreOp.data + 2) : Le16(coreOp.data + 2);
+            const uint8_t ver = coreOp.data[4];
+            const uint8_t fmt = coreOp.data[5];
+            if (ver < 1 || ver > 3 || (mode & 0xF000u) != kModeReg) continue;
+            const uint64_t fsize = coreBe ? Be64(coreOp.data + 56) : Le64(coreOp.data + 56);
+            const uint32_t nextents = coreBe ? Be32(coreOp.data + 76) : Le32(coreOp.data + 76);
+            const int64_t mtime = static_cast<int32_t>(coreBe ? Be32(coreOp.data + 40) : Le32(coreOp.data + 40));
+            if (fsize == 0) continue;
+
+            std::vector<Extent> exts;
+            if ((ilfFields & (kXfsIlogDext | kXfsIlogDbroot)) != 0 &&
+                i + 2 < ops.size() && ops[i + 2].tid == op.tid) {
+                const LogOp& forkOp = ops[i + 2];
+                const size_t forkBytes = ilfDsize > 0
+                                             ? std::min<size_t>(ilfDsize, forkOp.len)
+                                             : static_cast<size_t>(forkOp.len);
+                if ((ilfFields & kXfsIlogDext) != 0 && fmt == kFmtExtents) {
+                    const size_t maxRecs = forkBytes / 16u;
+                    const size_t nRecs = (nextents > 0) ? std::min<size_t>(nextents, maxRecs) : maxRecs;
+                    for (size_t r = 0; r < nRecs; ++r) {
+                        Extent e;
+                        DecodeExtRec(forkOp.data + r * 16u, &e);
+                        if (e.count > 0) exts.push_back(e);
+                    }
+                } else if ((ilfFields & kXfsIlogDbroot) != 0 && fmt == kFmtBtree) {
+                    BtreeRootFork(ctx, forkOp.data, forkBytes, &exts);
+                }
+            }
+            if (!exts.empty()) {
+                logged[ilfIno] = LoggedInode{fsize, mtime, std::move(exts)};
+            }
+        }
+
+        pos += hdrBytes + hLen;
+    }
+
+    for (auto& kv : logged) {
+        const uint64_t ino = kv.first;
+        if (visited->count(ino)) continue;
+        std::vector<std::pair<uint64_t, uint64_t>> runs;
+        BuildRunsFromExtents(ctx.sb, kv.second.exts, runs);
+        if (runs.empty()) continue;
+        visited->insert(ino);
+        const std::string name = "xlog-inode-" + std::to_string(ino);
+        cb(std::string(kXfsUnlinkedPathPrefix) + name, ino, kv.second.size, false,
+           runs, 45, kv.second.mtime);
     }
 }
 
@@ -646,7 +991,26 @@ bool XfsParser::walkTree(const FileCallback& cb) {
         return false;
     }
     WalkInode(ctx, sb_.rootino, std::string(), cb, &visited, 0);
+    ResolveSlackCandidates(ctx, cb, &visited);
     WalkUnlinked(ctx, cb, &visited);
+    // Bounded internal xlog journal scan (sb_logstart@48, sb_logblocks@96).
+    {
+        uint8_t sbRaw[128]{};
+        bool haveSbRaw = readComplete(reader_->readBytes(partOffset_, sizeof(sbRaw), sbRaw), sizeof(sbRaw)) &&
+                         Be32(sbRaw) == kSbMagic;
+        if (!haveSbRaw && sb_.agcount >= 2) {
+            const uint64_t ag1Off = partOffset_ + static_cast<uint64_t>(sb_.agblocks) * sb_.blocksize;
+            haveSbRaw = readComplete(reader_->readBytes(ag1Off, sizeof(sbRaw), sbRaw), sizeof(sbRaw)) &&
+                        Be32(sbRaw) == kSbMagic;
+        }
+        if (haveSbRaw) {
+            const uint64_t logStart = Be64(sbRaw + kSbLogstartOff);
+            const uint32_t logBlocks = Be32(sbRaw + kSbLogblocksOff);
+            if (logStart != 0 && logBlocks > 0) {
+                WalkXlog(ctx, logStart, logBlocks, cb, &visited);
+            }
+        }
+    }
     if (ctx.dirUnread) {
         cb(kXfsDirUnreadPath, 0, 0, false, {}, 20, 0);
     }

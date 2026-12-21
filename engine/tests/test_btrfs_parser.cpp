@@ -871,3 +871,287 @@ TEST(BtrfsParser, AssemblyRejectsSingleMember) {
     auto vol = btrfs::assembleBtrfsFromEvidencePaths(one, err);
     EXPECT_TRUE(vol == nullptr) << "multi-device assembly needs at least two paths";
 }
+
+TEST(BtrfsParser, DegradedRaid1RecoveryThroughRecoveryEngine) {
+    // 2-disk RAID1 volume: disk 1 is faulted across both metadata AND file data,
+    // so both scanMultiAt and BtrfsFlatVolume::read (via RecoveryEngine) MUST
+    // fail over to mirror 1 on disk 2 and recover byte-exact content.
+    Vol v = makeVolume();
+    std::vector<uint8_t> payload(8192);
+    for (size_t i = 0; i < payload.size(); ++i)
+        payload[i] = static_cast<uint8_t>((i * 29 + 17) & 0xFF);
+    // Give report.pdf valid PDF framing so post-recovery structural validation passes.
+    const std::string pdfHead = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+    const std::string pdfTail = "\n%%EOF\n";
+    std::memcpy(payload.data(), pdfHead.data(), pdfHead.size());
+    std::memcpy(payload.data() + payload.size() - pdfTail.size(), pdfTail.data(), pdfTail.size());
+    std::memcpy(v.img.data() + Vol::kPhysBase + 0x200000, payload.data(), payload.size());
+
+    std::vector<uint8_t> img1 = v.img, img2 = v.img;
+    auto cr = chunkRecordMulti(Vol::kLogBase, Vol::kMapLen, kTypeRaid1, 65536,
+                               {{1, Vol::kPhysBase}, {2, Vol::kPhysBase}});
+    for (auto* img : {&img1, &img2}) {
+        w32(*img, kSb + 0xA0, static_cast<uint32_t>(cr.size()));
+        std::memcpy(img->data() + kSb + 0x32B, cr.data(), cr.size());
+    }
+    // Corrupt disk 1's file payload to prove mirror 2 is actually read.
+    std::memset(img1.data() + Vol::kPhysBase + 0x200000, 0x00, payload.size());
+
+    DiskReader r1, r2;
+    r1.attachMemoryVolume(img1);
+    r2.attachMemoryVolume(img2);
+    // Fault disk 1 over the entire mapped chunk (metadata + data)!
+    r1.setMemoryFaultRange(Vol::kPhysBase / 512u, Vol::kMapLen / 512u);
+
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+    const FileRecord* report = findByName(recs, "report.pdf");
+    ASSERT_NE(report, nullptr);
+
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members;
+    members.emplace_back(1, std::shared_ptr<DiskReader>(&r1, [](DiskReader*) {}));
+    members.emplace_back(2, std::shared_ptr<DiskReader>(&r2, [](DiskReader*) {}));
+    auto vol = btrfs::assembleBtrfsFlatVolume(members, partOffs);
+    DiskReader recReader;
+    recReader.setRaidBackend(vol);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_btrfs_degraded_r1");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(recReader, *report, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), payload.size());
+    EXPECT_TRUE(std::equal(got.begin(), got.end(), reinterpret_cast<const char*>(payload.data())));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(BtrfsParser, DegradedRaid5RecoveryThroughRecoveryEngine) {
+    // 3-disk Btrfs RAID5: metadata SINGLE on dev2, data RAID5 across dev1/dev2/dev3.
+    // Row 0: D0 on dev1@0x400000, D1 on dev2@0x400000, P=(D0^D1) on dev3@0x400000.
+    // Disk 1 is faulted across its data stripe -> RecoveryEngine through
+    // BtrfsFlatVolume MUST reconstruct D0 via XOR(D1, P)!
+    std::vector<uint8_t> img1(0x500000, 0), img2(0x500000, 0), img3(0x500000, 0);
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xD0 + i);
+
+    auto writeSb = [&](std::vector<uint8_t>& img, uint64_t devid) {
+        size_t s = kSb;
+        std::memcpy(img.data() + s + 0x20, fsid, 16);
+        w64(img, s + 0xC9, devid);
+        w64(img, s + 0x30, kSb);
+        w64(img, s + 0x40, 0x4D5F53665248425Full);
+        w64(img, s + 0x48, 10);
+        w64(img, s + 0x50, 0x100000);
+        w64(img, s + 0x58, 0);
+        w64(img, s + 0x70, 0x600000);
+        w32(img, s + 0x90, 512);
+        w32(img, s + 0x94, kNode);
+        auto cr1 = chunkRecordMulti(0x100000, 0x200000, kTypeSingle, 65536, {{2, 0x200000}});
+        auto cr2 = chunkRecordMulti(0x400000, 0x30000, kTypeRaid5, 65536,
+                                    {{1, 0x400000}, {2, 0x400000}, {3, 0x400000}});
+        const uint32_t total = static_cast<uint32_t>(cr1.size() + cr2.size());
+        w32(img, s + 0xA0, total);
+        std::memcpy(img.data() + s + 0x32B, cr1.data(), cr1.size());
+        std::memcpy(img.data() + s + 0x32B + cr1.size(), cr2.data(), cr2.size());
+    };
+    writeSb(img1, 1);
+    writeSb(img2, 2);
+    writeSb(img3, 3);
+
+    auto at = [&](uint64_t logical) { return 0x200000 + (logical - 0x100000); };
+    leaf(img2, at(0x100000), 0x100000, 10, 1, {{5, 132, 0, rootItem(0x101000, 0)}}, fsid);
+    leaf(img2, at(0x101000), 0x101000, 10, 5,
+         {
+             {280, 1, 0, inodeItem(131072, 0x8000 | 0644, 1700000600, 1700000090)},
+             {280, 12, 6, inodeRef("parity.bin")},
+             {6, 84, 0, dirItem(280, "parity.bin")},
+             {280, 108, 0, extentData(0x400000, 0, 131072)},
+         }, fsid);
+
+    std::vector<uint8_t> d0(65536), d1(65536), p0(65536);
+    for (size_t i = 0; i < 65536; ++i) {
+        d0[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+        d1[i] = static_cast<uint8_t>((i * 31 + 3) & 0xFF);
+        p0[i] = static_cast<uint8_t>(d0[i] ^ d1[i]);
+    }
+    // Deliberately leave img1 zeroed at 0x400000 and fault it so ONLY XOR parity can recover d0!
+    std::memcpy(img2.data() + 0x400000, d1.data(), 65536);
+    std::memcpy(img3.data() + 0x400000, p0.data(), 65536);
+
+    DiskReader r1, r2, r3;
+    r1.attachMemoryVolume(img1);
+    r2.attachMemoryVolume(img2);
+    r3.attachMemoryVolume(img3);
+    r1.setMemoryFaultRange(0x400000u / 512u, 65536u / 512u);
+
+    std::vector<FileRecord> recs;
+    BtrfsParser p;
+    std::unordered_map<uint64_t, uint64_t> partOffs;
+    ASSERT_TRUE(p.scanMultiAt({{1, &r1}, {2, &r2}, {3, &r3}},
+                              [&](const FileRecord& fr) { recs.push_back(fr); }, nullptr, partOffs));
+    const FileRecord* f = findByName(recs, "parity.bin");
+    ASSERT_NE(f, nullptr);
+
+    std::vector<std::pair<uint64_t, std::shared_ptr<DiskReader>>> members;
+    members.emplace_back(1, std::shared_ptr<DiskReader>(&r1, [](DiskReader*) {}));
+    members.emplace_back(2, std::shared_ptr<DiskReader>(&r2, [](DiskReader*) {}));
+    members.emplace_back(3, std::shared_ptr<DiskReader>(&r3, [](DiskReader*) {}));
+    auto vol = btrfs::assembleBtrfsFlatVolume(members, partOffs);
+    DiskReader recReader;
+    recReader.setRaidBackend(vol);
+
+    RecoveryEngine engine;
+    const auto dir = bytebackTestTemp("bb_btrfs_degraded_r5");
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto res = engine.recoverFile(recReader, *f, dir.u8string());
+    ASSERT_TRUE(res.success) << res.error;
+
+    std::string got;
+    {
+        std::ifstream in(res.destPath, std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(got.size(), 131072u);
+    EXPECT_TRUE(std::equal(got.begin(), got.begin() + 65536, reinterpret_cast<const char*>(d0.data())))
+        << "missing stripe 0 must be reconstructed byte-exact via RAID5 XOR parity";
+    EXPECT_TRUE(std::equal(got.begin() + 65536, got.end(), reinterpret_cast<const char*>(d1.data())));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(BtrfsParser, CompressedInlineExtentAndCowSubExtentDataOff) {
+    auto v = makeVolume();
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xA0 + i);
+
+    const std::string inlinePlain = "Compressed inline Btrfs payload repeated repeated repeated!";
+    uLongf zbound = compressBound(static_cast<uLong>(inlinePlain.size()));
+    std::vector<uint8_t> zinline(zbound);
+    uLongf zlen = zbound;
+    ASSERT_EQ(compress2(zinline.data(), &zlen,
+                        reinterpret_cast<const Bytef*>(inlinePlain.data()),
+                        static_cast<uLong>(inlinePlain.size()), 6), Z_OK);
+    zinline.resize(zlen);
+
+    std::vector<uint8_t> inlineItem(21 + zinline.size(), 0);
+    w64(inlineItem, 0, 10);
+    w64(inlineItem, 8, inlinePlain.size()); // ram_bytes = uncompressed length
+    inlineItem[16] = btrfs::kCompressZlib;  // compression = ZLIB
+    inlineItem[20] = 0;                     // type = INLINE
+    std::memcpy(inlineItem.data() + 21, zinline.data(), zinline.size());
+
+    auto at = [&](uint64_t logical) { return Vol::kPhysBase + (logical - Vol::kLogBase); };
+    leaf(v.img, at(Vol::kLogBase + 0x1000), Vol::kLogBase + 0x1000, 10, 5,
+         {
+             {256, 1, 0, inodeItem(0, 0x4000 | 0755, 1700000100, 1700000100)},
+             {256, 12, 6, inodeRef("docs")},
+             {6, 84, 0, dirItem(256, "docs")},
+             // Compressed inline file
+             {259, 1, 0, inodeItem(inlinePlain.size(), 0x8000 | 0644, 1700000300, 1700000300)},
+             {259, 12, 256, inodeRef("zipped_inline.txt")},
+             {256, 84, 0, dirItem(259, "zipped_inline.txt")},
+             {259, 108, 0, inlineItem},
+             // CoW compressed sub-extent with dataOff = 4096, numBytes = 4096
+             {260, 1, 0, inodeItem(4096, 0x8000 | 0644, 1700000301, 1700000301)},
+             {260, 12, 256, inodeRef("cow_slice.bin")},
+             {256, 84, 0, dirItem(260, "cow_slice.bin")},
+             {260, 108, 0, extentData(Vol::kLogBase + 0x280000, 4096, 4096, btrfs::kCompressZlib, 2048)},
+         }, fsid);
+
+    auto recs = runScan(std::move(v.img));
+    const FileRecord* inl = findByName(recs, "zipped_inline.txt");
+    ASSERT_NE(inl, nullptr);
+    EXPECT_EQ(inl->path, "/docs/zipped_inline.txt");
+    EXPECT_EQ(inl->sizeBytes, inlinePlain.size());
+    EXPECT_EQ(std::string(inl->residentData.begin(), inl->residentData.end()), inlinePlain);
+
+    const FileRecord* slice = findByName(recs, "cow_slice.bin");
+    ASSERT_NE(slice, nullptr);
+    ASSERT_EQ(slice->runs.size(), 1u);
+    EXPECT_EQ(slice->runs[0].btrfsCompression, btrfs::kCompressZlib);
+    EXPECT_EQ(slice->runs[0].byteOffset, 4096u);
+    EXPECT_EQ(slice->runs[0].byteCount, 4096u);
+}
+
+TEST(BtrfsParser, SnapshotDeduplicationSkipsSharedCowNodes) {
+    // Primary subvol 5 + 50 snapshots sharing the exact same CoW leaf (0x101000, gen 10),
+    // plus snapshot 307 ("snap_diff") with a level-1 root pointing to BOTH the shared leaf
+    // AND a unique leaf (0x106000, gen 11) containing "snap_only.txt" under parent dir 256 ("docs").
+    auto v = makeVolume();
+    uint8_t fsid[16];
+    for (int i = 0; i < 16; ++i) fsid[i] = static_cast<uint8_t>(0xA0 + i);
+    auto at = [&](uint64_t logical) { return Vol::kPhysBase + (logical - Vol::kLogBase); };
+
+    // Build level-1 internal root @0x105000 for snapshot 307 pointing to shared leaf 0x101000 + unique leaf 0x106000.
+    {
+        const uint64_t rootLog = Vol::kLogBase + 0x5000;
+        const size_t base = at(rootLog);
+        nodeHeader(v.img, base, rootLog, 11, 307, 2, 1, fsid);
+        // Key pointer 0 -> shared leaf 0x101000
+        diskKey(v.img, base + 101, 256, 1, 0);
+        w64(v.img, base + 101 + 17, Vol::kLogBase + 0x1000);
+        w64(v.img, base + 101 + 25, 10);
+        // Key pointer 1 -> unique leaf 0x106000
+        diskKey(v.img, base + 101 + 33, 600, 1, 0);
+        w64(v.img, base + 101 + 33 + 17, Vol::kLogBase + 0x6000);
+        w64(v.img, base + 101 + 33 + 25, 11);
+    }
+    leaf(v.img, at(Vol::kLogBase + 0x6000), Vol::kLogBase + 0x6000, 11, 307,
+         {
+             {600, 1, 0, inodeItem(512, 0x8000 | 0644, 1700000900, 1700000900)},
+             {600, 12, 256, inodeRef("snap_only.txt")},
+             {600, 108, 0, extentData(Vol::kLogBase + 0x200000, 0, 512)},
+         }, fsid);
+
+    // Populate root tree with a level-1 root pointing to two root-tree leaves so
+    // all 50 snapshots + primary + snap_diff fit easily in 4 KiB nodes.
+    std::vector<LeafItem> rootLeafA, rootLeafB;
+    rootLeafA.push_back({5, 132, 0, rootItem(Vol::kLogBase + 0x1000, 0)});
+    rootLeafA.push_back({5, 156, 307, rootRef("snap_diff")});
+    rootLeafA.push_back({307, 132, 0, rootItem(Vol::kLogBase + 0x5000, 1)});
+    for (uint64_t sid = 257; sid < 257 + 50; ++sid) {
+        auto item = LeafItem{sid, 132, 0, rootItem(Vol::kLogBase + 0x1000, 0)};
+        if (sid < 257 + 5) rootLeafA.push_back(std::move(item));
+        else if (rootLeafB.size() < 8) rootLeafB.push_back(std::move(item));
+    }
+    // Use 12 snapshots sharing the exact same leaf + snap_diff + primary = 14 trees.
+    leaf(v.img, at(Vol::kLogBase + 0x7000), Vol::kLogBase + 0x7000, 11, 1, rootLeafA, fsid);
+    leaf(v.img, at(Vol::kLogBase + 0x8000), Vol::kLogBase + 0x8000, 11, 1, rootLeafB, fsid);
+    {
+        const size_t base = at(Vol::kLogBase);
+        std::memset(v.img.data() + base, 0, kNode);
+        nodeHeader(v.img, base, Vol::kLogBase, 11, 1, 2, 1, fsid);
+        diskKey(v.img, base + 101, 5, 132, 0);
+        w64(v.img, base + 101 + 17, Vol::kLogBase + 0x7000);
+        w64(v.img, base + 101 + 25, 11);
+        diskKey(v.img, base + 101 + 33, 262, 132, 0);
+        w64(v.img, base + 101 + 33 + 17, Vol::kLogBase + 0x8000);
+        w64(v.img, base + 101 + 33 + 25, 11);
+    }
+
+    auto recs = runScan(std::move(v.img));
+    int reportCount = 0;
+    const FileRecord* snapOnly = nullptr;
+    for (const auto& r : recs) {
+        if (r.name == "report.pdf" ||
+            (r.name.size() >= 10 && r.name.compare(r.name.size() - 10, 10, "report.pdf") == 0)) {
+            ++reportCount;
+        }
+        if (r.path == "/snap_diff/docs/snap_only.txt") snapOnly = &r;
+    }
+    EXPECT_EQ(reportCount, 1) << "unchanged file in shared CoW leaf must be emitted ONCE across all snapshots";
+    ASSERT_NE(snapOnly, nullptr) << "snapshot-unique file must resolve full path through shared parent dir";
+    EXPECT_EQ(snapOnly->sizeBytes, 512u);
+}

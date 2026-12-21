@@ -1,6 +1,8 @@
 #include "fs/apfs_container.h"
 #include "fs/apfs_crypto.h"
 #include "crypto/byteback_aes.h"
+#include "forensic/audit_logger.h"
+#include <zlib.h>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -12,9 +14,18 @@ namespace byteback {
 
 namespace {
 
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
 uint32_t readLe32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t readBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
 
 uint64_t readLe64(const uint8_t* p) {
@@ -99,11 +110,285 @@ void emitCatalogUnread(FileSystemParser::FileRecordCallback& callback,
     callback(fr);
 }
 
-constexpr uint64_t kApfsTypeDirRec = 9;
-constexpr uint64_t kApfsTypeFileExtent = 8;
 constexpr uint64_t kApfsTypeInode = 3;
+constexpr uint64_t kApfsTypeXattr = 4;
+constexpr uint64_t kApfsTypeFileExtent = 8;
+constexpr uint64_t kApfsTypeDirRec = 9;
 constexpr uint32_t kObjBtreeRoot = 2; // APFS_OBJECT_TYPE_BTREE
 constexpr uint32_t kObjBtreeNode = 3; // APFS_OBJECT_TYPE_BTREE_NODE
+constexpr uint64_t kApfsCryptoSwId = 4;
+constexpr uint8_t kFextCryptoIdIsTweak = 0x01u;
+constexpr uint16_t kXattrDataStream = 0x0001u;
+constexpr uint16_t kXattrDataEmbedded = 0x0002u;
+constexpr uint32_t kDecmpfsMagic = 0x636D7066u; // "fpmc" LE
+constexpr uint64_t kMaxDecmpfsResident = 64ull * 1024 * 1024;
+constexpr const char* kApfsHwSepError =
+    "APFS volume uses Apple T2/Silicon hardware Secure Enclave encryption";
+
+// Pure-C++ Apple LZVN decompressor matching Apple lzfse/src/lzvn_decode_base.c.
+bool decompressLzvn(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                    size_t expectedLen) {
+    if (expectedLen > kMaxDecmpfsResident) return false;
+    out.assign(expectedLen, 0);
+    size_t sp = 0;
+    size_t dp = 0;
+    size_t dPrev = 0;
+
+    while (sp < srcLen) {
+        const uint8_t opc = src[sp];
+        if (opc == 0x06u) { // eos
+            break;
+        }
+        if (opc == 0x0Eu || opc == 0x16u) { // nop
+            ++sp;
+            continue;
+        }
+        if ((opc >= 0x70u && opc <= 0x7Fu) || (opc >= 0xD0u && opc <= 0xDFu) ||
+            opc == 0x1Eu || opc == 0x26u || opc == 0x2Eu || opc == 0x36u || opc == 0x3Eu) {
+            return false; // udef
+        }
+        if (opc == 0xE0u) { // lrg_l
+            if (sp + 2 > srcLen) return false;
+            const size_t L = static_cast<size_t>(src[sp + 1]) + 16u;
+            sp += 2;
+            if (sp + L > srcLen || dp + L > expectedLen) return false;
+            if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+            sp += L;
+            dp += L;
+            continue;
+        }
+        if (opc >= 0xE1u && opc <= 0xEFu) { // sml_l
+            const size_t L = static_cast<size_t>(opc & 0x0Fu);
+            sp += 1;
+            if (sp + L > srcLen || dp + L > expectedLen) return false;
+            if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+            sp += L;
+            dp += L;
+            continue;
+        }
+        if (opc == 0xF0u) { // lrg_m
+            if (sp + 2 > srcLen) return false;
+            const size_t M = static_cast<size_t>(src[sp + 1]) + 16u;
+            sp += 2;
+            if (dPrev == 0 || dPrev > dp || dp + M > expectedLen) return false;
+            for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - dPrev + k];
+            dp += M;
+            continue;
+        }
+        if (opc >= 0xF1u) { // sml_m
+            const size_t M = static_cast<size_t>(opc & 0x0Fu);
+            sp += 1;
+            if (dPrev == 0 || dPrev > dp || dp + M > expectedLen) return false;
+            for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - dPrev + k];
+            dp += M;
+            continue;
+        }
+
+        size_t L = 0;
+        size_t M = 0;
+        size_t D = 0;
+        if (opc >= 0xA0u && opc <= 0xBFu) { // med_d: 101LLMMM + 16-bit LE
+            if (sp + 3 > srcLen) return false;
+            const uint16_t opc23 = readLe16(src + sp + 1);
+            L = static_cast<size_t>((opc >> 3) & 0x03u);
+            M = static_cast<size_t>(((opc & 0x07u) << 2) | (opc23 & 0x03u)) + 3u;
+            D = static_cast<size_t>(opc23 >> 2);
+            sp += 3;
+        } else if ((opc & 0x07u) == 0x06u) { // pre_d: LLMMM110
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = dPrev;
+            sp += 1;
+        } else if ((opc & 0x07u) == 0x07u) { // lrg_d: LLMMM111 + 16-bit LE D
+            if (sp + 3 > srcLen) return false;
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = static_cast<size_t>(readLe16(src + sp + 1));
+            sp += 3;
+        } else { // sml_d: LLMMMDDD DDDDDDDD
+            if (sp + 2 > srcLen) return false;
+            L = static_cast<size_t>((opc >> 6) & 0x03u);
+            M = static_cast<size_t>((opc >> 3) & 0x07u) + 3u;
+            D = (static_cast<size_t>(opc & 0x07u) << 8) | static_cast<size_t>(src[sp + 1]);
+            sp += 2;
+        }
+
+        if (sp + L > srcLen || dp + L > expectedLen) return false;
+        if (L > 0) std::memcpy(out.data() + dp, src + sp, L);
+        sp += L;
+        dp += L;
+        dPrev = D;
+        if (D == 0 || D > dp || dp + M > expectedLen) return false;
+        for (size_t k = 0; k < M; ++k) out[dp + k] = out[dp - D + k];
+        dp += M;
+    }
+
+    if (dp != expectedLen) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool decompressZlibBuffer(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                          size_t expectedLen) {
+    if (!src || srcLen == 0 || expectedLen > kMaxDecmpfsResident) return false;
+    out.assign(expectedLen, 0);
+    if (expectedLen == 0) return true;
+    z_stream strm{};
+    if (inflateInit(&strm) != Z_OK) {
+        out.clear();
+        return false;
+    }
+    strm.next_in = const_cast<Bytef*>(src);
+    strm.avail_in = static_cast<uInt>(std::min<size_t>(srcLen, static_cast<size_t>(UINT32_MAX)));
+    strm.next_out = out.data();
+    strm.avail_out = static_cast<uInt>(expectedLen);
+    int ret = Z_OK;
+    while (ret == Z_OK && strm.avail_out > 0) {
+        ret = inflate(&strm, Z_FINISH);
+        if (ret == Z_BUF_ERROR) break;
+    }
+    const size_t produced = static_cast<size_t>(strm.total_out);
+    inflateEnd(&strm);
+    if ((ret != Z_STREAM_END && produced != expectedLen) || produced != expectedLen) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool decompressApfsDecmpfs(const std::vector<uint8_t>& decmpfsAttr,
+                           const std::vector<uint8_t>* rsrcFork,
+                           uint64_t& uncompSizeOut,
+                           std::vector<uint8_t>& out) {
+    out.clear();
+    uncompSizeOut = 0;
+    if (decmpfsAttr.size() < 16) return false;
+    if (readLe32(decmpfsAttr.data()) != kDecmpfsMagic) return false;
+    const uint32_t compType = readLe32(decmpfsAttr.data() + 4);
+    const uint64_t uncompSize = readLe64(decmpfsAttr.data() + 8);
+    uncompSizeOut = uncompSize;
+    if (uncompSize == 0) return true;
+    if (uncompSize > kMaxDecmpfsResident) return false;
+
+    const uint8_t* payload = decmpfsAttr.data() + 16;
+    const size_t payloadLen = decmpfsAttr.size() - 16;
+
+    if (compType == 3u) { // inline zlib (or 0xFF raw)
+        if (payloadLen == 0) return false;
+        if (payload[0] == 0xFFu) {
+            if (payloadLen < 1u + uncompSize) return false;
+            out.assign(payload + 1, payload + 1 + static_cast<size_t>(uncompSize));
+            return true;
+        }
+        return decompressZlibBuffer(payload, payloadLen, out, static_cast<size_t>(uncompSize));
+    }
+
+    if (compType == 7u) { // inline LZVN (or 0x06 raw)
+        if (payloadLen == 0) return false;
+        if (payload[0] == 0x06u) {
+            if (payloadLen < 1u + uncompSize) return false;
+            out.assign(payload + 1, payload + 1 + static_cast<size_t>(uncompSize));
+            return true;
+        }
+        return decompressLzvn(payload, payloadLen, out, static_cast<size_t>(uncompSize));
+    }
+
+    if (compType == 4u) { // resource-fork 64 KiB chunked zlib
+        if (!rsrcFork || rsrcFork->size() < 20) return false;
+        const uint8_t* r = rsrcFork->data();
+        const uint32_t dataOff = readBe32(r);
+        if (dataOff < 16u || static_cast<uint64_t>(dataOff) + 4ull > rsrcFork->size()) return false;
+        const uint32_t rsrcEntryLen = readBe32(r + dataOff);
+        if (rsrcEntryLen < 4u ||
+            static_cast<uint64_t>(dataOff) + 4ull + rsrcEntryLen > rsrcFork->size()) {
+            return false;
+        }
+        const uint8_t* base = r + dataOff + 4u;
+        const uint32_t numChunks = readLe32(base);
+        const uint64_t expectedChunks = (uncompSize + 65535ull) / 65536ull;
+        if (numChunks == 0 || numChunks != expectedChunks ||
+            4ull + static_cast<uint64_t>(numChunks) * 8ull > rsrcEntryLen) {
+            return false;
+        }
+        out.reserve(static_cast<size_t>(uncompSize));
+        for (uint32_t c = 0; c < numChunks; ++c) {
+            const uint32_t cOff = readLe32(base + 4u + static_cast<size_t>(c) * 8u);
+            const uint32_t cLen = readLe32(base + 8u + static_cast<size_t>(c) * 8u);
+            if (cLen == 0 || static_cast<uint64_t>(cOff) + cLen > rsrcEntryLen) {
+                out.clear();
+                return false;
+            }
+            const size_t chunkWant = static_cast<size_t>(
+                std::min<uint64_t>(65536ull, uncompSize - out.size()));
+            const uint8_t* cPtr = base + cOff;
+            if (cPtr[0] == 0xFFu) {
+                if (cLen < 1u + chunkWant) {
+                    out.clear();
+                    return false;
+                }
+                out.insert(out.end(), cPtr + 1, cPtr + 1 + chunkWant);
+            } else {
+                std::vector<uint8_t> tmp;
+                if (!decompressZlibBuffer(cPtr, cLen, tmp, chunkWant)) {
+                    out.clear();
+                    return false;
+                }
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+        }
+        return out.size() == uncompSize;
+    }
+
+    if (compType == 8u) { // resource-fork 64 KiB chunked LZVN
+        if (!rsrcFork || rsrcFork->size() < 8) return false;
+        const uint64_t expectedChunks = (uncompSize + 65535ull) / 65536ull;
+        const uint64_t tableBytes = (expectedChunks + 1ull) * 4ull;
+        const uint8_t* base = rsrcFork->data();
+        size_t baseLen = rsrcFork->size();
+        uint32_t firstOff = readLe32(base);
+        if (firstOff != tableBytes && baseLen >= 20) {
+            const uint32_t dataOff = readBe32(base);
+            if (dataOff >= 16u && static_cast<uint64_t>(dataOff) + 4ull <= baseLen) {
+                const uint32_t rlen = readBe32(base + dataOff);
+                if (rlen >= 8u && static_cast<uint64_t>(dataOff) + 4ull + rlen <= baseLen &&
+                    readLe32(base + dataOff + 4u) == tableBytes) {
+                    base += dataOff + 4u;
+                    baseLen = rlen;
+                    firstOff = readLe32(base);
+                }
+            }
+        }
+        if (firstOff != tableBytes || tableBytes > baseLen) return false;
+        out.reserve(static_cast<size_t>(uncompSize));
+        for (uint64_t c = 0; c < expectedChunks; ++c) {
+            const uint32_t cStart = readLe32(base + static_cast<size_t>(c) * 4u);
+            const uint32_t cEnd = readLe32(base + static_cast<size_t>(c + 1) * 4u);
+            if (cEnd <= cStart || cEnd > baseLen) {
+                out.clear();
+                return false;
+            }
+            const uint32_t cLen = cEnd - cStart;
+            const size_t chunkWant = static_cast<size_t>(
+                std::min<uint64_t>(65536ull, uncompSize - out.size()));
+            const uint8_t* cPtr = base + cStart;
+            if (cPtr[0] == 0x06u && cLen == 1u + chunkWant) {
+                out.insert(out.end(), cPtr + 1, cPtr + 1 + chunkWant);
+            } else {
+                std::vector<uint8_t> tmp;
+                if (!decompressLzvn(cPtr, cLen, tmp, chunkWant)) {
+                    out.clear();
+                    return false;
+                }
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+        }
+        return out.size() == uncompSize;
+    }
+
+    return false;
+}
 
 void emitVolume(FileSystemParser::FileRecordCallback& callback, int volumeIndex,
                 const std::string& volName, uint64_t off, uint64_t blockSize, uint32_t sectorSize) {
@@ -151,12 +436,21 @@ struct ApfsInode {
     uint64_t size = 0;
     uint16_t mode = 0;
 };
+struct ApfsXattrData {
+    bool isStream = false;
+    std::vector<uint8_t> embedded;
+    uint64_t streamObjId = 0;
+    uint64_t streamSize = 0;
+};
 struct ApfsAccum {
     std::vector<ApfsDirRec> dirRecs;
     std::unordered_map<uint64_t, ApfsInode> inodes;
     // inode -> (logical offset, run) so extents assemble in file order.
     std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, FileRecord::DataRun>>> extents;
-    std::unordered_set<std::string> emitted; // "inode/name" dedup
+    std::unordered_map<uint64_t, ApfsXattrData> decmpfsXattrs;
+    std::unordered_map<uint64_t, ApfsXattrData> rsrcForkXattrs;
+    std::unordered_set<uint64_t> xattrStreamOids;
+    std::unordered_set<std::string> emitted; // "inode/parent/name" dedup
 };
 
 // Parse ONE leaf node's TOC; accumulate catalog entries. Returns false when
@@ -202,7 +496,7 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             valOff = valsStart - vo;
             valLen = vl;
         }
-        if (keyOff + 8 > blockSize || valOff + 8 > blockSize) continue;
+        if (keyOff + 8 > blockSize || valOff + 4 > blockSize) continue;
         if (!fixedKv) {
             if (valOff + valLen > valsStart) continue;
             valLen = std::min<uint64_t>(valLen, blockSize - valOff);
@@ -215,10 +509,10 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
 
         if (typ == kApfsTypeDirRec) {
             // apfs_drec_hashed_key: hdr(8) + name_len_and_hash u32 + name.
-            // Non-hashed apfs_drec_key uses u16 name_len → name at +10.
+            // Non-hashed apfs_drec_key uses u16 name_len -> name at +10.
             // The +12 guard covers BOTH the hashed u32 at +8 and the plain
             // u16 at +8 (a name that can't fit is rejected by the len check).
-            if (keyOff + 12 > blockSize) continue;
+            if (keyOff + 12 > blockSize || valOff + 8 > blockSize) continue;
             uint32_t nlen = readLe32(key + 8) & 0x3FFu;
             size_t nameOff = keyOff + 12;
             if (nlen == 0 || nlen > 255 || nameOff + nlen > blockSize) {
@@ -229,7 +523,6 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             std::string name(reinterpret_cast<const char*>(block + nameOff), nlen);
             while (!name.empty() && name.back() == '\0') name.pop_back();
             if (name.empty()) continue;
-            if (valOff + 8 > blockSize) continue;
             ApfsDirRec rec;
             rec.parentOid = oid;
             rec.inodeId = readLe64(val);
@@ -246,25 +539,41 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             // val: len_flags u64 + phys u64 + crypto_id u64 (j_file_extent_val_t, 24 B)
             if (keyOff + 16 > blockSize || valOff + 16 > blockSize) continue;
             const uint64_t logical = readLe64(key + 8);
-            const uint64_t len = readLe64(val) & ((1ull << 56) - 1);
+            const uint64_t lenAndFlags = readLe64(val);
+            const uint64_t len = lenAndFlags & ((1ull << 56) - 1);
+            const uint8_t flags = static_cast<uint8_t>(lenAndFlags >> 56);
             const uint64_t phys = readLe64(val + 8);
-            if (phys == 0 || len == 0) continue;
+            if (len == 0) continue;
             FileRecord::DataRun run;
-            run.startSector = (partitionOffsetBytes + phys * blockSize) / sectorSize;
             run.sectorCount = (len + sectorSize - 1) / sectorSize;
             if (run.sectorCount == 0) run.sectorCount = 1;
-            if (valOff + 24 <= blockSize && valLen >= 24) {
-                const uint64_t cryptoId = readLe64(val + 16);
-                // CRYPTO_SW_ID(4) is the ONEKEY placeholder: the tweak for the
-                // first 512-byte unit. 0 means the extent is not encrypted.
-                if (cryptoId != 0) run.apfsCryptoId = cryptoId;
+            run.byteCount = len;
+            if (phys == 0) {
+                // Explicit APFS sparse hole extent (phys_block_num == 0).
+                run.startSector = UINT64_MAX;
+            } else {
+                run.startSector = (partitionOffsetBytes + phys * blockSize) / sectorSize;
+                if (valOff + 24 <= blockSize && valLen >= 24) {
+                    const uint64_t cryptoId = readLe64(val + 16);
+                    if (cryptoId != 0) {
+                        // Apple APFS: when crypto_id == CRYPTO_SW_ID (4) and
+                        // FEXT_CRYPTO_ID_IS_TWEAK (0x01) is clear, the XTS tweak
+                        // is derived from the physical 512-byte unit address.
+                        if (cryptoId == kApfsCryptoSwId && (flags & kFextCryptoIdIsTweak) == 0u) {
+                            run.apfsCryptoId = (phys * blockSize) / 512u;
+                        } else {
+                            run.apfsCryptoId = cryptoId;
+                        }
+                    }
+                }
             }
             acc.extents[oid].push_back({logical, run});
         } else if (typ == kApfsTypeInode) {
             // Apple APFS j_inode_val_t: parent@0, create@16, mod@24, mode u16@80, pad1 u16@82,
             // uncompressed_size u64@84 (92B total before xfields).
+            if (valOff + 8 > blockSize) continue;
             ApfsInode ino;
-            if (valOff + 8 <= blockSize) ino.parentId = readLe64(val);
+            ino.parentId = readLe64(val);
             if (valOff + 32 <= blockSize) {
                 const uint64_t cns = readLe64(val + 16);
                 const uint64_t mns = readLe64(val + 24);
@@ -274,23 +583,122 @@ bool collectCatalogNode(const uint8_t* block, uint32_t blockSize,
             if (valOff + 82 <= blockSize) ino.mode = static_cast<uint16_t>(val[80] | (val[81] << 8));
             if (valOff + 92 <= blockSize) ino.size = readLe64(val + 84);
             acc.inodes[oid] = ino;
+        } else if (typ == kApfsTypeXattr) {
+            // Apple APFS j_xattr_key_t: j_key(8) + name_len u16 + name[name_len]
+            // j_xattr_val_t: flags u16 + xdata_len u16 + xdata[]
+            if (keyOff + 10 > blockSize || valLen < 4 || valOff + 4 > blockSize) continue;
+            const uint16_t nameLen = readLe16(key + 8);
+            if (nameLen == 0 || keyOff + 10u + nameLen > blockSize) continue;
+            std::string xname(reinterpret_cast<const char*>(key + 10), nameLen);
+            while (!xname.empty() && xname.back() == '\0') xname.pop_back();
+            const bool isDecmpfs = (xname == "com.apple.decmpfs");
+            const bool isRsrcFork = (xname == "com.apple.ResourceFork");
+            if (!isDecmpfs && !isRsrcFork) continue;
+
+            const uint16_t xflags = readLe16(val);
+            const uint16_t xlen = readLe16(val + 2);
+            const size_t avail = static_cast<size_t>(std::min<uint64_t>(xlen, valLen - 4u));
+            if (valOff + 4u + avail > blockSize) continue;
+
+            ApfsXattrData xd;
+            if ((xflags & kXattrDataEmbedded) != 0u) {
+                xd.isStream = false;
+                xd.embedded.assign(val + 4, val + 4 + avail);
+            } else if ((xflags & kXattrDataStream) != 0u && avail >= 16u) {
+                xd.isStream = true;
+                xd.streamObjId = readLe64(val + 4);
+                xd.streamSize = readLe64(val + 12);
+                if (xd.streamObjId != 0) acc.xattrStreamOids.insert(xd.streamObjId);
+            } else {
+                continue;
+            }
+            if (isDecmpfs) acc.decmpfsXattrs[oid] = std::move(xd);
+            else acc.rsrcForkXattrs[oid] = std::move(xd);
         }
     }
     return true;
 }
 
+bool readApfsExtentStream(DiskReader* reader, const ApfsAccum& acc, uint64_t streamObjId,
+                          uint64_t streamSize, uint32_t sectorSize, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!reader || streamObjId == 0 || streamSize == 0 || streamSize > kMaxDecmpfsResident) {
+        return false;
+    }
+    auto eit = acc.extents.find(streamObjId);
+    if (eit == acc.extents.end() || eit->second.empty()) return false;
+    auto ordered = eit->second;
+    std::sort(ordered.begin(), ordered.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    const uint64_t secBytes = sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull;
+    out.assign(static_cast<size_t>(streamSize), 0);
+    const uint8_t* vek = reader->apfsVek();
+    for (const auto& lr : ordered) {
+        const uint64_t logOff = lr.first;
+        if (logOff >= streamSize) continue;
+        const FileRecord::DataRun& run = lr.second;
+        const uint64_t runLen = run.byteCount > 0 ? run.byteCount : (run.sectorCount * secBytes);
+        const uint64_t copyLen = std::min<uint64_t>(runLen, streamSize - logOff);
+        if (copyLen == 0) continue;
+        if (run.startSector == UINT64_MAX) continue; // sparse zero hole
+        const uint64_t diskOff = run.startSector * secBytes;
+        if (run.apfsCryptoId != 0) {
+            if (!vek) return false;
+            const uint64_t alignedLen = ((copyLen + 511ull) / 512ull) * 512ull;
+            std::vector<uint8_t> tmp(static_cast<size_t>(alignedLen), 0);
+            if (!readComplete(reader->readBytes(diskOff, static_cast<uint32_t>(alignedLen), tmp.data()),
+                              static_cast<uint32_t>(alignedLen))) {
+                return false;
+            }
+            uint64_t uno = run.apfsCryptoId;
+            for (size_t k = 0; k + 512 <= tmp.size(); k += 512, ++uno) {
+                uint8_t tweak[16] = {};
+                for (int b = 0; b < 8; ++b) tweak[b] = static_cast<uint8_t>(uno >> (8 * b));
+                crypto::xtsAes128Crypt(vek, tweak, tmp.data() + k, tmp.data() + k, 512, false);
+            }
+            std::memcpy(out.data() + static_cast<size_t>(logOff), tmp.data(), static_cast<size_t>(copyLen));
+        } else {
+            if (!readComplete(reader->readBytes(diskOff, static_cast<uint32_t>(copyLen),
+                                                out.data() + static_cast<size_t>(logOff)),
+                              static_cast<uint32_t>(copyLen))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool resolveApfsXattrBytes(DiskReader* reader, const ApfsAccum& acc, const ApfsXattrData& xd,
+                           uint32_t sectorSize, std::vector<uint8_t>& out) {
+    if (!xd.isStream) {
+        out = xd.embedded;
+        return !out.empty();
+    }
+    return readApfsExtentStream(reader, acc, xd.streamObjId, xd.streamSize, sectorSize, out);
+}
+
+std::string apfsRecordTripleKey(uint64_t inodeId, uint64_t sizeBytes, int64_t modifiedAt) {
+    return std::to_string(inodeId) + "\x1f" + std::to_string(sizeBytes) + "\x1f" +
+           std::to_string(modifiedAt);
+}
+
 // Emit accumulated catalog as FileRecords with real paths. Directory names
 // come from dir_rec values (inode id of the dir); parents from dir_rec keys.
-void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
-                      FileSystemParser::FileRecordCallback& callback) {
-    // inode -> (parent oid, own name) — only for inodes that are directories
-    // named by a dir_rec.
+void flushApfsCatalog(ApfsAccum& acc, DiskReader* reader, int& fileIndex, uint32_t sectorSize,
+                      FileSystemParser::FileRecordCallback& callback,
+                      bool isHistorical = false,
+                      std::unordered_set<std::string>* liveTriples = nullptr,
+                      std::unordered_set<std::string>* emittedStaleKeys = nullptr,
+                      std::unordered_map<uint64_t, std::pair<uint64_t, std::string>>* sharedDirInfo = nullptr,
+                      std::unordered_set<uint64_t>* liveExtentInodes = nullptr) {
+    // inode -> (parent oid, own name)
     std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> dirInfo;
+    if (sharedDirInfo) dirInfo = *sharedDirInfo;
     std::unordered_set<uint64_t> dirOids;
     for (const auto& d : acc.dirRecs) {
         if (d.inodeId == 0) continue;
-        // Only a dir path needs this; storing all is harmless.
         dirInfo[d.inodeId] = {d.parentOid, d.name};
+        if (sharedDirInfo && !isHistorical) (*sharedDirInfo)[d.inodeId] = {d.parentOid, d.name};
         dirOids.insert(d.parentOid);
     }
     std::unordered_map<uint64_t, std::string> pathMemo;
@@ -313,8 +721,11 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
         return out;
     };
 
+    const uint64_t secBytes = sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull;
+
     for (const auto& d : acc.dirRecs) {
-        const std::string dedupKey = std::to_string(d.inodeId) + "\x1f" + d.name;
+        const std::string dedupKey = std::to_string(d.inodeId) + "\x1f" +
+                                     std::to_string(d.parentOid) + "\x1f" + d.name;
         if (!acc.emitted.insert(dedupKey).second) continue;
 
         const auto iit = acc.inodes.find(d.inodeId);
@@ -323,21 +734,72 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
         std::vector<FileRecord::DataRun> runs;
         uint64_t size = ino ? ino->size : 0;
         auto eit = acc.extents.find(d.inodeId);
-        const uint64_t secBytes = sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull;
         if (eit != acc.extents.end()) {
             auto ordered = eit->second;
             std::sort(ordered.begin(), ordered.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
             std::unordered_set<uint64_t> seenLogical;
+            uint64_t logicalCursor = 0;
             uint64_t end = 0;
             for (const auto& lr : ordered) {
-                // Snapshot tree walks re-accumulate live extents under the
-                // same logical offset; the first copy (live tree) wins.
                 if (!seenLogical.insert(lr.first).second) continue;
+                if (lr.first > logicalCursor) {
+                    const uint64_t gap = lr.first - logicalCursor;
+                    FileRecord::DataRun hole;
+                    hole.startSector = UINT64_MAX;
+                    hole.sectorCount = (gap + secBytes - 1) / secBytes;
+                    if (hole.sectorCount == 0) hole.sectorCount = 1;
+                    hole.byteCount = gap;
+                    runs.push_back(hole);
+                }
                 runs.push_back(lr.second);
-                end = std::max<uint64_t>(end, lr.first + lr.second.sectorCount * secBytes);
+                const uint64_t runLen = lr.second.byteCount > 0
+                    ? lr.second.byteCount
+                    : (lr.second.sectorCount * secBytes);
+                logicalCursor = std::max<uint64_t>(logicalCursor, lr.first + runLen);
+                end = std::max<uint64_t>(end, lr.first + runLen);
             }
             if (size == 0) size = end;
+        }
+
+        // APFS decmpfs transparent compression (com.apple.decmpfs xattr).
+        std::vector<uint8_t> decmpfsResident;
+        bool hasDecmpfsResident = false;
+        auto dit = acc.decmpfsXattrs.find(d.inodeId);
+        if (dit != acc.decmpfsXattrs.end()) {
+            std::vector<uint8_t> decmpfsBytes;
+            if (resolveApfsXattrBytes(reader, acc, dit->second, sectorSize, decmpfsBytes)) {
+                std::vector<uint8_t> rsrcBytes;
+                const std::vector<uint8_t>* rsrcPtr = nullptr;
+                auto rit = acc.rsrcForkXattrs.find(d.inodeId);
+                if (rit != acc.rsrcForkXattrs.end() &&
+                    resolveApfsXattrBytes(reader, acc, rit->second, sectorSize, rsrcBytes)) {
+                    rsrcPtr = &rsrcBytes;
+                }
+                uint64_t uncompSize = 0;
+                if (decompressApfsDecmpfs(decmpfsBytes, rsrcPtr, uncompSize, decmpfsResident)) {
+                    size = uncompSize;
+                    hasDecmpfsResident = true;
+                } else if (uncompSize > 0 && size == 0) {
+                    size = uncompSize;
+                }
+            }
+        }
+
+        const bool isDir = (ino && (ino->mode & 0xF000) == 0x4000) ||
+                           dirOids.count(d.inodeId) != 0;
+        const uint64_t finalSize = isDir ? 0 : size;
+        const int64_t finalMod = ino ? ino->modified : 0;
+        const std::string tripleKey = apfsRecordTripleKey(d.inodeId, finalSize, finalMod);
+
+        if (isHistorical) {
+            if (liveTriples && liveTriples->count(tripleKey)) continue;
+            if (emittedStaleKeys && !emittedStaleKeys->insert(tripleKey + "\x1f" + d.name).second) {
+                continue;
+            }
+        } else {
+            if (liveTriples) liveTriples->insert(tripleKey);
+            if (liveExtentInodes) liveExtentInodes->insert(d.inodeId);
         }
 
         FileRecord fr;
@@ -347,24 +809,34 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
         size_t dotPos = fr.name.find_last_of('.');
         fr.extension = (dotPos != std::string::npos && dotPos + 1 < fr.name.size())
                        ? fr.name.substr(dotPos + 1) : "";
-        const bool isDir = (ino && (ino->mode & 0xF000) == 0x4000) ||
-                           dirOids.count(d.inodeId) != 0;
         fr.path = dirPath(d.parentOid) + "/" + d.name;
-        fr.sizeBytes = isDir ? 0 : size;
-        fr.runs = runs;
-        if (!runs.empty()) {
-            fr.startSector = runs.front().startSector;
-            uint64_t total = 0;
-            for (const auto& r : runs) total += r.sectorCount;
-            fr.endSector = fr.startSector + total;
+        fr.sizeBytes = finalSize;
+        if (hasDecmpfsResident && !isDir) {
+            fr.residentData = std::move(decmpfsResident);
+        } else {
+            fr.runs = std::move(runs);
+        }
+        if (!fr.runs.empty()) {
+            bool haveStart = false;
+            uint64_t totalNonSparse = 0;
+            for (const auto& r : fr.runs) {
+                if (r.startSector == UINT64_MAX) continue;
+                if (!haveStart) {
+                    fr.startSector = r.startSector;
+                    haveStart = true;
+                }
+                totalNonSparse += r.sectorCount;
+            }
+            if (haveStart) fr.endSector = fr.startSector + totalNonSparse;
         }
         fr.status = d.fromStaleTree ? 0 : 1;
-        fr.confidence = d.fromStaleTree ? 48 : (runs.empty() ? 70 : 85);
+        fr.confidence = d.fromStaleTree ? 48
+                        : ((fr.runs.empty() && fr.residentData.empty()) ? 70 : 85);
         fr.category = isDir ? "Folder" : "Document";
         fr.source = d.fromSnapshot ? "apfs_snapshot"
                     : (d.fromStaleTree ? kApfsOmapDeletedSource : "apfs_file");
         fr.createdAt = ino && ino->created ? ino->created : d.dateAdded;
-        fr.modifiedAt = ino ? ino->modified : 0;
+        fr.modifiedAt = finalMod;
         callback(fr);
     }
 
@@ -373,7 +845,9 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
     std::unordered_set<uint64_t> namedInodes;
     for (const auto& d : acc.dirRecs) namedInodes.insert(d.inodeId);
     for (const auto& kv : acc.extents) {
-        if (namedInodes.count(kv.first)) continue;
+        if (namedInodes.count(kv.first) || acc.xattrStreamOids.count(kv.first)) continue;
+        if (isHistorical && liveExtentInodes && liveExtentInodes->count(kv.first)) continue;
+        if (!isHistorical && liveExtentInodes) liveExtentInodes->insert(kv.first);
         auto ordered = kv.second;
         std::sort(ordered.begin(), ordered.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -381,15 +855,37 @@ void flushApfsCatalog(ApfsAccum& acc, int& fileIndex, uint32_t sectorSize,
         fr.id = fileIndex++;
         fr.name = "extent_" + std::to_string(kv.first);
         fr.path = "/apfs/extent/" + std::to_string(kv.first);
-        uint64_t total = 0;
+        uint64_t logicalCursor = 0;
+        uint64_t totalSectors = 0;
+        uint64_t totalBytes = 0;
+        bool haveStart = false;
         for (const auto& lr : ordered) {
+            if (lr.first > logicalCursor) {
+                const uint64_t gap = lr.first - logicalCursor;
+                FileRecord::DataRun hole;
+                hole.startSector = UINT64_MAX;
+                hole.sectorCount = (gap + secBytes - 1) / secBytes;
+                if (hole.sectorCount == 0) hole.sectorCount = 1;
+                hole.byteCount = gap;
+                fr.runs.push_back(hole);
+            }
             fr.runs.push_back(lr.second);
-            total += lr.second.sectorCount;
+            const uint64_t runLen = lr.second.byteCount > 0
+                ? lr.second.byteCount
+                : (lr.second.sectorCount * secBytes);
+            logicalCursor = std::max<uint64_t>(logicalCursor, lr.first + runLen);
+            totalBytes = std::max<uint64_t>(totalBytes, lr.first + runLen);
+            if (lr.second.startSector != UINT64_MAX) {
+                if (!haveStart) {
+                    fr.startSector = lr.second.startSector;
+                    haveStart = true;
+                }
+                totalSectors += lr.second.sectorCount;
+            }
         }
         if (fr.runs.empty()) continue;
-        fr.startSector = fr.runs.front().startSector;
-        fr.endSector = fr.startSector + total;
-        fr.sizeBytes = total * (sectorSize ? static_cast<uint64_t>(sectorSize) : 512ull);
+        if (haveStart) fr.endSector = fr.startSector + totalSectors;
+        fr.sizeBytes = totalBytes;
         fr.status = 0;
         fr.confidence = 60;
         fr.category = "Document";
@@ -403,6 +899,7 @@ struct ApfsVolRoots {
     uint64_t rootTreeOid = 0;
     uint64_t snapMetaTreeOid = 0;
     bool encrypted = false;
+    bool unencrypted = false;
     uint8_t volumeUuid[16]{};
 };
 
@@ -437,12 +934,13 @@ bool tryApsbAt(DiskReader& reader, uint64_t off, uint32_t blockSize, uint32_t se
         const uint64_t volOmap = readLe64(block.data() + 0x80);
         const uint64_t volRootTree = readLe64(block.data() + 0x88);
         if (volOmap != 0) {
-            ApfsVolRoots vr{volOmap, volRootTree, 0, false, {}};
+            ApfsVolRoots vr{volOmap, volRootTree, 0, false, false, {}};
             // apfs_snap_meta_tree_oid @0x98 (libfsapfs volume superblock table)
             if (block.size() >= 160) vr.snapMetaTreeOid = readLe64(block.data() + 0x98);
             if (block.size() >= 272) {
                 const uint64_t fsFlags = readLe64(block.data() + 264);
-                vr.encrypted = (fsFlags & 0x8) != 0 && (fsFlags & 0x1) == 0; // ONEKEY, not UNENCRYPTED
+                vr.unencrypted = (fsFlags & 0x1) != 0;
+                vr.encrypted = (fsFlags & 0x8) != 0 && !vr.unencrypted; // ONEKEY, not UNENCRYPTED
                 std::memcpy(vr.volumeUuid, block.data() + 240, 16);
             }
             outRoots->push_back(vr);
@@ -523,13 +1021,16 @@ void walkCatalogBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_
     }
 }
 
-// Walk an omap b-tree: leaf entries fill oidMap (oid -> paddr), internal
-// entries hold child oids that get resolved through the map afterwards.
+// Walk an omap b-tree: leaf entries fill oidMap (oid -> paddr), honoring
+// ok_xid <= maxXid (selecting the latest version <= maxXid). Internal entries
+// hold child physical block numbers (or virtual oids resolved after leaves).
 void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t blockSize,
                    uint64_t blockCount, uint64_t blockNum,
                    std::unordered_map<uint64_t, uint64_t>& oidMap,
+                   std::unordered_map<uint64_t, uint64_t>& bestXidMap,
                    std::unordered_set<uint64_t>& visited, bool& unread,
-                   std::vector<uint64_t>& pendingChildren, int depth = 0) {
+                   std::vector<uint64_t>& pendingChildren,
+                   uint64_t maxXid = UINT64_MAX, int depth = 0) {
     if (depth > 32 || blockNum == 0 || blockNum >= blockCount || visited.count(blockNum)) return;
     visited.insert(blockNum);
     std::vector<uint8_t> blk;
@@ -552,8 +1053,9 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
     // omap nodes are fixed-KV: TOC entries are kvoff {k u16, v u16}; keys
     // forward from btn_data+table_space.len, values backward from valsStart
     // (node end minus 40 B btree_info_t when BTNODE_ROOT is set).
+    // Leaf key = 16 B apfs_omap_key {ok_oid u64, ok_xid u64};
     // Leaf value = 16 B apfs_omap_val {flags u32, size u32, paddr u64};
-    // non-leaf value = 8 B child oid.
+    // non-leaf value = 8 B child paddr/oid.
     std::vector<uint64_t> children;
     for (uint32_t i = 0; i < nkeys; ++i) {
         const size_t e = 56 + static_cast<size_t>(i) * 4;
@@ -566,8 +1068,17 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
         if (level == 0) {
             if (voff + 16 > valsStart || keysStart + ko + 8 > blockSize) continue;
             const uint64_t oid = readLe64(blk.data() + keysStart + ko); // omap_key.ok_oid
+            const uint64_t xid = (keysStart + ko + 16 <= blockSize)
+                ? readLe64(blk.data() + keysStart + ko + 8)
+                : 0ull; // omap_key.ok_xid
             const uint64_t paddr = readLe64(blk.data() + voff + 8);     // omap_val.ov_paddr
-            if (oid != 0 && paddr > 0 && paddr < blockCount) oidMap[oid] = paddr;
+            if (oid != 0 && paddr > 0 && paddr < blockCount && xid <= maxXid) {
+                auto it = bestXidMap.find(oid);
+                if (it == bestXidMap.end() || xid >= it->second) {
+                    bestXidMap[oid] = xid;
+                    oidMap[oid] = paddr;
+                }
+            }
         } else {
             if (voff + 8 > valsStart) continue;
             const uint64_t childOid = readLe64(blk.data() + voff);
@@ -580,14 +1091,156 @@ void walkOmapBtree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t b
         auto it = oidMap.find(c);
         if (it != oidMap.end()) {
             walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
-                          it->second, oidMap, visited, unread, pendingChildren, depth + 1);
+                          it->second, oidMap, bestXidMap, visited, unread, pendingChildren,
+                          maxXid, depth + 1);
         } else if (c > 0 && c < blockCount) {
             walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
-                          c, oidMap, visited, unread, pendingChildren, depth + 1);
+                          c, oidMap, bestXidMap, visited, unread, pendingChildren,
+                          maxXid, depth + 1);
         } else {
             pendingChildren.push_back(c);
         }
     }
+}
+
+bool resolveOmapTree(DiskReader& reader, uint64_t partitionOffsetBytes, uint64_t blockSize,
+                     uint64_t blockCount, uint64_t omapRootBlock,
+                     std::unordered_map<uint64_t, uint64_t>& oidMap, bool& unread,
+                     uint64_t maxXid = UINT64_MAX) {
+    if (omapRootBlock == 0 || omapRootBlock >= blockCount) return false;
+    std::vector<uint8_t> rootBlk;
+    if (!readBlock(reader, partitionOffsetBytes + omapRootBlock * blockSize,
+                   static_cast<uint32_t>(blockSize), rootBlk)) {
+        unread = true;
+        return false;
+    }
+    uint64_t treeOid = omapRootBlock;
+    if (rootBlk.size() >= 56) {
+        const uint32_t otype = readLe32(rootBlk.data() + 24) & 0xFFFFu;
+        if (otype != kObjBtreeNode && otype != kObjBtreeRoot) {
+            const uint64_t named = readLe64(rootBlk.data() + 48); // om_tree_oid
+            if (named > 0 && named < blockCount) treeOid = named;
+        }
+    }
+    std::unordered_map<uint64_t, uint64_t> bestXidMap;
+    std::unordered_set<uint64_t> visitedOmap;
+    std::vector<uint64_t> pending;
+    walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount, treeOid, oidMap, bestXidMap,
+                  visitedOmap, unread, pending, maxXid);
+    for (int round = 0; round < 4 && !pending.empty(); ++round) {
+        std::vector<uint64_t> next;
+        next.swap(pending);
+        for (uint64_t c : next) {
+            auto it = oidMap.find(c);
+            if (it != oidMap.end()) {
+                walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
+                              it->second, oidMap, bestXidMap, visitedOmap, unread, pending, maxXid);
+            } else {
+                pending.push_back(c);
+            }
+        }
+    }
+    return !oidMap.empty();
+}
+
+constexpr uint64_t kApfsFsOnekey = 0x8;
+constexpr uint64_t kApfsFsUnencrypted = 0x1;
+constexpr uint16_t kKbTagHwReserved1 = 0x0001u;
+constexpr uint16_t kKbTagWrappingMKey = 0x0005u;
+constexpr uint16_t kKbTagVolumeMKey = 0x0006u;
+
+thread_local std::string g_apfsLastUnlockError;
+
+bool loadKeybagEntries(DiskReader& reader, uint64_t containerOff, uint32_t blockSize,
+                       uint64_t startBlock, uint64_t blockCount, const uint8_t uuid[16],
+                       std::vector<apfs::KeybagEntry>& entries) {
+    if (startBlock == 0 || blockCount == 0 || blockCount > 256) return false;
+    const uint64_t byteOff = containerOff + startBlock * blockSize;
+    const uint64_t byteLen = blockCount * blockSize;
+    if (byteLen > 4ull * 1024 * 1024) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(byteLen));
+    auto res = reader.readSectors(byteOff, static_cast<uint32_t>(byteLen), data.data());
+    if (!readComplete(res, static_cast<uint32_t>(byteLen))) return false;
+
+    std::vector<apfs::KeybagEntry> trial;
+    if (apfs::parseKeybag(data.data(), data.size(), trial)) {
+        entries = std::move(trial);
+        return true;
+    }
+    apfs::decryptKeybagBlocks(data.data(), data.size(), startBlock, blockSize, uuid);
+    if (!apfs::parseKeybag(data.data(), data.size(), trial)) return false;
+    entries = std::move(trial);
+    return true;
+}
+
+const apfs::KeybagEntry* findEntry(const std::vector<apfs::KeybagEntry>& entries,
+                                   const uint8_t uuid[16], uint16_t tag) {
+    for (const auto& e : entries) {
+        if (e.tag == tag && std::memcmp(e.uuid, uuid, 16) == 0) return &e;
+    }
+    return nullptr;
+}
+
+bool isHardwareSepTag(uint16_t tag) {
+    return tag == kKbTagHwReserved1 || tag == kKbTagWrappingMKey || tag == kKbTagVolumeMKey;
+}
+
+bool detectApfsHardwareSep(DiskReader& reader, uint64_t containerOff, uint32_t blockSize,
+                           const uint8_t* nxData, size_t nxSize, const uint8_t containerUuid[16],
+                           const uint8_t* volumeUuid) {
+    if (!nxData || nxSize < 1312 || blockSize == 0) return false;
+    const uint64_t kbBase = readLe64(nxData + 1296);
+    const uint64_t kbBlocks = readLe64(nxData + 1304);
+    if (kbBase == 0 || kbBlocks == 0) return false;
+
+    std::vector<apfs::KeybagEntry> containerEntries;
+    if (!loadKeybagEntries(reader, containerOff, blockSize, kbBase, kbBlocks,
+                           containerUuid, containerEntries)) {
+        return false;
+    }
+
+    bool sawHwTagInContainer = false;
+    bool sawAnyVolRecordPtr = false;
+    for (const auto& e : containerEntries) {
+        if (isHardwareSepTag(e.tag)) sawHwTagInContainer = true;
+        if (e.tag == apfs::kKbTagVolumeUnlockRecords && e.data.size() == 16) {
+            sawAnyVolRecordPtr = true;
+        }
+    }
+
+    if (volumeUuid) {
+        const apfs::KeybagEntry* recEntry =
+            findEntry(containerEntries, volumeUuid, apfs::kKbTagVolumeUnlockRecords);
+        const apfs::KeybagEntry* vekEntry =
+            findEntry(containerEntries, volumeUuid, apfs::kKbTagVolumeKey);
+        if (!recEntry || recEntry->data.size() != 16) {
+            // Hardware-wrapped T2/SEP tags or VEK without any software unlock records prange.
+            return sawHwTagInContainer || (vekEntry != nullptr);
+        }
+        const uint64_t volKbBase = readLe64(recEntry->data.data());
+        const uint64_t volKbBlocks = readLe64(recEntry->data.data() + 8);
+        std::vector<apfs::KeybagEntry> volumeEntries;
+        if (!loadKeybagEntries(reader, containerOff, blockSize, volKbBase, volKbBlocks,
+                               volumeUuid, volumeEntries)) {
+            return sawHwTagInContainer;
+        }
+        size_t swKekCount = 0;
+        bool sawHwTagInVol = false;
+        for (const auto& e : volumeEntries) {
+            if (isHardwareSepTag(e.tag)) sawHwTagInVol = true;
+            if (e.tag != apfs::kKbTagVolumeUnlockRecords) continue;
+            apfs::KekBlob kekBlob;
+            if (apfs::decodeKekBlob(e.data.data(), e.data.size(), kekBlob) &&
+                kekBlob.iterations > 0) {
+                ++swKekCount;
+            }
+        }
+        return swKekCount == 0 && (sawHwTagInContainer || sawHwTagInVol || !volumeEntries.empty());
+    }
+
+    // Container-wide check when no specific volumeUuid is given:
+    if (sawHwTagInContainer && !sawAnyVolRecordPtr) return true;
+    return false;
 }
 
 } // namespace
@@ -805,24 +1458,47 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
     std::unordered_set<uint64_t> seenVol;
     std::unordered_set<std::string> seenVolUuids;
     std::vector<ApfsVolRoots> volRoots;
-    ApfsAccum apfs;
+    ApfsAccum liveApfs;
     bool blockUnread = false;
     bool catalogUnread = false;
+    const uint64_t liveXid = (nx.size() >= 24) ? readLe64(nx.data() + 16) : 0ull;
+    uint8_t containerUuid[16]{};
+    if (nx.size() >= 88) std::memcpy(containerUuid, nx.data() + 72, 16);
+
+    // Apple APFS nx_superblock_t: nx_omap_oid is at +0xA0 (+0x40 is nx_incompatible_features);
+    // fall back to +0x40 only when +0xA0 is unset for compatibility with legacy fixtures.
+    uint64_t omapOid = (nx.size() >= 0xA8) ? readLe64(nx.data() + 0xA0) : 0;
+    if (omapOid == 0 || omapOid >= blockCount) {
+        omapOid = (nx.size() >= 0x48) ? readLe64(nx.data() + 0x40) : 0;
+    }
+    uint64_t oidTreeOid = (nx.size() >= 0xB0) ? readLe64(nx.data() + 0xA8) : 0;
+
+    std::unordered_map<uint64_t, uint64_t> liveContainerOidMap;
+    if (omapOid > 0 && omapOid < blockCount) {
+        resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount, omapOid,
+                        liveContainerOidMap, blockUnread, UINT64_MAX);
+    }
+    if (oidTreeOid != 0 && oidTreeOid != omapOid && oidTreeOid < blockCount) {
+        resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount, oidTreeOid,
+                        liveContainerOidMap, blockUnread, UINT64_MAX);
+    }
 
     if (nx.size() >= 184 + 100 * 8) {
         for (int i = 0; i < 100; ++i) {
             if (isRunning && !(*isRunning)) break;
             uint64_t oid = readLe64(nx.data() + 184 + static_cast<size_t>(i) * 8);
-            if (oid == 0 || oid >= blockCount) continue;
-            tryApsbAt(reader, partitionOffsetBytes + oid * blockSize, static_cast<uint32_t>(blockSize),
-                      sectorSize, volumeIndex, seenVol, callback, blockUnread, &volRoots, &seenVolUuids);
+            if (oid == 0) continue;
+            auto it = liveContainerOidMap.find(oid);
+            const uint64_t paddr = (it != liveContainerOidMap.end()) ? it->second : oid;
+            if (paddr == 0 || paddr >= blockCount) continue;
+            tryApsbAt(reader, partitionOffsetBytes + paddr * blockSize,
+                      static_cast<uint32_t>(blockSize), sectorSize, volumeIndex, seenVol,
+                      callback, blockUnread, &volRoots, &seenVolUuids);
         }
     }
 
     std::vector<uint8_t> block(static_cast<size_t>(blockSize));
-    const uint64_t probe = std::min(blockCount, uint64_t{256});
-    // ponytail: any unread cluster in the 256-block spray sets the sentinel
-    // (including non-APSB data). Upgrade: only nx_fs_oid / APSB / omap targets.
+    const uint64_t probe = std::min<uint64_t>(blockCount, 256ull);
     for (uint64_t i = 0; i < probe; ++i) {
         if (isRunning && !(*isRunning)) break;
         uint64_t off = partitionOffsetBytes + i * blockSize;
@@ -836,171 +1512,150 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
                       callback, blockUnread, &volRoots, &seenVolUuids);
         }
         collectCatalogNode(block.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
-                           sectorSize, apfs, false);
+                           sectorSize, liveApfs, false);
     }
 
-    // Apple APFS nx_superblock_t: nx_omap_oid is at +0xA0 (+0x40 is nx_incompatible_features);
-    // fall back to +0x40 only when +0xA0 is unset for compatibility with legacy fixtures.
-    uint64_t omapOid = (nx.size() >= 0xA8) ? readLe64(nx.data() + 0xA0) : 0;
-    if (omapOid == 0 || omapOid >= blockCount) {
-        omapOid = (nx.size() >= 0x48) ? readLe64(nx.data() + 0x40) : 0;
-    }
-    uint64_t oidTreeOid = (nx.size() >= 0xB0) ? readLe64(nx.data() + 0xA8) : 0;
-    auto walkBtreeRoot = [&](uint64_t rootOid, bool staleTree) {
-        if (rootOid == 0 || rootOid >= blockCount) return;
-        std::vector<uint8_t> rootBlk;
-        if (!readBlock(reader, partitionOffsetBytes + rootOid * blockSize, static_cast<uint32_t>(blockSize), rootBlk)) {
+    for (const auto& kv : liveContainerOidMap) {
+        if (isRunning && !(*isRunning)) break;
+        const uint64_t paddr = kv.second;
+        if (paddr < probe || paddr >= blockCount) continue;
+        const uint64_t off = partitionOffsetBytes + paddr * blockSize;
+        if (!readBlock(reader, off, static_cast<uint32_t>(blockSize), block)) {
             blockUnread = true;
-            return;
+            continue;
         }
-        uint64_t treeOid = rootOid;
-        if (rootBlk.size() >= 56) {
-            uint64_t named = readLe64(rootBlk.data() + 48);
-            if (named > 0 && named < blockCount) treeOid = named;
+        if (std::strncmp(reinterpret_cast<char*>(block.data() + 32), "APSB", 4) == 0) {
+            tryApsbAt(reader, off, static_cast<uint32_t>(blockSize), sectorSize, volumeIndex, seenVol,
+                      callback, blockUnread, &volRoots, &seenVolUuids);
         }
-        std::unordered_map<uint64_t, uint64_t> oidMap;
-        std::unordered_set<uint64_t> visitedOmap;
-        std::vector<uint64_t> pending;
-        walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount, treeOid, oidMap,
-                      visitedOmap, blockUnread, pending);
-        // Internal entries reference child oids; resolve them now that the
-        // leaf map exists. Bounded retries — unresolvable children are lost.
-        for (int round = 0; round < 4 && !pending.empty(); ++round) {
-            std::vector<uint64_t> next;
-            next.swap(pending);
-            for (uint64_t c : next) {
-                auto it = oidMap.find(c);
-                if (it != oidMap.end())
-                    walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount,
-                                  it->second, oidMap, visitedOmap, blockUnread, pending);
-                else
-                    pending.push_back(c);
-            }
-        }
-        for (const auto& kv : oidMap) {
-            if (isRunning && !(*isRunning)) break;
-            uint64_t paddr = kv.second;
-            if (isRunning && !(*isRunning)) break;
-            if (paddr < probe) continue;
-            uint64_t off = partitionOffsetBytes + paddr * blockSize;
-            if (!readBlock(reader, off, static_cast<uint32_t>(blockSize), block)) {
-                blockUnread = true;
-                continue;
-            }
-            if (std::strncmp(reinterpret_cast<char*>(block.data() + 32), "APSB", 4) == 0) {
-                tryApsbAt(reader, off, static_cast<uint32_t>(blockSize), sectorSize, volumeIndex, seenVol,
-                          callback, blockUnread, &volRoots, &seenVolUuids);
-            }
-            collectCatalogNode(block.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
-                               sectorSize, apfs, staleTree);
-        }
-    };
-    walkBtreeRoot(omapOid, false);
-    if (oidTreeOid != 0 && oidTreeOid != omapOid) walkBtreeRoot(oidTreeOid, false);
+        collectCatalogNode(block.data(), static_cast<uint32_t>(blockSize), partitionOffsetBytes,
+                           sectorSize, liveApfs, false);
+    }
 
     // Walk each discovered volume's own OMAP and FS catalog B-tree so real APFS
     // volumes with catalogs past block 255 are fully traversed.
+    struct PendingSnapWork {
+        ApfsVolRoots vr;
+        std::unordered_map<uint64_t, uint64_t> volOidMap;
+        bool volEnc = false;
+    };
+    std::vector<PendingSnapWork> pendingSnaps;
     std::unordered_set<uint64_t> walkedVolOmaps;
     for (size_t vi = 0; vi < volRoots.size(); ++vi) {
         if (isRunning && !(*isRunning)) break;
         const ApfsVolRoots vr = volRoots[vi];
         if (vr.omapPaddr == 0 || vr.omapPaddr >= blockCount) continue;
         if (!walkedVolOmaps.insert(vr.omapPaddr).second) continue;
-        std::vector<uint8_t> omBlk;
-        if (!readBlock(reader, partitionOffsetBytes + vr.omapPaddr * blockSize,
-                       static_cast<uint32_t>(blockSize), omBlk)) {
-            catalogUnread = true;
-            continue;
-        }
-        uint64_t omTree = vr.omapPaddr;
-        if (omBlk.size() >= 56) {
-            const uint64_t named = readLe64(omBlk.data() + 48); // om_tree_oid
-            if (named > 0 && named < blockCount) omTree = named;
-        }
         std::unordered_map<uint64_t, uint64_t> volOidMap;
-        std::unordered_set<uint64_t> volVisitedOmap;
-        std::vector<uint64_t> volPending;
-        walkOmapBtree(reader, partitionOffsetBytes, blockSize, blockCount, omTree, volOidMap,
-                      volVisitedOmap, catalogUnread, volPending);
-        if (vr.encrypted && !reader.hasApfsVek()) {
-            // Locked FileVault2 volume: without the VEK the fs-tree is
-            // unreadable ciphertext. Emit the volume as an encrypted hint
-            // so the UI can offer password unlock instead of silence.
-            FileRecord fr;
-            fr.id = fileIndex++;
-            fr.name = "FileVault2_Encrypted_Volume";
-            fr.path = "/apfs/encrypted-volume/" + std::to_string(vi);
-            fr.sizeBytes = 0;
-            fr.status = 2; // encrypted/other
-            fr.confidence = 90;
-            fr.category = "System";
-            fr.source = "apfs_filevault_locked";
-            callback(fr);
+        resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount, vr.omapPaddr,
+                        volOidMap, catalogUnread, UINT64_MAX);
+        if (!vr.unencrypted && !reader.hasApfsVek()) {
+            const bool isHwSep = detectApfsHardwareSep(
+                reader, partitionOffsetBytes, static_cast<uint32_t>(blockSize),
+                nx.data(), nx.size(), containerUuid, vr.volumeUuid);
+            if (vr.encrypted || isHwSep) {
+                FileRecord fr;
+                fr.id = fileIndex++;
+                fr.name = isHwSep ? kApfsHwSepError : "FileVault2_Encrypted_Volume";
+                fr.path = "/apfs/encrypted-volume/" + std::to_string(vi);
+                fr.sizeBytes = 0;
+                fr.status = 2; // encrypted/other
+                fr.confidence = 90;
+                fr.category = "System";
+                fr.source = "apfs_filevault_locked";
+                callback(fr);
+            }
         }
+        const bool volEnc = vr.encrypted && reader.hasApfsVek();
         if (vr.rootTreeOid != 0) {
             auto rit = volOidMap.find(vr.rootTreeOid);
             const uint64_t rootPaddr = (rit != volOidMap.end()) ? rit->second : vr.rootTreeOid;
             std::unordered_set<uint64_t> visitedCat;
-            const bool volEnc = vr.encrypted && reader.hasApfsVek();
             walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
-                             rootPaddr, volOidMap, visitedCat, apfs, false, catalogUnread, 0, volEnc);
+                             rootPaddr, volOidMap, visitedCat, liveApfs, false, catalogUnread,
+                             0, volEnc);
         }
-
-        // APFS snapshots: the snapshot-metadata tree (apfs_snap_meta_tree_oid,
-        // virtual) names every snapshot and the physical block of its
-        // snapshotted volume superblock copy. That copy's root tree is the
-        // file system as it was — walked best-effort through the CURRENT
-        // volume omap, so entries whose nodes were rewritten after the
-        // snapshot may resolve to newer versions; records carry the lower
-        // stale-tree confidence for that reason.
-        const bool volEnc = vr.encrypted && reader.hasApfsVek();
         if (vr.snapMetaTreeOid != 0 && (!vr.encrypted || volEnc)) {
-            auto sit = volOidMap.find(vr.snapMetaTreeOid);
-            const uint64_t snapRoot = (sit != volOidMap.end()) ? sit->second : vr.snapMetaTreeOid;
-            std::unordered_set<uint64_t> visitedSnap;
-            std::vector<ApfsSnapEntry> snaps;
-            walkSnapMetaTree(reader, partitionOffsetBytes, blockSize, blockCount, snapRoot,
-                             volOidMap, visitedSnap, snaps, catalogUnread, 0, volEnc);
-            for (const auto& se : snaps) {
-                if (isRunning && !(*isRunning)) break;
-                if (se.sblockPaddr >= blockCount) continue;
-                FileRecord sr;
-                sr.id = fileIndex++;
-                sr.name = "APFS_Snapshot_" + (se.name.empty() ? std::to_string(se.sblockPaddr) : se.name);
-                sr.path = "/apfs/snapshots/" + sr.name;
-                sr.sizeBytes = 0;
-                sr.status = 0;
-                sr.confidence = 90;
-                sr.category = "System";
-                sr.source = "apfs_snapshot_entry";
-                sr.createdAt = se.created;
-                callback(sr);
-
-                std::vector<uint8_t> sbBlk;
-                if (!readBlock(reader, partitionOffsetBytes + se.sblockPaddr * blockSize,
-                               static_cast<uint32_t>(blockSize), sbBlk)) {
-                    catalogUnread = true;
-                    continue;
-                }
-                if (sbBlk.size() < 0x90 ||
-                    std::strncmp(reinterpret_cast<char*>(sbBlk.data() + 32), "APSB", 4) != 0)
-                    continue;
-                const uint64_t snapRootTree = readLe64(sbBlk.data() + 0x88);
-                if (snapRootTree == 0) continue;
-                auto rit = volOidMap.find(snapRootTree);
-                const uint64_t rootPaddr = (rit != volOidMap.end()) ? rit->second : snapRootTree;
-                std::unordered_set<uint64_t> visitedCatSnap;
-                walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
-                                 rootPaddr, volOidMap, visitedCatSnap, apfs, true, catalogUnread,
-                                 0, volEnc, true);
-            }
+            pendingSnaps.push_back({vr, std::move(volOidMap), volEnc});
         }
     }
 
-    // nx_xp_desc_blocks u32 @0x68, nx_xp_desc_base u64 @0x70 (apfs.h nx_superblock).
-    const uint32_t descBlocks = (nx.size() >= 0x6C) ? readLe32(nx.data() + 0x68) : 0;
+    // Flush the live catalog first and record live (inode, size, modTime)
+    // triples so snapshots and historical checkpoints deduplicate unchanged
+    // live records without ever overwriting live inode/extent state.
+    std::unordered_set<std::string> liveTriples;
+    std::unordered_set<std::string> emittedStaleKeys;
+    std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> sharedDirInfo;
+    std::unordered_set<uint64_t> liveExtentInodes;
+    flushApfsCatalog(liveApfs, &reader, fileIndex, sectorSize, callback, false,
+                     &liveTriples, &emittedStaleKeys, &sharedDirInfo, &liveExtentInodes);
+
+    // APFS snapshots: walk each snapshot into its own accumulator, honoring
+    // snapshot xid when available, then flush deduplicated against live.
+    for (const auto& sw : pendingSnaps) {
+        if (isRunning && !(*isRunning)) break;
+        auto sit = sw.volOidMap.find(sw.vr.snapMetaTreeOid);
+        const uint64_t snapRoot = (sit != sw.volOidMap.end()) ? sit->second : sw.vr.snapMetaTreeOid;
+        std::unordered_set<uint64_t> visitedSnap;
+        std::vector<ApfsSnapEntry> snaps;
+        walkSnapMetaTree(reader, partitionOffsetBytes, blockSize, blockCount, snapRoot,
+                         sw.volOidMap, visitedSnap, snaps, catalogUnread, 0, sw.volEnc);
+        for (const auto& se : snaps) {
+            if (isRunning && !(*isRunning)) break;
+            if (se.sblockPaddr >= blockCount) continue;
+            FileRecord sr;
+            sr.id = fileIndex++;
+            sr.name = "APFS_Snapshot_" + (se.name.empty() ? std::to_string(se.sblockPaddr) : se.name);
+            sr.path = "/apfs/snapshots/" + sr.name;
+            sr.sizeBytes = 0;
+            sr.status = 0;
+            sr.confidence = 90;
+            sr.category = "System";
+            sr.source = "apfs_snapshot_entry";
+            sr.createdAt = se.created;
+            callback(sr);
+
+            std::vector<uint8_t> sbBlk;
+            if (!readBlock(reader, partitionOffsetBytes + se.sblockPaddr * blockSize,
+                           static_cast<uint32_t>(blockSize), sbBlk)) {
+                catalogUnread = true;
+                continue;
+            }
+            if (sbBlk.size() < 0x90 ||
+                std::strncmp(reinterpret_cast<char*>(sbBlk.data() + 32), "APSB", 4) != 0)
+                continue;
+            const uint64_t snapXid = readLe64(sbBlk.data() + 16);
+            const uint64_t snapOmapPaddr = readLe64(sbBlk.data() + 0x80);
+            const uint64_t snapRootTree = readLe64(sbBlk.data() + 0x88);
+            if (snapRootTree == 0) continue;
+
+            const std::unordered_map<uint64_t, uint64_t>* activeOidMap = &sw.volOidMap;
+            std::unordered_map<uint64_t, uint64_t> snapOidMap;
+            if (snapXid > 0 && snapOmapPaddr > 0 && snapOmapPaddr < blockCount) {
+                if (resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount,
+                                    snapOmapPaddr, snapOidMap, catalogUnread, snapXid)) {
+                    activeOidMap = &snapOidMap;
+                }
+            }
+            auto rit = activeOidMap->find(snapRootTree);
+            const uint64_t rootPaddr = (rit != activeOidMap->end()) ? rit->second : snapRootTree;
+            ApfsAccum snapAcc;
+            std::unordered_set<uint64_t> visitedCatSnap;
+            walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
+                             rootPaddr, *activeOidMap, visitedCatSnap, snapAcc, true,
+                             catalogUnread, 0, sw.volEnc, true);
+            flushApfsCatalog(snapAcc, &reader, fileIndex, sectorSize, callback, true,
+                             &liveTriples, &emittedStaleKeys, &sharedDirInfo, &liveExtentInodes);
+        }
+    }
+
+    // Historical checkpoint B-tree walk: nx_xp_desc_blocks u32 @0x68,
+    // nx_xp_desc_base u64 @0x70 (apfs.h nx_superblock).
+    const uint32_t rawDescBlocks = (nx.size() >= 0x6C) ? readLe32(nx.data() + 0x68) : 0;
+    const uint32_t descBlocks = rawDescBlocks & 0x7FFFFFFFu;
     const uint64_t descBase = (nx.size() >= 0x78) ? readLe64(nx.data() + 0x70) : 0;
-    if (descBlocks > 0 && descBlocks <= 64 && descBase > 0 && descBase < blockCount) {
+    if (descBlocks > 0 && descBlocks <= 256 && descBase > 0 && descBase < blockCount) {
+        std::unordered_set<uint64_t> walkedCpKey;
         for (uint32_t i = 0; i < descBlocks; ++i) {
             if (isRunning && !(*isRunning)) break;
             const uint64_t bno = descBase + i;
@@ -1013,14 +1668,88 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
             }
             if (desc.size() < 0xA8) continue;
             if (std::strncmp(reinterpret_cast<char*>(desc.data() + 32), "NXSB", 4) != 0) continue;
-            uint64_t stale = readLe64(desc.data() + 0xA0);
-            if (stale == 0 || stale >= blockCount) stale = readLe64(desc.data() + 0x40);
-            if (stale == 0 || stale >= blockCount || stale == omapOid) continue;
-            walkBtreeRoot(stale, true);
+            const uint64_t cpXid = readLe64(desc.data() + 16);
+            uint64_t cpOmap = readLe64(desc.data() + 0xA0);
+            if (cpOmap == 0 || cpOmap >= blockCount) cpOmap = readLe64(desc.data() + 0x40);
+            if (cpOmap == 0 || cpOmap >= blockCount) continue;
+            if (cpOmap == omapOid && (cpXid == 0 || cpXid >= liveXid)) continue;
+            const uint64_t dedupCp = (cpOmap << 20) ^ cpXid;
+            if (!walkedCpKey.insert(dedupCp).second) continue;
+
+            const uint64_t targetXid = (cpXid > 0 && (liveXid == 0 || cpXid < liveXid))
+                ? cpXid : UINT64_MAX;
+            std::unordered_map<uint64_t, uint64_t> cpOidMap;
+            resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount, cpOmap,
+                            cpOidMap, blockUnread, targetXid);
+
+            ApfsAccum cpAcc;
+            std::unordered_set<uint64_t> cpApsbPaddrs;
+            if (desc.size() >= 184 + 100 * 8) {
+                for (int fi = 0; fi < 100; ++fi) {
+                    const uint64_t fsOid = readLe64(desc.data() + 184 + static_cast<size_t>(fi) * 8);
+                    if (fsOid == 0) continue;
+                    auto it = cpOidMap.find(fsOid);
+                    const uint64_t paddr = (it != cpOidMap.end()) ? it->second : fsOid;
+                    if (paddr > 0 && paddr < blockCount) cpApsbPaddrs.insert(paddr);
+                }
+            }
+            for (const auto& kv : cpOidMap) {
+                if (isRunning && !(*isRunning)) break;
+                const uint64_t paddr = kv.second;
+                if (paddr == 0 || paddr >= blockCount) continue;
+                std::vector<uint8_t> cand;
+                if (!readBlock(reader, partitionOffsetBytes + paddr * blockSize,
+                               static_cast<uint32_t>(blockSize), cand)) {
+                    blockUnread = true;
+                    continue;
+                }
+                if (cand.size() >= 0x90 &&
+                    std::strncmp(reinterpret_cast<char*>(cand.data() + 32), "APSB", 4) == 0) {
+                    cpApsbPaddrs.insert(paddr);
+                } else {
+                    collectCatalogNode(cand.data(), static_cast<uint32_t>(blockSize),
+                                       partitionOffsetBytes, sectorSize, cpAcc, true);
+                }
+            }
+
+            // Walk full volume OMAP + catalog B-trees for each checkpoint APSB.
+            for (uint64_t apsbPaddr : cpApsbPaddrs) {
+                if (isRunning && !(*isRunning)) break;
+                std::vector<uint8_t> apsbBlk;
+                if (!readBlock(reader, partitionOffsetBytes + apsbPaddr * blockSize,
+                               static_cast<uint32_t>(blockSize), apsbBlk)) {
+                    catalogUnread = true;
+                    continue;
+                }
+                if (apsbBlk.size() < 0x90 ||
+                    std::strncmp(reinterpret_cast<char*>(apsbBlk.data() + 32), "APSB", 4) != 0) {
+                    continue;
+                }
+                const uint64_t volOmap = readLe64(apsbBlk.data() + 0x80);
+                const uint64_t volRootTree = readLe64(apsbBlk.data() + 0x88);
+                if (volOmap == 0 || volOmap >= blockCount || volRootTree == 0) continue;
+                bool volEnc = false;
+                if (apsbBlk.size() >= 272) {
+                    const uint64_t fsFlags = readLe64(apsbBlk.data() + 264);
+                    const bool isEnc = (fsFlags & kApfsFsOnekey) != 0 && (fsFlags & kApfsFsUnencrypted) == 0;
+                    if (isEnc && !reader.hasApfsVek()) continue;
+                    volEnc = isEnc && reader.hasApfsVek();
+                }
+                std::unordered_map<uint64_t, uint64_t> cpVolOidMap;
+                resolveOmapTree(reader, partitionOffsetBytes, blockSize, blockCount, volOmap,
+                                cpVolOidMap, catalogUnread, targetXid);
+                auto rit = cpVolOidMap.find(volRootTree);
+                const uint64_t rootPaddr = (rit != cpVolOidMap.end()) ? rit->second : volRootTree;
+                std::unordered_set<uint64_t> visitedCpCat;
+                walkCatalogBtree(reader, partitionOffsetBytes, blockSize, blockCount, sectorSize,
+                                 rootPaddr, cpVolOidMap, visitedCpCat, cpAcc, true, catalogUnread,
+                                 0, volEnc, false);
+            }
+
+            flushApfsCatalog(cpAcc, &reader, fileIndex, sectorSize, callback, true,
+                             &liveTriples, &emittedStaleKeys, &sharedDirInfo, &liveExtentInodes);
         }
     }
-
-    flushApfsCatalog(apfs, fileIndex, sectorSize, callback);
 
     if (nxUnread) emitNxsbUnread(callback, partitionOffsetBytes, sectorSize);
     if (blockUnread) emitBlockUnread(callback, partitionOffsetBytes, sectorSize);
@@ -1033,52 +1762,13 @@ bool walkApfsContainer(DiskReader& reader, uint64_t partitionOffsetBytes,
     return true;
 }
 
-} // namespace byteback
-
 // ---- FileVault2 unlock orchestration ---------------------------------------
 // nx_superblock: nx_uuid @72, nx_keylocker prange {base @1296, count @1304}.
 // APSB: apfs_vol_uuid @240, apfs_fs_flags @264 (APFS_FS_ONEKEY = 0x8).
 
-namespace byteback {
-
-namespace {
-
-constexpr uint64_t kApfsFsOnekey = 0x8;
-constexpr uint64_t kApfsFsUnencrypted = 0x1;
-
-bool loadKeybagEntries(DiskReader& reader, uint64_t containerOff, uint32_t blockSize,
-                       uint64_t startBlock, uint64_t blockCount, const uint8_t uuid[16],
-                       std::vector<apfs::KeybagEntry>& entries) {
-    if (startBlock == 0 || blockCount == 0 || blockCount > 256) return false;
-    const uint64_t byteOff = containerOff + startBlock * blockSize;
-    const uint64_t byteLen = blockCount * blockSize;
-    if (byteLen > 4ull * 1024 * 1024) return false;
-    std::vector<uint8_t> data(static_cast<size_t>(byteLen));
-    auto res = reader.readSectors(byteOff, static_cast<uint32_t>(byteLen), data.data());
-    if (!readComplete(res, static_cast<uint32_t>(byteLen))) return false;
-
-    // Unencrypted keybags (legacy/self-consistent) parse directly; encrypted
-    // ones only after the AES-XTS pass keyed on the owning uuid.
-    std::vector<apfs::KeybagEntry> trial;
-    if (apfs::parseKeybag(data.data(), data.size(), trial)) {
-        entries = std::move(trial);
-        return true;
-    }
-    apfs::decryptKeybagBlocks(data.data(), data.size(), startBlock, blockSize, uuid);
-    if (!apfs::parseKeybag(data.data(), data.size(), trial)) return false;
-    entries = std::move(trial);
-    return true;
+std::string lastApfsUnlockError() {
+    return g_apfsLastUnlockError;
 }
-
-const apfs::KeybagEntry* findEntry(const std::vector<apfs::KeybagEntry>& entries,
-                                   const uint8_t uuid[16], uint16_t tag) {
-    for (const auto& e : entries) {
-        if (e.tag == tag && std::memcmp(e.uuid, uuid, 16) == 0) return &e;
-    }
-    return nullptr;
-}
-
-} // namespace
 
 bool probeApfsVolumeEncryption(DiskReader& reader, uint64_t apsbOffsetBytes,
                                bool& encryptedOut, uint8_t volumeUuidOut[16]) {
@@ -1096,112 +1786,331 @@ bool probeApfsVolumeEncryption(DiskReader& reader, uint64_t apsbOffsetBytes,
 bool unlockApfsVolumeWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
                                   uint32_t blockSize, const uint8_t containerUuid[16],
                                   const uint8_t volumeUuid[16], const char* password,
-                                  uint8_t vekOut[32]) {
-    if (!password || password[0] == '\0' || blockSize == 0) return false;
+                                  uint8_t vekOut[32], std::string* errOut) {
+    g_apfsLastUnlockError.clear();
+    if (errOut) errOut->clear();
+    auto failWith = [&](const std::string& msg) {
+        g_apfsLastUnlockError = msg;
+        if (errOut) *errOut = msg;
+        return false;
+    };
+    if (!password || password[0] == '\0' || blockSize == 0) {
+        return failWith("APFS unlock requires a non-empty password");
+    }
 
     // container keybag location from the caller-verified NXSB fields
     std::vector<uint8_t> nx(4096);
     auto res = reader.readSectors(containerOffsetBytes, 4096, nx.data());
-    if (!readComplete(res, 4096)) return false;
+    if (!readComplete(res, 4096)) return failWith("cannot read APFS container superblock");
     const uint64_t kbBase = readLe64(nx.data() + 1296);
     const uint64_t kbBlocks = readLe64(nx.data() + 1304);
 
     std::vector<apfs::KeybagEntry> containerEntries;
     if (!loadKeybagEntries(reader, containerOffsetBytes, blockSize, kbBase, kbBlocks,
-                           containerUuid, containerEntries))
-        return false;
+                           containerUuid, containerEntries)) {
+        return failWith("cannot read APFS container keybag");
+    }
+
+    bool sawHwSepContainer = false;
+    for (const auto& e : containerEntries) {
+        if (isHardwareSepTag(e.tag)) sawHwSepContainer = true;
+    }
 
     // wrapped VEK for this volume lives in the CONTAINER keybag (tag 2)
     const apfs::KeybagEntry* vekEntry = findEntry(containerEntries, volumeUuid, apfs::kKbTagVolumeKey);
     // volume keybag location (tag 3, 16-byte prange payload)
     const apfs::KeybagEntry* recEntry = findEntry(containerEntries, volumeUuid, apfs::kKbTagVolumeUnlockRecords);
-    if (!vekEntry || !recEntry || recEntry->data.size() != 16) return false;
+    if (!recEntry || recEntry->data.size() != 16) {
+        if (sawHwSepContainer || vekEntry != nullptr) {
+            forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+            return failWith(kApfsHwSepError);
+        }
+        return failWith("APFS volume unlock record not found");
+    }
+    if (!vekEntry) {
+        if (sawHwSepContainer) {
+            forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+            return failWith(kApfsHwSepError);
+        }
+        return failWith("APFS volume encryption key record not found");
+    }
 
     apfs::VekBlob vekBlob;
-    if (!apfs::decodeVekBlob(vekEntry->data.data(), vekEntry->data.size(), vekBlob)) return false;
+    if (!apfs::decodeVekBlob(vekEntry->data.data(), vekEntry->data.size(), vekBlob)) {
+        if (sawHwSepContainer) {
+            forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+            return failWith(kApfsHwSepError);
+        }
+        return failWith("malformed APFS VEK blob");
+    }
 
     const uint64_t volKbBase = readLe64(recEntry->data.data());
     const uint64_t volKbBlocks = readLe64(recEntry->data.data() + 8);
     std::vector<apfs::KeybagEntry> volumeEntries;
     if (!loadKeybagEntries(reader, containerOffsetBytes, blockSize, volKbBase, volKbBlocks,
-                           volumeUuid, volumeEntries))
-        return false;
+                           volumeUuid, volumeEntries)) {
+        if (sawHwSepContainer) {
+            forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+            return failWith(kApfsHwSepError);
+        }
+        return failWith("cannot read APFS volume keybag");
+    }
 
     // every unlock record (user / recovery) is a candidate KEK
     const std::string pw = password;
     uint8_t kek[32];
     size_t kekLen = 0;
     bool kekOk = false;
+    size_t swKekCandidates = 0;
+    bool sawHwSepVolume = false;
     for (const auto& e : volumeEntries) {
+        if (isHardwareSepTag(e.tag)) sawHwSepVolume = true;
         if (e.tag != apfs::kKbTagVolumeUnlockRecords) continue;
         apfs::KekBlob kekBlob;
-        if (!apfs::decodeKekBlob(e.data.data(), e.data.size(), kekBlob)) continue;
+        if (!apfs::decodeKekBlob(e.data.data(), e.data.size(), kekBlob) ||
+            kekBlob.iterations == 0) {
+            continue;
+        }
+        ++swKekCandidates;
         if (apfs::unwrapKekWithPassword(pw, kekBlob, kek, kekLen)) {
             kekOk = true;
             break;
         }
     }
-    if (!kekOk) return false;
+    if (swKekCandidates == 0 && (sawHwSepContainer || sawHwSepVolume || !volumeEntries.empty())) {
+        forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+        return failWith(kApfsHwSepError);
+    }
+    if (!kekOk) return failWith("incorrect FileVault2 password or recovery key");
 
     const bool ok = apfs::unwrapVek(vekBlob, kek, kekLen, vekOut);
     volatile uint8_t* p = kek;
     for (size_t i = 0; i < sizeof(kek); ++i) p[i] = 0;
-    return ok;
+    if (!ok) return failWith("failed to unwrap APFS volume encryption key");
+    return true;
+}
+
+bool unlockApfsVolumeWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
+                                  uint32_t blockSize, const uint8_t containerUuid[16],
+                                  const uint8_t volumeUuid[16], const char* password,
+                                  uint8_t vekOut[32]) {
+    std::string err;
+    return unlockApfsVolumeWithPassword(reader, containerOffsetBytes, blockSize,
+                                        containerUuid, volumeUuid, password, vekOut, &err);
 }
 
 bool unlockApfsContainerWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
-                                     const char* password, uint8_t vekOut[32]) {
-    if (!password || password[0] == '\0') return false;
+                                     const char* password, uint8_t vekOut[32],
+                                     std::string* errOut) {
+    g_apfsLastUnlockError.clear();
+    if (errOut) errOut->clear();
+    auto failWith = [&](const std::string& msg) {
+        g_apfsLastUnlockError = msg;
+        if (errOut) *errOut = msg;
+        return false;
+    };
+    if (!password || password[0] == '\0') {
+        return failWith("APFS unlock requires a non-empty password");
+    }
     std::vector<uint8_t> nx(4096);
     auto res = reader.readSectors(containerOffsetBytes, 4096, nx.data());
-    if (!readComplete(res, 4096)) return false;
-    if (std::strncmp(reinterpret_cast<const char*>(nx.data() + 32), "NXSB", 4) != 0) return false;
+    if (!readComplete(res, 4096)) return failWith("cannot read APFS container superblock");
+    if (std::strncmp(reinterpret_cast<const char*>(nx.data() + 32), "NXSB", 4) != 0) {
+        return failWith("not an APFS container superblock");
+    }
     uint32_t blockSize = readLe32(nx.data() + 36);
     if (blockSize < 4096 || blockSize > 1024 * 1024) blockSize = 4096;
     uint8_t containerUuid[16];
     std::memcpy(containerUuid, nx.data() + 72, 16);
-    const uint64_t blockCount = readLe64(nx.data() + 40);
-
-    // Volume superblocks are physical objects near the container start; the
-    // scan walk uses the same first-256-block spray before omap resolution.
-    const uint64_t probe = std::min<uint64_t>(blockCount ? blockCount : 256, 256);
-    std::vector<uint8_t> blk(4096);
-    for (uint64_t i = 0; i < probe; ++i) {
-        const uint64_t off = containerOffsetBytes + i * blockSize;
-        auto r = reader.readSectors(off, 4096, blk.data());
-        if (!readComplete(r, 4096)) continue;
-        bool encrypted = false;
-        uint8_t volUuid[16];
-        if (!probeApfsVolumeEncryption(reader, off, encrypted, volUuid) || !encrypted) continue;
-        if (unlockApfsVolumeWithPassword(reader, containerOffsetBytes, blockSize,
-                                         containerUuid, volUuid, password, vekOut))
-            return true;
+    const uint64_t diskBytes = reader.getDiskSize();
+    const uint64_t maxBlocks = (diskBytes > containerOffsetBytes)
+        ? (diskBytes - containerOffsetBytes) / blockSize
+        : 0ull;
+    uint64_t blockCount = readLe64(nx.data() + 40);
+    if (blockCount == 0 || (maxBlocks > 0 && blockCount > maxBlocks)) {
+        const uint64_t alt = readLe64(nx.data() + 48);
+        if (alt > 0 && (maxBlocks == 0 || alt <= maxBlocks)) blockCount = alt;
     }
-    return false;
+    if (blockCount == 0) blockCount = maxBlocks ? maxBlocks : 256ull;
+
+    // Resolve volume APSB blocks through nx_omap_oid + nx_fs_oid[] first
+    // (matching walkApfsContainer); keep physical 0..255 scan strictly as a
+    // last-resort fallback if nx_omap is missing or damaged.
+    uint64_t omapOid = readLe64(nx.data() + 0xA0);
+    if (omapOid == 0 || omapOid >= blockCount) omapOid = readLe64(nx.data() + 0x40);
+    std::unordered_map<uint64_t, uint64_t> oidMap;
+    bool omapUnread = false;
+    const bool omapOk = (omapOid > 0 && omapOid < blockCount) &&
+        resolveOmapTree(reader, containerOffsetBytes, blockSize, blockCount, omapOid,
+                        oidMap, omapUnread, UINT64_MAX);
+
+    std::vector<uint64_t> candidates;
+    std::unordered_set<uint64_t> seenPaddr;
+    auto pushCand = [&](uint64_t paddr) {
+        if (paddr > 0 && paddr < blockCount && seenPaddr.insert(paddr).second) {
+            candidates.push_back(paddr);
+        }
+    };
+    for (int i = 0; i < 100; ++i) {
+        const uint64_t fsOid = readLe64(nx.data() + 184 + static_cast<size_t>(i) * 8);
+        if (fsOid == 0) continue;
+        auto it = oidMap.find(fsOid);
+        if (it != oidMap.end()) pushCand(it->second);
+        else pushCand(fsOid);
+    }
+    for (const auto& kv : oidMap) {
+        pushCand(kv.second);
+    }
+
+    bool sawAnyApsb = false;
+    bool sawHwSep = false;
+    std::string lastErr;
+    auto tryPaddr = [&](uint64_t paddr) -> bool {
+        const uint64_t off = containerOffsetBytes + paddr * blockSize;
+        bool encrypted = false;
+        uint8_t volUuid[16]{};
+        if (!probeApfsVolumeEncryption(reader, off, encrypted, volUuid)) return false;
+        sawAnyApsb = true;
+        if (!encrypted) return false;
+        std::string volErr;
+        if (unlockApfsVolumeWithPassword(reader, containerOffsetBytes, blockSize,
+                                         containerUuid, volUuid, password, vekOut, &volErr)) {
+            return true;
+        }
+        if (volErr == kApfsHwSepError) sawHwSep = true;
+        if (!volErr.empty()) lastErr = volErr;
+        return false;
+    };
+
+    for (uint64_t paddr : candidates) {
+        if (tryPaddr(paddr)) return true;
+    }
+
+    // Last-resort fallback: physical scan of blocks 0..255 only if nx_omap
+    // was missing/damaged or yielded no APSB superblocks.
+    if (!omapOk || !sawAnyApsb) {
+        const uint64_t probe = std::min<uint64_t>(blockCount, 256ull);
+        for (uint64_t i = 0; i < probe; ++i) {
+            if (!seenPaddr.insert(i).second) continue;
+            if (tryPaddr(i)) return true;
+        }
+    }
+
+    if (sawHwSep ||
+        detectApfsHardwareSep(reader, containerOffsetBytes, blockSize,
+                              nx.data(), nx.size(), containerUuid, nullptr)) {
+        forensic::AuditLogger::GetInstance().LogEvent(std::string("APFS_HW_SEP_DETECTED | ") + kApfsHwSepError);
+        return failWith(kApfsHwSepError);
+    }
+    return failWith(lastErr.empty() ? "could not unlock APFS FileVault2 volume" : lastErr);
+}
+
+bool unlockApfsContainerWithPassword(DiskReader& reader, uint64_t containerOffsetBytes,
+                                     const char* password, uint8_t vekOut[32]) {
+    std::string err;
+    return unlockApfsContainerWithPassword(reader, containerOffsetBytes, password, vekOut, &err);
 }
 
 // ---- Apple Fusion Drive (Tier-0 SSD + Tier-1 HDD APFS Container) -----------
 
 namespace {
 
+constexpr uint64_t kApfsFusionTier2DeviceByteAddr = 0x4000000000000000ull;
+
 uint16_t rdFusion16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
 
 struct FusionMtExtent {
-    uint64_t logicalStartBlock = 0; // Tier-1 logical block index
+    uint64_t logicalStartBlock = 0;
     uint64_t blockCount = 0;
-    uint64_t tier0Block = 0;        // cached location on Tier-0 SSD
+    uint64_t tier0Block = 0;
 };
+
+void walkFusionMiddleTree(DiskReader& ssd, DiskReader& hdd, uint32_t blockSize,
+                          uint64_t ssdBlocks, uint64_t hddBlocks, uint64_t tier2BlockBit,
+                          uint64_t nodeAddr,
+                          std::vector<FusionMtExtent>& tier2Extents,
+                          std::vector<FusionMtExtent>& flatExtents,
+                          std::unordered_set<uint64_t>& visited, int depth = 0) {
+    if (depth > 32 || nodeAddr == 0 || !visited.insert(nodeAddr).second) return;
+    if (tier2Extents.size() + flatExtents.size() >= (1u << 20)) return;
+
+    std::vector<uint8_t> mtBlk(blockSize, 0);
+    bool readOk = false;
+    if ((nodeAddr & tier2BlockBit) != 0) {
+        const uint64_t hddBlk = nodeAddr & ~tier2BlockBit;
+        if (hddBlk < hddBlocks) {
+            readOk = hdd.readBytes(hddBlk * blockSize, blockSize, mtBlk.data()).success;
+        }
+    } else if (nodeAddr < ssdBlocks) {
+        readOk = ssd.readBytes(nodeAddr * blockSize, blockSize, mtBlk.data()).success;
+    } else if (nodeAddr - ssdBlocks < hddBlocks) {
+        readOk = hdd.readBytes((nodeAddr - ssdBlocks) * blockSize, blockSize, mtBlk.data()).success;
+    }
+    if (!readOk || blockSize < 80) return;
+
+    const uint16_t flags = rdFusion16(mtBlk.data() + 32);
+    const uint16_t level = rdFusion16(mtBlk.data() + 34);
+    const uint32_t nKeys = readLe32(mtBlk.data() + 36);
+    const uint16_t tocOff = rdFusion16(mtBlk.data() + 40);
+    const uint16_t tocLen = rdFusion16(mtBlk.data() + 42);
+    const bool isLeaf = (level == 0) && ((flags & 0x0002u) != 0);
+    const bool isInternal = (level > 0) && ((flags & 0x0002u) == 0);
+    const bool isFixed = (flags & 0x0004u) != 0;
+    if (!isFixed || (!isLeaf && !isInternal) || nKeys == 0 || nKeys > 4096) return;
+    const size_t keyAreaStart = 56u + tocOff + tocLen;
+    const size_t valAreaEnd = (flags & 0x0001u) ? (blockSize - 40u) : blockSize;
+    if (keyAreaStart > valAreaEnd) return;
+
+    for (uint32_t i = 0; i < nKeys; ++i) {
+        const size_t tocPos = 56u + tocOff + static_cast<size_t>(i) * 4u;
+        if (tocPos + 4 > blockSize) break;
+        const uint16_t kOff = rdFusion16(mtBlk.data() + tocPos);
+        const uint16_t vOff = rdFusion16(mtBlk.data() + tocPos + 2);
+        if (vOff == 0xFFFFu || vOff > valAreaEnd) continue;
+        if (isLeaf) {
+            if (keyAreaStart + kOff + 8 > blockSize || vOff < 16u) continue;
+            const uint64_t rawKey = readLe64(mtBlk.data() + keyAreaStart + kOff);
+            const size_t vPos = valAreaEnd - vOff;
+            const uint64_t t0Blk = readLe64(mtBlk.data() + vPos);
+            const uint32_t cnt = readLe32(mtBlk.data() + vPos + 8);
+            if (cnt > 0 && t0Blk < ssdBlocks && cnt <= ssdBlocks - t0Blk) {
+                if ((rawKey & tier2BlockBit) != 0) {
+                    tier2Extents.push_back({rawKey & ~tier2BlockBit, cnt, t0Blk});
+                } else {
+                    flatExtents.push_back({rawKey, cnt, t0Blk});
+                }
+            }
+        } else {
+            // Internal node (level > 0): value is 8-byte child block address.
+            if (vOff < 8u) continue;
+            const uint64_t childAddr = readLe64(mtBlk.data() + (valAreaEnd - vOff));
+            if (childAddr != 0) {
+                walkFusionMiddleTree(ssd, hdd, blockSize, ssdBlocks, hddBlocks, tier2BlockBit,
+                                     childAddr, tier2Extents, flatExtents, visited, depth + 1);
+            }
+        }
+    }
+}
 
 class ApfsFusionVolume final : public VirtualVolume {
 public:
     ApfsFusionVolume(std::shared_ptr<DiskReader> ssd, std::shared_ptr<DiskReader> hdd,
-                     uint32_t blockSize, uint64_t ssdBlocks, uint64_t totalBlocks,
-                     std::vector<FusionMtExtent> mtExtents)
+                     uint32_t blockSize, uint64_t ssdBlocks, uint64_t hddBlocks,
+                     uint64_t totalBlocks,
+                     std::vector<FusionMtExtent> tier2Extents,
+                     std::vector<FusionMtExtent> flatExtents)
         : ssd_(std::move(ssd)), hdd_(std::move(hdd)),
-          blockSize_(blockSize), ssdBlocks_(ssdBlocks),
-          totalCapacity_(totalBlocks * blockSize), mtExtents_(std::move(mtExtents)) {}
+          blockSize_(blockSize), ssdBlocks_(ssdBlocks), hddBlocks_(hddBlocks),
+          hddCapacity_(hddBlocks * blockSize), totalCapacity_(totalBlocks * blockSize),
+          mtTier2Extents_(std::move(tier2Extents)), mtFlatExtents_(std::move(flatExtents)) {
+        auto byStart = [](const FusionMtExtent& a, const FusionMtExtent& b) {
+            return a.logicalStartBlock < b.logicalStartBlock;
+        };
+        std::sort(mtTier2Extents_.begin(), mtTier2Extents_.end(), byStart);
+        std::sort(mtFlatExtents_.begin(), mtFlatExtents_.end(), byStart);
+    }
 
     uint64_t capacity() const override { return totalCapacity_; }
     std::string resumeKey() const override {
@@ -1209,30 +2118,72 @@ public:
     }
 
     std::vector<uint8_t> read(size_t offset, size_t length) const override {
-        if (length == 0 || offset >= totalCapacity_) return {};
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(length, totalCapacity_ - offset));
+        if (length == 0) return {};
+        auto findExtent = [](const std::vector<FusionMtExtent>& exts,
+                             uint64_t blk) -> const FusionMtExtent* {
+            if (exts.empty()) return nullptr;
+            auto it = std::upper_bound(
+                exts.begin(), exts.end(), blk,
+                [](uint64_t b, const FusionMtExtent& e) { return b < e.logicalStartBlock; });
+            if (it == exts.begin()) return nullptr;
+            --it;
+            if (blk >= it->logicalStartBlock && blk < it->logicalStartBlock + it->blockCount) {
+                return &(*it);
+            }
+            return nullptr;
+        };
+
+        const uint64_t off64 = static_cast<uint64_t>(offset);
+        if ((off64 & kApfsFusionTier2DeviceByteAddr) != 0) {
+            // Explicit APFS Tier-2 (HDD) byte address with APFS_FUSION_TIER2_DEVICE_BYTE_ADDR set.
+            const uint64_t hddBase = off64 & ~kApfsFusionTier2DeviceByteAddr;
+            if (hddBase >= hddCapacity_) return {};
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(length, hddCapacity_ - hddBase));
+            std::vector<uint8_t> out(want, 0);
+            size_t done = 0;
+            while (done < want) {
+                const uint64_t curHdd = hddBase + done;
+                const uint64_t hddBlk = curHdd / blockSize_;
+                const uint64_t inBlk = curHdd % blockSize_;
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(want - done, blockSize_ - inBlk));
+                const FusionMtExtent* t2mt = findExtent(mtTier2Extents_, hddBlk);
+                if (t2mt) {
+                    const uint64_t t0Off =
+                        (t2mt->tier0Block + (hddBlk - t2mt->logicalStartBlock)) * blockSize_ + inBlk;
+                    (void)ssd_->readBytes(t0Off, static_cast<uint32_t>(take), out.data() + done);
+                } else if (const FusionMtExtent* fmt = findExtent(mtFlatExtents_, ssdBlocks_ + hddBlk)) {
+                    const uint64_t t0Off =
+                        (fmt->tier0Block + ((ssdBlocks_ + hddBlk) - fmt->logicalStartBlock)) * blockSize_ + inBlk;
+                    (void)ssd_->readBytes(t0Off, static_cast<uint32_t>(take), out.data() + done);
+                } else {
+                    (void)hdd_->readBytes(curHdd, static_cast<uint32_t>(take), out.data() + done);
+                }
+                done += take;
+            }
+            return out;
+        }
+
+        if (off64 >= totalCapacity_) return {};
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(length, totalCapacity_ - off64));
         std::vector<uint8_t> out(want, 0);
         size_t done = 0;
         while (done < want) {
-            const uint64_t cur = static_cast<uint64_t>(offset) + done;
+            const uint64_t cur = off64 + done;
             const uint64_t blk = cur / blockSize_;
             const uint64_t inBlk = cur % blockSize_;
             const size_t take = static_cast<size_t>(std::min<uint64_t>(want - done, blockSize_ - inBlk));
-            // Check Fusion Middle Tree redirection (hot HDD blocks promoted to Tier-0 SSD).
-            bool redirected = false;
-            for (const auto& mt : mtExtents_) {
-                if (blk >= mt.logicalStartBlock && blk < mt.logicalStartBlock + mt.blockCount) {
-                    const uint64_t t0Off = (mt.tier0Block + (blk - mt.logicalStartBlock)) * blockSize_ + inBlk;
+            if (const FusionMtExtent* mt = findExtent(mtFlatExtents_, blk)) {
+                const uint64_t t0Off = (mt->tier0Block + (blk - mt->logicalStartBlock)) * blockSize_ + inBlk;
+                (void)ssd_->readBytes(t0Off, static_cast<uint32_t>(take), out.data() + done);
+            } else if (blk < ssdBlocks_) {
+                (void)ssd_->readBytes(cur, static_cast<uint32_t>(take), out.data() + done);
+            } else {
+                const uint64_t hddBlk = blk - ssdBlocks_;
+                if (const FusionMtExtent* t2mt = findExtent(mtTier2Extents_, hddBlk)) {
+                    const uint64_t t0Off = (t2mt->tier0Block + (hddBlk - t2mt->logicalStartBlock)) * blockSize_ + inBlk;
                     (void)ssd_->readBytes(t0Off, static_cast<uint32_t>(take), out.data() + done);
-                    redirected = true;
-                    break;
-                }
-            }
-            if (!redirected) {
-                if (blk < ssdBlocks_) {
-                    (void)ssd_->readBytes(cur, static_cast<uint32_t>(take), out.data() + done);
                 } else {
-                    const uint64_t hddOff = (blk - ssdBlocks_) * blockSize_ + inBlk;
+                    const uint64_t hddOff = hddBlk * blockSize_ + inBlk;
                     (void)hdd_->readBytes(hddOff, static_cast<uint32_t>(take), out.data() + done);
                 }
             }
@@ -1246,8 +2197,11 @@ private:
     std::shared_ptr<DiskReader> hdd_;
     uint32_t blockSize_ = 4096;
     uint64_t ssdBlocks_ = 0;
+    uint64_t hddBlocks_ = 0;
+    uint64_t hddCapacity_ = 0;
     uint64_t totalCapacity_ = 0;
-    std::vector<FusionMtExtent> mtExtents_;
+    std::vector<FusionMtExtent> mtTier2Extents_;
+    std::vector<FusionMtExtent> mtFlatExtents_;
 };
 
 } // namespace
@@ -1275,39 +2229,17 @@ std::shared_ptr<VirtualVolume> assembleApfsFusionVolume(
     if (totalBlocks < ssdBlocks) totalBlocks = ssdBlocks + hddBlocks;
     totalBlocks = std::min<uint64_t>(totalBlocks, ssdBlocks + hddBlocks);
 
-    // Optional Fusion Middle Tree leaf parsing (btree_node_phys_t at block fusionMtOid on Tier-0):
-    // each entry maps fusion_mt_key_t (u64 logicalBlock) -> fusion_mt_val_t (u64 tier0Block, u32 blockCount, u32 flags)
-    std::vector<FusionMtExtent> mtExtents;
-    if (fusionMtOid > 0 && fusionMtOid < ssdBlocks) {
-        std::vector<uint8_t> mtBlk(blockSize, 0);
-        if (ssdTier0->readBytes(fusionMtOid * blockSize, blockSize, mtBlk.data()).success) {
-            const uint16_t flags = rdFusion16(mtBlk.data() + 32);
-            const uint32_t nKeys = readLe32(mtBlk.data() + 36);
-            const uint16_t tocOff = rdFusion16(mtBlk.data() + 40);
-            const uint16_t tocLen = rdFusion16(mtBlk.data() + 42);
-            const bool isLeaf = (flags & 0x0002u) != 0;
-            const bool isFixed = (flags & 0x0004u) != 0;
-            if (isLeaf && isFixed && nKeys > 0 && nKeys <= 256) {
-                const size_t keyAreaStart = 56u + tocOff + tocLen;
-                const size_t valAreaEnd = (flags & 0x0001u) ? (blockSize - 40u) : blockSize;
-                for (uint32_t i = 0; i < nKeys; ++i) {
-                    const size_t tocPos = 56u + tocOff + i * 4u;
-                    if (tocPos + 4 > blockSize) break;
-                    const uint16_t kOff = rdFusion16(mtBlk.data() + tocPos);
-                    const uint16_t vOff = rdFusion16(mtBlk.data() + tocPos + 2);
-                    if (keyAreaStart + kOff + 8 > blockSize || vOff > valAreaEnd || valAreaEnd - vOff < 16) continue;
-                    const uint64_t logBlk = readLe64(mtBlk.data() + keyAreaStart + kOff);
-                    const uint64_t t0Blk = readLe64(mtBlk.data() + valAreaEnd - vOff);
-                    const uint32_t cnt = readLe32(mtBlk.data() + valAreaEnd - vOff + 8);
-                    if (cnt > 0 && t0Blk < ssdBlocks && cnt <= ssdBlocks - t0Blk) {
-                        mtExtents.push_back({logBlk, cnt, t0Blk});
-                    }
-                }
-            }
-        }
+    const uint64_t tier2BlockBit = kApfsFusionTier2DeviceByteAddr / blockSize;
+    std::vector<FusionMtExtent> tier2Extents;
+    std::vector<FusionMtExtent> flatExtents;
+    if (fusionMtOid != 0) {
+        std::unordered_set<uint64_t> visited;
+        walkFusionMiddleTree(*ssdTier0, *hddTier1, blockSize, ssdBlocks, hddBlocks, tier2BlockBit,
+                             fusionMtOid, tier2Extents, flatExtents, visited, 0);
     }
     return std::make_shared<ApfsFusionVolume>(std::move(ssdTier0), std::move(hddTier1),
-                                              blockSize, ssdBlocks, totalBlocks, std::move(mtExtents));
+                                              blockSize, ssdBlocks, hddBlocks, totalBlocks,
+                                              std::move(tier2Extents), std::move(flatExtents));
 }
 
 std::shared_ptr<VirtualVolume> assembleApfsFusionFromEvidencePaths(

@@ -14,9 +14,13 @@
 #include "test_zfs_fixture.h"
 #include "test_zfs_raidz_fixture.h"
 
+#include <mbedtls/gcm.h>
+
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 
 using namespace byteback;
 using namespace byteback::zfsfix;
@@ -1143,8 +1147,9 @@ TEST(ZfsPhaseD, ZstdInflateAndRaidz2PartialMultiRowReconstruction) {
 
     // 2) RAID-Z2 partial multi-row stripe (dcols=4, nparity=2, ashift=9, psize=1536 -> s=3, q=1, r=1):
     //    Row 0 (full, bytes 0..511): D0 (2^1) + D1 (2^0)
-    //    Row 1 (partial, bytes 512..1023): ONLY D0 (2^0 = 1!)
-    //    Fail BOTH D0 and P (wait: test D0+D1 missing on Row 0, D0 missing on Row 1 from Q alone!)
+    //    Row 1 (partial, bytes 512..1023): OpenZFS vdev_raidz.c treats short column D1 as 0,
+    //    continuing Horner multiplication so Q = 2^(ndata-1-0)*D0 = 2^1 * D0!
+    //    Fail BOTH D0 and P (test D0+D1 missing on Row 0, D0 missing on Row 1 from Q alone!)
     constexpr uint32_t kSec = 512;
     std::vector<uint8_t> d0(1024), d1(512);
     for (size_t i = 0; i < 1024; ++i) d0[i] = static_cast<uint8_t>(0xA1 + i * 3);
@@ -1157,9 +1162,10 @@ TEST(ZfsPhaseD, ZstdInflateAndRaidz2PartialMultiRowReconstruction) {
                                     zfs::zfsGfMul(zfs::zfsGfPow2(0), d1[i]));
     }
     for (size_t i = 512; i < 1024; ++i) {
-        // Partial tail row has r=1 data column -> P = D0, Q = 2^(1-1-0)*D0 = 1*D0!
+        // OpenZFS vdev_raidz_generate_parity_pq pads short columns with 0:
+        // Q = 2^(ndata-1-0)*D0 ^ 2^0*0 = 2^1 * D0.
         P[i] = d0[i];
-        Q[i] = d0[i];
+        Q[i] = zfs::zfsGfMul(zfs::zfsGfPow2(1), d0[i]);
     }
 
     auto makeDisk = [&](const std::vector<uint8_t>& col) {
@@ -1188,4 +1194,1217 @@ TEST(ZfsPhaseD, ZstdInflateAndRaidz2PartialMultiRowReconstruction) {
     rec.clear();
     ASSERT_TRUE(zfs::raidzReadPhysical(kidsQOnly, starts, g, 0, 1536, rec));
     EXPECT_EQ(rec, expect);
+}
+
+// ============================================================================
+// Wave 3 Track C: Recursive Child Datasets & Snapshots, Dynamic SA REGISTRY &
+// LAYOUTS, BP_IS_EMBEDDED, BP_IS_GANG, and Multi-Vdev TXG History Walk
+// ============================================================================
+
+namespace {
+
+struct FatZapRawEntry {
+    std::string name;
+    uint8_t intLen = 8;
+    std::vector<uint8_t> raw;
+};
+
+std::vector<std::vector<uint8_t>> buildFatZapCustomBlocks(const std::vector<FatZapRawEntry>& entries) {
+    constexpr size_t kBs = 4096u;
+    constexpr size_t kHashEntries = 128u;
+    constexpr size_t kChunkBase = 48u + kHashEntries * 2u; // 304
+    constexpr size_t kNumChunks = (kBs - kHashEntries * 2u) / 24u - 2u; // 158
+
+    std::vector<uint8_t> hdr(kBs, 0);
+    le64w(hdr.data() + 0, zfs::kZbtHeader);
+    le64w(hdr.data() + 8, zfs::kZapMagic);
+    le64w(hdr.data() + 16, 1ull);
+    le64w(hdr.data() + 24, 1ull);
+    le64w(hdr.data() + 32, 10ull);
+    le64w(hdr.data() + 56, 2ull);
+    le64w(hdr.data() + 64, 1ull);
+    le64w(hdr.data() + 72, entries.size());
+
+    std::vector<uint8_t> leaf(kBs, 0);
+    le64w(leaf.data() + 0, zfs::kZbtLeaf);
+    le32w(leaf.data() + 24, zfs::kZapLeafMagic);
+
+    uint16_t ci = 0;
+    auto writeChain = [&](const uint8_t* bytes, size_t n) -> uint16_t {
+        const uint16_t first = ci;
+        size_t pos = 0;
+        while (pos < n) {
+            EXPECT_LT(ci, kNumChunks);
+            uint8_t* ac = leaf.data() + kChunkBase + static_cast<size_t>(ci) * 24u;
+            ac[0] = 251u; // ZAP_CHUNK_ARRAY
+            const size_t take = std::min<size_t>(21u, n - pos);
+            std::memcpy(ac + 3, bytes + pos, take);
+            pos += take;
+            const uint16_t next = (pos < n) ? static_cast<uint16_t>(ci + 1u) : 0xFFFFu;
+            le16w(ac + 1, next);
+            ++ci;
+        }
+        return first;
+    };
+
+    for (const auto& kv : entries) {
+        EXPECT_LT(ci, kNumChunks);
+        const uint16_t entryIdx = ci++;
+        std::vector<uint8_t> nameBuf(kv.name.begin(), kv.name.end());
+        nameBuf.push_back(0);
+        const uint16_t nameChunk = writeChain(nameBuf.data(), nameBuf.size());
+        const uint16_t valChunk = writeChain(kv.raw.data(), kv.raw.size());
+
+        uint8_t* ec = leaf.data() + kChunkBase + static_cast<size_t>(entryIdx) * 24u;
+        ec[0] = 252u; // ZAP_CHUNK_ENTRY
+        ec[1] = kv.intLen;
+        le16w(ec + 2, 0xFFFFu);
+        le16w(ec + 4, nameChunk);
+        le16w(ec + 6, static_cast<uint16_t>(nameBuf.size()));
+        le16w(ec + 8, valChunk);
+        le16w(ec + 10, static_cast<uint16_t>(kv.raw.size() / kv.intLen));
+    }
+    le16w(leaf.data() + 28, static_cast<uint16_t>(kNumChunks - ci));
+    le16w(leaf.data() + 30, static_cast<uint16_t>(entries.size()));
+    return {std::move(hdr), std::move(leaf)};
+}
+
+void encodeEmbeddedBlkptr(uint8_t raw[128], const uint8_t* payload, size_t psize,
+                          uint32_t lsize, uint8_t compress, uint8_t type,
+                          uint8_t etype = 0, uint64_t birth = 5) {
+    std::memset(raw, 0, 128);
+    // OpenZFS decode_embedded_bp_compressed payload layout: [0..47], [56..79], [88..127]
+    const size_t n1 = std::min<size_t>(psize, 48u);
+    if (n1 > 0) std::memcpy(raw + 0, payload, n1);
+    if (psize > 48u) {
+        const size_t n2 = std::min<size_t>(psize - 48u, 24u);
+        std::memcpy(raw + 56, payload + 48u, n2);
+    }
+    if (psize > 72u) {
+        const size_t n3 = std::min<size_t>(psize - 72u, 40u);
+        std::memcpy(raw + 88, payload + 72u, n3);
+    }
+    uint64_t prop = (static_cast<uint64_t>(lsize - 1u) & 0x1FFFFFFULL);
+    prop |= (static_cast<uint64_t>((psize - 1u) & 0x7Fu) << 25);
+    prop |= (static_cast<uint64_t>(compress & 0x7Fu) << 32);
+    prop |= (1ULL << 39); // BP_IS_EMBEDDED
+    prop |= (static_cast<uint64_t>(etype) << 40);
+    prop |= (static_cast<uint64_t>(type) << 48);
+    le64w(raw + 48, prop);
+    le64w(raw + 80, birth);
+}
+
+void encodeGangBlkptr(uint8_t raw[128], uint64_t vdev, uint64_t gbhOffSectors,
+                      uint64_t asizeBytes, uint64_t lsize, uint64_t psize,
+                      uint8_t compress, uint8_t checksum, uint8_t type,
+                      const uint64_t* cksum4 = nullptr, bool usePropBit60 = false) {
+    encodeBlkptr(raw, vdev, gbhOffSectors, asizeBytes, lsize, psize, compress, checksum, type, 0);
+    if (usePropBit60) {
+        uint64_t prop = 0;
+        for (int i = 0; i < 8; ++i) prop |= static_cast<uint64_t>(raw[48 + i]) << (i * 8);
+        prop |= (1ULL << 60);
+        le64w(raw + 48, prop);
+    } else {
+        // Real OpenZFS DVA_GET_GANG: bit 63 of dva_word[1]
+        uint64_t w1 = 0;
+        for (int i = 0; i < 8; ++i) w1 |= static_cast<uint64_t>(raw[8 + i]) << (i * 8);
+        w1 |= (1ULL << 63);
+        le64w(raw + 8, w1);
+    }
+    if (cksum4) {
+        le64w(raw + 80, 5ull); // blk_birth
+        le64w(raw + 88, 1ull); // blk_fill
+        for (int i = 0; i < 4; ++i) le64w(raw + 96 + i * 8, cksum4[i]);
+    }
+}
+
+std::vector<uint8_t> lz4FramePayload(const uint8_t* src, size_t srcLen, bool pad512) {
+    const int bound = LZ4_compressBound(static_cast<int>(srcLen));
+    std::vector<uint8_t> tmp(static_cast<size_t>(bound));
+    const int clen = LZ4_compress_default(
+        reinterpret_cast<const char*>(src), reinterpret_cast<char*>(tmp.data()),
+        static_cast<int>(srcLen), bound);
+    EXPECT_GT(clen, 0);
+    const size_t framedLen = 4u + static_cast<size_t>(clen);
+    const size_t outLen = pad512 ? ((framedLen + 511u) & ~static_cast<size_t>(511u)) : framedLen;
+    std::vector<uint8_t> out(outLen, 0);
+    be32w(out.data(), static_cast<uint32_t>(clen));
+    std::memcpy(out.data() + 4, tmp.data(), static_cast<size_t>(clen));
+    return out;
+}
+
+uint64_t buildSimpleZplDataset(Image& img, Alloc& alloc,
+                               const std::vector<std::pair<std::string, std::string>>& files,
+                               uint64_t mtimeBase = 1700000000ULL) {
+    auto bpOf = [&](uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+        encodeBlkptr(out, 0, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+    };
+
+    std::vector<std::pair<std::string, uint64_t>> dirEntries;
+    const size_t totalSlots = std::max<size_t>(8u, 3u + files.size());
+    const size_t arrayBytes = ((totalSlots * 512u + 4095u) / 4096u) * 4096u;
+    std::vector<uint8_t> zplArray(arrayBytes, 0);
+
+    uint8_t bp[1][128]{};
+    uint8_t dirBonus[320]{};
+    buildSaBonus(dirBonus, 0, 040755, 2, 2, mtimeBase, mtimeBase);
+
+    for (size_t i = 0; i < files.size(); ++i) {
+        const uint64_t objId = 3u + i;
+        // Pack POSIX DT_REG (8) into top 4 bits of real OpenZFS directory entry value!
+        dirEntries.push_back({files[i].first, (8ULL << 60) | objId});
+        std::vector<uint8_t> fblk(4096, 0);
+        const size_t copyN = std::min<size_t>(files[i].second.size(), fblk.size());
+        std::memcpy(fblk.data(), files[i].second.data(), copyN);
+        const uint64_t fPhys = alloc.alloc(4096);
+        img.put(fPhys, fblk);
+        bpOf(fPhys, 4096, 19, bp[0]);
+        uint8_t fBonus[320]{};
+        buildSaBonus(fBonus, files[i].second.size(), 0100644, 1, 2, mtimeBase + i, mtimeBase);
+        buildDnode(zplArray.data() + objId * 512u, 19, 1, 1, 17, 8, 17, 0, bp, 1, fBonus, 272);
+    }
+
+    const uint64_t masterZapPhys = alloc.alloc(4096);
+    img.put(masterZapPhys, buildMicroZap(4096, {{"ROOT", 2}}));
+    const uint64_t rootDirZapPhys = alloc.alloc(4096);
+    img.put(rootDirZapPhys, buildMicroZap(4096, dirEntries));
+
+    bpOf(masterZapPhys, 4096, 21, bp[0]);
+    buildDnode(zplArray.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    bpOf(rootDirZapPhys, 4096, 20, bp[0]);
+    buildDnode(zplArray.data() + 2 * 512, 20, 1, 1, 17, 8, 17, 0, bp, 1, dirBonus, 272);
+
+    const uint64_t zplArrPhys = alloc.alloc(zplArray.size());
+    img.put(zplArrPhys, zplArray);
+
+    std::vector<uint8_t> zplObjset(2048, 0);
+    encodeBlkptr(bp[0], 0, (zplArrPhys - zfs::kDataStart) >> 9, zplArray.size(),
+                 zplArray.size(), zplArray.size(), 0, 0, 10, 0);
+    buildDnode(zplObjset.data(), 10, 1, 1, 0, static_cast<uint16_t>(zplArray.size() >> 9),
+               17, 0, bp, 1, nullptr, 0);
+    const uint64_t zplObjsetPhys = alloc.alloc(2048);
+    img.put(zplObjsetPhys, zplObjset);
+    return zplObjsetPhys;
+}
+
+} // namespace
+
+TEST(ZfsParser, NestedChildDatasetsSnapshotsCycleGuardAndChildEncryption) {
+    Image img(24 * 1024 * 1024);
+    Alloc alloc;
+
+    auto bpOf = [&](uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+        encodeBlkptr(out, 0, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+    };
+
+    // 1. Build ZPL objsets for:
+    //    - root dataset (rpool) + @base-snap
+    //    - child dataset ROOT
+    //    - grandchild dataset ROOT/ubuntu + @snap-2026
+    const std::string rootLiveText = "root-dataset-live-payload";
+    const std::string rootSnapText = "root-dataset-snapshot-payload";
+    const std::string bootCfgText  = "default=ubuntu\ntimeout=5\n";
+    const std::string fstabText    = "UUID=live-ubuntu-root / ext4 defaults 0 1\n";
+    const std::string oldCfgText   = "only-present-in-snap-2026-history";
+
+    const uint64_t rootZplPhys     = buildSimpleZplDataset(img, alloc, {{"root.txt", rootLiveText}}, 1700001000ULL);
+    const uint64_t rootSnapZplPhys = buildSimpleZplDataset(img, alloc, {{"root.txt", rootSnapText}}, 1700000500ULL);
+    const uint64_t bootZplPhys     = buildSimpleZplDataset(img, alloc, {{"boot.cfg", bootCfgText}}, 1700002000ULL);
+    const uint64_t ubuntuZplPhys   = buildSimpleZplDataset(img, alloc, {{"fstab", fstabText}}, 1700003000ULL);
+    const uint64_t ubuntuSnapPhys  = buildSimpleZplDataset(
+        img, alloc, {{"fstab", fstabText}, {"old-config.txt", oldCfgText}}, 1700003000ULL);
+
+    // 2. Build an ENCRYPTED child dataset `vault` under unencrypted root with its OWN dd_crypto_obj!
+    const std::string vaultPass = "child-vault-pass-2026";
+    const uint8_t vaultSalt[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    const uint8_t vaultIv[12] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC};
+    const uint8_t vaultMaster[32] = {
+        0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,0x2C,0x2D,0x2E,0x2F,0x30,
+        0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3A,0x3B,0x3C,0x3D,0x3E,0x3F,0x40
+    };
+    std::vector<uint8_t> wrapKey;
+    ASSERT_TRUE(zfs::deriveZfsPassphraseKey(vaultPass, vaultSalt, 1000u, 32u, wrapKey));
+    std::vector<uint8_t> wrappedMaster(32, 0);
+    uint8_t vaultKeyMac[16]{};
+    {
+        mbedtls_gcm_context gcm;
+        mbedtls_gcm_init(&gcm);
+        ASSERT_EQ(mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, wrapKey.data(), 256), 0);
+        ASSERT_EQ(mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 32, vaultIv, 12,
+                                            nullptr, 0, vaultMaster, wrappedMaster.data(),
+                                            16, vaultKeyMac), 0);
+        mbedtls_gcm_free(&gcm);
+    }
+
+    const std::string vaultSecretText = "CHILD_DATASET_NATIVE_ENCRYPTED_SECRET_BYTES!";
+    auto encryptVaultBlk = [&](const std::vector<uint8_t>& plain, uint8_t type,
+                               uint8_t seed, uint8_t bpOut[128]) {
+        uint8_t s[8]{}, iv[12]{}, blkKey[32]{}, mac[16]{};
+        for (int i = 0; i < 8; ++i) s[i] = static_cast<uint8_t>(seed + i);
+        for (int i = 0; i < 12; ++i) iv[i] = static_cast<uint8_t>(0x50 + seed + i);
+        const char info[] = "ZFS encryption key";
+        EXPECT_TRUE(zfs::hkdfSha512(vaultMaster, 32, s, 8,
+                                    reinterpret_cast<const uint8_t*>(info), 18, blkKey, 32));
+        std::vector<uint8_t> ct(plain.size(), 0);
+        mbedtls_gcm_context gcm;
+        mbedtls_gcm_init(&gcm);
+        EXPECT_EQ(mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, blkKey, 256), 0);
+        EXPECT_EQ(mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, plain.size(), iv, 12,
+                                            nullptr, 0, plain.data(), ct.data(), 16, mac), 0);
+        mbedtls_gcm_free(&gcm);
+        const uint64_t phys = alloc.alloc(ct.size());
+        img.put(phys, ct);
+        encodeBlkptr(bpOut, 0, (phys - zfs::kDataStart) >> 9, ct.size(), plain.size(),
+                     ct.size(), zfs::kCompOff, 0, type, 0);
+        zfs::encodeEncryptedBlkptrCryptoParams(bpOut, s, iv, mac, false);
+    };
+
+    uint8_t vaultFileBp[1][128]{}, vaultMasterBp[1][128]{}, vaultDirBp[1][128]{};
+    {
+        std::vector<uint8_t> pblk(4096, 0);
+        std::memcpy(pblk.data(), vaultSecretText.data(), vaultSecretText.size());
+        encryptVaultBlk(pblk, 19, 10, vaultFileBp[0]);
+        encryptVaultBlk(buildMicroZap(4096, {{"ROOT", 2}}), 21, 20, vaultMasterBp[0]);
+        encryptVaultBlk(buildMicroZap(4096, {{"secret.bin", 3}}), 20, 30, vaultDirBp[0]);
+    }
+    std::vector<uint8_t> vaultArrPlain(4096, 0);
+    uint8_t vDirBonus[320]{}, vFileBonus[320]{};
+    const uint16_t vDirLen = buildSaBonus(vDirBonus, 0, 040755, 2, 2, 1700004000, 1700004000);
+    const uint16_t vFileLen = buildSaBonus(vFileBonus, vaultSecretText.size(), 0100600, 1, 2, 1700004100, 1700004000);
+    buildDnode(vaultArrPlain.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, vaultMasterBp, 1, nullptr, 0);
+    buildDnode(vaultArrPlain.data() + 2 * 512, 20, 1, 1, 17, 8, 17, 0, vaultDirBp, 1, vDirBonus, vDirLen);
+    buildDnode(vaultArrPlain.data() + 3 * 512, 19, 1, 1, 17, 8, 17, 0, vaultFileBp, 1, vFileBonus, vFileLen);
+    uint8_t vaultArrBp[1][128]{};
+    encryptVaultBlk(vaultArrPlain, 10, 40, vaultArrBp[0]);
+    std::vector<uint8_t> vaultObjset(2048, 0);
+    buildDnode(vaultObjset.data(), 10, 1, 1, 0, 8, 17, 0, vaultArrBp, 1, nullptr, 0);
+    const uint64_t vaultZplPhys = alloc.alloc(2048);
+    img.put(vaultZplPhys, vaultObjset);
+
+    // Build MOS fat-ZAP for vault's dsl_crypto_key (obj 15)
+    auto u64Raw = [](uint64_t v) {
+        std::vector<uint8_t> b(8);
+        le64w(b.data(), v);
+        return b;
+    };
+    auto cryptoZapBlocks = buildFatZapCustomBlocks({
+        {"DSL_CRYPTO_KEY_CRYPT", 8, u64Raw(zfs::kCryptAes256Gcm)},
+        {"DSL_CRYPTO_KEY_ITERS", 8, u64Raw(1000ull)},
+        {"DSL_CRYPTO_KEY_SALT",  1, std::vector<uint8_t>(vaultSalt, vaultSalt + 8)},
+        {"DSL_CRYPTO_KEY_IV",    1, std::vector<uint8_t>(vaultIv, vaultIv + 12)},
+        {"DSL_CRYPTO_KEY_MAC",   1, std::vector<uint8_t>(vaultKeyMac, vaultKeyMac + 16)},
+        {"DSL_CRYPTO_KEY_MASTER_KEY", 1, wrappedMaster},
+    });
+    uint8_t cryptoZapBps[2][128]{};
+    for (size_t i = 0; i < 2; ++i) {
+        const uint64_t p = alloc.alloc(4096);
+        img.put(p, cryptoZapBlocks[i]);
+        bpOf(p, 4096, 21, cryptoZapBps[i]);
+    }
+
+    // 3. Build MOS ZAPs:
+    //    obj 0: MOS object directory ("root_dataset" -> 2)
+    //    obj 4: root dd_child_dir_zapobj ({"$MOS": 2, "ROOT": 5, "vault": 14})
+    //    obj 7: ROOT dd_child_dir_zapobj ({"ubuntu": 8, "cycle_back": 5})
+    //    obj 10: ubuntu ds_snapnames_zapobj ({"snap-2026": 11})
+    //    obj 12: root ds_snapnames_zapobj ({"base-snap": 13})
+    const uint64_t mosDirZapPhys   = alloc.alloc(4096);
+    img.put(mosDirZapPhys, buildMicroZap(4096, {{"root_dataset", 2}}));
+    const uint64_t rootKidsZapPhys = alloc.alloc(4096);
+    img.put(rootKidsZapPhys, buildMicroZap(4096, {{"$MOS", 2}, {"ROOT", 5}, {"vault", 14}}));
+    const uint64_t bootKidsZapPhys = alloc.alloc(4096);
+    img.put(bootKidsZapPhys, buildMicroZap(4096, {{"ubuntu", 8}, {"cycle_back", 5}}));
+    const uint64_t ubSnapZapPhys   = alloc.alloc(4096);
+    img.put(ubSnapZapPhys, buildMicroZap(4096, {{"snap-2026", 11}}));
+    const uint64_t rootSnapZapPhys = alloc.alloc(4096);
+    img.put(rootSnapZapPhys, buildMicroZap(4096, {{"base-snap", 13}}));
+
+    // 4. Build MOS dnode array (slots 0..16 -> 16 KiB block = 32 slots)
+    std::vector<uint8_t> mosArray(32 * 512, 0);
+    uint8_t zeroBp[1][128]{};
+    uint8_t tmpBp[1][128]{};
+
+    auto putDslDir = [&](uint64_t obj, uint64_t headDs, uint64_t childZap, uint64_t cryptoObj) {
+        uint8_t bonus[160]{};
+        le64w(bonus + 8, headDs);    // dd_head_dataset_obj
+        le64w(bonus + 32, childZap); // dd_child_dir_zapobj
+        le64w(bonus + 152, cryptoObj); // dd_crypto_obj
+        buildDnode(mosArray.data() + obj * 512, 12, 1, 1, 12, 8, 17, 0, zeroBp, 1, bonus, 160);
+    };
+    auto putDslDataset = [&](uint64_t obj, uint64_t zplObjsetPhys, uint64_t snapZapObj, bool useLegacyOff40 = false) {
+        uint8_t bonus[272]{};
+        if (snapZapObj != 0) {
+            le64w(bonus + (useLegacyOff40 ? 40 : 32), snapZapObj); // ds_snapnames_zapobj
+        }
+        uint8_t zbp[128]{};
+        bpOf(zplObjsetPhys, 2048, 11, zbp);
+        // Real OpenZFS ds_bp @ offset 128!
+        std::memcpy(bonus + 128, zbp, 128);
+        buildDnode(mosArray.data() + obj * 512, 16, 1, 1, 16, 8, 17, 0, zeroBp, 1, bonus, 272);
+    };
+    auto putMosZap = [&](uint64_t obj, uint64_t phys, uint8_t type) {
+        bpOf(phys, 4096, type, tmpBp[0]);
+        buildDnode(mosArray.data() + obj * 512, type, 1, 1, 0, 8, 17, 0, tmpBp, 1, nullptr, 0);
+    };
+
+    putMosZap(0, mosDirZapPhys, 1);
+    putDslDir(2, 3, 4, 0);
+    putDslDataset(3, rootZplPhys, 12, true /* also exercise bonus+40 fallback */);
+    putMosZap(4, rootKidsZapPhys, 13 /* DMU_OT_DSL_DIR_CHILD_MAP */);
+    putDslDir(5, 6, 7, 0);
+    putDslDataset(6, bootZplPhys, 0);
+    putMosZap(7, bootKidsZapPhys, 13);
+    putDslDir(8, 9, 0, 0);
+    putDslDataset(9, ubuntuZplPhys, 10, false /* real OpenZFS bonus+32 */);
+    putMosZap(10, ubSnapZapPhys, 15 /* DMU_OT_DSL_DS_SNAP_MAP */);
+    putDslDataset(11, ubuntuSnapPhys, 0);
+    putMosZap(12, rootSnapZapPhys, 15);
+    putDslDataset(13, rootSnapZplPhys, 0);
+    putDslDir(14, 16, 0, 15);
+    buildDnode(mosArray.data() + 15 * 512, 21, 1, 2, 0, 8, 17, 1, cryptoZapBps, 2, nullptr, 0);
+    putDslDataset(16, vaultZplPhys, 0);
+
+    const uint64_t mosArrPhys = alloc.alloc(mosArray.size());
+    img.put(mosArrPhys, mosArray);
+
+    std::vector<uint8_t> mosObjset(2048, 0);
+    encodeBlkptr(tmpBp[0], 0, (mosArrPhys - zfs::kDataStart) >> 9, mosArray.size(),
+                 mosArray.size(), mosArray.size(), 0, 0, 10, 0);
+    buildDnode(mosObjset.data(), 10, 1, 1, 0, static_cast<uint16_t>(mosArray.size() >> 9),
+               17, 0, tmpBp, 1, nullptr, 0);
+    const uint64_t mosObjsetPhys = alloc.alloc(2048);
+    img.put(mosObjsetPhys, mosObjset);
+
+    std::vector<uint8_t> ub(1024, 0);
+    le64w(ub.data() + 0, zfs::kUberblockMagic);
+    le64w(ub.data() + 8, 5000ull);
+    le64w(ub.data() + 16, 10ull);
+    le64w(ub.data() + 32, 1700005000ull);
+    uint8_t mosBp[128]{};
+    bpOf(mosObjsetPhys, 2048, 11, mosBp);
+    std::memcpy(ub.data() + 40, mosBp, 128);
+    img.put(zfs::kUberblockRingOff, ub);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(img.bytes);
+
+    // 5a. Encrypted child dataset detection works even when root dataset is unencrypted.
+    EXPECT_TRUE(zfs::isZfsDatasetEncrypted(reader, 0, img.bytes.size()));
+
+    // 5b. Unauthenticated walk still traverses root, ROOT, ROOT/ubuntu, and all snapshots
+    //     without hanging on the cycle or emitting $MOS.
+    zfs::ZfsWalkResult walk = zfs::walkZfs(reader, 0, img.bytes.size());
+    ASSERT_TRUE(walk.ok) << walk.err;
+
+    std::map<std::string, zfs::ZfsNode> byPath;
+    for (const auto& n : walk.nodes) byPath[n.path] = n;
+
+    EXPECT_TRUE(byPath.count("/root.txt"));
+    EXPECT_TRUE(byPath.count("/.zfs/snapshot/base-snap/root.txt"));
+    EXPECT_TRUE(byPath.count("/ROOT/boot.cfg"));
+    EXPECT_TRUE(byPath.count("/ROOT/ubuntu/fstab"));
+    EXPECT_TRUE(byPath.count("/ROOT/ubuntu/.zfs/snapshot/snap-2026/fstab"))
+        << "snapshot file must be emitted explicitly even when unchanged from live";
+    EXPECT_TRUE(byPath.count("/ROOT/ubuntu/.zfs/snapshot/snap-2026/old-config.txt"));
+    EXPECT_FALSE(byPath.count("/$MOS/root.txt"));
+    EXPECT_FALSE(byPath.count("/vault/secret.bin")) << "encrypted child dataset must stay locked without secret";
+
+    // 5c. With vault passphrase, scanZfsAt unlocks child dataset `vault` AND recovers
+    //     nested dataset, snapshot, and encrypted child files byte-exact!
+    reader.setZfsSecret(vaultPass);
+    std::map<std::string, FileRecord> recs;
+    ASSERT_TRUE(zfs::scanZfsAt(reader, [&](const FileRecord& fr) {
+        if (fr.source == "zfs") recs[fr.path] = fr;
+    }, nullptr, 0, img.bytes.size()));
+
+    ASSERT_TRUE(recs.count("/ROOT/ubuntu/fstab"));
+    ASSERT_TRUE(recs.count("/ROOT/ubuntu/.zfs/snapshot/snap-2026/old-config.txt"));
+    ASSERT_TRUE(recs.count("/vault/secret.bin"));
+    EXPECT_EQ(recs["/vault/secret.bin"].residentData.size(), vaultSecretText.size());
+
+    const auto outDir = bytebackTestTemp("bb_zfs_datasets_snaps");
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    std::filesystem::create_directories(outDir);
+    RecoveryEngine engine;
+
+    auto readBack = [&](const FileRecord& fr) -> std::string {
+        auto r = engine.recoverFile(reader, fr, outDir.u8string());
+        EXPECT_TRUE(r.success) << r.error;
+        std::ifstream in(r.destPath, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(readBack(recs["/ROOT/ubuntu/fstab"]), fstabText);
+    EXPECT_EQ(readBack(recs["/ROOT/ubuntu/.zfs/snapshot/snap-2026/old-config.txt"]), oldCfgText);
+    EXPECT_EQ(readBack(recs["/vault/secret.bin"]), vaultSecretText);
+
+    std::filesystem::remove_all(outDir, ec);
+}
+
+TEST(ZfsParser, DynamicSaRegistryAndLayoutsWithVariableLengthBeforeSizeAndMtime) {
+    // Test BOTH little-endian and big-endian (native OpenZFS fat-ZAP) REGISTRY/LAYOUTS encodings!
+    for (bool bigEndianZap : {false, true}) {
+        Image img(16 * 1024 * 1024);
+        Alloc alloc;
+
+        auto bpOf = [&](uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+            encodeBlkptr(out, 0, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+        };
+
+        // Custom attribute IDs (intentionally NOT 0..15) with TWO variable-length attributes
+        // (ZPL_DXATTR=40 and ZPL_DACL_ACES=41) BEFORE ZPL_MODE/ZPL_SIZE/ZPL_MTIME/ZPL_CRTIME!
+        auto encodeSaReg = [](uint16_t attrId, uint8_t bswap, uint16_t fixedLen) -> uint64_t {
+            return static_cast<uint64_t>(attrId) |
+                   (static_cast<uint64_t>(bswap) << 16) |
+                   (static_cast<uint64_t>(fixedLen) << 24);
+        };
+        auto packU64 = [&](uint64_t v) {
+            std::vector<uint8_t> b(8);
+            if (bigEndianZap) {
+                be32w(b.data(), static_cast<uint32_t>(v >> 32));
+                be32w(b.data() + 4, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+            } else {
+                le64w(b.data(), v);
+            }
+            return b;
+        };
+        auto packU16Vec = [&](const std::vector<uint16_t>& ids) {
+            std::vector<uint8_t> b(ids.size() * 2u);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (bigEndianZap) {
+                    b[i * 2u] = static_cast<uint8_t>(ids[i] >> 8);
+                    b[i * 2u + 1u] = static_cast<uint8_t>(ids[i] & 0xFFu);
+                } else {
+                    le16w(b.data() + i * 2u, ids[i]);
+                }
+            }
+            return b;
+        };
+
+        auto regBlocks = buildFatZapCustomBlocks({
+            {"ZPL_ATIME",     8, packU64(encodeSaReg(0,  0, 16))}, // attr 0, fixed 16 -> tests BE disambiguation too!
+            {"ZPL_DXATTR",    8, packU64(encodeSaReg(40, 0,  0))}, // variable-length xattr=sa!
+            {"ZPL_DACL_ACES", 8, packU64(encodeSaReg(41, 0,  0))}, // variable-length POSIX ACL!
+            {"ZPL_MODE",      8, packU64(encodeSaReg(50, 0,  8))},
+            {"ZPL_SIZE",      8, packU64(encodeSaReg(51, 0,  8))},
+            {"ZPL_MTIME",     8, packU64(encodeSaReg(52, 0, 16))},
+            {"ZPL_CRTIME",    8, packU64(encodeSaReg(53, 0, 16))},
+            {"ZPL_PARENT",    8, packU64(encodeSaReg(54, 0,  8))},
+            {"ZPL_LINKS",     8, packU64(encodeSaReg(55, 0,  8))},
+        });
+        auto layoutBlocks = buildFatZapCustomBlocks({
+            {"7", 2, packU16Vec({40, 41, 50, 51, 52, 53, 54, 55})},
+            {"9", 2, packU16Vec({50, 51, 54, 55})},
+        });
+
+        // Build file payload (1337 bytes)
+        std::string payload(1337, '\0');
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>('A' + (i % 26));
+        }
+        std::vector<uint8_t> fileBlk(4096, 0);
+        std::memcpy(fileBlk.data(), payload.data(), payload.size());
+        const uint64_t filePhys = alloc.alloc(4096);
+        img.put(filePhys, fileBlk);
+
+        // Build SA bonus for layout 7:
+        //   sa_magic (4B) + sa_layout_info (2B: layout=7, hdrBytes=16 -> (2 << 10) | 7)
+        //   sa_lengths[0] @ 6 = 13 (odd length xattr!), sa_lengths[1] @ 8 = 6 (total var = 19 -> unaligned pos=35!)
+        //   Followed at byte 16 by 13B DXATTR + 6B DACL_ACES + MODE(8) + SIZE(8) + MTIME(16) + CRTIME(16) + PARENT(8) + LINKS(8)
+        uint8_t dynBonus[320]{};
+        le32w(dynBonus + 0, zfs::kSaMagic);
+        le16w(dynBonus + 4, static_cast<uint16_t>(7u | (2u << 10))); // layout=7, hdrSize=16
+        le16w(dynBonus + 6, 13u); // sa_lengths[0] for ZPL_DXATTR
+        le16w(dynBonus + 8, 6u);  // sa_lengths[1] for ZPL_DACL_ACES
+        std::memcpy(dynBonus + 16, "user.byteback", 13);
+        std::memcpy(dynBonus + 29, "ACLACE", 6);
+        size_t pos = 35u; // deliberately unaligned!
+        le64w(dynBonus + pos, 0100640ULL); pos += 8;         // ZPL_MODE
+        le64w(dynBonus + pos, payload.size()); pos += 8;     // ZPL_SIZE
+        le64w(dynBonus + pos, 1740001234ULL); pos += 16;     // ZPL_MTIME
+        le64w(dynBonus + pos, 1739990000ULL); pos += 16;     // ZPL_CRTIME
+        le64w(dynBonus + pos, 2ULL); pos += 8;               // ZPL_PARENT
+        le64w(dynBonus + pos, 3ULL); pos += 8;               // ZPL_LINKS
+        const uint16_t dynBonusLen = static_cast<uint16_t>(pos);
+
+        // Corrupt SA bonus (oversized sa_lengths[0] = 0xFFFF) — must fail bounds check safely!
+        uint8_t badBonus[64]{};
+        le32w(badBonus + 0, zfs::kSaMagic);
+        le16w(badBonus + 4, static_cast<uint16_t>(7u | (2u << 10)));
+        le16w(badBonus + 6, 0xFFFFu);
+        le16w(badBonus + 8, 4u);
+
+        // Simple dir bonus using layout 9
+        uint8_t dirBonus[64]{};
+        le32w(dirBonus + 0, zfs::kSaMagic);
+        le16w(dirBonus + 4, static_cast<uint16_t>(9u | (1u << 10))); // layout=9, hdrSize=8
+        le64w(dirBonus + 8, 040755ULL);
+        le64w(dirBonus + 16, 0ULL);
+        le64w(dirBonus + 24, 2ULL);
+        le64w(dirBonus + 32, 2ULL);
+
+        // ZPL ZAPs: obj 1 master, obj 2 rootdir, obj 3 modern file, obj 4 corrupt file,
+        //           obj 10 SA_ATTRS master, obj 11 REGISTRY, obj 12 LAYOUTS
+        const uint64_t masterPhys = alloc.alloc(4096);
+        img.put(masterPhys, buildMicroZap(4096, {{"ROOT", 2}, {"SA_ATTRS", 10}}));
+        const uint64_t saMasterPhys = alloc.alloc(4096);
+        img.put(saMasterPhys, buildMicroZap(4096, {{"REGISTRY", 11}, {"LAYOUTS", 12}}));
+        const uint64_t rootDirPhys = alloc.alloc(4096);
+        img.put(rootDirPhys, buildMicroZap(4096, {{"modern_xattr_sa.txt", 3}, {"corrupt_sa.txt", 4}}));
+
+        uint8_t regBps[2][128]{}, layBps[2][128]{}, bp[1][128]{};
+        for (size_t i = 0; i < 2; ++i) {
+            const uint64_t rp = alloc.alloc(4096);
+            img.put(rp, regBlocks[i]);
+            bpOf(rp, 4096, 45, regBps[i]);
+            const uint64_t lp = alloc.alloc(4096);
+            img.put(lp, layoutBlocks[i]);
+            bpOf(lp, 4096, 46, layBps[i]);
+        }
+
+        std::vector<uint8_t> zplArr(16 * 512, 0);
+        bpOf(masterPhys, 4096, 21, bp[0]);
+        buildDnode(zplArr.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        bpOf(rootDirPhys, 4096, 20, bp[0]);
+        buildDnode(zplArr.data() + 2 * 512, 20, 1, 1, 44 /*DMU_OT_SA*/, 8, 17, 0, bp, 1, dirBonus, 40);
+        bpOf(filePhys, 4096, 19, bp[0]);
+        buildDnode(zplArr.data() + 3 * 512, 19, 1, 1, 44 /*DMU_OT_SA*/, 8, 17, 0, bp, 1, dynBonus, dynBonusLen);
+        buildDnode(zplArr.data() + 4 * 512, 19, 1, 1, 44 /*DMU_OT_SA*/, 8, 17, 0, bp, 1, badBonus, 64);
+        bpOf(saMasterPhys, 4096, 45, bp[0]);
+        buildDnode(zplArr.data() + 10 * 512, 45, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        buildDnode(zplArr.data() + 11 * 512, 45, 1, 2, 0, 8, 17, 1, regBps, 2, nullptr, 0);
+        buildDnode(zplArr.data() + 12 * 512, 46, 1, 2, 0, 8, 17, 1, layBps, 2, nullptr, 0);
+
+        const uint64_t zplArrPhys = alloc.alloc(zplArr.size());
+        img.put(zplArrPhys, zplArr);
+        std::vector<uint8_t> zplObjset(2048, 0);
+        encodeBlkptr(bp[0], 0, (zplArrPhys - zfs::kDataStart) >> 9, zplArr.size(), zplArr.size(),
+                     zplArr.size(), 0, 0, 10, 0);
+        buildDnode(zplObjset.data(), 10, 1, 1, 0, 16, 17, 0, bp, 1, nullptr, 0);
+        const uint64_t zplObjsetPhys = alloc.alloc(2048);
+        img.put(zplObjsetPhys, zplObjset);
+
+        // MOS chain
+        const uint64_t mosDirPhys = alloc.alloc(4096);
+        img.put(mosDirPhys, buildMicroZap(4096, {{"root_dataset", 2}}));
+        std::vector<uint8_t> mosArr(8 * 512, 0);
+        uint8_t zeroBp[1][128]{};
+        bpOf(mosDirPhys, 4096, 1, bp[0]);
+        buildDnode(mosArr.data(), 1, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        uint8_t ddBonus[64]{};
+        le64w(ddBonus + 8, 3);
+        buildDnode(mosArr.data() + 2 * 512, 12, 1, 1, 12, 8, 17, 0, zeroBp, 1, ddBonus, 64);
+        uint8_t dsBonus[272]{};
+        uint8_t zbp[128]{};
+        bpOf(zplObjsetPhys, 2048, 11, zbp);
+        std::memcpy(dsBonus + 128, zbp, 128);
+        buildDnode(mosArr.data() + 3 * 512, 16, 1, 1, 16, 8, 17, 0, zeroBp, 1, dsBonus, 272);
+
+        const uint64_t mosArrPhys = alloc.alloc(mosArr.size());
+        img.put(mosArrPhys, mosArr);
+        std::vector<uint8_t> mosObjset(2048, 0);
+        bpOf(mosArrPhys, 4096, 10, bp[0]);
+        buildDnode(mosObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        const uint64_t mosObjsetPhys = alloc.alloc(2048);
+        img.put(mosObjsetPhys, mosObjset);
+
+        std::vector<uint8_t> ub(1024, 0);
+        le64w(ub.data(), zfs::kUberblockMagic);
+        le64w(ub.data() + 8, 5000ull);
+        le64w(ub.data() + 16, 6ull);
+        le64w(ub.data() + 32, 1740002000ull);
+        bpOf(mosObjsetPhys, 2048, 11, bp[0]);
+        std::memcpy(ub.data() + 40, bp[0], 128);
+        img.put(zfs::kUberblockRingOff, ub);
+
+        DiskReader reader;
+        reader.attachMemoryVolume(img.bytes);
+        zfs::ZfsWalkResult walk = zfs::walkZfs(reader, 0, img.bytes.size());
+        ASSERT_TRUE(walk.ok) << walk.err;
+
+        const zfs::ZfsNode* modern = nullptr;
+        const zfs::ZfsNode* corrupt = nullptr;
+        for (const auto& n : walk.nodes) {
+            if (n.name == "modern_xattr_sa.txt") modern = &n;
+            if (n.name == "corrupt_sa.txt") corrupt = &n;
+        }
+        ASSERT_NE(modern, nullptr);
+        EXPECT_EQ(modern->size, payload.size());
+        EXPECT_EQ(modern->mode, 0100640u);
+        EXPECT_EQ(modern->mtimeSec, 1740001234);
+        EXPECT_EQ(modern->crtimeSec, 1739990000);
+        EXPECT_EQ(modern->parentObject, 2u);
+        EXPECT_EQ(modern->links, 3u);
+        ASSERT_NE(corrupt, nullptr);
+        EXPECT_EQ(corrupt->size, 0u) << "corrupt oversized sa_lengths must reject SA bonus safely";
+    }
+}
+
+TEST(ZfsParser, EmbeddedBlkptrMicroZapDirAndLz4FileRecovery) {
+    Image img(16 * 1024 * 1024);
+    Alloc alloc;
+    auto bpOf = [&](uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+        encodeBlkptr(out, 0, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+    };
+
+    // 1. Build embedded LZ4-compressed micro-ZAP directory ("embedded_dir", obj 4)
+    auto embDirPlain = buildMicroZap(512, {{"inline_lz4.txt", 5}, {"inline_raw.txt", 6}});
+    auto embDirLz4 = lz4FramePayload(embDirPlain.data(), embDirPlain.size(), false);
+    ASSERT_LE(embDirLz4.size(), 112u);
+    uint8_t embDirBp[1][128]{};
+    encodeEmbeddedBlkptr(embDirBp[0], embDirLz4.data(), embDirLz4.size(),
+                         static_cast<uint32_t>(embDirPlain.size()), zfs::kCompLz4, 20);
+
+    // 2. Build embedded LZ4-compressed file ("inline_lz4.txt", obj 5) whose compressed size
+    //    is > 72 bytes and <= 112 bytes so ALL THREE discontiguous payload slices
+    //    ([0..47], [56..79], [88..127]) skipping blk_prop and blk_birth are verified!
+    std::string inlineLz4Text;
+    // 84 non-repeating pseudo-random bytes + 128 repeated bytes -> ~94-byte framed LZ4 payload
+    uint32_t rng = 0x13579BDFu;
+    for (int i = 0; i < 84; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        inlineLz4Text.push_back(static_cast<char>(33 + ((rng >> 16) % 90)));
+    }
+    inlineLz4Text.append(128, 'Z');
+    auto fileLz4 = lz4FramePayload(reinterpret_cast<const uint8_t*>(inlineLz4Text.data()),
+                                   inlineLz4Text.size(), false);
+    ASSERT_GT(fileLz4.size(), 72u) << "must span all 3 embedded payload regions across blk_prop and blk_birth";
+    ASSERT_LE(fileLz4.size(), 112u);
+    uint8_t embFileLz4Bp[1][128]{};
+    encodeEmbeddedBlkptr(embFileLz4Bp[0], fileLz4.data(), fileLz4.size(),
+                         static_cast<uint32_t>(inlineLz4Text.size()), zfs::kCompLz4, 19);
+
+    // 3. Build embedded uncompressed 92-byte file ("inline_raw.txt", obj 6) spanning all 3 slices
+    std::string inlineRawText;
+    for (int i = 0; i < 92; ++i) inlineRawText.push_back(static_cast<char>('a' + (i % 26)));
+    uint8_t embFileRawBp[1][128]{};
+    encodeEmbeddedBlkptr(embFileRawBp[0], reinterpret_cast<const uint8_t*>(inlineRawText.data()),
+                         inlineRawText.size(), static_cast<uint32_t>(inlineRawText.size()),
+                         zfs::kCompOff, 19);
+
+    // ZPL objset
+    const uint64_t masterPhys = alloc.alloc(4096);
+    img.put(masterPhys, buildMicroZap(4096, {{"ROOT", 2}}));
+    const uint64_t rootDirPhys = alloc.alloc(4096);
+    img.put(rootDirPhys, buildMicroZap(4096, {{"embedded_dir", 4}}));
+
+    std::vector<uint8_t> zplArr(8 * 512, 0);
+    uint8_t bp[1][128]{};
+    uint8_t dirBonus[320]{}, f5Bonus[320]{}, f6Bonus[320]{};
+    buildSaBonus(dirBonus, 0, 040755, 2, 2, 1700000000, 1700000000);
+    buildSaBonus(f5Bonus, inlineLz4Text.size(), 0100644, 1, 4, 1700000111, 1700000100);
+    buildSaBonus(f6Bonus, inlineRawText.size(), 0100644, 1, 4, 1700000222, 1700000200);
+
+    bpOf(masterPhys, 4096, 21, bp[0]);
+    buildDnode(zplArr.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    bpOf(rootDirPhys, 4096, 20, bp[0]);
+    buildDnode(zplArr.data() + 2 * 512, 20, 1, 1, 17, 8, 17, 0, bp, 1, dirBonus, 272);
+    buildDnode(zplArr.data() + 4 * 512, 20, 1, 1, 17, 1 /*512B*/, 17, 0, embDirBp, 1, dirBonus, 272);
+    buildDnode(zplArr.data() + 5 * 512, 19, 1, 1, 17, 1 /*512B*/, 17, 0, embFileLz4Bp, 1, f5Bonus, 272);
+    buildDnode(zplArr.data() + 6 * 512, 19, 1, 1, 17, 1 /*512B*/, 17, 0, embFileRawBp, 1, f6Bonus, 272);
+
+    const uint64_t zplArrPhys = alloc.alloc(zplArr.size());
+    img.put(zplArrPhys, zplArr);
+    std::vector<uint8_t> zplObjset(2048, 0);
+    bpOf(zplArrPhys, 4096, 10, bp[0]);
+    buildDnode(zplObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    const uint64_t zplObjsetPhys = alloc.alloc(2048);
+    img.put(zplObjsetPhys, zplObjset);
+
+    const uint64_t mosDirPhys = alloc.alloc(4096);
+    img.put(mosDirPhys, buildMicroZap(4096, {{"root_dataset", 2}}));
+    std::vector<uint8_t> mosArr(8 * 512, 0);
+    uint8_t zeroBp[1][128]{};
+    bpOf(mosDirPhys, 4096, 1, bp[0]);
+    buildDnode(mosArr.data(), 1, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    uint8_t ddBonus[64]{};
+    le64w(ddBonus + 8, 3);
+    buildDnode(mosArr.data() + 2 * 512, 12, 1, 1, 12, 8, 17, 0, zeroBp, 1, ddBonus, 64);
+    uint8_t dsBonus[272]{};
+    bpOf(zplObjsetPhys, 2048, 11, bp[0]);
+    std::memcpy(dsBonus + 128, bp[0], 128);
+    buildDnode(mosArr.data() + 3 * 512, 16, 1, 1, 16, 8, 17, 0, zeroBp, 1, dsBonus, 272);
+
+    const uint64_t mosArrPhys = alloc.alloc(mosArr.size());
+    img.put(mosArrPhys, mosArr);
+    std::vector<uint8_t> mosObjset(2048, 0);
+    bpOf(mosArrPhys, 4096, 10, bp[0]);
+    buildDnode(mosObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    const uint64_t mosObjsetPhys = alloc.alloc(2048);
+    img.put(mosObjsetPhys, mosObjset);
+
+    std::vector<uint8_t> ub(1024, 0);
+    le64w(ub.data(), zfs::kUberblockMagic);
+    le64w(ub.data() + 8, 5000ull);
+    le64w(ub.data() + 16, 9ull);
+    le64w(ub.data() + 32, 1700001000ull);
+    bpOf(mosObjsetPhys, 2048, 11, bp[0]);
+    std::memcpy(ub.data() + 40, bp[0], 128);
+    img.put(zfs::kUberblockRingOff, ub);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(img.bytes);
+
+    // Negative tests on BP_IS_EMBEDDED decode/readBlock
+    {
+        zfs::ZfsObjects objs(reader, 0);
+        std::vector<uint8_t> badOut;
+        // etype = 1 (BP_EMBEDDED_TYPE_REDACTED) must reject
+        uint8_t redactedRaw[128]{};
+        encodeEmbeddedBlkptr(redactedRaw, fileLz4.data(), fileLz4.size(),
+                             static_cast<uint32_t>(inlineLz4Text.size()), zfs::kCompLz4, 19, 1 /*etype*/);
+        zfs::Blkptr redactedBp;
+        zfs::decodeBlkptr(redactedRaw, redactedBp);
+        EXPECT_TRUE(redactedBp.embedded);
+        EXPECT_FALSE(objs.readBlock(redactedBp, badOut, nullptr));
+
+        // psize = 120 (> 112 BPE_PAYLOAD_SIZE) must reject
+        uint8_t oversizeRaw[128]{};
+        encodeEmbeddedBlkptr(oversizeRaw, fileLz4.data(), 112, 200, zfs::kCompOff, 19, 0);
+        uint64_t prop = 0;
+        for (int i = 0; i < 8; ++i) prop |= static_cast<uint64_t>(oversizeRaw[48 + i]) << (i * 8);
+        prop = (prop & ~(0x7FULL << 25)) | (119ULL << 25); // psize = 120 > 112
+        le64w(oversizeRaw + 48, prop);
+        zfs::Blkptr oversizeBp;
+        zfs::decodeBlkptr(oversizeRaw, oversizeBp);
+        EXPECT_FALSE(objs.readBlock(oversizeBp, badOut, nullptr));
+    }
+
+    // Full scan & byte-exact recovery via FileRecord::residentData
+    std::map<std::string, FileRecord> recs;
+    ASSERT_TRUE(zfs::scanZfsAt(reader, [&](const FileRecord& fr) {
+        if (fr.source == "zfs") recs[fr.path] = fr;
+    }, nullptr, 0, img.bytes.size()));
+
+    ASSERT_TRUE(recs.count("/embedded_dir/inline_lz4.txt"));
+    ASSERT_TRUE(recs.count("/embedded_dir/inline_raw.txt"));
+    EXPECT_TRUE(recs["/embedded_dir/inline_lz4.txt"].runs.empty());
+    EXPECT_TRUE(recs["/embedded_dir/inline_raw.txt"].runs.empty());
+    EXPECT_EQ(recs["/embedded_dir/inline_lz4.txt"].residentData.size(), inlineLz4Text.size());
+    EXPECT_EQ(recs["/embedded_dir/inline_raw.txt"].residentData.size(), inlineRawText.size());
+
+    const auto outDir = bytebackTestTemp("bb_zfs_embedded");
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    std::filesystem::create_directories(outDir);
+    RecoveryEngine engine;
+
+    auto recoverStr = [&](const FileRecord& fr) {
+        auto r = engine.recoverFile(reader, fr, outDir.u8string());
+        EXPECT_TRUE(r.success) << r.error;
+        std::ifstream in(r.destPath, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(recoverStr(recs["/embedded_dir/inline_lz4.txt"]), inlineLz4Text);
+    EXPECT_EQ(recoverStr(recs["/embedded_dir/inline_raw.txt"]), inlineRawText);
+
+    std::filesystem::remove_all(outDir, ec);
+}
+
+TEST(ZfsParser, GangBlockMultiChildNestedAndNegativeTests) {
+    Image img(16 * 1024 * 1024);
+    Alloc alloc;
+    auto bpOf = [&](uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+        encodeBlkptr(out, 0, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+    };
+
+    // 1. Uncompressed 3-child gang file (6144 bytes = 2048 + 2048 + 2048 non-contiguous)
+    //    using real OpenZFS DVA_GET_GANG (bit 63 of dva_word[1]) + Fletcher4 checksum.
+    std::vector<uint8_t> gangUncomp(6144);
+    for (size_t i = 0; i < gangUncomp.size(); ++i) {
+        gangUncomp[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFFu);
+    }
+    const uint64_t c0Phys = alloc.alloc(2048);
+    const uint64_t gap1   = alloc.alloc(4096); (void)gap1;
+    const uint64_t c1Phys = alloc.alloc(2048);
+    const uint64_t gap2   = alloc.alloc(4096); (void)gap2;
+    const uint64_t c2Phys = alloc.alloc(2048);
+    img.put(c0Phys, gangUncomp.data() + 0, 2048);
+    img.put(c1Phys, gangUncomp.data() + 2048, 2048);
+    img.put(c2Phys, gangUncomp.data() + 4096, 2048);
+
+    std::vector<uint8_t> gbh1(512, 0);
+    bpOf(c0Phys, 2048, 19, gbh1.data() + 0);
+    bpOf(c1Phys, 2048, 19, gbh1.data() + 128);
+    bpOf(c2Phys, 2048, 19, gbh1.data() + 256);
+    le64w(gbh1.data() + 472, 0x210da7ab10c7a11ULL); // ZEC_MAGIC
+    const uint64_t gbh1Phys = alloc.alloc(512);
+    img.put(gbh1Phys, gbh1);
+
+    uint64_t sum1[4]{};
+    fletcher4enc(gangUncomp.data(), gangUncomp.size(), sum1);
+    uint8_t gangBp1[1][128]{};
+    encodeGangBlkptr(gangBp1[0], 0, (gbh1Phys - zfs::kDataStart) >> 9, 512,
+                     6144, 6144, zfs::kCompOff, zfs::kSumFletcher4, 19, sum1, false);
+
+    // 2. LZ4-compressed 3-child gang file (8192B logical -> split across 3 non-contiguous chunks)
+    //    exercising blk_prop bit 60 fallback AND LZ4 decompression over reassembled gang stream!
+    std::vector<uint8_t> gangLz4Plain(8192);
+    for (size_t i = 0; i < gangLz4Plain.size(); ++i) {
+        gangLz4Plain[i] = static_cast<uint8_t>(((i / 17) * 31 + (i % 17)) & 0xFFu);
+    }
+    auto gangLz4Comp = lz4FramePayload(gangLz4Plain.data(), gangLz4Plain.size(), true);
+    // Ensure compressed stream is at least 1536 bytes (3 x 512B chunks)
+    if (gangLz4Comp.size() < 1536u) gangLz4Comp.resize(1536u, 0);
+    const size_t p1 = 512u;
+    const size_t p2 = 512u;
+    const size_t p3 = gangLz4Comp.size() - 1024u;
+    const uint64_t lc0Phys = alloc.alloc(p1);
+    const uint64_t lc1Phys = alloc.alloc(p2);
+    const uint64_t lc2Phys = alloc.alloc(p3);
+    img.put(lc0Phys, gangLz4Comp.data() + 0, p1);
+    img.put(lc1Phys, gangLz4Comp.data() + p1, p2);
+    img.put(lc2Phys, gangLz4Comp.data() + p1 + p2, p3);
+
+    std::vector<uint8_t> gbh2(512, 0);
+    bpOf(lc0Phys, p1, 19, gbh2.data() + 0);
+    bpOf(lc1Phys, p2, 19, gbh2.data() + 128);
+    bpOf(lc2Phys, p3, 19, gbh2.data() + 256);
+    le64w(gbh2.data() + 472, 0x210da7ab10c7a11ULL);
+    const uint64_t gbh2Phys = alloc.alloc(512);
+    img.put(gbh2Phys, gbh2);
+
+    uint64_t sum2[4]{};
+    fletcher4enc(gangLz4Comp.data(), gangLz4Comp.size(), sum2);
+    uint8_t gangBp2[1][128]{};
+    encodeGangBlkptr(gangBp2[0], 0, (gbh2Phys - zfs::kDataStart) >> 9, 512,
+                     8192, gangLz4Comp.size(), zfs::kCompLz4, zfs::kSumFletcher4, 19, sum2, true);
+
+    // 3. Nested depth-2 gang file (4096 bytes = inner GBH (1024 + 1024) + leaf (2048))
+    std::vector<uint8_t> gangNested(4096);
+    for (size_t i = 0; i < gangNested.size(); ++i) gangNested[i] = static_cast<uint8_t>(0xC0 ^ (i & 0x7Fu));
+    const uint64_t nLeaf0 = alloc.alloc(1024);
+    const uint64_t nLeaf1 = alloc.alloc(1024);
+    const uint64_t nLeaf2 = alloc.alloc(2048);
+    img.put(nLeaf0, gangNested.data() + 0, 1024);
+    img.put(nLeaf1, gangNested.data() + 1024, 1024);
+    img.put(nLeaf2, gangNested.data() + 2048, 2048);
+
+    std::vector<uint8_t> innerGbh(512, 0);
+    bpOf(nLeaf0, 1024, 19, innerGbh.data() + 0);
+    bpOf(nLeaf1, 1024, 19, innerGbh.data() + 128);
+    le64w(innerGbh.data() + 472, 0x210da7ab10c7a11ULL);
+    const uint64_t innerGbhPhys = alloc.alloc(512);
+    img.put(innerGbhPhys, innerGbh);
+
+    std::vector<uint8_t> outerGbh(512, 0);
+    encodeGangBlkptr(outerGbh.data() + 0, 0, (innerGbhPhys - zfs::kDataStart) >> 9,
+                     512, 2048, 2048, zfs::kCompOff, 0, 19, nullptr, false);
+    bpOf(nLeaf2, 2048, 19, outerGbh.data() + 128);
+    le64w(outerGbh.data() + 472, 0x210da7ab10c7a11ULL);
+    const uint64_t outerGbhPhys = alloc.alloc(512);
+    img.put(outerGbhPhys, outerGbh);
+
+    uint8_t gangBp3[1][128]{};
+    encodeGangBlkptr(gangBp3[0], 0, (outerGbhPhys - zfs::kDataStart) >> 9, 512,
+                     4096, 4096, zfs::kCompOff, 0, 19, nullptr, false);
+
+    // 4. Negative gang blocks in the same image:
+    //    - Cyclic gang block (self-pointer -> must fail at depth 8!)
+    //    - Corrupt zec_magic gang block -> must fail!
+    //    - Truncated child sum (2048 < 4096) -> must fail!
+    const uint64_t cycleGbhPhys = alloc.alloc(512);
+    std::vector<uint8_t> cycleGbh(512, 0);
+    encodeGangBlkptr(cycleGbh.data() + 0, 0, (cycleGbhPhys - zfs::kDataStart) >> 9,
+                     512, 4096, 4096, zfs::kCompOff, 0, 19, nullptr, false);
+    img.put(cycleGbhPhys, cycleGbh);
+
+    const uint64_t badMagicGbhPhys = alloc.alloc(512);
+    std::vector<uint8_t> badMagicGbh = gbh1;
+    le64w(badMagicGbh.data() + 472, 0xDEADBEEFCAFEBABEULL);
+    img.put(badMagicGbhPhys, badMagicGbh);
+
+    const uint64_t shortGbhPhys = alloc.alloc(512);
+    std::vector<uint8_t> shortGbh(512, 0);
+    bpOf(c0Phys, 2048, 19, shortGbh.data() + 0);
+    img.put(shortGbhPhys, shortGbh);
+
+    // ZPL + MOS wiring
+    const uint64_t masterPhys = alloc.alloc(4096);
+    img.put(masterPhys, buildMicroZap(4096, {{"ROOT", 2}}));
+    const uint64_t rootDirPhys = alloc.alloc(4096);
+    img.put(rootDirPhys, buildMicroZap(4096, {
+        {"gang_uncomp.bin", 3}, {"gang_lz4.bin", 4}, {"gang_nested.bin", 5}
+    }));
+
+    std::vector<uint8_t> zplArr(8 * 512, 0);
+    uint8_t bp[1][128]{};
+    uint8_t dirBonus[320]{}, b3[320]{}, b4[320]{}, b5[320]{};
+    buildSaBonus(dirBonus, 0, 040755, 2, 2, 1700000000, 1700000000);
+    buildSaBonus(b3, gangUncomp.size(), 0100644, 1, 2, 1700000100, 1700000100);
+    buildSaBonus(b4, gangLz4Plain.size(), 0100644, 1, 2, 1700000200, 1700000200);
+    buildSaBonus(b5, gangNested.size(), 0100644, 1, 2, 1700000300, 1700000300);
+
+    bpOf(masterPhys, 4096, 21, bp[0]);
+    buildDnode(zplArr.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    bpOf(rootDirPhys, 4096, 20, bp[0]);
+    buildDnode(zplArr.data() + 2 * 512, 20, 1, 1, 17, 8, 17, 0, bp, 1, dirBonus, 272);
+    buildDnode(zplArr.data() + 3 * 512, 19, 1, 1, 17, 12 /*6 KiB*/, 17, 0, gangBp1, 1, b3, 272);
+    buildDnode(zplArr.data() + 4 * 512, 19, 1, 1, 17, 16 /*8 KiB*/, 17, 0, gangBp2, 1, b4, 272);
+    buildDnode(zplArr.data() + 5 * 512, 19, 1, 1, 17, 8  /*4 KiB*/, 17, 0, gangBp3, 1, b5, 272);
+
+    const uint64_t zplArrPhys = alloc.alloc(zplArr.size());
+    img.put(zplArrPhys, zplArr);
+    std::vector<uint8_t> zplObjset(2048, 0);
+    bpOf(zplArrPhys, 4096, 10, bp[0]);
+    buildDnode(zplObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    const uint64_t zplObjsetPhys = alloc.alloc(2048);
+    img.put(zplObjsetPhys, zplObjset);
+
+    const uint64_t mosDirPhys = alloc.alloc(4096);
+    img.put(mosDirPhys, buildMicroZap(4096, {{"root_dataset", 2}}));
+    std::vector<uint8_t> mosArr(8 * 512, 0);
+    uint8_t zeroBp[1][128]{};
+    bpOf(mosDirPhys, 4096, 1, bp[0]);
+    buildDnode(mosArr.data(), 1, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    uint8_t ddBonus[64]{};
+    le64w(ddBonus + 8, 3);
+    buildDnode(mosArr.data() + 2 * 512, 12, 1, 1, 12, 8, 17, 0, zeroBp, 1, ddBonus, 64);
+    uint8_t dsBonus[272]{};
+    bpOf(zplObjsetPhys, 2048, 11, bp[0]);
+    std::memcpy(dsBonus + 128, bp[0], 128);
+    buildDnode(mosArr.data() + 3 * 512, 16, 1, 1, 16, 8, 17, 0, zeroBp, 1, dsBonus, 272);
+
+    const uint64_t mosArrPhys = alloc.alloc(mosArr.size());
+    img.put(mosArrPhys, mosArr);
+    std::vector<uint8_t> mosObjset(2048, 0);
+    bpOf(mosArrPhys, 4096, 10, bp[0]);
+    buildDnode(mosObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+    const uint64_t mosObjsetPhys = alloc.alloc(2048);
+    img.put(mosObjsetPhys, mosObjset);
+
+    std::vector<uint8_t> ub(1024, 0);
+    le64w(ub.data(), zfs::kUberblockMagic);
+    le64w(ub.data() + 8, 5000ull);
+    le64w(ub.data() + 16, 12ull);
+    le64w(ub.data() + 32, 1700002000ull);
+    bpOf(mosObjsetPhys, 2048, 11, bp[0]);
+    std::memcpy(ub.data() + 40, bp[0], 128);
+    img.put(zfs::kUberblockRingOff, ub);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(img.bytes);
+
+    // Negative gang block boundary tests
+    {
+        zfs::ZfsObjects objs(reader, 0);
+        std::vector<uint8_t> out;
+        uint8_t raw[128]{};
+        zfs::Blkptr testBp;
+
+        encodeGangBlkptr(raw, 0, (cycleGbhPhys - zfs::kDataStart) >> 9, 512, 4096, 4096, 0, 0, 19);
+        zfs::decodeBlkptr(raw, testBp);
+        EXPECT_FALSE(objs.readBlock(testBp, out, nullptr)) << "cyclic gang header must stop at depth 8";
+
+        encodeGangBlkptr(raw, 0, (badMagicGbhPhys - zfs::kDataStart) >> 9, 512, 6144, 6144, 0, 0, 19);
+        zfs::decodeBlkptr(raw, testBp);
+        EXPECT_FALSE(objs.readBlock(testBp, out, nullptr)) << "corrupt zec_magic must reject";
+
+        encodeGangBlkptr(raw, 0, (shortGbhPhys - zfs::kDataStart) >> 9, 512, 4096, 4096, 0, 0, 19);
+        zfs::decodeBlkptr(raw, testBp);
+        EXPECT_FALSE(objs.readBlock(testBp, out, nullptr)) << "child size sum != bp.psize must reject";
+    }
+
+    // End-to-end scan & byte-exact recovery of all 3 gang files
+    std::map<std::string, FileRecord> recs;
+    ASSERT_TRUE(zfs::scanZfsAt(reader, [&](const FileRecord& fr) {
+        if (fr.source == "zfs") recs[fr.path] = fr;
+    }, nullptr, 0, img.bytes.size()));
+
+    ASSERT_TRUE(recs.count("/gang_uncomp.bin"));
+    ASSERT_TRUE(recs.count("/gang_lz4.bin"));
+    ASSERT_TRUE(recs.count("/gang_nested.bin"));
+    EXPECT_EQ(recs["/gang_uncomp.bin"].runs.size(), 3u);
+    EXPECT_EQ(recs["/gang_uncomp.bin"].confidence, 90);
+    EXPECT_EQ(recs["/gang_lz4.bin"].confidence, 90);
+
+    const auto outDir = bytebackTestTemp("bb_zfs_gang");
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    std::filesystem::create_directories(outDir);
+    RecoveryEngine engine;
+
+    auto recoverVec = [&](const FileRecord& fr) {
+        auto r = engine.recoverFile(reader, fr, outDir.u8string());
+        EXPECT_TRUE(r.success) << r.error;
+        std::ifstream in(r.destPath, std::ios::binary);
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(recoverVec(recs["/gang_uncomp.bin"]), gangUncomp);
+    EXPECT_EQ(recoverVec(recs["/gang_lz4.bin"]), gangLz4Plain);
+    EXPECT_EQ(recoverVec(recs["/gang_nested.bin"]), gangNested);
+
+    // Flip 1 byte in child 2 of gang_uncomp.bin -> Fletcher4 must detect corruption!
+    img.bytes[c2Phys + 77] ^= 0x40u;
+    DiskReader corruptReader;
+    corruptReader.attachMemoryVolume(img.bytes);
+    zfs::ZfsObjects corruptObjs(corruptReader, 0);
+    zfs::Blkptr bpCheck;
+    zfs::decodeBlkptr(gangBp1[0], bpCheck);
+    std::vector<uint8_t> corruptOut;
+    bool sumOk = true;
+    ASSERT_TRUE(corruptObjs.readBlock(bpCheck, corruptOut, &sumOk));
+    EXPECT_FALSE(sumOk) << "corrupted gang child must fail Fletcher4 verification";
+
+    std::filesystem::remove_all(outDir, ec);
+}
+
+TEST(ZfsParser, MultiVdevTxgHistoryWalkAndDeduplication) {
+    // 2-vdev pool (vdev 0 + vdev 1):
+    //   TXG 5 (live): /live_v0.txt (obj 3 on vdev 0), /live_v1.txt (obj 4 on vdev 1)
+    //   TXG 4 (old):  /live_v0.txt (obj 3 unchanged), /renamed_same_v1.txt (obj 4 same size+mtime),
+    //                 /deleted_v1.txt (obj 5 on vdev 1 — MUST be recovered with deleted=true!)
+    Image img0(16 * 1024 * 1024);
+    Image img1(16 * 1024 * 1024);
+    Alloc alloc0, alloc1;
+
+    auto bpOf = [&](uint64_t vdevId, uint64_t physByte, uint64_t lsize, uint8_t type, uint8_t out[128]) {
+        encodeBlkptr(out, vdevId, (physByte - zfs::kDataStart) >> 9, lsize, lsize, lsize, 0, 0, type, 0);
+    };
+
+    const std::string liveV0Text = "live-file-stored-on-vdev-0";
+    const std::string liveV1Text = "live-file-stored-on-vdev-1-stripe";
+    const std::string delV1Text  = "deleted-file-recovered-from-vdev-1-older-txg4!";
+
+    const uint64_t liveV0Phys = alloc0.alloc(4096);
+    img0.put(liveV0Phys, reinterpret_cast<const uint8_t*>(liveV0Text.data()), liveV0Text.size());
+    const uint64_t liveV1Phys = alloc1.alloc(4096);
+    img1.put(liveV1Phys, reinterpret_cast<const uint8_t*>(liveV1Text.data()), liveV1Text.size());
+    const uint64_t delV1Phys = alloc1.alloc(4096);
+    img1.put(delV1Phys, reinterpret_cast<const uint8_t*>(delV1Text.data()), delV1Text.size());
+
+    auto buildTxgMos = [&](const std::vector<std::pair<std::string, uint64_t>>& dirEntries,
+                           bool includeObj5) -> uint64_t {
+        const uint64_t masterPhys = alloc0.alloc(4096);
+        img0.put(masterPhys, buildMicroZap(4096, {{"ROOT", 2}}));
+        const uint64_t rootDirPhys = alloc0.alloc(4096);
+        img0.put(rootDirPhys, buildMicroZap(4096, dirEntries));
+
+        std::vector<uint8_t> zplArr(8 * 512, 0);
+        uint8_t bp[1][128]{};
+        uint8_t dirBonus[320]{}, b3[320]{}, b4[320]{}, b5[320]{};
+        buildSaBonus(dirBonus, 0, 040755, 2, 2, 1700000000, 1700000000);
+        buildSaBonus(b3, liveV0Text.size(), 0100644, 1, 2, 1700000100, 1700000100);
+        buildSaBonus(b4, liveV1Text.size(), 0100644, 1, 2, 1700000200, 1700000200);
+        buildSaBonus(b5, delV1Text.size(),  0100644, 1, 2, 1700000050, 1700000050);
+
+        bpOf(0, masterPhys, 4096, 21, bp[0]);
+        buildDnode(zplArr.data() + 1 * 512, 21, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        bpOf(0, rootDirPhys, 4096, 20, bp[0]);
+        buildDnode(zplArr.data() + 2 * 512, 20, 1, 1, 17, 8, 17, 0, bp, 1, dirBonus, 272);
+        bpOf(0, liveV0Phys, 4096, 19, bp[0]);
+        buildDnode(zplArr.data() + 3 * 512, 19, 1, 1, 17, 8, 17, 0, bp, 1, b3, 272);
+        bpOf(1, liveV1Phys, 4096, 19, bp[0]);
+        buildDnode(zplArr.data() + 4 * 512, 19, 1, 1, 17, 8, 17, 0, bp, 1, b4, 272);
+        if (includeObj5) {
+            bpOf(1, delV1Phys, 4096, 19, bp[0]);
+            buildDnode(zplArr.data() + 5 * 512, 19, 1, 1, 17, 8, 17, 0, bp, 1, b5, 272);
+        }
+
+        const uint64_t zplArrPhys = alloc0.alloc(zplArr.size());
+        img0.put(zplArrPhys, zplArr);
+        std::vector<uint8_t> zplObjset(2048, 0);
+        bpOf(0, zplArrPhys, 4096, 10, bp[0]);
+        buildDnode(zplObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        const uint64_t zplObjsetPhys = alloc0.alloc(2048);
+        img0.put(zplObjsetPhys, zplObjset);
+
+        const uint64_t mosDirPhys = alloc0.alloc(4096);
+        img0.put(mosDirPhys, buildMicroZap(4096, {{"root_dataset", 2}}));
+        std::vector<uint8_t> mosArr(8 * 512, 0);
+        uint8_t zeroBp[1][128]{};
+        bpOf(0, mosDirPhys, 4096, 1, bp[0]);
+        buildDnode(mosArr.data(), 1, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        uint8_t ddBonus[64]{};
+        le64w(ddBonus + 8, 3);
+        buildDnode(mosArr.data() + 2 * 512, 12, 1, 1, 12, 8, 17, 0, zeroBp, 1, ddBonus, 64);
+        uint8_t dsBonus[272]{};
+        bpOf(0, zplObjsetPhys, 2048, 11, bp[0]);
+        std::memcpy(dsBonus + 128, bp[0], 128);
+        buildDnode(mosArr.data() + 3 * 512, 16, 1, 1, 16, 8, 17, 0, zeroBp, 1, dsBonus, 272);
+
+        const uint64_t mosArrPhys = alloc0.alloc(mosArr.size());
+        img0.put(mosArrPhys, mosArr);
+        std::vector<uint8_t> mosObjset(2048, 0);
+        bpOf(0, mosArrPhys, 4096, 10, bp[0]);
+        buildDnode(mosObjset.data(), 10, 1, 1, 0, 8, 17, 0, bp, 1, nullptr, 0);
+        const uint64_t mosObjsetPhys = alloc0.alloc(2048);
+        img0.put(mosObjsetPhys, mosObjset);
+        return mosObjsetPhys;
+    };
+
+    const uint64_t mos5Phys = buildTxgMos({{"live_v0.txt", 3}, {"live_v1.txt", 4}}, false);
+    const uint64_t mos4Phys = buildTxgMos(
+        {{"live_v0.txt", 3}, {"renamed_same_v1.txt", 4}, {"deleted_v1.txt", 5}}, true);
+
+    auto putUb = [&](Image& targetImg, uint32_t slot, uint64_t txg, uint64_t mosPhys) {
+        std::vector<uint8_t> ub(1024, 0);
+        le64w(ub.data(), zfs::kUberblockMagic);
+        le64w(ub.data() + 8, 5000ull);
+        le64w(ub.data() + 16, txg);
+        le64w(ub.data() + 32, 1700000000ull + txg * 100ull);
+        uint8_t mbp[128]{};
+        bpOf(0, mosPhys, 2048, 11, mbp);
+        std::memcpy(ub.data() + 40, mbp, 128);
+        targetImg.put(zfs::kUberblockRingOff + static_cast<uint64_t>(slot) * 1024u, ub);
+    };
+    // Place TXG 5 on vdev 0 and TXG 4 on vdev 1 to verify cross-vdev uberblock history discovery too!
+    putUb(img0, 0, 5, mos5Phys);
+    putUb(img1, 1, 4, mos4Phys);
+
+    auto r0 = std::make_shared<DiskReader>();
+    auto r1 = std::make_shared<DiskReader>();
+    r0->attachMemoryVolume(img0.bytes);
+    r1->attachMemoryVolume(img1.bytes);
+    auto poolVol = std::make_shared<zfs::ZfsPoolVolume>(
+        std::vector<std::shared_ptr<DiskReader>>{r0, r1},
+        std::vector<uint64_t>{0, 1},
+        std::vector<uint64_t>{0, 0});
+
+    DiskReader poolReader;
+    poolReader.setRaidBackend(poolVol);
+
+    // 1. walkZfsWithHistory over multi-vdev ZfsPoolVolume
+    zfs::ZfsWalkResult hist = zfs::walkZfsWithHistory(poolReader, 0, poolVol->capacity());
+    ASSERT_TRUE(hist.ok) << hist.err;
+
+    int liveV0Count = 0, liveV1Count = 0, delV1Count = 0, renamedCount = 0;
+    for (const auto& n : hist.nodes) {
+        if (n.path == "/live_v0.txt") { ++liveV0Count; EXPECT_FALSE(n.deleted); }
+        if (n.path == "/live_v1.txt") { ++liveV1Count; EXPECT_FALSE(n.deleted); }
+        if (n.path == "/deleted_v1.txt") { ++delV1Count; EXPECT_TRUE(n.deleted); }
+        if (n.path == "/renamed_same_v1.txt") { ++renamedCount; }
+    }
+    EXPECT_EQ(liveV0Count, 1);
+    EXPECT_EQ(liveV1Count, 1);
+    EXPECT_EQ(delV1Count, 1);
+    EXPECT_EQ(renamedCount, 0) << "identical (dataset, objid, size, mtime) must deduplicate against live";
+
+    // 2. scanZfsAt + byte-exact RecoveryEngine recovery of deleted file stored on vdev 1!
+    std::map<std::string, FileRecord> recs;
+    ASSERT_TRUE(zfs::scanZfsAt(poolReader, [&](const FileRecord& fr) {
+        if (fr.source == "zfs" || fr.source == "zfs_deleted") recs[fr.path] = fr;
+    }, nullptr, 0, poolVol->capacity()));
+
+    ASSERT_TRUE(recs.count("/live_v1.txt"));
+    ASSERT_TRUE(recs.count("/deleted_v1.txt"));
+    EXPECT_EQ(recs["/deleted_v1.txt"].status, 0);
+    EXPECT_EQ(recs["/deleted_v1.txt"].source, "zfs_deleted");
+
+    const auto outDir = bytebackTestTemp("bb_zfs_multivdev_hist");
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    std::filesystem::create_directories(outDir);
+    RecoveryEngine engine;
+
+    auto recoverStr = [&](const FileRecord& fr) {
+        auto r = engine.recoverFile(poolReader, fr, outDir.u8string());
+        EXPECT_TRUE(r.success) << r.error;
+        std::ifstream in(r.destPath, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(recoverStr(recs["/live_v1.txt"]), liveV1Text);
+    EXPECT_EQ(recoverStr(recs["/deleted_v1.txt"]), delV1Text);
+
+    std::filesystem::remove_all(outDir, ec);
 }

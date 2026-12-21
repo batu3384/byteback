@@ -408,15 +408,14 @@ TEST(XfsParser, ReadInodeV3GoldenOffset) {
 TEST(XfsParser, ExtentDecodeFlagAndMultiExtent) {
     auto img = BuildImage(Spec{});
     // File at ino 7 (AG0, agino 7 -> byte 0x700), two extent records in the fork:
-    // rec0 hand-computed bytes: l0 = 0x8000000000000E00, l1 = 0x2468A00003
+    // rec0 hand-computed bytes: l0 = 0x0000000000000E00, l1 = 0x2468A00003
     //   [flag:1][startoff:54][startblock:52][count:21]
-    //   flag=1 (unwritten), startoff=(l0>>9)=7, startblock=((l0&0x1FF)<<43)|(l1>>21)
-    //   = (0x2468A00003>>21) = 0x12345 (l0 low 9 bits are startblock's TOP 9 bits
-    //   = 0 here), count = l1 & 0x1FFFFF = 3
-    //   -> run (0x12345*512, 3*512) = (0x2468A00, 0x600)
+    //   flag=0 (written), startoff=(l0>>9)=7 (leaving a 7-block leading sparse hole!),
+    //   startblock=((l0&0x1FF)<<43)|(l1>>21) = 0x12345, count = 3
+    //   -> sparse hole (UINT64_MAX, 7*512=0xE00), then run (0x12345*512, 3*512) = (0x2468A00, 0x600)
     // rec1: flag=0, startoff=10, startblock=100, count=1 -> (51200, 512)
     std::vector<uint8_t> fork;
-    Wb64(fork, 0, 0x8000000000000E00ull);
+    Wb64(fork, 0, 0x0000000000000E00ull);
     Wb64(fork, 8, 0x2468A00003ull);
     fork.resize(16);
     AppendExtRec(fork, 0, 10, 100, 1);
@@ -433,11 +432,13 @@ TEST(XfsParser, ExtentDecodeFlagAndMultiExtent) {
     ASSERT_NE(note, nullptr);
     EXPECT_FALSE(note->isDir);
     EXPECT_EQ(note->size, 0xCAFEBABEull);
-    ASSERT_EQ(note->runs.size(), 2u);
-    EXPECT_EQ(note->runs[0].first, 0x2468A00ull); // hand-computed hex literal
-    EXPECT_EQ(note->runs[0].second, 0x600ull);
-    EXPECT_EQ(note->runs[1].first, 51200u);
-    EXPECT_EQ(note->runs[1].second, 512u);
+    ASSERT_EQ(note->runs.size(), 3u);
+    EXPECT_EQ(note->runs[0].first, UINT64_MAX);   // leading sparse hole [0..7)
+    EXPECT_EQ(note->runs[0].second, 0xE00ull);    // 7 * 512
+    EXPECT_EQ(note->runs[1].first, 0x2468A00ull); // hand-computed hex literal
+    EXPECT_EQ(note->runs[1].second, 0x600ull);
+    EXPECT_EQ(note->runs[2].first, 51200u);
+    EXPECT_EQ(note->runs[2].second, 512u);
     const Hit* root = FindHit(hits, "/");
     ASSERT_NE(root, nullptr);
     EXPECT_TRUE(root->isDir);
@@ -869,4 +870,190 @@ TEST(XfsScan, TreeFileOnUnlinkedListIsNotDuplicated) {
     }, [](uint64_t, uint64_t) {}, &running);
     EXPECT_EQ(notes, 1);
     EXPECT_EQ(unlinked, 0);
+}
+
+TEST(XfsParser, SparseHolesAndUnwrittenExtentsEmitSentinel) {
+    Spec s;
+    auto img = BuildImage(s);
+    // Out-of-order extents on disk:
+    //   [0..1)  written @ fsb 40
+    //   [1..4)  sparse hole (3 blocks = 1536 B) -> UINT64_MAX
+    //   [4..5)  written @ fsb 44
+    //   [5..8)  unwritten preallocated (flag=1, fsb 45, 3 blocks = 1536 B) -> UINT64_MAX (must NOT expose fsb 45!)
+    //   [8..9)  written @ fsb 50
+    std::vector<uint8_t> fork;
+    AppendExtRec(fork, 0, 8, 50, 1);
+    AppendExtRec(fork, 1, 5, 45, 3); // unwritten!
+    AppendExtRec(fork, 0, 0, 40, 1);
+    AppendExtRec(fork, 0, 4, 44, 1);
+    WriteInode(img, s, 7, 0x81A4, 2, 9 * 512, fork);
+    WriteSfDir(img, s, 0x85, 0x85, {{"sparse.bin", 7}}, false);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    XfsParser p;
+    ASSERT_TRUE(p.open(reader, 0));
+    const auto hits = Walk(&p);
+    const Hit* sp = FindHit(hits, "/sparse.bin");
+    ASSERT_NE(sp, nullptr);
+    ASSERT_EQ(sp->runs.size(), 5u);
+    EXPECT_EQ(sp->runs[0].first, 40u * 512u);
+    EXPECT_EQ(sp->runs[0].second, 512u);
+    EXPECT_EQ(sp->runs[1].first, UINT64_MAX);
+    EXPECT_EQ(sp->runs[1].second, 3u * 512u);
+    EXPECT_EQ(sp->runs[2].first, 44u * 512u);
+    EXPECT_EQ(sp->runs[2].second, 512u);
+    EXPECT_EQ(sp->runs[3].first, UINT64_MAX);
+    EXPECT_EQ(sp->runs[3].second, 3u * 512u);
+    EXPECT_EQ(sp->runs[4].first, 50u * 512u);
+    EXPECT_EQ(sp->runs[4].second, 512u);
+}
+
+TEST(XfsParser, DeletedDirentSlackCarvedFromUnusedRegion) {
+    Spec s;
+    auto img = BuildImage(s);
+    // Root dir in block-dir format ('XD2B') at fsb 20.
+    WriteInode(img, s, 0x85, 0x41ED, 2, 512, OneExtentFork(20, 1));
+    const size_t blk = 20 * 512;
+    Wb32(img, blk, 0x58443242); // 'XD2B'
+    WriteDataEntry(img, blk + 16, 0x85, ".");
+    WriteDataEntry(img, blk + 32, 0x85, "..");
+    WriteDataEntry(img, blk + 48, 7, "live.txt"); // entsize = Round8(9+8+2) = 24 -> ends at 72
+
+    // 0xFFFF unused region [72 .. 496) (length 424):
+    //   1) At offset 72: single deleted entry "del1.txt" -> ino 8 where XFS overwrote
+    //      bytes 0..3 with {0xFFFF, 424}, leaving low-32 ino=8 @+4, namelen=8 @+8, name @+9.
+    //   2) At offset 96 (72 + 24): coalesced intact deleted entry "del2.dat" -> ino 9
+    //      with full be64 ino @+0, namelen=8 @+8, name @+9.
+    //   3) At offset 120: stale slack shadow of live ino 7 ("old_live") -> must NOT duplicate live ino 7.
+    //   4) At offset 144: invalid garbage (bad AG ino 0x999999 + non-UTF8 bytes) -> must be ignored.
+    WriteDataEntry(img, blk + 72, 8, "del1.txt");
+    Wb16(img, blk + 72, 0xFFFF);         // overwrite freetag
+    Wb16(img, blk + 74, 496 - 72);       // overwrite length
+    WriteDataEntry(img, blk + 96, 9, "del2.dat");
+    WriteDataEntry(img, blk + 120, 7, "old_live");
+    Wb64(img, blk + 144, 0x0000000000999999ull);
+    img[blk + 152] = 4;
+    img[blk + 153] = 0xFF;
+    img[blk + 154] = 0xFE;
+    Wb16(img, blk + 494, 72);            // unused tail tag
+    Wb32(img, blk + 504, 1);             // xfs_dir2_block_tail.count
+    Wb32(img, blk + 508, 0);
+
+    WriteInode(img, s, 7, 0x81A4, 2, 100, OneExtentFork(50, 1));
+    WriteInode(img, s, 8, 0x81A4, 2, 200, OneExtentFork(51, 1));
+    WriteInode(img, s, 9, 0x81A4, 2, 300, OneExtentFork(52, 1));
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    XfsParser p;
+    ASSERT_TRUE(p.open(reader, 0));
+    const auto hits = Walk(&p);
+
+    ASSERT_NE(FindHit(hits, "/live.txt"), nullptr);
+    const Hit* d1 = FindHit(hits, std::string(kXfsUnlinkedPathPrefix) + "del1.txt");
+    const Hit* d2 = FindHit(hits, std::string(kXfsUnlinkedPathPrefix) + "del2.dat");
+    ASSERT_NE(d1, nullptr) << "first deleted entry in 0xFFFF region must be carved";
+    ASSERT_NE(d2, nullptr) << "coalesced deleted entry inside 0xFFFF slack must be carved";
+    EXPECT_EQ(d1->ino, 8u);
+    EXPECT_EQ(d1->size, 200u);
+    ASSERT_EQ(d1->runs.size(), 1u);
+    EXPECT_EQ(d1->runs[0].first, 51u * 512u);
+    EXPECT_EQ(d2->ino, 9u);
+    EXPECT_EQ(d2->size, 300u);
+    ASSERT_EQ(d2->runs.size(), 1u);
+    EXPECT_EQ(d2->runs[0].first, 52u * 512u);
+    EXPECT_EQ(FindHit(hits, std::string(kXfsUnlinkedPathPrefix) + "old_live"), nullptr)
+        << "slack shadow pointing to a live visited inode must not emit as deleted";
+}
+
+TEST(XfsParser, XlogJournalRecoversDeletedInode) {
+    Spec s;
+    auto img = BuildImage(s);
+    // Place internal journal at AG0 fsb 32 (4 blocks = 2048 bytes).
+    Wb64(img, 48, 32ull); // sb_logstart
+    Wb32(img, 96, 4u);    // sb_logblocks
+    Wb64(img, static_cast<size_t>(AgBytes(s, 1)) + 48, 32ull);
+    Wb32(img, static_cast<size_t>(AgBytes(s, 1)) + 96, 4u);
+
+    // Empty root dir; inode 10 on disk is wiped (all zeros), surviving ONLY in xlog!
+    WriteSfDir(img, s, 0x85, 0x85, {}, false);
+
+    // Build payload containing 3 xlog_op_header ops for transaction tid=0x11223344:
+    //   op0: XFS_LI_INODE (0x123B) xfs_inode_log_format_64 (56 bytes, host-LE)
+    //   op1: xfs_log_dinode core (100 bytes, host-LE: magic='IN', mode=S_IFREG, fmt=EXTENTS, size=512, nextents=1)
+    //   op2: XFS_ILOG_DEXT (16 bytes, on-disk BE xfs_bmbt_rec: startoff=0, startblock=55, count=1)
+    std::vector<uint8_t> payload(512, 0);
+    auto writeLe16Buf = [](std::vector<uint8_t>& b, size_t o, uint16_t v) {
+        b[o] = static_cast<uint8_t>(v & 0xFF);
+        b[o + 1] = static_cast<uint8_t>(v >> 8);
+    };
+    auto writeLe32Buf = [](std::vector<uint8_t>& b, size_t o, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[o + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+    auto writeLe64Buf = [](std::vector<uint8_t>& b, size_t o, uint64_t v) {
+        for (int i = 0; i < 8; ++i) b[o + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+
+    size_t op = 0;
+    const uint32_t tid = 0x11223344u;
+    // op0 header + 56B xfs_inode_log_format_64
+    Wb32(payload, op + 0, tid);
+    Wb32(payload, op + 4, 56);
+    payload[op + 8] = 0x69; // XFS_TRANSACTION
+    op += 12;
+    writeLe16Buf(payload, op + 0, 0x123Bu); // XFS_LI_INODE
+    writeLe16Buf(payload, op + 2, 3);       // ilf_size
+    writeLe32Buf(payload, op + 4, 0x001u | 0x004u); // XFS_ILOG_CORE | XFS_ILOG_DEXT
+    writeLe16Buf(payload, op + 10, 16);     // ilf_dsize = 16
+    writeLe64Buf(payload, op + 16, 10ull);  // ilf_ino = 10
+    op += 56;
+
+    // op1 header + 100B xfs_log_dinode (host-LE)
+    Wb32(payload, op + 0, tid);
+    Wb32(payload, op + 4, 100);
+    payload[op + 8] = 0x69;
+    op += 12;
+    writeLe16Buf(payload, op + 0, 0x494Eu); // di_magic 'IN'
+    writeLe16Buf(payload, op + 2, 0x81A4u); // di_mode S_IFREG
+    payload[op + 4] = 2;                    // di_version
+    payload[op + 5] = 2;                    // di_format = EXTENTS
+    writeLe32Buf(payload, op + 40, 1700001234u); // di_mtime
+    writeLe64Buf(payload, op + 56, 512ull); // di_size
+    writeLe32Buf(payload, op + 76, 1u);     // di_nextents
+    op += 100;
+
+    // op2 header + 16B xfs_bmbt_rec (BE) -> fsb 55, count 1
+    Wb32(payload, op + 0, tid);
+    Wb32(payload, op + 4, 16);
+    payload[op + 8] = 0x69;
+    op += 12;
+    std::vector<uint8_t> ext = OneExtentFork(55, 1);
+    std::memcpy(payload.data() + op, ext.data(), ext.size());
+
+    // Stamp sector 0's first 4 bytes with h_cycle = 7 and save original 4 bytes in h_cycle_data[0]!
+    const size_t logHdrOff = 32 * 512;
+    const uint32_t cycle = 7u;
+    Wb32(img, logHdrOff + 0, 0xFEEDBABEu); // h_magicno
+    Wb32(img, logHdrOff + 4, cycle);       // h_cycle
+    Wb32(img, logHdrOff + 8, 2);           // h_version = 2
+    Wb32(img, logHdrOff + 12, 512);        // h_len = 512
+    std::memcpy(img.data() + logHdrOff + 44, payload.data(), 4); // h_cycle_data[0] = original first 4 bytes
+    Wb32(payload, 0, cycle);               // cycle-stamp on-disk payload sector 0
+    std::memcpy(img.data() + logHdrOff + 512, payload.data(), 512);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    XfsParser p;
+    ASSERT_TRUE(p.open(reader, 0));
+    const auto hits = Walk(&p);
+
+    const Hit* h = FindHit(hits, std::string(kXfsUnlinkedPathPrefix) + "xlog-inode-10");
+    ASSERT_NE(h, nullptr) << "XFS_LI_INODE inside xlog must recover wiped inode 10";
+    EXPECT_EQ(h->ino, 10u);
+    EXPECT_EQ(h->size, 512u);
+    EXPECT_EQ(h->mtime, 1700001234);
+    ASSERT_EQ(h->runs.size(), 1u);
+    EXPECT_EQ(h->runs[0].first, 55u * 512u);
+    EXPECT_EQ(h->runs[0].second, 512u);
 }

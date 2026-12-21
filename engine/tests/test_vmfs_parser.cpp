@@ -519,3 +519,159 @@ TEST(VmfsParserTest, ScanCoordinatorEmitsExactUnalignedRuns) {
     EXPECT_EQ(deleted->source, "vmfs_deleted");
     EXPECT_EQ(deleted->status, 0);
 }
+
+TEST(VmfsParserTest, Vmfs6SixtyFourBitPointersAnd512MibLfb) {
+    // Full VMFS-6 datastore fixture:
+    //   - volinfo version = 6, 4 KiB FDs (0x1000), 1 MiB SFB / 512 MiB LFB, 64 KiB sub-blocks
+    //   - 64-bit Le64 block IDs in FD blocks[] (@+1024, 8B/slot) and .pbc.sf pointer blocks (8B/slot)
+    //   - Direct 64-bit FB (>32-bit block ID), indirect 64-bit PB SFB, direct 512 MiB LFB,
+    //     and indirect 64-bit PB thin VMDK mixing LFB + sparse hole.
+    constexpr uint64_t kLfbSize = 512ull * MiB;
+    constexpr uint32_t kVmfs6FdSize = 0x1000;
+    std::vector<uint8_t> img(kImageBytes, 0);
+
+    // VOLINFO version 6 + single-extent LVM header
+    Wl32(img, 0x100000, 0xC001D00D);
+    Wl32(img, 0x100004, 6); // VMFS-6!
+    PutString(img, 0x100012, "datastore6");
+    Wl64(img, 0x100200, 64 * MiB);
+    Wl32(img, 0x100200 + 0x78, 0);
+    Wl32(img, 0x100200 + 0x80, 0);
+    Wl32(img, 0x100200 + 0x90, 1);
+
+    auto writeFsInfo6 = [&](uint64_t pos) {
+        Wl32(img, static_cast<size_t>(pos), 0x2FABF15E);
+        Wl32(img, static_cast<size_t>(pos + 4), 24); // VMFS-6.82 raw major
+        img[static_cast<size_t>(pos + 8)] = 82;
+        PutString(img, static_cast<size_t>(pos + 0x1D), "datastore6");
+        Wl64(img, static_cast<size_t>(pos + 0xA1), kBlock); // 1 MiB SFB
+        Wl32(img, static_cast<size_t>(pos + 0xD1), 0x200);
+        Wl32(img, static_cast<size_t>(pos + 0xD5), 2);
+        Wl32(img, static_cast<size_t>(pos + 0xD9), 65536);  // 64 KiB sub-blocks
+    };
+    writeFsInfo6(0x200000);
+    writeFsInfo6(kData + 0x200000);
+
+    // FDC geometry for 4 KiB VMFS-6 FDs: itemsPerEntry=8, entriesPerArea=2, dataSize=0x1000
+    auto fdc6Pos = [&](uint32_t entry, uint32_t item) -> uint64_t {
+        const uint32_t linear = entry * 8u + item;
+        return kFdcAbs + 0x200 + 2 * 0x400 + static_cast<uint64_t>(linear) * kVmfs6FdSize;
+    };
+    WriteBitmapHeader(img, kFdcAbs, 8, 2, 0x200, kVmfs6FdSize, 2 * 0x400 + 16 * kVmfs6FdSize, 16, 1);
+    WriteBitmapHeader(img, kPbcAbs, 4, 1, 0x200, 0x1000, 0x4400, 4, 1);
+    WriteBitmapHeader(img, kSbcAbs, 8, 1, 0x200, 65536, 0x400 + 8 * 65536, 8, 1);
+    WriteBitmapHeader(img, kFbbAbs, 64, 1, 0x200, static_cast<uint32_t>(kBlock),
+                      0x400 + 64 * static_cast<uint32_t>(kBlock), 64, 1);
+
+    WriteBitmapEntry(img, kFdcAbs + 0x200, 0x10C00005, 0, 8, {0x00});
+    WriteBitmapEntry(img, kFdcAbs + 0x200 + 0x400, 0x10C00005, 1, 8, {0xFE});
+    WriteBitmapEntry(img, kPbcAbs + 0x200, 0x10C00004, 0, 4, {0xFC}); // PB items 0 and 1 allocated
+    WriteBitmapEntry(img, kSbcAbs + 0x200, 0x10C00003, 0, 8, {0xFF});
+    WriteBitmapEntry(img, kFbbAbs + 0x200, 0x10C00002, 0, 64, std::vector<uint8_t>(8, 0x00));
+
+    auto fb64 = [](uint64_t item) -> uint64_t { return (item << 6) | 1ull; };
+    auto lfb64 = [](uint64_t item) -> uint64_t { return (item << 6) | 6ull; };
+    auto writeFd6 = [&](uint64_t pos, uint32_t id, uint32_t type, uint32_t zla,
+                        uint64_t size, uint64_t blkSize, std::initializer_list<uint64_t> blocks64) {
+        Wl32(img, static_cast<size_t>(pos), 0x10C00001);
+        Wl64(img, static_cast<size_t>(pos + 4), pos);
+        Wl32(img, static_cast<size_t>(pos + 512), id);
+        Wl32(img, static_cast<size_t>(pos + 516), 1);
+        Wl32(img, static_cast<size_t>(pos + 520), type == 2 ? 2 : 1);
+        Wl32(img, static_cast<size_t>(pos + 524), type);
+        Wl32(img, static_cast<size_t>(pos + 528), 0);
+        Wl64(img, static_cast<size_t>(pos + 532), size);
+        Wl64(img, static_cast<size_t>(pos + 540), blkSize);
+        Wl64(img, static_cast<size_t>(pos + 548), static_cast<uint64_t>(blocks64.size()));
+        Wl32(img, static_cast<size_t>(pos + 556), 1700000100u);
+        Wl32(img, static_cast<size_t>(pos + 580), zla);
+        size_t n = 0;
+        for (uint64_t b : blocks64) {
+            Wl64(img, static_cast<size_t>(pos + 1024 + n * 8), b); // 64-bit VMFS-6 block IDs!
+            ++n;
+        }
+    };
+
+    constexpr uint32_t kDir = 2;
+    constexpr uint32_t kFile = 3;
+    constexpr uint32_t kMeta = 5;
+    const uint32_t rootId = FdId(0, 0);
+    const uint32_t fdcId = FdId(0, 1);
+    const uint32_t fbbId = FdId(0, 2);
+    const uint32_t pbcId = FdId(0, 3);
+    const uint32_t sbcId = FdId(0, 4);
+    const uint32_t highFbId = FdId(0, 5);
+    const uint32_t pbSfbId = FdId(0, 6);
+    const uint32_t lfbDirectId = FdId(0, 7);
+    const uint32_t lfbPbThinId = FdId(1, 0);
+
+    writeFd6(fdc6Pos(0, 1), fdcId, kMeta, 1, kBlock, kBlock, {fb64(4)});
+    writeFd6(fdc6Pos(0, 2), fbbId, kMeta, 1, kBlock, kBlock, {fb64(7)});
+    writeFd6(fdc6Pos(0, 3), pbcId, kMeta, 1, kBlock, kBlock, {fb64(5)});
+    writeFd6(fdc6Pos(0, 4), sbcId, kMeta, 1, kBlock, kBlock, {fb64(6)});
+
+    const std::pair<const char*, uint32_t> rootEntries[] = {
+        {".", rootId}, {"..", rootId},
+        {".fbb.sf", fbbId}, {".fdc.sf", fdcId}, {".pbc.sf", pbcId}, {".sbc.sf", sbcId},
+        {"high64.bin", highFbId}, {"pb64_sfb.bin", pbSfbId},
+        {"disk_direct.vmdk", lfbDirectId}, {"disk_pb_thin.vmdk", lfbPbThinId}
+    };
+    for (size_t i = 0; i < std::size(rootEntries); ++i) {
+        const uint32_t type = (i >= 2 && i <= 5) ? kMeta : (i < 2 ? kDir : kFile);
+        WriteDirent(img, kRootAbs + i * 0x8C, type, rootEntries[i].second, rootEntries[i].first);
+    }
+    writeFd6(fdc6Pos(0, 0), rootId, kDir, 1, std::size(rootEntries) * 0x8C, kBlock, {fb64(8)});
+
+    // 1. Direct 64-bit FB address exceeding 32-bit block ID range: item = (1 << 27) + 3
+    const uint64_t highItem = (1ull << 27) + 3ull;
+    writeFd6(fdc6Pos(0, 5), highFbId, kFile, 1, 2 * kBlock, kBlock, {fb64(highItem), fb64(highItem + 1)});
+
+    // 2. Indirect 64-bit PB mapping two 1 MiB SFBs (8 bytes per entry in .pbc.sf item 0 at +0x600)
+    writeFd6(fdc6Pos(0, 6), pbSfbId, kFile, 3, 0x180000, kBlock, {static_cast<uint64_t>(PbId(0, 0))});
+    Wl64(img, static_cast<size_t>(kPbcAbs + 0x600 + 0), fb64(12));
+    Wl64(img, static_cast<size_t>(kPbcAbs + 0x600 + 8), fb64(13));
+
+    // 3. Direct 512 MiB LFB file (zla = 6, blkSize = 512 MiB, 2 non-contiguous LFBs: items 2 and 5)
+    writeFd6(fdc6Pos(0, 7), lfbDirectId, kFile, 6, 2 * kLfbSize, kLfbSize, {lfb64(2), lfb64(5)});
+
+    // 4. Indirect 64-bit PB thin VMDK mixing LFB + sparse zero slot + LFB (PB item 1 at +0x1600)
+    writeFd6(fdc6Pos(1, 0), lfbPbThinId, kFile, 3, 3 * kLfbSize, kLfbSize, {static_cast<uint64_t>(PbId(0, 1))});
+    Wl64(img, static_cast<size_t>(kPbcAbs + 0x600 + 0x1000 + 0), lfb64(4));
+    Wl64(img, static_cast<size_t>(kPbcAbs + 0x600 + 0x1000 + 8), 0ull); // sparse 512 MiB hole
+    Wl64(img, static_cast<size_t>(kPbcAbs + 0x600 + 0x1000 + 16), lfb64(7));
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(img), 512);
+    const auto hits = WalkHits(reader);
+
+    ASSERT_TRUE(hits.count("/high64.bin"));
+    const std::vector<std::pair<uint64_t, uint64_t>> expectHigh = {
+        {kData + highItem * kBlock, 2 * kBlock}
+    };
+    EXPECT_EQ(hits.at("/high64.bin").runs, expectHigh)
+        << "VMFS-6 64-bit FB block IDs must not truncate upper 32 bits";
+
+    ASSERT_TRUE(hits.count("/pb64_sfb.bin"));
+    const std::vector<std::pair<uint64_t, uint64_t>> expectPb = {
+        {kData + 12 * kBlock, 0x180000}
+    };
+    EXPECT_EQ(hits.at("/pb64_sfb.bin").runs, expectPb)
+        << "VMFS-6 pointer blocks must stride by 8 bytes (Le64)";
+
+    ASSERT_TRUE(hits.count("/disk_direct.vmdk"));
+    const std::vector<std::pair<uint64_t, uint64_t>> expectLfbDirect = {
+        {kData + 2 * kLfbSize, kLfbSize},
+        {kData + 5 * kLfbSize, kLfbSize}
+    };
+    EXPECT_EQ(hits.at("/disk_direct.vmdk").runs, expectLfbDirect)
+        << "VMFS-6 direct 512 MiB LFB file must emit real 512 MiB data runs";
+
+    ASSERT_TRUE(hits.count("/disk_pb_thin.vmdk"));
+    const std::vector<std::pair<uint64_t, uint64_t>> expectLfbThin = {
+        {kData + 4 * kLfbSize, kLfbSize},
+        {UINT64_MAX, kLfbSize},
+        {kData + 7 * kLfbSize, kLfbSize}
+    };
+    EXPECT_EQ(hits.at("/disk_pb_thin.vmdk").runs, expectLfbThin)
+        << "VMFS-6 64-bit PB thin VMDK must map 512 MiB LFBs and preserve sparse holes";
+}
