@@ -27,7 +27,7 @@
     "format": "KeePass KDBX",
     "extension": ".kdbx",
     "category": "Database",
-    "header": "034b445358",
+    "header": "03d9a29a67fb4bb5",
     "footer": "",
     "max_size": 52428800
   },
@@ -43,7 +43,7 @@
     "format": "FBX 3D",
     "extension": ".fbx",
     "category": "Document",
-    "header": "4b617962786f6e",
+    "header": "4b617964617261204642582042696e617279202000",
     "footer": "",
     "max_size": 524288000
   },
@@ -53,7 +53,8 @@
     "category": "Document",
     "header": "4449434d",
     "footer": "",
-    "max_size": 524288000
+    "max_size": 524288000,
+    "offset": 128
   },
   {
     "format": "Apple Binary Plist",
@@ -83,7 +84,7 @@
     "format": "DSF Hi-Res Audio",
     "extension": ".dsf",
     "category": "Audio",
-    "header": "445344200100",
+    "header": "445344201c00000000000000",
     "footer": "",
     "max_size": 524288000
   },
@@ -104,10 +105,10 @@
     "max_size": 52428800
   },
   {
-    "format": "SIT StuffIt",
+    "format": "SIT StuffIt 5",
     "extension": ".sit",
     "category": "Archive",
-    "header": "5369746821",
+    "header": "5374756666497420286329313939372d",
     "footer": "",
     "max_size": 524288000
   },
@@ -123,7 +124,7 @@
     "format": "DEB Package",
     "extension": ".deb",
     "category": "Archive",
-    "header": "213c617263686465622e",
+    "header": "213c617263683e0a64656269616e2d62696e617279",
     "footer": "",
     "max_size": 524288000
   },
@@ -179,7 +180,7 @@
     "format": "AFF Forensic",
     "extension": ".aff",
     "category": "DiskImage",
-    "header": "414646",
+    "header": "41464631300d0a00",
     "footer": "",
     "max_size": 107374182400
   },
@@ -211,9 +212,10 @@
     "format": "Windows Catalog",
     "extension": ".cat",
     "category": "System",
-    "header": "30382d0031303030",
+    "header": "06092a864886f70d010702",
     "footer": "",
-    "max_size": 10485760
+    "max_size": 10485760,
+    "offset": 4
   },
   {
     "format": "Flash SWF CWS",
@@ -224,18 +226,10 @@
     "max_size": 104857600
   },
   {
-    "format": "GoPro GPR",
-    "extension": ".gpr",
-    "category": "Image",
-    "header": "474f5052",
-    "footer": "",
-    "max_size": 104857600
-  },
-  {
     "format": "Minolta MRW",
     "extension": ".mrw",
     "category": "Image",
-    "header": "4d524d",
+    "header": "004d524d",
     "footer": "",
     "max_size": 104857600
   },
@@ -243,15 +237,16 @@
     "format": "R3D RED RAW",
     "extension": ".r3d",
     "category": "Video",
-    "header": "52454452",
+    "header": "52454431",
     "footer": "",
-    "max_size": 10737418240
+    "max_size": 10737418240,
+    "offset": 4
   },
   {
     "format": "BRAW Blackmagic",
     "extension": ".braw",
     "category": "Video",
-    "header": "42524157",
+    "header": "000000186674797062727820",
     "footer": "",
     "max_size": 10737418240
   },
@@ -267,7 +262,7 @@
     "format": "Photoshop Brush",
     "extension": ".abr",
     "category": "Image",
-    "header": "38425248",
+    "header": "000600013842494d",
     "footer": "",
     "max_size": 52428800
   },
@@ -275,7 +270,7 @@
     "format": "Photoshop Pattern",
     "extension": ".pat",
     "category": "Image",
-    "header": "3842504154",
+    "header": "384250540001",
     "footer": "",
     "max_size": 52428800
   },

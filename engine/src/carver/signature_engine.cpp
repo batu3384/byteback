@@ -12,11 +12,15 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
-#include <regex>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
+#include <exception>
+#include <limits>
+#include <cctype>
+#include <cstring>
 
 namespace byteback {
 
@@ -65,6 +69,7 @@ bool isMp4FamilyExt(const std::string& ext) {
 bool hasStructuralSizeParser(const std::string& ext) {
     return isZipFamilyExt(ext) || isMp4FamilyExt(ext) ||
            ext == "bmp" || ext == "riff" || ext == "sqlite" || ext == "db" ||
+           ext == "rtf" ||
            ext == "tiff" || ext == "cr2" || ext == "orf" || ext == "rw2" ||
            ext == "ts" || ext == "7z" || ext == "cab" ||
            ext == "mkv" || ext == "webm" || ext == "ogg" || ext == "mp3" ||
@@ -85,6 +90,200 @@ bool hasStructuralSizeParser(const std::string& ext) {
            ext == "wv" || ext == "ape" || ext == "mpc" ||
            ext == "dcm" || ext == "au" || ext == "swf" || ext == "cur" ||
            carver::hasExtendedStructuralParser(ext);
+}
+
+// Fast O(1) zero-IO in-RAM pre-filter run on bytes already sitting in the
+// 4 MiB chunk buffer BEFORE allocating a 1 MiB probeBuf or issuing any extra
+// disk reads. Returns false ONLY when the available prefix deterministically
+// proves the candidate cannot pass structural validation (eliminating 15.5x
+// "BM" I/O amplification and weak-magic probe thrashing on random/high-entropy
+// regions). When avail is too short to inspect header fields (near chunk edge),
+// returns true so real boundary-straddling files are never dropped.
+bool fastInBufferPrefilter(const std::string& ext, const uint8_t* data, size_t avail, uint64_t maxAvail) {
+    if (!data || avail == 0 || maxAvail == 0) return false;
+    auto le16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+    };
+    auto le32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto le64 = [](const uint8_t* p) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+        return v;
+    };
+    auto be16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+    };
+
+    if (ext == "bmp") {
+        if (maxAvail < 26) return false;
+        if (avail < 18) return true;
+        if (data[0] != 'B' || data[1] != 'M') return false;
+        const uint32_t bfSize = le32(data + 2);
+        const uint32_t bfOffBits = le32(data + 10);
+        if (bfOffBits < 14 || bfOffBits > 1024u * 1024u) return false;
+        if (bfSize < 26 || bfSize < bfOffBits || bfSize > maxAvail) return false;
+        const uint32_t dib = le32(data + 14);
+        if (dib != 12 && dib != 40 && dib != 108 && dib != 124) return false;
+        if (dib == 12 && avail >= 26) {
+            const uint16_t w = le16(data + 18);
+            const uint16_t h = le16(data + 20);
+            const uint16_t planes = le16(data + 22);
+            const uint16_t bpp = le16(data + 24);
+            if (w == 0 || h == 0 || planes != 1) return false;
+            if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24) return false;
+        } else if (dib >= 40 && avail >= 30) {
+            const int32_t w = static_cast<int32_t>(le32(data + 18));
+            const int32_t h = static_cast<int32_t>(le32(data + 22));
+            if (w == 0 || h == 0 || w < -65535 || w > 65535 || h < -65535 || h > 65535) return false;
+            const uint16_t planes = le16(data + 26);
+            const uint16_t bpp = le16(data + 28);
+            if (planes != 1) return false;
+            if (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
+        }
+        return carver::validateBmp(data, std::min<size_t>(avail, size_t{64})) >= 50;
+    }
+    if (ext == "ac3" || ext == "eac3") {
+        if (avail < 6) return true;
+        if (data[0] != 0x0B || data[1] != 0x77) return false;
+        const uint8_t bsid = (data[5] >> 3) & 0x1Fu;
+        uint32_t fsz = 0;
+        if (bsid <= 10) {
+            const uint8_t fscod = (data[4] >> 6) & 3u;
+            const uint8_t fcod = data[4] & 0x3Fu;
+            if (fscod >= 3 || fcod >= 38) return false;
+            static const uint16_t kWords[3][38] = {
+                {64,64,80,80,96,96,112,112,128,128,160,160,192,192,224,224,256,256,320,320,384,384,448,448,512,512,640,640,768,768,896,896,1024,1024,1152,1152,1280,1280},
+                {69,70,87,88,104,105,121,122,139,140,174,175,208,209,243,244,278,279,348,349,417,418,487,488,557,558,696,697,835,836,975,976,1114,1115,1253,1254,1393,1394},
+                {96,96,120,120,144,144,168,168,192,192,240,240,288,288,336,336,384,384,480,480,576,576,672,672,768,768,960,960,1152,1152,1344,1344,1536,1536,1728,1728,1920,1920}
+            };
+            fsz = static_cast<uint32_t>(kWords[fscod][fcod]) * 2u;
+        } else if (bsid <= 16) {
+            const uint32_t words = ((static_cast<uint32_t>(data[2] & 0x07u) << 8) | data[3]) + 1u;
+            if (words < 4) return false;
+            fsz = words * 2u;
+        } else {
+            return false;
+        }
+        if (fsz < 8 || fsz > maxAvail) return false;
+        if (avail >= static_cast<size_t>(fsz) + 2u) {
+            if (data[fsz] != 0x0B || data[fsz + 1] != 0x77) return false;
+        }
+        return true;
+    }
+    if (ext == "ts" || ext == "m2t" || ext == "m2ts") {
+        if (avail >= 389) {
+            const bool ts188 = (data[0] == 0x47 && data[188] == 0x47);
+            const bool ts192 = (data[4] == 0x47 && data[196] == 0x47);
+            if (!ts188 && !ts192) return false;
+        }
+        return true;
+    }
+    if (ext == "riff") {
+        if (avail < 12) return true;
+        if (std::memcmp(data, "RIFF", 4) != 0) return false;
+        const uint32_t csz = le32(data + 4);
+        if (csz < 4 || 8ull + csz > maxAvail) return false;
+        for (int i = 8; i < 12; ++i) {
+            if (data[i] < 0x20 || data[i] > 0x7E) return false;
+        }
+        return true;
+    }
+    if (ext == "gz") {
+        if (avail < 10) return true;
+        if (data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 || (data[3] & 0xE0u) != 0) return false;
+        return true;
+    }
+    if (ext == "bz2") {
+        if (avail < 10) return true;
+        if (data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' || data[3] < '1' || data[3] > '9') return false;
+        static const uint8_t kBlk[6] = {0x31, 0x41, 0x59, 0x26, 0x53, 0x59};
+        static const uint8_t kEos[6] = {0x17, 0x72, 0x45, 0x38, 0x50, 0x90};
+        if (std::memcmp(data + 4, kBlk, 6) != 0 && std::memcmp(data + 4, kEos, 6) != 0) return false;
+        return true;
+    }
+    if (ext == "mp3") {
+        if (avail < 10) return true;
+        if (data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
+            if (data[3] > 4 || data[4] != 0) return false;
+            if (((data[6] | data[7] | data[8] | data[9]) & 0x80u) != 0) return false;
+        }
+        return true;
+    }
+    if (ext == "ico" || ext == "cur") {
+        if (avail < 22) return true;
+        const uint16_t res = le16(data);
+        const uint16_t typ = le16(data + 2);
+        const uint16_t cnt = le16(data + 4);
+        if (res != 0 || (typ != 1 && typ != 2) || cnt == 0 || cnt > 256) return false;
+        const uint32_t isz = le32(data + 14);
+        const uint32_t iof = le32(data + 18);
+        if (isz == 0 || iof < 6u + static_cast<uint32_t>(cnt) * 16u ||
+            static_cast<uint64_t>(iof) + isz > maxAvail) return false;
+        return true;
+    }
+    if (ext == "ttf" || ext == "otf") {
+        if (avail < 12) return true;
+        const uint16_t nt = be16(data + 4);
+        if (nt == 0 || nt > 64 || 12ull + static_cast<uint64_t>(nt) * 16ull > maxAvail) return false;
+        return true;
+    }
+    if (ext == "pcx") {
+        if (avail < 128) return true;
+        if (data[0] != 0x0A || data[2] != 1) return false;
+        const uint8_t bpp = data[3];
+        const uint8_t planes = data[65];
+        if ((bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8) || (planes != 1 && planes != 3 && planes != 4)) return false;
+        if (le16(data + 8) < le16(data + 4) || le16(data + 10) < le16(data + 6)) return false;
+        return true;
+    }
+    if (ext == "rtf") {
+        if (avail < 6) return true;
+        if (std::memcmp(data, "{\\rtf", 5) != 0) return false;
+        return true;
+    }
+    if (ext == "kdbx") {
+        if (avail < 12) return true;
+        if (le32(data) != 0x9AA2D903u) return false;
+        const uint32_t sig2 = le32(data + 4);
+        if (sig2 != 0xB54BFB67u && sig2 != 0xB54BFB66u) return false;
+        const uint16_t maj = le16(data + 10);
+        if (maj < 2 || maj > 4) return false;
+        return true;
+    }
+    if (ext == "tar" || ext == "cbt") {
+        if (avail < 512) return true;
+        if (std::memcmp(data + 257, "ustar", 5) != 0) return false;
+        uint32_t stored = 0;
+        bool hasDigit = false;
+        for (size_t i = 148; i < 156; ++i) {
+            if (data[i] == ' ' || data[i] == 0) { if (hasDigit) break; continue; }
+            if (data[i] < '0' || data[i] > '7') return false;
+            stored = (stored << 3) | static_cast<uint32_t>(data[i] - '0');
+            hasDigit = true;
+        }
+        if (!hasDigit) return false;
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 512; ++i) sum += (i >= 148 && i < 156) ? static_cast<uint32_t>(' ') : data[i];
+        return sum == stored;
+    }
+    if (ext == "edb") {
+        if (avail < 240) return true;
+        if (le32(data + 4) != 0x89ABCDEFu) return false;
+        const uint32_t pgSz = le32(data + 236);
+        if (pgSz != 0 && pgSz != 4096 && pgSz != 8192 && pgSz != 16384 && pgSz != 32768) return false;
+        return true;
+    }
+    if (ext == "pkl") {
+        if (avail < 12) return true;
+        if (data[0] != 0x80 || (data[1] != 4 && data[1] != 5) || data[2] != 0x95) return false;
+        const uint64_t flen = le64(data + 3);
+        if (flen == 0 || flen > maxAvail - 11ull) return false;
+        return true;
+    }
+    return true;
 }
 
 // Bounded-targeted parse for formats whose size derives from headers beyond
@@ -137,39 +336,42 @@ bool applyBoundedTargetedParse(const std::string& ext, DiskReader& reader, uint6
     return true;
 }
 
-void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size_t size,
-                               uint64_t& actualSize, std::string& effExt, int& confidence,
-                               bool* bounded = nullptr) {
+void applyStructuralRefinementStreaming(const std::string& ext, const uint8_t* data, size_t size,
+                                        uint64_t maxDiskBytes, const carver::BoundedReadFn& readAt,
+                                        uint64_t& actualSize, std::string& effExt, int& confidence,
+                                        bool* bounded = nullptr) {
     carver::StructuralParseResult pr;
     if (isZipFamilyExt(ext)) pr = carver::parseZipFamily(data, size);
     else if (ext == "sqlite" ||
              (ext == "db" && data && size >= 16 && std::memcmp(data, "SQLite format 3\0", 16) == 0))
         pr = carver::parseSqliteDb(data, size);
     else if (isMp4FamilyExt(ext)) pr = carver::parseMp4Mov(data, size);
+    else if (ext == "rtf") pr = carver::parseRtfBounded(data, size, maxDiskBytes, readAt);
     // CA-038: ORF/RW2 are TIFF-IFD structures with a variant magic; parseTiff
     // accepts both variant magics, giving these carves a real size bound (an
     // unbounded candidate would be dropped as a phantom by the CA-001 policy).
     else if (ext == "tiff" || ext == "cr2" || ext == "orf" || ext == "rw2")
         pr = carver::parseTiff(data, size);
     else if (ext == "riff") pr = carver::parseRiff(data, size);
-    else if (ext == "ts") pr = carver::parseMpegTs(data, size);
+    else if (ext == "ts" || ext == "m2t" || ext == "m2ts")
+        pr = carver::parseMpegTsStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "7z") pr = carver::parseSevenZip(data, size);
     else if (ext == "cab") pr = carver::parseCab(data, size);
     else if (ext == "doc" || ext == "xls" || ext == "ppt" || ext == "msg")
         pr = carver::parseOle2(data, size);
     else if (ext == "rar") pr = carver::parseRarBounded(data, size, 0, size, nullptr);
-    else if (ext == "gz") pr = carver::parseGzip(data, size);
-    else if (ext == "bz2") pr = carver::parseBz2(data, size);
-    else if (ext == "xz") pr = carver::parseXz(data, size);
+    else if (ext == "gz") pr = carver::parseGzipStreaming(data, size, maxDiskBytes, readAt);
+    else if (ext == "bz2") pr = carver::parseBz2Streaming(data, size, maxDiskBytes, readAt);
+    else if (ext == "xz") pr = carver::parseXzStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "zst") pr = carver::parseZstdBounded(data, size, 0, size, nullptr);
     else if (ext == "psd" || ext == "psb") pr = carver::parsePsdBounded(data, size, 0, size, nullptr);
     else if (ext == "exe" || ext == "dll") pr = carver::parsePe(data, size);
     else if (ext == "elf") pr = carver::parseElf(data, size);
-    else if (ext == "pcap") pr = carver::parsePcap(data, size);
-    else if (ext == "pcapng") pr = carver::parsePcapng(data, size);
+    else if (ext == "pcap") pr = carver::parsePcapStreaming(data, size, maxDiskBytes, readAt);
+    else if (ext == "pcapng") pr = carver::parsePcapngStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "evtx") pr = carver::parseEvtx(data, size);
     else if (ext == "aiff") pr = carver::parseAiff(data, size);
-    else if (ext == "mid") pr = carver::parseMidi(data, size);
+    else if (ext == "mid") pr = carver::parseMidiStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "woff" || ext == "woff2") pr = carver::parseWoff(data, size);
     else if (ext == "flv") pr = carver::parseFlvBounded(data, size, 0, size, nullptr);
     else if (ext == "wmv") pr = carver::parseAsfBounded(data, size, 0, size, nullptr);
@@ -180,7 +382,7 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "icns") pr = carver::parseIcns(data, size);
     else if (ext == "dpx") pr = carver::parseDpx(data, size);
     else if (ext == "ttf" || ext == "otf" || ext == "ttc") pr = carver::parseSfnt(data, size);
-    else if (ext == "lha") pr = carver::parseLha(data, size);
+    else if (ext == "lha") pr = carver::parseLhaStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "jxl") pr = carver::parseJxlBounded(data, size, 0, size, nullptr);
     else if (ext == "glb") pr = carver::parseGlb(data, size);
     else if (ext == "pst" || ext == "ost") pr = carver::parsePst(data, size);
@@ -191,9 +393,9 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "rf64") pr = carver::parseRf64(data, size);
     else if (ext == "dsf") pr = carver::parseDsf(data, size);
     else if (ext == "pf") pr = carver::parsePrefetch(data, size);
-    else if (ext == "flac") pr = carver::parseFlac(data, size);
-    else if (ext == "caf") pr = carver::parseCaf(data, size);
-    else if (ext == "flp") pr = carver::parseFlp(data, size);
+    else if (ext == "flac") pr = carver::parseFlacStreaming(data, size, maxDiskBytes, readAt);
+    else if (ext == "caf") pr = carver::parseCafStreaming(data, size, maxDiskBytes, readAt);
+    else if (ext == "flp") pr = carver::parseFlpStreaming(data, size, maxDiskBytes, readAt);
     else if (ext == "wv") pr = carver::parseWavpack(data, size);
     else if (ext == "ape") pr = carver::parseApe(data, size);
     else if (ext == "mpc") pr = carver::parseMpc(data, size);
@@ -201,7 +403,8 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     else if (ext == "au") pr = carver::parseAu(data, size);
     else if (ext == "swf") pr = carver::parseSwf(data, size);
     else if (ext == "cur") pr = carver::parseIco(data, size);
-    else if (carver::hasExtendedStructuralParser(ext)) pr = carver::parseExtendedFormat(ext, data, size);
+    else if (carver::hasExtendedStructuralParser(ext))
+        pr = carver::parseExtendedFormatStreaming(ext, data, size, maxDiskBytes, readAt);
     else return;
 
     if (!pr.valid) return;
@@ -211,6 +414,12 @@ void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size
     }
     if (!pr.extension.empty()) effExt = pr.extension;
     if (pr.confidence > confidence) confidence = pr.confidence;
+}
+
+void applyStructuralRefinement(const std::string& ext, const uint8_t* data, size_t size,
+                               uint64_t& actualSize, std::string& effExt, int& confidence,
+                               bool* bounded = nullptr) {
+    applyStructuralRefinementStreaming(ext, data, size, size, nullptr, actualSize, effExt, confidence, bounded);
 }
 
 // Weak BM magic: drop clear FPs; demote shaky hits to .bin.
@@ -255,7 +464,7 @@ void stampCarveExif(FileRecord& fr, const std::string& effExt, DiskReader& reade
     if (effExt != "jpg" && effExt != "jpeg") return;
     int64_t t = 0;
     if (cached && cachedLen > 0) {
-        t = carver::extractJpegExifUnix(cached, std::min(cachedLen, size_t{65536}));
+        t = carver::extractJpegExifUnix(cached, std::min<size_t>(cachedLen, size_t{65536}));
     }
     if (t <= 0 && fileSize > 0) {
         uint32_t ss = reader.getSectorSize();
@@ -267,7 +476,7 @@ void stampCarveExif(FileRecord& fr, const std::string& effExt, DiskReader& reade
         // CA-004: startOff is byte-exact and may sit mid-sector; readBytes
         // handles the alignment instead of rejecting the read.
         if (reader.readBytes(startOff, want, head.data()).success) {
-            t = carver::extractJpegExifUnix(head.data(), std::min(static_cast<size_t>(want), static_cast<size_t>(fileSize)));
+            t = carver::extractJpegExifUnix(head.data(), std::min<size_t>(static_cast<size_t>(want), static_cast<size_t>(fileSize)));
         }
     }
     if (t > 0) fr.modifiedAt = t;
@@ -307,16 +516,25 @@ bool refineExpiredCarve(const FileSignature& sig, DiskReader* reader, uint64_t c
 
     const std::string origExt = effExt;
     if (reader) {
-        // CA-018/CA-022: targeted reads — movies and streams bound exactly
-        // instead of clamping to the 1MB probe.
+        // CA-018/CA-022: targeted reads + streaming refinement — files >1 MiB
+        // bound accurately up to unboundedSize instead of clamping to 1 MiB.
         if (applyBoundedTargetedParse(effExt, *reader, carveStartOffset, data, probeSize,
                                       unboundedSize, actualSize, effExt, confidence, bounded)) {
             // handled (bounded or dormant)
         } else {
-            applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence, &bounded);
+            carver::BoundedReadFn readAt = [reader, carveStartOffset, unboundedSize](
+                                               uint64_t relOff, uint32_t len, uint8_t* out) -> bool {
+                if (len == 0) return true;
+                if (relOff > unboundedSize || len > unboundedSize - relOff) return false;
+                auto res = reader->readBytes(carveStartOffset + relOff, len, out);
+                return res.success && res.bytesRead >= len;
+            };
+            applyStructuralRefinementStreaming(effExt, data, probeSize, unboundedSize, readAt,
+                                               actualSize, effExt, confidence, &bounded);
         }
     } else {
-        applyStructuralRefinement(effExt, data, probeSize, actualSize, effExt, confidence, &bounded);
+        applyStructuralRefinementStreaming(effExt, data, probeSize, probeSize, nullptr,
+                                           actualSize, effExt, confidence, &bounded);
     }
 
     if (effExt == "riff" && data && probeSize >= 12) {
@@ -361,34 +579,227 @@ std::vector<uint8_t> CarvingEngine::hexToBytes(const std::string& hex) {
 
 namespace {
 
+constexpr size_t kMaxSigJsonFileBytes = 4u * 1024u * 1024u; // 4 MiB cap
+constexpr size_t kMaxOverlaySignatures = 2048u;
+constexpr size_t kMaxResourceSignatures = 4096u;
+constexpr size_t kMaxPatternBytesCap = 64u;
+
+bool isValidHexString(const std::string& hex) {
+    if ((hex.size() & 1u) != 0) return false;
+    for (unsigned char c : hex) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+
+// Linear-time JSON parser for signature catalogs & overlays: handles optional
+// UTF-8 BOM, arbitrary field order, optional "offset"/"headerOffset", and
+// strict size/pattern caps so hostile overlays cannot OOM the AC DFA.
 bool appendSignaturesFromJson(std::vector<FileSignature>& signatures,
                               const std::string& jsonPath,
-                              const std::function<std::vector<uint8_t>(const std::string&)>& hexToBytes) {
+                              const std::function<std::vector<uint8_t>(const std::string&)>& hexToBytes,
+                              bool isOverlay = false) {
     try {
-        std::ifstream file(utf8Path(jsonPath));
+        std::ifstream file(utf8Path(jsonPath), std::ios::binary | std::ios::ate);
         if (!file.is_open()) return false;
+        const std::streamoff rawSize = file.tellg();
+        if (rawSize <= 0 || static_cast<uint64_t>(rawSize) > kMaxSigJsonFileBytes) return false;
+        file.seekg(0, std::ios::beg);
+        std::string content(static_cast<size_t>(rawSize), '\0');
+        if (!file.read(&content[0], rawSize)) return false;
 
-        std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        // "offset" is optional and, when present, must follow max_size: the
-        // file offset the header magic sits at (DICOM "DICM" at 128).
-        std::regex sigRegex(
-            "\\{\\s*\"format\"\\s*:\\s*\"([^\"]+)\",\\s*\"extension\"\\s*:\\s*\"([^\"]+)\",\\s*\"category\"\\s*:\\s*\"([^\"]+)\",\\s*\"header\"\\s*:\\s*\"([^\"]*)\",\\s*\"footer\"\\s*:\\s*\"([^\"]*)\",\\s*\"max_?[Ss]ize\"\\s*:\\s*(\\d+)(?:\\s*,\\s*\"offset\"\\s*:\\s*(\\d+))?\\s*\\}");
-
-        size_t before = signatures.size();
-        for (std::sregex_iterator i(content.begin(), content.end(), sigRegex), end; i != end; ++i) {
-            std::smatch match = *i;
-            FileSignature s;
-            s.format = match[1].str();
-            s.extension = match[2].str();
-            s.category = match[3].str();
-            s.header = hexToBytes(match[4].str());
-            s.footer = hexToBytes(match[5].str());
-            s.maxSize = std::stoull(match[6].str());
-            if (match[7].matched) s.headerOffset = static_cast<uint32_t>(std::stoul(match[7].str()));
-            s.id = static_cast<int>(signatures.size());
-            signatures.push_back(s);
+        size_t pos = 0;
+        const size_t len = content.size();
+        // Skip optional UTF-8 BOM
+        if (len >= 3 && static_cast<uint8_t>(content[0]) == 0xEF &&
+            static_cast<uint8_t>(content[1]) == 0xBB &&
+            static_cast<uint8_t>(content[2]) == 0xBF) {
+            pos = 3;
         }
-        return signatures.size() > before;
+
+        auto skipWs = [&]() {
+            while (pos < len) {
+                const unsigned char c = static_cast<unsigned char>(content[pos]);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
+                else break;
+            }
+        };
+        auto parseString = [&](std::string& out) -> bool {
+            skipWs();
+            if (pos >= len || content[pos] != '"') return false;
+            ++pos;
+            out.clear();
+            while (pos < len) {
+                char c = content[pos++];
+                if (c == '"') return true;
+                if (c == '\\') {
+                    if (pos >= len) return false;
+                    char e = content[pos++];
+                    switch (e) {
+                        case '"': case '\\': case '/': out.push_back(e); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        case 'u':
+                            if (pos + 4 > len) return false;
+                            pos += 4;
+                            out.push_back('?');
+                            break;
+                        default: return false;
+                    }
+                } else {
+                    out.push_back(c);
+                }
+            }
+            return false;
+        };
+        auto parseUint64 = [&](uint64_t& out) -> bool {
+            skipWs();
+            if (pos >= len || content[pos] < '0' || content[pos] > '9') return false;
+            uint64_t v = 0;
+            while (pos < len && content[pos] >= '0' && content[pos] <= '9') {
+                const uint64_t d = static_cast<uint64_t>(content[pos++] - '0');
+                if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ull) return false;
+                v = v * 10ull + d;
+            }
+            out = v;
+            return true;
+        };
+        std::function<bool(int)> skipValue = [&](int depth) -> bool {
+            if (depth > 16) return false;
+            skipWs();
+            if (pos >= len) return false;
+            const char c = content[pos];
+            if (c == '"') {
+                std::string dummy;
+                return parseString(dummy);
+            }
+            if (c == '{') {
+                ++pos;
+                skipWs();
+                if (pos < len && content[pos] == '}') { ++pos; return true; }
+                while (pos < len) {
+                    std::string k;
+                    if (!parseString(k)) return false;
+                    skipWs();
+                    if (pos >= len || content[pos] != ':') return false;
+                    ++pos;
+                    if (!skipValue(depth + 1)) return false;
+                    skipWs();
+                    if (pos < len && content[pos] == ',') { ++pos; continue; }
+                    if (pos < len && content[pos] == '}') { ++pos; return true; }
+                    return false;
+                }
+                return false;
+            }
+            if (c == '[') {
+                ++pos;
+                skipWs();
+                if (pos < len && content[pos] == ']') { ++pos; return true; }
+                while (pos < len) {
+                    if (!skipValue(depth + 1)) return false;
+                    skipWs();
+                    if (pos < len && content[pos] == ',') { ++pos; continue; }
+                    if (pos < len && content[pos] == ']') { ++pos; return true; }
+                    return false;
+                }
+                return false;
+            }
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                if (c == '-') ++pos;
+                while (pos < len && ((content[pos] >= '0' && content[pos] <= '9') ||
+                                     content[pos] == '.' || content[pos] == 'e' ||
+                                     content[pos] == 'E' || content[pos] == '+' || content[pos] == '-')) {
+                    ++pos;
+                }
+                return true;
+            }
+            if (pos + 4 <= len && content.compare(pos, 4, "true") == 0) { pos += 4; return true; }
+            if (pos + 5 <= len && content.compare(pos, 5, "false") == 0) { pos += 5; return true; }
+            if (pos + 4 <= len && content.compare(pos, 4, "null") == 0) { pos += 4; return true; }
+            return false;
+        };
+
+        skipWs();
+        if (pos >= len || content[pos] != '[') return false;
+        ++pos;
+        skipWs();
+        if (pos < len && content[pos] == ']') return false; // empty array
+
+        const size_t maxSigs = isOverlay ? kMaxOverlaySignatures : kMaxResourceSignatures;
+        std::vector<FileSignature> parsed;
+        while (pos < len) {
+            skipWs();
+            if (pos >= len || content[pos] != '{') return false;
+            ++pos;
+            FileSignature s;
+            std::string headerHex, footerHex;
+            bool hasFmt = false, hasExt = false, hasCat = false, hasHdr = false, hasMax = false;
+            skipWs();
+            if (pos < len && content[pos] == '}') return false;
+            while (pos < len) {
+                std::string key;
+                if (!parseString(key)) return false;
+                skipWs();
+                if (pos >= len || content[pos] != ':') return false;
+                ++pos;
+                if (key == "format") {
+                    if (!parseString(s.format)) return false;
+                    hasFmt = !s.format.empty();
+                } else if (key == "extension") {
+                    if (!parseString(s.extension)) return false;
+                    hasExt = !s.extension.empty();
+                } else if (key == "category") {
+                    if (!parseString(s.category)) return false;
+                    hasCat = !s.category.empty();
+                } else if (key == "header") {
+                    if (!parseString(headerHex)) return false;
+                    hasHdr = true;
+                } else if (key == "footer") {
+                    if (!parseString(footerHex)) return false;
+                } else if (key == "max_size" || key == "maxSize") {
+                    if (!parseUint64(s.maxSize)) return false;
+                    hasMax = true;
+                } else if (key == "offset" || key == "headerOffset") {
+                    uint64_t offVal = 0;
+                    if (!parseUint64(offVal) || offVal > 65536ull) return false;
+                    s.headerOffset = static_cast<uint32_t>(offVal);
+                } else {
+                    if (!skipValue(0)) return false;
+                }
+                skipWs();
+                if (pos < len && content[pos] == ',') { ++pos; continue; }
+                if (pos < len && content[pos] == '}') { ++pos; break; }
+                return false;
+            }
+            if (!hasFmt || !hasExt || !hasCat || !hasHdr || !hasMax) return false;
+            if (!isValidHexString(headerHex) || !isValidHexString(footerHex)) return false;
+            if (headerHex.empty() || headerHex.size() > kMaxPatternBytesCap * 2u) return false;
+            if (footerHex.size() > kMaxPatternBytesCap * 2u) return false;
+            if (s.maxSize == 0) return false;
+            s.header = hexToBytes(headerHex);
+            s.footer = hexToBytes(footerHex);
+            if (s.header.empty() || s.header.size() > kMaxPatternBytesCap || s.footer.size() > kMaxPatternBytesCap) {
+                return false;
+            }
+            if (parsed.size() >= maxSigs) return false;
+            parsed.push_back(std::move(s));
+
+            skipWs();
+            if (pos < len && content[pos] == ',') { ++pos; continue; }
+            if (pos < len && content[pos] == ']') { ++pos; break; }
+            return false;
+        }
+        skipWs();
+        if (pos != len || parsed.empty()) return false;
+
+        for (auto& s : parsed) {
+            s.id = static_cast<int>(signatures.size());
+            signatures.push_back(std::move(s));
+        }
+        return true;
     } catch (const std::exception&) {
         return false;
     }
@@ -435,7 +846,9 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     // Documents
     // ============================================================
     addSig("PDF Document", ".pdf", "Document", {0x25, 0x50, 0x44, 0x46, 0x2D}, {0x25, 0x25, 0x45, 0x4F, 0x46}, 100 * 1024 * 1024);
-    addSig("RTF Document", ".rtf", "Document", {0x7B, 0x5C, 0x72, 0x74, 0x66, 0x31}, {0x7D}, 20 * 1024 * 1024);
+    // RTF uses balanced-brace structural parser (parseRtfBounded); the old
+    // 1-byte '}' footer truncated every document at the first inner group.
+    addSig("RTF Document", ".rtf", "Document", {0x7B, 0x5C, 0x72, 0x74, 0x66, 0x31}, {}, 20 * 1024 * 1024);
     addSig("MS Office (OLE2)", ".doc", "Document", {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, {}, 100 * 1024 * 1024);
     // CA-002: doc/xls/ppt/msi/msg all share the OLE2 magic above; JSON entries
     // per product were removed (same-offset dedup kept whichever loaded first,
@@ -499,6 +912,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     // ============================================================
     addSig("NTFS MFT Record", ".mft", "System", {0x46, 0x49, 0x4C, 0x45, 0x30}, {}, 1024); // MFT FILE0 record is typically 1024 bytes
     addSig("Windows EDB", ".edb", "Database", {0xEF, 0xCD, 0xAB, 0x89}, {}, 500 * 1024 * 1024);
+    signatures.back().headerOffset = 4;
     addSig("Thumbcache DB", ".db", "Database", {0x56, 0x65, 0x72, 0x35, 0x46, 0x69, 0x6C}, {}, 512 * 1024 * 1024);
     addSig("Windows Prefetch", ".pf", "Misc", {0x4D, 0x41, 0x4D, 0x04}, {}, 1024 * 1024); // MAMx (Win10/11)
     addSig("Windows Prefetch v26", ".pf", "Misc", {0x1A, 0x00, 0x00, 0x00, 0x53, 0x43, 0x43, 0x41}, {}, 1024 * 1024);
@@ -543,7 +957,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Sigma X3F RAW", ".x3f", "Image", {0x46, 0x4F, 0x56, 0x62}, {}, 128 * 1024 * 1024);
     addSig("JPEG2000 JP2", ".jp2", "Image", {0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A}, {}, 50 * 1024 * 1024);
     addSig("Apple Sparse Image", ".sparseimage", "DiskImage", {0xE8, 0x5D, 0x9B, 0x53, 0x2D, 0x29, 0x2D, 0x21}, {}, 100 * 1024 * 1024);
-    addSig("KeePass KDBX", ".kdbx", "Document", {0x03, 0x4B, 0x44, 0x42, 0x58}, {}, 50 * 1024 * 1024);
+    addSig("KeePass KDBX", ".kdbx", "Document", {0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5}, {}, 50 * 1024 * 1024);
     addSig("OneNote Package", ".one", "Document", {0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD9, 0xA7, 0x4D}, {}, 500 * 1024 * 1024);
     addSig("Adobe InDesign", ".indd", "Document", {0x06, 0x06, 0xED, 0xFD, 0xD5, 0x06, 0xE2, 0x17}, {}, 500 * 1024 * 1024);
     addSig("Blender Blend", ".blend", "Document", {0x42, 0x4C, 0x45, 0x4E, 0x44, 0x45, 0x52}, {}, 500 * 1024 * 1024);
@@ -613,6 +1027,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Magic Lantern MLV", ".mlv", "Video", {0x4D, 0x4C, 0x56, 0x49}, {}, 8ULL * 1024 * 1024 * 1024);
     addSig("Blackmagic BRAW", ".braw", "Video", {0x00, 0x00, 0x00, 0x08, 0x77, 0x69, 0x64, 0x65}, {}, 8ULL * 1024 * 1024 * 1024);
     addSig("RED Camera R3D", ".r3d", "Video", {0x52, 0x45, 0x44, 0x32}, {}, 20ULL * 1024 * 1024 * 1024);
+    signatures.back().headerOffset = 4;
     addSig("DPX Frame", ".dpx", "Video", {0x53, 0x44, 0x50, 0x58}, {}, 100 * 1024 * 1024);
     addSig("DPX Frame BE", ".dpx", "Video", {0x58, 0x50, 0x44, 0x53}, {}, 100 * 1024 * 1024);
     addSig("DSD DSF Audio", ".dsf", "Audio", {0x44, 0x53, 0x44, 0x20}, {}, 4ULL * 1024 * 1024 * 1024);
@@ -664,7 +1079,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("Hibernation HIBR", ".sys", "System", {0x48, 0x49, 0x42, 0x52}, {}, 64ULL * 1024 * 1024 * 1024);
     addSig("Windows Minidump", ".dmp", "System", {0x4D, 0x44, 0x4D, 0x50}, {}, 10ULL * 1024 * 1024 * 1024);
     addSig("Windows Full Dump", ".dmp", "System", {0x50, 0x41, 0x47, 0x45, 0x44, 0x55, 0x4D, 0x50}, {}, 64ULL * 1024 * 1024 * 1024);
-    addSig("Windows Full Dump 64", ".dmp", "System", {0x50, 0x41, 0x47, 0x45, 0x44, 0x55, 0x36, 0x34}, {}, 64ULL * 1024 * 1024 * 1024);
+    addSig("Windows Full Dump 64", ".kdmp", "System", {0x50, 0x41, 0x47, 0x45, 0x44, 0x55, 0x36, 0x34}, {}, 64ULL * 1024 * 1024 * 1024);
     addSig("VMware Suspend", ".vmss", "System", {0xD2, 0xBE, 0xD2, 0xBE}, {}, 64ULL * 1024 * 1024 * 1024);
     addSig("NTFS INDX Record", ".indx", "System", {0x49, 0x4E, 0x44, 0x58}, {}, 64 * 1024);
     addSig("NTFS LogFile RCRD", ".rcrd", "System", {0x52, 0x43, 0x52, 0x44}, {}, 64 * 1024);
@@ -672,7 +1087,7 @@ void loadEmbeddedSignatures(std::vector<FileSignature>& signatures) {
     addSig("IE index.dat", ".dat", "System", {0x43, 0x6C, 0x69, 0x65, 0x6E, 0x74, 0x20, 0x55, 0x72, 0x6C, 0x43, 0x61, 0x63, 0x68, 0x65}, {}, 1ULL * 1024 * 1024 * 1024);
     addSig("Android Backup", ".ab", "Archive", {0x41, 0x4E, 0x44, 0x52, 0x4F, 0x49, 0x44, 0x20, 0x42, 0x41, 0x43, 0x4B, 0x55, 0x50}, {}, 20ULL * 1024 * 1024 * 1024);
     addSig("Apple Binary Plist", ".plist", "System", {0x62, 0x70, 0x6C, 0x69, 0x73, 0x74}, {}, 100 * 1024 * 1024);
-    addSig("Apple DS_Store", ".ds_store", "System", {0x42, 0x75, 0x64, 0x31}, {}, 10 * 1024 * 1024);
+    addSig("Apple DS_Store", ".ds_store", "System", {0x00, 0x00, 0x00, 0x01, 0x42, 0x75, 0x64, 0x31}, {}, 10 * 1024 * 1024);
     addSig("Apple Keychain", ".keychain", "System", {0x6B, 0x79, 0x63, 0x68}, {}, 1ULL * 1024 * 1024 * 1024);
     addSig("AppleDouble File", ".ad", "System", {0x00, 0x05, 0x16, 0x07}, {}, 100 * 1024 * 1024);
     addSig("macOS FSEvents", ".fsevents", "System", {0x31, 0x53, 0x4C, 0x44}, {}, 100 * 1024 * 1024);
@@ -783,7 +1198,7 @@ bool CarvingEngine::setSignatureOverlay(const std::string& path) {
     CarvingEngine hexer;
     std::vector<FileSignature> probe;
     auto hexFn = [&hexer](const std::string& hex) { return hexer.hexToBytes(hex); };
-    if (!appendSignaturesFromJson(probe, path, hexFn)) return false;
+    if (!appendSignaturesFromJson(probe, path, hexFn, /*isOverlay=*/true)) return false;
     std::lock_guard<std::mutex> lock(g_resourceSignatureMutex);
     g_signatureOverlayPath = path;
     return true;
@@ -850,7 +1265,7 @@ bool CarvingEngine::loadSignatures(const std::string& jsonPath) {
         overlayPath = g_signatureOverlayPath;
     }
     if (!overlayPath.empty()) {
-        if (!appendSignaturesFromJson(signatures, overlayPath, hexFn)) {
+        if (!appendSignaturesFromJson(signatures, overlayPath, hexFn, /*isOverlay=*/true)) {
             std::cerr << "[byteback] signature overlay missing or unparseable: "
                       << overlayPath << std::endl;
         }
@@ -859,20 +1274,50 @@ bool CarvingEngine::loadSignatures(const std::string& jsonPath) {
     for (size_t i = 0; i < signatures.size(); ++i) signatures[i].id = static_cast<int>(i);
 
     // Format-fixed magic offsets: a few magics are DEFINED at a nonzero file
-    // offset, so the byte pattern means nothing anywhere else — DICOM "DICM"
-    // sits at byte 128 behind the preamble, and the LHA method id "-lhN-" at
-    // byte 2 behind the header-size and checksum bytes. Entries without an
-    // explicit offset inherit the format's fixed one (the shipped resource
-    // JSONs predate the offset field and cannot retroactively carry it).
+    // offset, so the byte pattern means nothing anywhere else. Entries without
+    // an explicit "offset" inherit the format's fixed one.
     for (auto& sig : signatures) {
         if (sig.headerOffset != 0) continue;
-        if (sig.header.size() == 4 && std::memcmp(sig.header.data(), "DICM", 4) == 0) {
+        std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        const auto& h = sig.header;
+        if (h.size() == 4 && std::memcmp(h.data(), "DICM", 4) == 0) {
             sig.headerOffset = 128;
-        } else if (sig.header.size() == 5 && sig.header[0] == 0x2D && sig.header[1] == 0x6C &&
-                   (sig.header[2] == 'h' || sig.header[2] == 'j') && sig.header[4] == 0x2D &&
-                   ((sig.header[3] >= '0' && sig.header[3] <= '7') || sig.header[3] == 'd')) {
+        } else if (h.size() == 5 && h[0] == 0x2D && h[1] == 0x6C &&
+                   (h[2] == 'h' || h[2] == 'j') && h[4] == 0x2D &&
+                   ((h[3] >= '0' && h[3] <= '7') || h[3] == 'd')) {
             // "-lh0-".."-lh7-", "-lhd-", "-ljN-" method ids.
             sig.headerOffset = 2;
+        } else if ((ext == "tar" || ext == "cbt") && h.size() >= 5 && std::memcmp(h.data(), "ustar", 5) == 0) {
+            sig.headerOffset = 257;
+        } else if (ext == "edb" && h.size() == 4 && h[0] == 0xEF && h[1] == 0xCD && h[2] == 0xAB && h[3] == 0x89) {
+            sig.headerOffset = 4;
+        } else if (ext == "ace" && h.size() == 7 && std::memcmp(h.data(), "**ACE**", 7) == 0) {
+            sig.headerOffset = 7;
+        } else if ((ext == "mobi" || ext == "prc") && h.size() == 8 &&
+                   (std::memcmp(h.data(), "BOOKMOBI", 8) == 0 || std::memcmp(h.data(), "TEXtREAd", 8) == 0)) {
+            sig.headerOffset = 60;
+        } else if (ext == "s3m" && h.size() == 4 && std::memcmp(h.data(), "SCRM", 4) == 0) {
+            sig.headerOffset = 44;
+        } else if (ext == "mod" && h.size() == 4 && std::memcmp(h.data(), "M.K.", 4) == 0) {
+            sig.headerOffset = 1080;
+        } else if (ext == "mrc" && h.size() == 4 && std::memcmp(h.data(), "MAP ", 4) == 0) {
+            sig.headerOffset = 208;
+        } else if (ext == "nro" && h.size() == 4 && std::memcmp(h.data(), "NRO0", 4) == 0) {
+            sig.headerOffset = 16;
+        } else if (ext == "sdb" && h.size() == 4 && std::memcmp(h.data(), "sdbf", 4) == 0) {
+            sig.headerOffset = 8;
+        } else if (ext == "tflite" && h.size() == 4 && std::memcmp(h.data(), "TFL3", 4) == 0) {
+            sig.headerOffset = 4;
+        } else if (ext == "r3d" && h.size() == 4 &&
+                   (std::memcmp(h.data(), "RED1", 4) == 0 || std::memcmp(h.data(), "RED2", 4) == 0)) {
+            sig.headerOffset = 4;
+        } else if (ext == "nds" && h.size() == 8 && h[0] == 0x24 && h[1] == 0xFF && h[2] == 0xAE && h[3] == 0x51) {
+            sig.headerOffset = 192;
+        } else if (ext == "fit" && h.size() == 4 && std::memcmp(h.data(), ".FIT", 4) == 0) {
+            sig.headerOffset = 8;
         }
     }
 
@@ -993,18 +1438,8 @@ void CarvingEngine::buildAhoCorasick() {
         }
     }
 
-    // Build compact L2-resident uint16_t transition table with bit 15 = hasMatch.
-    if (stateCount < 32768) {
-        acNext16_.resize(stateCount * 256);
-        for (size_t idx = 0; idx < acNext_.size(); ++idx) {
-            const int next = acNext_[idx];
-            const bool hasMatch = !acNodes[next].headerMatches.empty() || !acNodes[next].footerMatches.empty();
-            acNext16_[idx] = static_cast<uint16_t>(next) | (hasMatch ? static_cast<uint16_t>(0x8000u) : 0u);
-        }
-    }
-
     // Find the steady-state reached under repeated 0x00 bytes so all-zero
-    // disk regions can be skipped 64 bytes at a time without losing state.
+    // disk regions can be skipped 64/4096 bytes at a time without losing state.
     int z = 0;
     for (uint32_t step = 0; step <= maxPatternBytes_ + 2; ++step) {
         z = acNext_[static_cast<size_t>(z) * 256 + 0];
@@ -1012,6 +1447,19 @@ void CarvingEngine::buildAhoCorasick() {
     if (acNext_[static_cast<size_t>(z) * 256 + 0] == z &&
         acNodes[z].headerMatches.empty() && acNodes[z].footerMatches.empty()) {
         zeroSinkState_ = z;
+    }
+
+    // Build compact L2-resident uint16_t transition table with bit 15 = hasMatch,
+    // and release the redundant 32-bit acNext_ table (~3.12 MiB saved per engine).
+    if (stateCount < 32768) {
+        acNext16_.resize(stateCount * 256);
+        for (size_t idx = 0; idx < acNext_.size(); ++idx) {
+            const int next = acNext_[idx];
+            const bool hasMatch = !acNodes[next].headerMatches.empty() || !acNodes[next].footerMatches.empty();
+            acNext16_[idx] = static_cast<uint16_t>(next) | (hasMatch ? static_cast<uint16_t>(0x8000u) : 0u);
+        }
+        acNext_.clear();
+        acNext_.shrink_to_fit();
     }
 }
 
@@ -1031,15 +1479,121 @@ bool CarvingEngine::scanRange(DiskReader& reader, uint64_t firstSector, uint64_t
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
 
-    const uint64_t rangeEndSector = std::min(lastSector, reader.getDiskSize() / sectorSize);
+    const uint64_t rangeEndSector = std::min<uint64_t>(lastSector, reader.getDiskSize() / sectorSize);
     if (rangeEndSector <= firstSector) return false;
 
-    // CA-006: sequential scan. The old 4-worker banding overlapped bands by
-    // only ~2 sectors, so every file straddling a band edge was truncated at
-    // the boundary — and all I/O serialized on the reader's mutex anyway, so
-    // the parallelism bought nothing. The compiled transition table (below)
-    // recovers the throughput instead.
-    const bool ok = scanRangeSingle(reader, firstSector, rangeEndSector, callback, isRunning, 0, 0, nullptr);
+    const uint64_t totalSectors = rangeEndSector - firstSector;
+    unsigned workers = carveWorkers_;
+    if (workers == 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        workers = std::min<unsigned>(4u, std::max<unsigned>(1u, hw));
+    }
+
+    // Banded parallel carving: each worker owns emissions starting in
+    // [bandStart, bandEnd) on its own cloned DiskReader, and extends past
+    // bandEnd only while an open carve straddles the boundary (zero truncation,
+    // zero duplicates). Falls back to sequential if cloning is unsupported or
+    // the range is smaller than 2 chunks.
+    bool ok = true;
+    const uint64_t minBandSectors = 8192ull; // 4 MiB per band
+    if (workers > 1 && reader.supportsParallelScan() && totalSectors >= minBandSectors * 2ull) {
+        const unsigned bandCount = static_cast<unsigned>(
+            std::min<uint64_t>(workers, totalSectors / minBandSectors));
+        std::vector<std::unique_ptr<DiskReader>> clones;
+        clones.reserve(bandCount);
+        bool allCloned = true;
+        for (unsigned w = 0; w < bandCount; ++w) {
+            auto c = reader.clone();
+            if (!c) { allCloned = false; break; }
+            clones.push_back(std::move(c));
+        }
+
+        if (allCloned && clones.size() == bandCount) {
+            std::vector<uint64_t> bandStart(bandCount);
+            std::vector<uint64_t> bandEnd(bandCount);
+            std::vector<uint64_t> bandSafe(bandCount);
+            std::vector<uint64_t> bandScanned(bandCount, 0);
+            const uint64_t baseStep = totalSectors / bandCount;
+            const uint64_t rem = totalSectors % bandCount;
+            uint64_t cur = firstSector;
+            for (unsigned w = 0; w < bandCount; ++w) {
+                bandStart[w] = cur;
+                cur += baseStep + (w < rem ? 1ull : 0ull);
+                bandEnd[w] = cur;
+                bandSafe[w] = bandStart[w];
+            }
+
+            std::atomic<int> sharedBgc{bgcBudget_};
+            std::atomic<bool> localRunning{true};
+            std::atomic<bool> anyOk{true};
+            std::mutex cbMu;
+            std::exception_ptr firstEx;
+            std::vector<std::thread> threads;
+            threads.reserve(bandCount);
+
+            for (unsigned w = 0; w < bandCount; ++w) {
+                threads.emplace_back([&, w]() {
+                    try {
+                        auto bandCb = [&](const FileRecord& fr) {
+                            std::lock_guard<std::mutex> lock(cbMu);
+                            if (firstEx) return;
+                            if (fr.id == -1 && fr.name.empty()) {
+                                const uint64_t clampedStart = std::min<uint64_t>(fr.startSector, bandEnd[w]);
+                                const uint64_t doneHere = clampedStart > bandStart[w]
+                                    ? (clampedStart - bandStart[w]) : 0ull;
+                                if (doneHere > bandScanned[w]) bandScanned[w] = doneHere;
+                                const uint64_t clampedSafe = std::min<uint64_t>(fr.endSector, bandEnd[w]);
+                                if (clampedSafe > bandSafe[w]) bandSafe[w] = clampedSafe;
+
+                                uint64_t totalDone = 0;
+                                uint64_t minSafe = rangeEndSector;
+                                for (unsigned k = 0; k < bandCount; ++k) {
+                                    totalDone += bandScanned[k];
+                                    minSafe = std::min<uint64_t>(minSafe, bandSafe[k]);
+                                }
+                                FileRecord agg;
+                                agg.id = -1;
+                                agg.startSector = std::min<uint64_t>(rangeEndSector, firstSector + totalDone);
+                                agg.endSector = minSafe;
+                                callback(agg);
+                                return;
+                            }
+                            callback(fr);
+                        };
+                        std::atomic<bool>* runFlag = isRunning ? isRunning : &localRunning;
+                        const bool wok = scanRangeSingle(*clones[w], bandStart[w], rangeEndSector,
+                                                         bandCb, runFlag,
+                                                         bandStart[w], bandEnd[w], &sharedBgc);
+                        if (!wok) anyOk.store(false);
+                        if (!runFlag || runFlag->load()) {
+                            std::lock_guard<std::mutex> lock(cbMu);
+                            bandScanned[w] = bandEnd[w] - bandStart[w];
+                            bandSafe[w] = bandEnd[w];
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(cbMu);
+                        if (!firstEx) firstEx = std::current_exception();
+                        localRunning.store(false);
+                    }
+                });
+            }
+
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+            for (const auto& c : clones) {
+                if (c) reader.mergeBadSectorTelemetryFrom(*c);
+            }
+            bgcBudget_ = sharedBgc.load();
+            if (firstEx) std::rethrow_exception(firstEx);
+            ok = anyOk.load();
+        } else {
+            ok = scanRangeSingle(reader, firstSector, rangeEndSector, callback, isRunning, 0, 0, nullptr);
+        }
+    } else {
+        ok = scanRangeSingle(reader, firstSector, rangeEndSector, callback, isRunning, 0, 0, nullptr);
+    }
+
     if (isRunning && !(*isRunning)) return ok; // cancelled: the range end was not reached
     FileRecord done;
     done.id = -1;
@@ -1061,8 +1615,9 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
 
+    const bool banded = (emitLastSector > emitFirstSector);
     auto emit = [&](const FileRecord& fr) {
-        if (emitLastSector > emitFirstSector && fr.id >= 0) {
+        if (banded && fr.id >= 0) {
             if (fr.startSector < emitFirstSector || fr.startSector >= emitLastSector) return;
         }
         callback(fr);
@@ -1073,9 +1628,11 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
     auto poolBufA = MemoryPool::getInstance().acquireBuffer(chunkSize);
     auto* currentBuf = poolBufA.get();
     
-    uint64_t rangeEndSector = std::min(lastSector, diskSize / sectorSize);
+    uint64_t rangeEndSector = std::min<uint64_t>(lastSector, diskSize / sectorSize);
     int foundCount = 0;
     bool unreadEmitted = false;
+    uint64_t lastChunkBase = 0;
+    uint32_t lastChunkLen = 0;
     
     int currentState = 0;
     // CA-034: active carves live in a startOffset-ordered map with a
@@ -1099,10 +1656,100 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         }
         return activeCarves.erase(it);
     };
-    
-    for (uint64_t sector = firstSector; sector < rangeEndSector; sector += chunkSectors) {
+
+    // Zero-IO in-RAM resolver: inspects bytes already inside the 4 MiB chunk
+    // buffer with fastInBufferPrefilter BEFORE ever allocating a 1 MiB
+    // probeBuf or calling reader.readBytes(). Reuses the in-RAM slice directly
+    // when it covers the needed prefix; falls back to disk read only for
+    // candidates starting outside the current chunk or straddling its tail.
+    auto resolveCarveWithWindow = [&](ActiveCarve& ac, const uint8_t* winData,
+                                      uint64_t winBase, uint32_t winLen) -> bool {
+        const auto& sig = signatures[ac.sigId];
+        std::string effExt = sig.extension.empty() ? "" : sig.extension.substr(1);
+        std::transform(effExt.begin(), effExt.end(), effExt.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        const uint64_t rangeEndByte = std::min<uint64_t>(diskSize, rangeEndSector * sectorSize);
+        const uint64_t maxAvail = rangeEndByte > ac.startOffset ? (rangeEndByte - ac.startOffset) : 0ull;
+        if (maxAvail == 0) return false;
+        uint64_t actualSize = std::min<uint64_t>(sig.maxSize, maxAvail);
+        int confidence = sig.footer.empty() ? 55 : 70;
+
+        const uint64_t wantPrefix = std::min<uint64_t>(actualSize, uint64_t{1u << 20});
+        const uint8_t* probePtr = nullptr;
+        size_t probeLen = 0;
+        std::vector<uint8_t> probeBuf;
+
+        const bool inWindow = (winData != nullptr && winLen > 0 &&
+                               ac.startOffset >= winBase &&
+                               ac.startOffset < winBase + winLen);
+        if (inWindow) {
+            const size_t inWinOffset = static_cast<size_t>(ac.startOffset - winBase);
+            const size_t inWinAvail = static_cast<size_t>(winLen) - inWinOffset;
+            const uint8_t* inWinPtr = winData + inWinOffset;
+            if (!fastInBufferPrefilter(effExt, inWinPtr, inWinAvail, actualSize)) {
+                return false; // Rejected with ZERO extra disk reads & ZERO allocations
+            }
+            if (inWinAvail >= wantPrefix) {
+                probePtr = inWinPtr;
+                probeLen = static_cast<size_t>(wantPrefix);
+            }
+        }
+
+        if (!probePtr) {
+            uint32_t probe = clampProbeSectorsToDisk(wantPrefix, ac.startOffset, diskSize, sectorSize);
+            if (probe == 0) probe = clampProbeToDisk(wantPrefix, ac.startOffset, diskSize);
+            if (probe == 0) return false;
+            probeBuf.resize(probe);
+            if (!reader.readBytes(ac.startOffset, probe, probeBuf.data()).success) return false;
+            if (!fastInBufferPrefilter(effExt, probeBuf.data(), probeBuf.size(), actualSize)) {
+                return false;
+            }
+            probePtr = probeBuf.data();
+            probeLen = probeBuf.size();
+        }
+
+        std::string name = ac.filename;
+        if (!refineExpiredCarve(sig, &reader, ac.startOffset, probePtr, probeLen,
+                                name, effExt, actualSize, confidence)) {
+            return false;
+        }
+        ac.filename = name;
+
+        FileRecord fr;
+        fr.id = 0;
+        fr.parentId = 0;
+        fr.name = ac.filename;
+        fr.extension = effExt;
+        fr.path = "/recovered_raw/" + fr.name;
+        fr.sizeBytes = actualSize;
+        fr.startSector = ac.startSector;
+        fr.startByteOffset = ac.startOffset % sectorSize;
+        stampContentHash(fr, probePtr, probeLen, actualSize);
+        fr.endSector = (ac.startOffset + actualSize + sectorSize - 1) / sectorSize;
+        fr.status = 0;
+        fr.confidence = confidence;
+        fr.category = refineCarveCategory(probePtr, probeLen, effExt, sig.category);
+        fr.source = "carver";
+        fr.createdAt = 0;
+        fr.modifiedAt = 0;
+        stampCarveExif(fr, effExt, reader, ac.startOffset, actualSize, probePtr, probeLen);
+        emit(fr);
+        return true;
+    };
+
+    bool bandDone = false;
+    for (uint64_t sector = firstSector; sector < rangeEndSector && !bandDone; ) {
         if (isRunning && !(*isRunning)) break;
-        const uint64_t sectorsToRead = std::min<uint64_t>(chunkSectors, rangeEndSector - sector);
+        uint64_t sectorsToRead = std::min<uint64_t>(chunkSectors, rangeEndSector - sector);
+        if (banded && sector >= emitLastSector && activeCarves.empty()) {
+            const uint64_t marginSectors =
+                (static_cast<uint64_t>(maxPatternBytes_) + 4096ull + sectorSize - 1ull) / sectorSize;
+            const uint64_t stopSector = std::min<uint64_t>(rangeEndSector, emitLastSector + marginSectors);
+            if (sector >= stopSector) break;
+            sectorsToRead = std::min<uint64_t>(sectorsToRead, stopSector - sector);
+        }
+        const uint64_t stepSectors = sectorsToRead;
 
         // CA-007: clamp the read to the range end — reads past the disk end
         // fail on physical drives, which silently skipped the last <=4MB of
@@ -1150,9 +1797,11 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         uint64_t baseOffset = sub.sector * sectorSize;
         const uint8_t* chunkData = currentBuf->data();
         const uint32_t chunkLen = res.bytesRead;
+        lastChunkBase = baseOffset;
+        lastChunkLen = chunkLen;
         const bool useCompact = !acNext16_.empty();
         const uint16_t* next16 = useCompact ? acNext16_.data() : nullptr;
-        const int* next32 = acNext_.data();
+        const int* next32 = useCompact ? nullptr : acNext_.data();
 
         for (uint32_t i = 0; i < chunkLen; ++i) {
             if (currentState == zeroSinkState_) {
@@ -1184,6 +1833,39 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
             for (int sigId : acNodes[currentState].headerMatches) {
                 const auto& sig = signatures[sigId];
 
+                // The magic ends at the cursor; the file starts
+                // headerOffset bytes BEFORE the magic's first byte (DICOM's
+                // "DICM" at file offset 128). A hit too close to byte 0
+                // cannot be a real file start — the magic would straddle
+                // off-disk bytes.
+                const uint64_t backtrack = static_cast<uint64_t>(sig.header.size()) + sig.headerOffset;
+                if (currentAbsoluteOffset + 1 < backtrack) continue;
+                const uint64_t thisStart = currentAbsoluteOffset + 1 - backtrack;
+                const uint64_t thisStartSector = thisStart / sectorSize;
+                if (banded && (thisStartSector < emitFirstSector || thisStartSector >= emitLastSector)) {
+                    continue;
+                }
+
+                // Zero-IO inline reject for 2-byte high-frequency sync magics
+                // (BM, AC-3) directly on chunkData before touching activeCarves.
+                if (sig.footer.empty() && sig.headerOffset == 0 && sig.header.size() <= 3 &&
+                    thisStart >= baseOffset && thisStart < baseOffset + chunkLen) {
+                    const size_t offInChunk = static_cast<size_t>(thisStart - baseOffset);
+                    const size_t availInChunk = static_cast<size_t>(chunkLen) - offInChunk;
+                    const uint64_t rangeEndByte = std::min<uint64_t>(diskSize, rangeEndSector * sectorSize);
+                    const uint64_t maxAv = rangeEndByte > thisStart
+                        ? std::min<uint64_t>(sig.maxSize, rangeEndByte - thisStart) : 0ull;
+                    if (sig.extension == ".bmp" && availInChunk >= 30) {
+                        if (!fastInBufferPrefilter("bmp", chunkData + offInChunk, availInChunk, maxAv)) {
+                            continue;
+                        }
+                    } else if ((sig.extension == ".ac3" || sig.extension == ".eac3") && availInChunk >= 6) {
+                        if (!fastInBufferPrefilter("ac3", chunkData + offInChunk, availInChunk, maxAv)) {
+                            continue;
+                        }
+                    }
+                }
+
                 // Avoid duplicates for the same signature that overlap. Both
                 // checks can only ever match carves opened within a bounded
                 // window behind the cursor, so the index makes each a
@@ -1200,20 +1882,12 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                         }
                     }
                 }
-                // The magic ends at the cursor; the file starts
-                // headerOffset bytes BEFORE the magic's first byte (DICOM's
-                // "DICM" at file offset 128). A hit too close to byte 0
-                // cannot be a real file start — the magic would straddle
-                // off-disk bytes.
-                const uint64_t backtrack = static_cast<uint64_t>(sig.header.size()) + sig.headerOffset;
-                if (currentAbsoluteOffset + 1 < backtrack) continue;
 
                 // CA-006: signatures that share the exact same start offset must
                 // not open a duplicate carve; however, when a longer more-specific
                 // prefix arrives later at the exact same start (e.g. 10B CR2 over 4B
                 // TIFF, or 12B isom/cr3 over 8B MP4), upgrade the active carve.
                 if (!alreadyActive) {
-                    const uint64_t thisStart = currentAbsoluteOffset + 1 - backtrack;
                     auto existing = activeCarves.find(thisStart);
                     if (existing != activeCarves.end()) {
                         const auto& existingSig = signatures[existing->second.sigId];
@@ -1228,8 +1902,8 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                 if (!alreadyActive) {
                     ActiveCarve ac;
                     ac.sigId = sigId;
-                    ac.startOffset = currentAbsoluteOffset + 1 - backtrack;
-                    ac.startSector = ac.startOffset / sectorSize;
+                    ac.startOffset = thisStart;
+                    ac.startSector = thisStartSector;
                     ac.endOffsetLimit = ac.startOffset + sig.maxSize;
                     ac.filename = "carved_" + std::to_string(foundCount++) + "_" + std::to_string(ac.startSector) + sig.extension;
                     const uint64_t acStart = ac.startOffset;
@@ -1512,57 +2186,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         // never pin the resume checkpoint for gigabytes.
         uint64_t currentOffsetEndOfChunk = baseOffset + res.bytesRead;
         auto resolveAndErase = [&](std::map<uint64_t, ActiveCarve>::iterator it) {
-            const auto& sig = signatures[it->second.sigId];
-            std::string effExt = sig.extension.empty() ? "" : sig.extension.substr(1);
-            const uint64_t rangeEndByte = std::min<uint64_t>(diskSize, rangeEndSector * sectorSize);
-            const uint64_t maxAvail = rangeEndByte > it->second.startOffset
-                ? (rangeEndByte - it->second.startOffset) : 0;
-            uint64_t actualSize = std::min<uint64_t>(sig.maxSize, maxAvail);
-            int confidence = sig.footer.empty() ? 55 : 70;
-            const uint32_t probe = clampProbeSectorsToDisk(
-                std::min<uint64_t>(sig.maxSize, 1u << 20), it->second.startOffset, diskSize, sectorSize);
-            std::vector<uint8_t> probeBuf;
-            if (probe > 0) {
-                probeBuf.resize(probe);
-                if (reader.readBytes(it->second.startOffset, probe, probeBuf.data()).success) {
-                    std::string name = it->second.filename;
-                    if (!refineExpiredCarve(sig, &reader, it->second.startOffset, probeBuf.data(), probeBuf.size(),
-                                            name, effExt, actualSize, confidence)) {
-                        eraseCarve(it);
-                        return;
-                    }
-                    it->second.filename = name;
-                } else {
-                    eraseCarve(it);
-                    return;
-                }
-            } else {
-                eraseCarve(it);
-                return;
-            }
-
-            FileRecord fr;
-            fr.id = 0;
-            fr.parentId = 0;
-            fr.name = it->second.filename;
-            fr.extension = effExt;
-            fr.path = "/recovered_raw/" + fr.name;
-            fr.sizeBytes = actualSize;
-            fr.startSector = it->second.startSector;
-            fr.startByteOffset = it->second.startOffset % sectorSize;
-            stampContentHash(fr, probeBuf.data(), probeBuf.size(), actualSize);
-            fr.endSector = (it->second.startOffset + actualSize + sectorSize - 1) / sectorSize;
-            fr.status = 0;
-            fr.confidence = confidence;
-            fr.category = refineCarveCategory(probeBuf.empty() ? nullptr : probeBuf.data(),
-                                              probeBuf.size(), effExt, sig.category);
-            fr.source = "carver";
-            fr.createdAt = 0;
-            fr.modifiedAt = 0;
-            stampCarveExif(fr, effExt, reader, it->second.startOffset, actualSize,
-                           probeBuf.empty() ? nullptr : probeBuf.data(), probeBuf.size());
-
-            emit(fr);
+            resolveCarveWithWindow(it->second, chunkData, baseOffset, chunkLen);
             eraseCarve(it);
         };
 
@@ -1595,52 +2219,24 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
         // An open carve, or a header straddling this boundary, must be re-read.
         uint64_t safeSector = sub.sector + sub.sectors;
         if (currentState != 0 && safeSector > firstSector) --safeSector;
-        if (!activeCarves.empty()) safeSector = std::min(safeSector, activeCarves.begin()->second.startSector);
+        if (!activeCarves.empty()) safeSector = std::min<uint64_t>(safeSector, activeCarves.begin()->second.startSector);
         progressTick.endSector = safeSector;
         emit(progressTick);
+
+        if (banded && activeCarves.empty() &&
+            currentOffsetEndOfChunk >= emitLastSector * sectorSize + static_cast<uint64_t>(maxPatternBytes_) + 4096ull) {
+            bandDone = true;
+            break;
+        }
         } // sub-reads
+        sector += stepSectors;
     }
 
-    // Process remaining active carves when disk ends
-    uint64_t endOfDiskOffset = std::min(diskSize, rangeEndSector * sectorSize);
-    for (const auto& [startOffset, ac] : activeCarves) {
+    // Process remaining active carves when disk ends (reusing last in-RAM chunk window).
+    const uint8_t* tailWinData = (lastChunkLen > 0) ? currentBuf->data() : nullptr;
+    for (auto& [startOffset, ac] : activeCarves) {
         (void)startOffset;
-        const auto& sig = signatures[ac.sigId];
-        uint64_t actualSize = std::min(sig.maxSize, endOfDiskOffset > ac.startOffset ? endOfDiskOffset - ac.startOffset : 0);
-        std::string effExt = sig.extension.empty() ? "" : sig.extension.substr(1);
-        int confidence = sig.footer.empty() ? 55 : 70;
-        const uint32_t probe = clampProbeSectorsToDisk(
-            std::min<uint64_t>(actualSize, 1u << 20), ac.startOffset, diskSize, sectorSize);
-        std::vector<uint8_t> probeBuf;
-        if (probe == 0) continue;
-        probeBuf.resize(probe);
-        if (!reader.readBytes(ac.startOffset, probe, probeBuf.data()).success) continue;
-
-        std::string name = ac.filename;
-        if (!refineExpiredCarve(sig, &reader, ac.startOffset, probeBuf.data(), probeBuf.size(),
-                                name, effExt, actualSize, confidence)) {
-            continue;
-        }
-
-        FileRecord fr;
-        fr.id = 0;
-        fr.parentId = 0;
-        fr.name = name;
-        fr.extension = effExt;
-        fr.path = "/recovered_raw/" + fr.name;
-        fr.sizeBytes = actualSize;
-        fr.startSector = ac.startSector;
-        fr.startByteOffset = ac.startOffset % sectorSize;
-        stampContentHash(fr, probeBuf.data(), probeBuf.size(), actualSize);
-        fr.endSector = (ac.startOffset + actualSize + sectorSize - 1) / sectorSize;
-        fr.status = 0;
-        fr.confidence = confidence;
-        fr.category = refineCarveCategory(probeBuf.data(), probeBuf.size(), effExt, sig.category);
-        fr.source = "carver";
-        fr.createdAt = 0;
-        fr.modifiedAt = 0;
-        stampCarveExif(fr, effExt, reader, ac.startOffset, actualSize, probeBuf.data(), probeBuf.size());
-        emit(fr);
+        resolveCarveWithWindow(ac, tailWinData, lastChunkBase, lastChunkLen);
     }
 
     return true;

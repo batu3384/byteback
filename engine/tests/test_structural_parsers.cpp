@@ -1248,3 +1248,261 @@ TEST(LhaParse, MemberChainIncludesTerminator) {
     ASSERT_TRUE(pr.valid);
     EXPECT_EQ(pr.size, expect);
 }
+
+// ---- Wave 4 Track A: RTF balanced-brace, real container parsers, >1 MiB streaming ----
+
+TEST(RtfParse, NestedBracesEscapesAndBinSkip) {
+    // Nested groups, escaped \{ \}, double backslash before closing brace, and \bin4 with raw '}'
+    std::string doc =
+        "{\\rtf1\\ansi"
+        "{\\fonttbl{\\f0\\fswiss Helvetica;}}"
+        "\\pard Hello \\{escaped\\} \\\\ \\bin4A}BC world!}"
+        "TRAILING_GARBAGE}}}";
+    const size_t expectedLen = doc.find("TRAILING_GARBAGE");
+    auto pr = parseRtf(reinterpret_cast<const uint8_t*>(doc.data()), doc.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, expectedLen);
+    EXPECT_EQ(pr.extension, "rtf");
+}
+
+TEST(RtfParse, RejectsTruncatedUnclosedAndNulCorrupted) {
+    const std::string unclosed = "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}} hello";
+    EXPECT_FALSE(parseRtf(reinterpret_cast<const uint8_t*>(unclosed.data()), unclosed.size()).valid);
+
+    std::vector<uint8_t> nulCorrupt(128, 0);
+    const char* lead = "{\\rtf1\\ansi ";
+    std::memcpy(nulCorrupt.data(), lead, std::strlen(lead));
+    nulCorrupt.back() = '}';
+    EXPECT_FALSE(parseRtf(nulCorrupt.data(), nulCorrupt.size()).valid);
+}
+
+TEST(RtfParse, StreamsBeyondOneMiBPrefix) {
+    std::vector<uint8_t> rtf;
+    const char* head = "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}} ";
+    rtf.insert(rtf.end(), head, head + std::strlen(head));
+    rtf.insert(rtf.end(), 1300000u, 'A');
+    rtf.push_back('}');
+    const size_t exactLen = rtf.size();
+    rtf.insert(rtf.end(), 2048, 'Z');
+
+    BoundedReadFn readAt = [&](uint64_t relOff, uint32_t len, uint8_t* out) {
+        if (relOff > rtf.size() || len > rtf.size() - relOff) return false;
+        std::memcpy(out, rtf.data() + relOff, len);
+        return true;
+    };
+    // Hand only a 64 KiB prefix; parser must stream via readAt past 1 MiB.
+    auto pr = parseRtfBounded(rtf.data(), 65536u, rtf.size(), readAt);
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, exactLen);
+}
+
+TEST(ContainerStubReplacements, VmdkSparseWalksGdGtGrainsAndRejectsCorrupt) {
+    // VMware Hosted Sparse Extent Header: grainSize=128 sectors (64 KiB),
+    // gdOffset=2 sectors (1024B), numGTEsPerGT=512, overHead=128 sectors (64 KiB).
+    // GD[0] -> GT at sector 4 (2048B); GT[0] -> grain at sector 128 -> ends at 256 sectors = 131072B.
+    std::vector<uint8_t> v(200000, 0xCC);
+    std::memcpy(v.data(), "KDMV", 4);
+    auto put32 = [&](size_t at, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v[at + i] = static_cast<uint8_t>((x >> (8 * i)) & 0xFF);
+    };
+    auto put64 = [&](size_t at, uint64_t x) {
+        for (int i = 0; i < 8; ++i) v[at + i] = static_cast<uint8_t>((x >> (8 * i)) & 0xFF);
+    };
+    put32(4, 1);     // version = 1
+    put32(8, 3);     // flags
+    put64(12, 2048); // capacity = 1 MiB (in sectors)
+    put64(20, 128);  // grainSize = 128 sectors (64 KiB)
+    put64(28, 0);    // descriptorOffset = 0
+    put64(36, 0);    // descriptorSize = 0
+    put32(44, 512);  // numGTEsPerGT = 512
+    put64(48, 0);    // rgdOffset = 0
+    put64(56, 2);    // gdOffset = sector 2 (byte 1024)
+    put64(64, 128);  // overHead = 128 sectors (64 KiB)
+    std::memset(v.data() + 1024, 0, 512);
+    put32(1024, 4);  // GD[0] = GT at sector 4 (byte 2048)
+    std::memset(v.data() + 2048, 0, 2048);
+    put32(2048, 128); // GT[0] = grain at sector 128 -> ends at (128+128)*512 = 131072
+
+    auto pr = parseExtendedFormat("vmdk", v.data(), v.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 131072u); // MUST NOT return v.size() (200000)!
+
+    // Negative: corrupt capacity = 0 must fail closed
+    put64(12, 0);
+    EXPECT_FALSE(parseExtendedFormat("vmdk", v.data(), v.size()).valid);
+}
+
+TEST(ContainerStubReplacements, Qcow2WalksL1L2ClustersAndRejectsBadClusterBits) {
+    // QCOW2 v3: cluster_bits=12 (4 KiB clusters), L1 at cluster 1 (4096),
+    // L2 at cluster 2 (8192), data cluster at cluster 5 (20480) -> ends at 24576.
+    std::vector<uint8_t> q(40000, 0xEE);
+    std::memset(q.data(), 0, 12288);
+    std::memcpy(q.data(), "QFI\xFB", 4);
+    auto putBe32 = [&](size_t at, uint32_t x) {
+        q[at] = (x >> 24) & 0xFF; q[at + 1] = (x >> 16) & 0xFF;
+        q[at + 2] = (x >> 8) & 0xFF; q[at + 3] = x & 0xFF;
+    };
+    putBe32(4, 3);      // version 3
+    putBe32(20, 12);    // cluster_bits = 12 (4096B)
+    putBe64at(q, 24, 65536); // virtual size
+    putBe32(36, 1);     // l1_size = 1 entry
+    putBe64at(q, 40, 4096);  // l1_table_offset = 4096
+    putBe64at(q, 48, 0);     // refcount_table_offset = 0
+    putBe32(56, 0);     // refcount_table_clusters = 0
+    putBe64at(q, 4096, 8192);  // L1[0] -> L2 at 8192
+    putBe64at(q, 8192, 20480); // L2[0] -> data cluster at 20480 -> end 24576
+
+    auto pr = parseExtendedFormat("qcow2", q.data(), q.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 24576u); // MUST NOT return q.size() (40000)!
+
+    putBe32(20, 4); // invalid cluster_bits (< 9)
+    EXPECT_FALSE(parseExtendedFormat("qcow2", q.data(), q.size()).valid);
+}
+
+TEST(ContainerStubReplacements, VhdxWalksRegionTableAndRejectsMissingRegi) {
+    // Minimal VHDX: "vhdxfile" @0, Region Table "regi" @192 KiB with 1 BAT region
+    // located at 1 MiB of length 64 KiB -> exact end = 1 MiB + 64 KiB.
+    std::vector<uint8_t> vhdx(1200000, 0);
+    std::memcpy(vhdx.data(), "vhdxfile", 8);
+    constexpr size_t kRegi = 196608;
+    std::memcpy(vhdx.data() + kRegi, "regi", 4);
+    vhdx[kRegi + 8] = 1; // entryCount = 1
+    // BAT GUID at kRegi + 16
+    static const uint8_t kBatGuid[16] = {
+        0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42,
+        0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A, 0x08
+    };
+    std::memcpy(vhdx.data() + kRegi + 16, kBatGuid, 16);
+    putLe64at(vhdx, kRegi + 32, 1048576ull); // fileOffset = 1 MiB
+    // length = 65536 LE at kRegi + 40
+    vhdx[kRegi + 40] = 0x00; vhdx[kRegi + 41] = 0x00; vhdx[kRegi + 42] = 0x01; vhdx[kRegi + 43] = 0x00;
+
+    BoundedReadFn readAt = [&](uint64_t relOff, uint32_t len, uint8_t* out) {
+        if (relOff > vhdx.size() || len > vhdx.size() - relOff) return false;
+        std::memcpy(out, vhdx.data() + relOff, len);
+        return true;
+    };
+    auto pr = parseExtendedFormatStreaming("vhdx", vhdx.data(), 262144u, vhdx.size(), readAt);
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 1048576ull + 65536ull);
+
+    // Corrupt "regi" -> fail closed
+    vhdx[kRegi] = 'X';
+    EXPECT_FALSE(parseExtendedFormatStreaming("vhdx", vhdx.data(), 262144u, vhdx.size(), readAt).valid);
+}
+
+TEST(ContainerStubReplacements, AvroWalksSyncMarkerBlocksAndRejectsJunk) {
+    std::vector<uint8_t> avro = {'O', 'b', 'j', 0x01};
+    // ZigZag helper for small non-negative ints (v << 1)
+    auto putZz = [&](uint64_t v) {
+        uint64_t u = v << 1;
+        while (u >= 0x80) { avro.push_back(static_cast<uint8_t>((u & 0x7F) | 0x80)); u >>= 7; }
+        avro.push_back(static_cast<uint8_t>(u));
+    };
+    auto putStr = [&](const std::string& s) {
+        putZz(s.size());
+        avro.insert(avro.end(), s.begin(), s.end());
+    };
+    putZz(1); // 1 metadata pair
+    putStr("avro.schema");
+    putStr("\"string\"");
+    putZz(0); // end of metadata map
+    static const uint8_t kSync[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    avro.insert(avro.end(), kSync, kSync + 16);
+    // Block 1: 2 objects, 10 bytes + sync marker
+    putZz(2); putZz(10);
+    avro.insert(avro.end(), 10, 0x41);
+    avro.insert(avro.end(), kSync, kSync + 16);
+    // Block 2: 1 object, 6 bytes + sync marker
+    putZz(1); putZz(6);
+    avro.insert(avro.end(), 6, 0x42);
+    avro.insert(avro.end(), kSync, kSync + 16);
+    const size_t exactLen = avro.size();
+    avro.insert(avro.end(), 128, 0x99); // trailing junk
+
+    auto pr = parseExtendedFormat("avro", avro.data(), avro.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, exactLen);
+
+    // Corrupt header without valid blocks must reject
+    std::vector<uint8_t> bad(64, 0xAB);
+    std::memcpy(bad.data(), "Obj\x01", 4);
+    EXPECT_FALSE(parseExtendedFormat("avro", bad.data(), bad.size()).valid);
+}
+
+TEST(ContainerStubReplacements, AsarParsesPickleAndJsonMaxExtent) {
+    const std::string json = R"({"files":{"a.txt":{"size":500,"offset":"100"},"b.bin":{"size":200,"offset":"600"}}})";
+    std::vector<uint8_t> asar;
+    const uint32_t paddedJson = static_cast<uint32_t>((json.size() + 3u) & ~3u);
+    appendLe32(asar, 4);                // dataSize Pickle header
+    appendLe32(asar, paddedJson + 8u);  // headerPickleSize
+    appendLe32(asar, paddedJson + 4u);  // headerPayloadSize
+    appendLe32(asar, static_cast<uint32_t>(json.size()));
+    asar.insert(asar.end(), json.begin(), json.end());
+    while (asar.size() < 8u + paddedJson + 8u) asar.push_back(0);
+    const size_t dataBase = asar.size();
+    const size_t exactLen = dataBase + 800u; // max(100+500, 600+200)
+    asar.resize(exactLen + 256u, 0x77); // trailing junk
+
+    auto pr = parseExtendedFormat("asar", asar.data(), asar.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, exactLen);
+
+    // Corrupt non-JSON payload must fail closed
+    asar[16] = 'X';
+    EXPECT_FALSE(parseExtendedFormat("asar", asar.data(), asar.size()).valid);
+}
+
+TEST(ContainerStubReplacements, JxrWalksT832IfdAndRejectsGarbage) {
+    std::vector<uint8_t> jxr;
+    jxr.insert(jxr.end(), {0x49, 0x49, 0xBC, 0x01});
+    appendLe32(jxr, 8); // IFD at offset 8
+    appendLe16(jxr, 2); // 2 entries
+    // Tag 0xBCC0 (IMAGE_OFFSET) = 64, LONG(4), count 1
+    appendLe16(jxr, 0xBCC0u); appendLe16(jxr, 4); appendLe32(jxr, 1); appendLe32(jxr, 64);
+    // Tag 0xBCC1 (IMAGE_BYTE_COUNT) = 512, LONG(4), count 1
+    appendLe16(jxr, 0xBCC1u); appendLe16(jxr, 4); appendLe32(jxr, 1); appendLe32(jxr, 512);
+    appendLe32(jxr, 0); // next IFD = 0
+    jxr.resize(64 + 512 + 128, 0xAB);
+
+    auto pr = parseProFormat("jxr", jxr.data(), jxr.size());
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, 64u + 512u);
+    EXPECT_EQ(pr.extension, "jxr");
+
+    std::vector<uint8_t> bad(64, 0x55);
+    bad[0] = 0x49; bad[1] = 0x49; bad[2] = 0xBC; bad[3] = 0x01;
+    EXPECT_FALSE(parseProFormat("jxr", bad.data(), bad.size()).valid);
+}
+
+TEST(StreamingParsers, GgufHeaderSizeExceedsOneMiBPrefix) {
+    std::vector<uint8_t> gguf;
+    auto le64 = [&](uint64_t x) {
+        for (int i = 0; i < 8; ++i) gguf.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFF));
+    };
+    gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
+    appendLe32(gguf, 3); // v3
+    le64(1); // 1 tensor
+    le64(0); // 0 KV
+    const std::string tn = "t0";
+    le64(tn.size()); gguf.insert(gguf.end(), tn.begin(), tn.end());
+    appendLe32(gguf, 1);      // 1D
+    le64(524288ull);          // 524,288 F32 elems = 2,097,152 bytes
+    appendLe32(gguf, 0);      // GGML_TYPE_F32
+    le64(0);                  // offset 0
+    while ((gguf.size() & 31u) != 0) gguf.push_back(0);
+    const uint64_t exactLen = gguf.size() + 524288ull * 4ull;
+    gguf.resize(static_cast<size_t>(exactLen) + 4096u, 0x22);
+
+    BoundedReadFn readAt = [&](uint64_t relOff, uint32_t len, uint8_t* out) {
+        if (relOff > gguf.size() || len > gguf.size() - relOff) return false;
+        std::memcpy(out, gguf.data() + relOff, len);
+        return true;
+    };
+    // Only pass a 4 KiB prefix -> streaming parser must verify tail & return exact >2 MiB size.
+    auto pr = parseProFormatStreaming("gguf", gguf.data(), 4096u, gguf.size(), readAt);
+    ASSERT_TRUE(pr.valid);
+    EXPECT_EQ(pr.size, exactLen);
+    EXPECT_GT(pr.size, 2u * 1024u * 1024u);
+}

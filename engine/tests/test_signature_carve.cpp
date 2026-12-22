@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -791,4 +792,420 @@ TEST(ExtendedParsers, PhaseJProFormatExactBoundsAndFailClosed) {
                             "lzo", "arj", "idx", "amr", "fsb", "e57", "las", "usdc"}) {
         EXPECT_FALSE(carver::parseExtendedFormat(ext, junk.data(), junk.size()).valid) << ext;
     }
+}
+
+namespace {
+
+std::vector<uint8_t> buildUstarArchive(const char* name, size_t payloadBytes) {
+    const size_t padded = ((payloadBytes + 511u) / 512u) * 512u;
+    std::vector<uint8_t> tar(512u + padded + 1024u, 0);
+    std::memcpy(tar.data(), name, std::strlen(name));
+    std::memcpy(tar.data() + 100, "0000644\0", 8);
+    std::memcpy(tar.data() + 108, "0000000\0", 8);
+    std::memcpy(tar.data() + 116, "0000000\0", 8);
+    char szBuf[16]{};
+    std::snprintf(szBuf, sizeof(szBuf), "%011llo", static_cast<unsigned long long>(payloadBytes));
+    std::memcpy(tar.data() + 124, szBuf, 11);
+    std::memcpy(tar.data() + 136, "00000000000\0", 12);
+    std::memset(tar.data() + 148, ' ', 8);
+    tar[156] = '0';
+    std::memcpy(tar.data() + 257, "ustar\0" "00", 8);
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 512; ++i) sum += tar[i];
+    char chkBuf[16]{};
+    std::snprintf(chkBuf, sizeof(chkBuf), "%06o", static_cast<unsigned>(sum));
+    std::memcpy(tar.data() + 148, chkBuf, 6);
+    tar[154] = '\0';
+    tar[155] = ' ';
+    for (size_t i = 0; i < payloadBytes; ++i) {
+        tar[512 + i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    return tar;
+}
+
+std::vector<uint8_t> buildValidKdbx4(size_t blockPayloadBytes) {
+    std::vector<uint8_t> b;
+    auto le16 = [&](uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto le32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    // Official KeePass 2.x KDBX magic: 03 D9 A2 9A 67 FB 4B B5
+    le32(0x9AA2D903u);
+    le32(0xB54BFB67u);
+    le16(0); // minor version
+    le16(4); // major version 4 (KDBX 4.0)
+    // Field 2: CipherID (16-byte AES-256 UUID)
+    b.push_back(2); le32(16);
+    static const uint8_t kAesUuid[16] = {
+        0x31,0xC1,0xF2,0xE6,0xBF,0x71,0x43,0x50,0xBE,0x58,0x05,0x21,0x6A,0xFC,0x5A,0xFF
+    };
+    b.insert(b.end(), kAesUuid, kAesUuid + 16);
+    // Field 4: MasterSeed (32 bytes)
+    b.push_back(4); le32(32);
+    b.insert(b.end(), 32, 0x5A);
+    // Field 0: EndOfHeader (4 bytes)
+    b.push_back(0); le32(4);
+    b.insert(b.end(), {'\r', '\n', '\r', '\n'});
+    // Header SHA-256 (32B) + Header HMAC-SHA256 (32B)
+    b.insert(b.end(), 64, 0x22);
+    // Payload HMAC block 0
+    b.insert(b.end(), 32, 0x33); // HMAC
+    le32(static_cast<uint32_t>(blockPayloadBytes));
+    b.insert(b.end(), blockPayloadBytes, 0x44);
+    // Terminal empty HMAC block (blockSize == 0)
+    b.insert(b.end(), 32, 0x55);
+    le32(0);
+    return b;
+}
+
+std::vector<uint8_t> buildValidGguf(uint64_t f32Elems) {
+    std::vector<uint8_t> b;
+    auto le32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    auto le64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    b.insert(b.end(), {'G', 'G', 'U', 'F'});
+    le32(3); // GGUF v3
+    le64(1); // 1 tensor
+    le64(1); // 1 KV entry
+    // KV 0: "general.architecture" = "llama"
+    const std::string k = "general.architecture";
+    const std::string v = "llama";
+    le64(k.size()); b.insert(b.end(), k.begin(), k.end());
+    le32(8); // STRING
+    le64(v.size()); b.insert(b.end(), v.begin(), v.end());
+    // Tensor 0: "w.weight", 1D [f32Elems], F32 (type 0), offset 0
+    const std::string tn = "w.weight";
+    le64(tn.size()); b.insert(b.end(), tn.begin(), tn.end());
+    le32(1); // ndims = 1
+    le64(f32Elems);
+    le32(0); // GGML_TYPE_F32 (4 bytes/elem)
+    le64(0); // offset 0 in tensor data section
+    while ((b.size() & 31u) != 0) b.push_back(0); // align to 32 bytes
+    const size_t dataStart = b.size();
+    b.resize(dataStart + static_cast<size_t>(f32Elems * 4ull), 0x3F);
+    return b;
+}
+
+class CountingVirtualVolume final : public VirtualVolume {
+public:
+    explicit CountingVirtualVolume(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    std::vector<uint8_t> read(size_t offset, size_t length) const override {
+        ++readCalls;
+        totalBytesRead += length;
+        if (offset >= data_.size()) return {};
+        const size_t avail = std::min<size_t>(length, data_.size() - offset);
+        return std::vector<uint8_t>(data_.begin() + offset, data_.begin() + offset + avail);
+    }
+    uint64_t capacity() const override { return data_.size(); }
+    std::string resumeKey() const override { return "counting_test_vol"; }
+
+    mutable std::atomic<uint64_t> readCalls{0};
+    mutable std::atomic<uint64_t> totalBytesRead{0};
+
+private:
+    std::vector<uint8_t> data_;
+};
+
+} // namespace
+
+// Wave 4 Track A: Streaming refinement abolishes the 1 MiB probe guillotine.
+// Verify >1 MiB .tar, .gz, .ts, and .gguf files carve end-to-end with their
+// exact >1 MiB byte sizes.
+TEST(SignatureCarve, StreamingCarveExceedsOneMiBForTarGzTsAndGguf) {
+    const auto resources = std::filesystem::path(__FILE__).parent_path()
+                               .parent_path().parent_path() / "resources";
+    struct ResourceReset {
+        ~ResourceReset() { CarvingEngine::setResourceSignatureDir(""); }
+    } reset;
+    ASSERT_GT(CarvingEngine::setResourceSignatureDir(pathToUtf8(resources)), 0);
+
+    // 1. 2.5 MiB POSIX USTAR .tar placed at exact offset 0 (magic @257)
+    {
+        const auto tar = buildUstarArchive("payload.bin", 2600000u);
+        ASSERT_GT(tar.size(), 2500000u);
+        std::vector<uint8_t> disk(4u * 1024u * 1024u, 0xCC);
+        std::memcpy(disk.data(), tar.data(), tar.size());
+
+        DiskReader reader;
+        reader.attachMemoryVolume(std::move(disk));
+        CarvingEngine carver;
+        ASSERT_TRUE(carver.loadSignatures(""));
+        std::vector<FileRecord> hits;
+        std::atomic<bool> running{true};
+        ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+            if (fr.id != -1 && fr.extension == "tar") hits.push_back(fr);
+        }, &running));
+        ASSERT_EQ(hits.size(), 1u);
+        EXPECT_EQ(hits[0].startSector, 0u);
+        EXPECT_EQ(hits[0].startByteOffset, 0u);
+        EXPECT_EQ(hits[0].sizeBytes, tar.size());
+    }
+
+    // 2. >2 MiB GZIP (incompressible deterministic PRNG payload -> >2 MiB stream)
+    {
+        std::vector<uint8_t> raw(2200000u);
+        uint64_t rng = 0x9E3779B97F4A7C15ull;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            raw[i] = static_cast<uint8_t>((rng * 0x2545F4914F6CDD1Dull) >> 56);
+        }
+        std::vector<uint8_t> gz(raw.size() + 65536u, 0);
+        z_stream zs{};
+        ASSERT_EQ(deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY), Z_OK);
+        zs.next_in = raw.data();
+        zs.avail_in = static_cast<uInt>(raw.size());
+        zs.next_out = gz.data();
+        zs.avail_out = static_cast<uInt>(gz.size());
+        ASSERT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+        const uint64_t exactGz = zs.total_out;
+        deflateEnd(&zs);
+        ASSERT_GT(exactGz, 2u * 1024u * 1024u);
+        gz.resize(static_cast<size_t>(exactGz));
+
+        std::vector<uint8_t> disk(4u * 1024u * 1024u, 0x55);
+        constexpr size_t kOff = 4096;
+        std::memcpy(disk.data() + kOff, gz.data(), gz.size());
+
+        DiskReader reader;
+        reader.attachMemoryVolume(std::move(disk));
+        CarvingEngine carver;
+        ASSERT_TRUE(carver.loadSignatures(""));
+        std::vector<FileRecord> hits;
+        std::atomic<bool> running{true};
+        ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+            if (fr.id != -1 && fr.extension == "gz") hits.push_back(fr);
+        }, &running));
+        ASSERT_EQ(hits.size(), 1u);
+        EXPECT_EQ(hits[0].startSector, kOff / 512u);
+        EXPECT_EQ(hits[0].sizeBytes, exactGz);
+    }
+
+    // 3. >2 MiB MPEG-TS (11,200 consecutive 188-byte packets = 2,105,600 bytes)
+    {
+        constexpr size_t kPackets = 11200u;
+        constexpr size_t kTsBytes = kPackets * 188u;
+        ASSERT_GT(kTsBytes, 2u * 1024u * 1024u);
+        std::vector<uint8_t> disk(4u * 1024u * 1024u, 0xAA);
+        constexpr size_t kOff = 8192;
+        for (size_t p = 0; p < kPackets; ++p) {
+            uint8_t* pkt = disk.data() + kOff + p * 188u;
+            std::memset(pkt, 0x11, 188);
+            pkt[0] = 0x47;
+            pkt[1] = (p == 0) ? 0x40 : 0x00;
+            pkt[2] = (p == 0) ? 0x00 : 0x10;
+            pkt[3] = static_cast<uint8_t>(0x10u | (p & 0x0Fu));
+        }
+
+        DiskReader reader;
+        reader.attachMemoryVolume(std::move(disk));
+        CarvingEngine carver;
+        ASSERT_TRUE(carver.loadSignatures(""));
+        std::vector<FileRecord> hits;
+        std::atomic<bool> running{true};
+        ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+            if (fr.id != -1 && fr.extension == "ts") hits.push_back(fr);
+        }, &running));
+        ASSERT_GE(hits.size(), 1u);
+        EXPECT_EQ(hits[0].startSector, kOff / 512u);
+        EXPECT_EQ(hits[0].sizeBytes, kTsBytes);
+    }
+
+    // 4. >2 MiB GGUF v3 header-declared-size file (524,288 F32 elems = 2 MiB tensor)
+    {
+        const auto gguf = buildValidGguf(524288ull);
+        ASSERT_GT(gguf.size(), 2u * 1024u * 1024u);
+        std::vector<uint8_t> disk(4u * 1024u * 1024u, 0);
+        constexpr size_t kOff = 4096;
+        std::memcpy(disk.data() + kOff, gguf.data(), gguf.size());
+
+        DiskReader reader;
+        reader.attachMemoryVolume(std::move(disk));
+        CarvingEngine carver;
+        ASSERT_TRUE(carver.loadSignatures(""));
+        std::vector<FileRecord> hits;
+        std::atomic<bool> running{true};
+        ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+            if (fr.id != -1 && fr.extension == "gguf") hits.push_back(fr);
+        }, &running));
+        ASSERT_EQ(hits.size(), 1u);
+        EXPECT_EQ(hits[0].startSector, kOff / 512u);
+        EXPECT_EQ(hits[0].sizeBytes, gguf.size());
+    }
+}
+
+// Nested-brace RTF must carve the complete document (not truncate at the first
+// inner '}' in {\fonttbl{...}}), while honoring escaped \{ \} and \\ sequences.
+TEST(SignatureCarve, NestedBraceRtfCarvesCompleteDocument) {
+    const std::string rtf =
+        "{\\rtf1\\ansi\\deff0"
+        "{\\fonttbl{\\f0\\fswiss Helvetica;}{\\f1\\fmodern Courier;}}"
+        "{\\colortbl;\\red0\\green0\\blue0;}"
+        "\\pard Escaped \\{braces\\} and \\\\backslash\\\\ then real body text.\\par"
+        "}";
+    std::vector<uint8_t> disk(64 * 1024, 0);
+    constexpr size_t kOff = 4096;
+    std::memcpy(disk.data() + kOff, rtf.data(), rtf.size());
+    const char* trailing = "TRAILING_JUNK_NOT_PART_OF_RTF}";
+    std::memcpy(disk.data() + kOff + rtf.size(), trailing, std::strlen(trailing));
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "rtf") hits.push_back(fr);
+    }, &running));
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, kOff / 512u);
+    EXPECT_EQ(hits[0].sizeBytes, rtf.size());
+}
+
+// Real KeePass KDBX 4.0 (03 D9 A2 9A 67 FB 4B B5) carves with exact HMAC stream size.
+TEST(SignatureCarve, RealKeepassKdbxCarvesExactSize) {
+    const auto kdbx = buildValidKdbx4(1024);
+    std::vector<uint8_t> disk(64 * 1024, 0);
+    constexpr size_t kOff = 8192;
+    std::memcpy(disk.data() + kOff, kdbx.data(), kdbx.size());
+    std::memset(disk.data() + kOff + kdbx.size(), 0xCC, 2048);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "kdbx") hits.push_back(fr);
+    }, &running));
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, kOff / 512u);
+    EXPECT_EQ(hits[0].sizeBytes, kdbx.size());
+}
+
+// ESE EDB magic 0x89ABCDEF sits at file offset 4 (behind 4B checksum):
+// carving an EDB placed at byte 0 must back-calculate startOffset = 0.
+TEST(SignatureCarve, EdbOffsetMagicCarvesAtExactStartZero) {
+    constexpr uint32_t kPageSz = 8192;
+    constexpr uint32_t kPages = 4;
+    std::vector<uint8_t> disk(128 * 1024, 0);
+    auto putLe32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) disk[at + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+    };
+    // Page 0 (primary header) + Page 1 (shadow header)
+    putLe32(4, 0x89ABCDEFu);
+    putLe32(236, kPageSz);
+    putLe32(kPageSz + 4, 0x89ABCDEFu);
+    putLe32(kPageSz + 236, kPageSz);
+    // Data pages 2 and 3 (non-zero flags/dbtime)
+    putLe32(2u * kPageSz + 8, 1);
+    putLe32(2u * kPageSz + 36, 0x00000002u);
+    putLe32(3u * kPageSz + 8, 2);
+    putLe32(3u * kPageSz + 36, 0x00000002u);
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(disk));
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    std::vector<FileRecord> hits;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "edb") hits.push_back(fr);
+    }, &running));
+
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].startSector, 0u);
+    EXPECT_EQ(hits[0].startByteOffset, 0u);
+    EXPECT_EQ(hits[0].sizeBytes, static_cast<uint64_t>(kPageSz) * kPages);
+}
+
+// High-entropy buffer stuffed with hundreds of fake "BM" hits must cause ZERO
+// redundant 1 MiB disk reads (eliminating the 15.5x I/O amplification bug).
+TEST(SignatureCarve, HighEntropyBmBufferZeroExtraDiskReads) {
+    constexpr size_t kDiskSize = 4u * 1024u * 1024u; // 1 sequential 4 MiB chunk
+    std::vector<uint8_t> buf(kDiskSize);
+    uint64_t rng = 0xD1B54A32D192ED03ull;
+    for (size_t i = 0; i < kDiskSize; ++i) {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        uint8_t b = static_cast<uint8_t>((rng * 0x2545F4914F6CDD1Dull) >> 56);
+        // Keep away from accidental footer-matched magics while remaining high-entropy.
+        if (b == 0xFF || b == 0x89 || b == 0x25 || b == 0x50) b ^= 0x55;
+        buf[i] = b;
+    }
+    // Inject 256 fake "BM" signatures with garbage headers across the 4 MiB buffer.
+    for (size_t k = 0; k < 256; ++k) {
+        const size_t pos = 1024u + k * 15000u;
+        buf[pos] = 'B';
+        buf[pos + 1] = 'M';
+        buf[pos + 14] = 0xDE; // invalid DIB header size
+    }
+
+    auto vol = std::make_shared<CountingVirtualVolume>(std::move(buf));
+    DiskReader reader;
+    reader.setRaidBackend(vol);
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+
+    int bmpHits = 0;
+    std::atomic<bool> running{true};
+    ASSERT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+        if (fr.id != -1 && fr.extension == "bmp") ++bmpHits;
+    }, &running));
+
+    EXPECT_EQ(bmpHits, 0);
+    // Exact 1.0x sequential scan: ZERO extra 1 MiB probe reads!
+    EXPECT_EQ(vol->totalBytesRead.load(), static_cast<uint64_t>(kDiskSize));
+    EXPECT_EQ(vol->readCalls.load(), 1u);
+}
+
+// Hostile signature overlays exceeding safety caps (>64B pattern or >2048 sigs)
+// must be rejected so they cannot blow up the AC DFA.
+TEST(SignatureCarve, HostileOverlayExceedingSafetyCapsIsRejected) {
+    const auto dir = bytebackTestTemp("bb_hostile_overlay");
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path d;
+        ~Cleanup() {
+            CarvingEngine::setSignatureOverlay("");
+            std::error_code ec;
+            std::filesystem::remove_all(d, ec);
+        }
+    } cleanup{dir};
+
+    // 1. Pattern > 64 bytes (130 hex chars = 65 bytes)
+    const auto longPat = dir / "long_pattern.json";
+    {
+        std::ofstream f(longPat, std::ios::binary);
+        f << R"([{"format":"Too Long","extension":".bad","category":"Misc","header":")"
+          << std::string(130, 'a') << R"(","footer":"","max_size":4096}])";
+    }
+    EXPECT_FALSE(CarvingEngine::setSignatureOverlay(pathToUtf8(longPat)));
+
+    // 2. More than 2048 signatures (2049 entries)
+    const auto tooMany = dir / "too_many.json";
+    {
+        std::ofstream f(tooMany, std::ios::binary);
+        f << "[";
+        for (int i = 0; i < 2049; ++i) {
+            if (i > 0) f << ",";
+            char hex[16]{};
+            std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(0xA0000000u + i));
+            f << R"({"format":"S)" << i << R"(","extension":".s","category":"Misc","header":")"
+              << hex << R"(","footer":"","max_size":4096})";
+        }
+        f << "]";
+    }
+    EXPECT_FALSE(CarvingEngine::setSignatureOverlay(pathToUtf8(tooMany)));
 }

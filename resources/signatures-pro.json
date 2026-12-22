@@ -1,2834 +1,2822 @@
-﻿[
-    {
-        "format":  "Adobe DNG RAW",
-        "extension":  ".dng",
-        "category":  "Image",
-        "header":  "49492a00",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Nikon NEF RAW",
-        "extension":  ".nef",
-        "category":  "Image",
-        "header":  "4d4d002a",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Nikon NRW RAW",
-        "extension":  ".nrw",
-        "category":  "Image",
-        "header":  "49492a000800",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Sony ARW RAW",
-        "extension":  ".arw",
-        "category":  "Image",
-        "header":  "49492a0008000000",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Sony SRF RAW",
-        "extension":  ".srf",
-        "category":  "Image",
-        "header":  "4d4d002a00000008",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Leica RWL RAW",
-        "extension":  ".rwl",
-        "category":  "Image",
-        "header":  "49495500",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Capture One EIP",
-        "extension":  ".eip",
-        "category":  "Image",
-        "header":  "504b0304",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Apple QuickTake QTK",
-        "extension":  ".qtk",
-        "category":  "Image",
-        "header":  "716b746b",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "JPEG XR Image",
-        "extension":  ".jxr",
-        "category":  "Image",
-        "header":  "4949bc01",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Better Portable Graphics BPG",
-        "extension":  ".bpg",
-        "category":  "Image",
-        "header":  "425047fb",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Free Lossless Image FLIF",
-        "extension":  ".flif",
-        "category":  "Image",
-        "header":  "464c4946",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "MNG Animation",
-        "extension":  ".mng",
-        "category":  "Image",
-        "header":  "8a4d4e470d0a1a0a",
-        "footer":  "4d454e44",
-        "max_size":  268435456
-    },
-    {
-        "format":  "JNG Image",
-        "extension":  ".jng",
-        "category":  "Image",
-        "header":  "8b4a4e470d0a1a0a",
-        "footer":  "49454e44",
-        "max_size":  134217728
-    },
-    {
-        "format":  "APNG Animated PNG",
-        "extension":  ".apng",
-        "category":  "Image",
-        "header":  "89504e470d0a1a0a",
-        "footer":  "49454e44ae426082",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Enhanced Metafile EMF",
-        "extension":  ".emf",
-        "category":  "Image",
-        "header":  "010000006c000000",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Compressed EMF EMZ",
-        "extension":  ".emz",
-        "category":  "Image",
-        "header":  "1f8b0800",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Computer Graphics Metafile CGM",
-        "extension":  ".cgm",
-        "category":  "Image",
-        "header":  "00204245474d46",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "HPGL Plotter PLT",
-        "extension":  ".plt",
-        "category":  "Image",
-        "header":  "494e3b5350",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "HPGL Vector",
-        "extension":  ".hpgl",
-        "category":  "Image",
-        "header":  "1b252d313233343558",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "GIMP XCF Image",
-        "extension":  ".xcf",
-        "category":  "Image",
-        "header":  "67696d702078636620",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Photoshop Brush ABR",
-        "extension":  ".abr",
-        "category":  "Image",
-        "header":  "000600023842494d",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Photoshop Style ASL",
-        "extension":  ".asl",
-        "category":  "Image",
-        "header":  "00023842534c",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Photoshop Custom Shape CSH",
-        "extension":  ".csh",
-        "category":  "Image",
-        "header":  "6375736800000002",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Photoshop Gradient GRD",
-        "extension":  ".grd",
-        "category":  "Image",
-        "header":  "38424752",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Photoshop Pattern PAT",
-        "extension":  ".pat",
-        "category":  "Image",
-        "header":  "38425054",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Photoshop Swatch ACO",
-        "extension":  ".aco",
-        "category":  "Image",
-        "header":  "00010001",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Adobe Swatch Exchange ASE",
-        "extension":  ".ase",
-        "category":  "Image",
-        "header":  "4153454600010000",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "CorelDRAW CDR",
-        "extension":  ".cdr",
-        "category":  "Image",
-        "header":  "52494646",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Corel Photo-Paint CPT",
-        "extension":  ".cpt",
-        "category":  "Image",
-        "header":  "4350543746494c45",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Affinity Photo",
-        "extension":  ".afphoto",
-        "category":  "Image",
-        "header":  "00ff4b410b000000",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Clip Studio Paint CLIP",
-        "extension":  ".clip",
-        "category":  "Image",
-        "header":  "4353464348554e4b",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "PaintTool SAI",
-        "extension":  ".sai",
-        "category":  "Image",
-        "header":  "5341492d",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "PaintTool SAI2",
-        "extension":  ".sai2",
-        "category":  "Image",
-        "header":  "53414932",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Figma Local FIG",
-        "extension":  ".fig",
-        "category":  "Image",
-        "header":  "6669672d6b697769",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Truevision TGA",
-        "extension":  ".tga",
-        "category":  "Image",
-        "header":  "0000020000000000",
-        "footer":  "54525545564953494f4e2d5846494c452e00",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Radiance HDR",
-        "extension":  ".hdr",
-        "category":  "Image",
-        "header":  "233f52414449414e43450a",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Silicon Graphics SGI",
-        "extension":  ".sgi",
-        "category":  "Image",
-        "header":  "01da01010003",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "SGI RGB Image",
-        "extension":  ".rgb",
-        "category":  "Image",
-        "header":  "01da00010003",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Sun Raster RAS",
-        "extension":  ".ras",
-        "category":  "Image",
-        "header":  "59a66a95",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Portable Bitmap PBM",
-        "extension":  ".pbm",
-        "category":  "Image",
-        "header":  "50340a23",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Portable Graymap PGM",
-        "extension":  ".pgm",
-        "category":  "Image",
-        "header":  "50350a23",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Portable Pixmap PPM",
-        "extension":  ".ppm",
-        "category":  "Image",
-        "header":  "50360a23",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Portable Arbitrary Map PAM",
-        "extension":  ".pam",
-        "category":  "Image",
-        "header":  "50370a5749445448",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Portable FloatMap PFM",
-        "extension":  ".pfm",
-        "category":  "Image",
-        "header":  "50460a31",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "NASA FITS Image",
-        "extension":  ".fits",
-        "category":  "Image",
-        "header":  "53494d504c4520203d",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "FlashPix FPX",
-        "extension":  ".fpx",
-        "category":  "Image",
-        "header":  "d0cf11e0a1b11ae1",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Kodak Photo CD PCD",
-        "extension":  ".pcd",
-        "category":  "Image",
-        "header":  "5043445f495049",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Kodak Cineon CIN",
-        "extension":  ".cin",
-        "category":  "Image",
-        "header":  "802a5fd7",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "ASTC Texture",
-        "extension":  ".astc",
-        "category":  "Image",
-        "header":  "13aba15c",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "ETC PKM Texture",
-        "extension":  ".pkm",
-        "category":  "Image",
-        "header":  "504b4d20",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "PowerVR Texture PVR",
-        "extension":  ".pvr",
-        "category":  "Image",
-        "header":  "50565203",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "HEIF Image Sequence",
-        "extension":  ".heifs",
-        "category":  "Image",
-        "header":  "00000018667479706d736631",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "HEIC Image Sequence",
-        "extension":  ".heics",
-        "category":  "Image",
-        "header":  "000000186674797068657663",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "AVCI Image",
-        "extension":  ".avci",
-        "category":  "Image",
-        "header":  "000000186674797061766369",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "AVCS Sequence",
-        "extension":  ".avcs",
-        "category":  "Image",
-        "header":  "000000186674797061766373",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "JPEG 2000 Codestream J2K",
-        "extension":  ".j2k",
-        "category":  "Image",
-        "header":  "ff4fff51",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "JPEG 2000 JPM",
-        "extension":  ".jpm",
-        "category":  "Image",
-        "header":  "0000000c6a5020200d0a870a",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Apple Audiobook M4B",
-        "extension":  ".m4b",
-        "category":  "Audio",
-        "header":  "00000020667479704d344220",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Apple Protected M4P",
-        "extension":  ".m4p",
-        "category":  "Audio",
-        "header":  "00000020667479704d345020",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "iPhone Ringtone M4R",
-        "extension":  ".m4r",
-        "category":  "Audio",
-        "header":  "00000020667479704d344120",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "3GPP2 Video 3G2",
-        "extension":  ".3g2",
-        "category":  "Video",
-        "header":  "000000186674797033673261",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "3GPP2 Video 3GP2",
-        "extension":  ".3gp2",
-        "category":  "Video",
-        "header":  "000000186674797033673262",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Flash Audio F4A",
-        "extension":  ".f4a",
-        "category":  "Audio",
-        "header":  "000000186674797066346120",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Flash Audiobook F4B",
-        "extension":  ".f4b",
-        "category":  "Audio",
-        "header":  "000000186674797066346220",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Flash Protected F4P",
-        "extension":  ".f4p",
-        "category":  "Video",
-        "header":  "000000186674797066347020",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Sony Mobile MQV",
-        "extension":  ".mqv",
-        "category":  "Video",
-        "header":  "00000018667479706d717420",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Smooth Streaming ISMV",
-        "extension":  ".ismv",
-        "category":  "Video",
-        "header":  "000000186674797069736f6d",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "MPEG-4 Raw MP4V",
-        "extension":  ".mp4v",
-        "category":  "Video",
-        "header":  "000001b0",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Mobile Video K3G",
-        "extension":  ".k3g",
-        "category":  "Video",
-        "header":  "00000018667479706b646469",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "SK Telecom SKM",
-        "extension":  ".skm",
-        "category":  "Video",
-        "header":  "0000001866747970736b6d32",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Insta360 Video INSV",
-        "extension":  ".insv",
-        "category":  "Video",
-        "header":  "00000018667479706d703432",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "GoPro Low-Res LRV",
-        "extension":  ".lrv",
-        "category":  "Video",
-        "header":  "00000018667479706d703431",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "DJI Low-Res LRF",
-        "extension":  ".lrf",
-        "category":  "Video",
-        "header":  "0000001c667479706d703432",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Canon Cinema RAW CRM",
-        "extension":  ".crm",
-        "category":  "Video",
-        "header":  "000000186674797063727820",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "ARRI Alexa ARI",
-        "extension":  ".ari",
-        "category":  "Video",
-        "header":  "41525249",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Bink Video BIK",
-        "extension":  ".bik",
-        "category":  "Video",
-        "header":  "42494b69",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Bink 2 Video BK2",
-        "extension":  ".bk2",
-        "category":  "Video",
-        "header":  "4b423269",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Smacker Video SMK",
-        "extension":  ".smk",
-        "category":  "Video",
-        "header":  "534d4b32",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "id RoQ Video",
-        "extension":  ".roq",
-        "category":  "Video",
-        "header":  "8410ffffffff1e00",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Indeo/VP8/AV1 IVF",
-        "extension":  ".ivf",
-        "category":  "Video",
-        "header":  "444b49460000",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "YUV4MPEG2 Y4M",
-        "extension":  ".y4m",
-        "category":  "Video",
-        "header":  "595556344d5045473220",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "NUT Multimedia Container",
-        "extension":  ".nut",
-        "category":  "Video",
-        "header":  "6e75742f6d756c74696d65646961",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "MPEG-2 Elementary M2V",
-        "extension":  ".m2v",
-        "category":  "Video",
-        "header":  "000001b3",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "H.264 Annex-B Stream",
-        "extension":  ".h264",
-        "category":  "Video",
-        "header":  "0000000167",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "H.265 HEVC Annex-B",
-        "extension":  ".h265",
-        "category":  "Video",
-        "header":  "000000014001",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "HEVC Elementary Stream",
-        "extension":  ".hevc",
-        "category":  "Video",
-        "header":  "0000000140010c",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "DVD VOB Video",
-        "extension":  ".vob",
-        "category":  "Video",
-        "header":  "000001ba",
-        "footer":  "000001b9",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Blu-ray AVCHD M2TS",
-        "extension":  ".m2ts",
-        "category":  "Video",
-        "header":  "000000004740",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "HDV Transport M2T",
-        "extension":  ".m2t",
-        "category":  "Video",
-        "header":  "47400010",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Windows Recorded TV WTV",
-        "extension":  ".wtv",
-        "category":  "Video",
-        "header":  "b7d800203749da11a64e0007e95eed8d",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Microsoft DVR-MS",
-        "extension":  ".dvr-ms",
-        "category":  "Video",
-        "header":  "3026b2758e66cf11a6d900aa0062ce6c",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Ogg Video OGV",
-        "extension":  ".ogv",
-        "category":  "Video",
-        "header":  "4f6767530002",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Matroska Audio MKA",
-        "extension":  ".mka",
-        "category":  "Audio",
-        "header":  "1a45dfa3",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "RealMedia Variable RMVB",
-        "extension":  ".rmvb",
-        "category":  "Video",
-        "header":  "2e524d46",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "RealAudio RA",
-        "extension":  ".ra",
-        "category":  "Audio",
-        "header":  "2e7261fd",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Dolby Digital AC3",
-        "extension":  ".ac3",
-        "category":  "Audio",
-        "header":  "0b7700001440",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Dolby Digital Plus EAC3",
-        "extension":  ".eac3",
-        "category":  "Audio",
-        "header":  "0b7700008040",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Meridian Lossless MLP",
-        "extension":  ".mlp",
-        "category":  "Audio",
-        "header":  "f8726fbb",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Dolby TrueHD THD",
-        "extension":  ".thd",
-        "category":  "Audio",
-        "header":  "f8726fba",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "AMR Narrowband Audio",
-        "extension":  ".amr",
-        "category":  "Audio",
-        "header":  "2321414d520a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "AMR Wideband AWB",
-        "extension":  ".awb",
-        "category":  "Audio",
-        "header":  "2321414d522d57420a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Creative Voice VOC",
-        "extension":  ".voc",
-        "category":  "Audio",
-        "header":  "437265617469766520566f6963652046696c651a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "NeXT/Sun Audio SND",
-        "extension":  ".snd",
-        "category":  "Audio",
-        "header":  "2e736e64",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "NIST SPHERE Audio",
-        "extension":  ".nist",
-        "category":  "Audio",
-        "header":  "4e4953545f31410a",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "IRCAM Soundfile",
-        "extension":  ".ircam",
-        "category":  "Audio",
-        "header":  "64a30100",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Ensoniq PARIS PAF",
-        "extension":  ".paf",
-        "category":  "Audio",
-        "header":  "20706166",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Amiga 8SVX Audio",
-        "extension":  ".8svx",
-        "category":  "Audio",
-        "header":  "464f524d",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Kontakt Instrument NKI",
-        "extension":  ".nki",
-        "category":  "Audio",
-        "header":  "2f5c204e4920",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Logic EXS24 Sampler",
-        "extension":  ".exs",
-        "category":  "Audio",
-        "header":  "0101000054424f4a",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Propellerhead REX2 Loop",
-        "extension":  ".rx2",
-        "category":  "Audio",
-        "header":  "43415420",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "FastTracker II XM",
-        "extension":  ".xm",
-        "category":  "Audio",
-        "header":  "457874656e646564204d6f64756c653a20",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "ScreamTracker 3 S3M",
-        "extension":  ".s3m",
-        "category":  "Audio",
-        "header":  "5343524d",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "ProTracker Module MOD",
-        "extension":  ".mod",
-        "category":  "Audio",
-        "header":  "4d2e4b2e",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "MultiTracker MTM",
-        "extension":  ".mtm",
-        "category":  "Audio",
-        "header":  "4d544d10",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Unreal Music UMX",
-        "extension":  ".umx",
-        "category":  "Audio",
-        "header":  "c1832a9e",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "PlayStation Sound PSF",
-        "extension":  ".psf",
-        "category":  "Audio",
-        "header":  "50534601",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "NES Sound Format NSF",
-        "extension":  ".nsf",
-        "category":  "Audio",
-        "header":  "4e45534d1a01",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Game Boy Sound GBS",
-        "extension":  ".gbs",
-        "category":  "Audio",
-        "header":  "47425301",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "PC Engine Sound HES",
-        "extension":  ".hes",
-        "category":  "Audio",
-        "header":  "4845534d",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "MSX Sound KSS",
-        "extension":  ".kss",
-        "category":  "Audio",
-        "header":  "4b534343",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Atari 8-bit SAP",
-        "extension":  ".sap",
-        "category":  "Audio",
-        "header":  "5341500d0a",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "ZX Spectrum AY",
-        "extension":  ".ay",
-        "category":  "Audio",
-        "header":  "5a584159454d554c",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Sega Genesis GYM",
-        "extension":  ".gym",
-        "category":  "Audio",
-        "header":  "47594d58",
-        "footer":  "",
-        "max_size":  33554432
-    },
-    {
-        "format":  "CRI ADX Audio",
-        "extension":  ".adx",
-        "category":  "Audio",
-        "header":  "80000024031204",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "CRI AHX Voice",
-        "extension":  ".ahx",
-        "category":  "Audio",
-        "header":  "80000024100001",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "CRI HCA Audio",
-        "extension":  ".hca",
-        "category":  "Audio",
-        "header":  "48434100",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "FMOD Sound Bank FSB",
-        "extension":  ".fsb",
-        "category":  "Audio",
-        "header":  "46534235",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Wwise SoundBank BNK",
-        "extension":  ".bnk",
-        "category":  "Audio",
-        "header":  "424b4844",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Wwise Package PCK",
-        "extension":  ".pck",
-        "category":  "Audio",
-        "header":  "414b504b",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "After Effects Project",
-        "extension":  ".aep",
-        "category":  "Document",
-        "header":  "52494658",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "FL Studio Mobile FLM",
-        "extension":  ".flm",
-        "category":  "Document",
-        "header":  "464c4d42",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "REAPER Project RPP",
-        "extension":  ".rpp",
-        "category":  "Document",
-        "header":  "3c5245415045525f50524f4a454354",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "AutoCAD DXF ASCII",
-        "extension":  ".dxf",
-        "category":  "Document",
-        "header":  "300d0a53454354494f4e",
-        "footer":  "454f46",
-        "max_size":  268435456
-    },
-    {
-        "format":  "IGES 3D CAD",
-        "extension":  ".iges",
-        "category":  "Document",
-        "header":  "20202020202020202020",
-        "footer":  "5320202020202031",
-        "max_size":  268435456
-    },
-    {
-        "format":  "STEP ISO-10303 CAD",
-        "extension":  ".step",
-        "category":  "Document",
-        "header":  "49534f2d31303330332d32313b",
-        "footer":  "454e442d49534f2d31303330332d32313b",
-        "max_size":  536870912
-    },
-    {
-        "format":  "STL ASCII 3D Mesh",
-        "extension":  ".stl",
-        "category":  "Document",
-        "header":  "736f6c696420",
-        "footer":  "656e64736f6c6964",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Wavefront OBJ 3D",
-        "extension":  ".obj",
-        "category":  "Document",
-        "header":  "2320426c656e646572",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Stanford PLY 3D",
-        "extension":  ".ply",
-        "category":  "Document",
-        "header":  "706c790a666f726d617420",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Autodesk 3DS Mesh",
-        "extension":  ".3ds",
-        "category":  "Document",
-        "header":  "4d4d000002000a00",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Cinema 4D Project C4D",
-        "extension":  ".c4d",
-        "category":  "Document",
-        "header":  "50584346",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Maya ASCII MA",
-        "extension":  ".ma",
-        "category":  "Document",
-        "header":  "2f2f4d617961204153434949",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Maya Binary MB",
-        "extension":  ".mb",
-        "category":  "Document",
-        "header":  "464f5234",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "LightWave Scene LWS",
-        "extension":  ".lws",
-        "category":  "Document",
-        "header":  "4c5753430a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Pixar USD Binary USDC",
-        "extension":  ".usdc",
-        "category":  "Document",
-        "header":  "5058522d55534443",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Pixar USD ASCII USDA",
-        "extension":  ".usda",
-        "category":  "Document",
-        "header":  "237573646120",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "glTF JSON 3D",
-        "extension":  ".gltf",
-        "category":  "Document",
-        "header":  "7b0a202022617373657422",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "VRM Avatar Model",
-        "extension":  ".vrm",
-        "category":  "Document",
-        "header":  "676c5446",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "MikuMikuDance PMX",
-        "extension":  ".pmx",
-        "category":  "Document",
-        "header":  "504d5820",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "MikuMikuDance PMD",
-        "extension":  ".pmd",
-        "category":  "Document",
-        "header":  "506d640000803f",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "MikuMikuDance VMD",
-        "extension":  ".vmd",
-        "category":  "Document",
-        "header":  "566f63616c6f6964204d6f74696f6e",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Biovision Motion BVH",
-        "extension":  ".bvh",
-        "category":  "Document",
-        "header":  "484945524152434859",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Alembic 3D Cache ABC",
-        "extension":  ".abc",
-        "category":  "Document",
-        "header":  "4f67617761",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "OpenVDB Volume VDB",
-        "extension":  ".vdb",
-        "category":  "Document",
-        "header":  "2042445600000000",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Houdini Scene HIP",
-        "extension":  ".hip",
-        "category":  "Document",
-        "header":  "48495020",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Houdini Geometry BGEO",
-        "extension":  ".bgeo",
-        "category":  "Document",
-        "header":  "4267656f",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ZBrush Project ZPR",
-        "extension":  ".zpr",
-        "category":  "Document",
-        "header":  "5a4272757368",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Substance Designer SBS",
-        "extension":  ".sbs",
-        "category":  "Document",
-        "header":  "3c7061636b616765",
-        "footer":  "3c2f7061636b6167653e",
-        "max_size":  268435456
-    },
-    {
-        "format":  "CATIA Part CATPart",
-        "extension":  ".catpart",
-        "category":  "Document",
-        "header":  "56355f43465632",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Rhino 3D Model 3DM",
-        "extension":  ".3dm",
-        "category":  "Document",
-        "header":  "33442047656f6d657472792046696c65",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ASTM E57 Point Cloud",
-        "extension":  ".e57",
-        "category":  "Document",
-        "header":  "4153544d2d453537",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "ASPRS LiDAR LAS",
-        "extension":  ".las",
-        "category":  "Document",
-        "header":  "4c415346",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Autodesk ReCap RCP",
-        "extension":  ".rcp",
-        "category":  "Document",
-        "header":  "52435020",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Autodesk ReCap Scan RCS",
-        "extension":  ".rcs",
-        "category":  "Document",
-        "header":  "52435320",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "OGC GeoPackage GPKG",
-        "extension":  ".gpkg",
-        "category":  "Database",
-        "header":  "53514c69746520666f726d6174203300",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "dBase Table DBF",
-        "extension":  ".dbf",
-        "category":  "Database",
-        "header":  "037001010000",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "QGIS Project QGS",
-        "extension":  ".qgs",
-        "category":  "Document",
-        "header":  "3c21444f435459504520716769733e",
-        "footer":  "3c2f716769733e",
-        "max_size":  134217728
-    },
-    {
-        "format":  "ESRI Shape Index SHX",
-        "extension":  ".shx",
-        "category":  "Document",
-        "header":  "0000270a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Windows Write WRI",
-        "extension":  ".wri",
-        "category":  "Document",
-        "header":  "31be000000ab0000",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Unix Mailbox MBOX",
-        "extension":  ".mbox",
-        "category":  "Document",
-        "header":  "46726f6d20",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Email Message EML",
-        "extension":  ".eml",
-        "category":  "Document",
-        "header":  "52657475726e2d506174683a20",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Apple Mail EMLX",
-        "extension":  ".emlx",
-        "category":  "Document",
-        "header":  "52656365697665643a20",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Outlook Express DBX",
-        "extension":  ".dbx",
-        "category":  "Database",
-        "header":  "cfad12fe",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Eudora Mailbox MBX",
-        "extension":  ".mbx",
-        "category":  "Document",
-        "header":  "46726f6d203f3f3f",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Lotus Notes Template NTF",
-        "extension":  ".ntf",
-        "category":  "Database",
-        "header":  "1a0000040000",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Personal Address Book PAB",
-        "extension":  ".pab",
-        "category":  "Database",
-        "header":  "2142444e",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Windows Address Book WAB",
-        "extension":  ".wab",
-        "category":  "Database",
-        "header":  "9c41cb7a",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Outlook AutoComplete NK2",
-        "extension":  ".nk2",
-        "category":  "Database",
-        "header":  "0df0adba",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "vCard Contact VCF",
-        "extension":  ".vcf",
-        "category":  "Document",
-        "header":  "424547494e3a5643415244",
-        "footer":  "454e443a5643415244",
-        "max_size":  16777216
-    },
-    {
-        "format":  "iCalendar Event ICS",
-        "extension":  ".ics",
-        "category":  "Document",
-        "header":  "424547494e3a5643414c454e444152",
-        "footer":  "454e443a5643414c454e444152",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Mobipocket E-Book MOBI",
-        "extension":  ".mobi",
-        "category":  "Document",
-        "header":  "424f4f4b4d4f4249",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Palm Resource PRC",
-        "extension":  ".prc",
-        "category":  "Document",
-        "header":  "5445587452454164",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Kindle KFX E-Book",
-        "extension":  ".kfx",
-        "category":  "Document",
-        "header":  "ea44524d494f4e45",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Comic Book RAR CBR",
-        "extension":  ".cbr",
-        "category":  "Archive",
-        "header":  "526172211a07",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Comic Book 7z CB7",
-        "extension":  ".cb7",
-        "category":  "Archive",
-        "header":  "377abcaf271c",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Comic Book TAR CBT",
-        "extension":  ".cbt",
-        "category":  "Archive",
-        "header":  "757374617200",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "OneNote Package ONEPKG",
-        "extension":  ".onepkg",
-        "category":  "Archive",
-        "header":  "4d534346",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ITSS Help ITS",
-        "extension":  ".its",
-        "category":  "Document",
-        "header":  "49545346",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "DjVu Document DJV",
-        "extension":  ".djv",
-        "category":  "Document",
-        "header":  "41542654464f524d",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "MS Access Jet MDB",
-        "extension":  ".mdb",
-        "category":  "Database",
-        "header":  "000100005374616e64617264204a6574204442",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "MS Access ACE ACCDB",
-        "extension":  ".accdb",
-        "category":  "Database",
-        "header":  "000100005374616e6461726420414345204442",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "ESE Jet Blue Database EDB",
-        "extension":  ".edb",
-        "category":  "Database",
-        "header":  "efcdab89",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Windows Shim Database SDB",
-        "extension":  ".sdb",
-        "category":  "Database",
-        "header":  "73646266",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "MySQL Table Def FRM",
-        "extension":  ".frm",
-        "category":  "Database",
-        "header":  "fe010a0c",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "MySQL MyISAM Index MYI",
-        "extension":  ".myi",
-        "category":  "Database",
-        "header":  "fefe0701",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "SQL Server Primary MDF",
-        "extension":  ".mdf",
-        "category":  "Database",
-        "header":  "010f00000000000000000000000000000000000000000100",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "SQL Server Log LDF",
-        "extension":  ".ldf",
-        "category":  "Database",
-        "header":  "010f00000000000000000000000000000000000000000200",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "SQL Server Secondary NDF",
-        "extension":  ".ndf",
-        "category":  "Database",
-        "header":  "010f00000000000000000000000000000000000000000300",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "Firebird Database FDB",
-        "extension":  ".fdb",
-        "category":  "Database",
-        "header":  "01003930",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "FileMaker Pro 7 FP7",
-        "extension":  ".fp7",
-        "category":  "Database",
-        "header":  "0001000000020001000500020002c0",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "KeePass 1.x Vault KDB",
-        "extension":  ".kdb",
-        "category":  "Database",
-        "header":  "03d9a29a65fb4bb5",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Password Safe v3 PSAFE3",
-        "extension":  ".psafe3",
-        "category":  "Database",
-        "header":  "50575333",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Java Crypto Keystore JCEKS",
-        "extension":  ".jceks",
-        "category":  "System",
-        "header":  "cececece",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "PKCS#12 Certificate P12",
-        "extension":  ".p12",
-        "category":  "System",
-        "header":  "30820000020103",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "ASN.1 DER Certificate",
-        "extension":  ".der",
-        "category":  "System",
-        "header":  "308203003082",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "X.509 Certificate CER",
-        "extension":  ".cer",
-        "category":  "System",
-        "header":  "2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d",
-        "footer":  "2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d",
-        "max_size":  16777216
-    },
-    {
-        "format":  "PEM Private Key",
-        "extension":  ".pem",
-        "category":  "System",
-        "header":  "2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d",
-        "footer":  "2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d",
-        "max_size":  16777216
-    },
-    {
-        "format":  "PuTTY Private Key PPK",
-        "extension":  ".ppk",
-        "category":  "System",
-        "header":  "50755454592d557365722d4b65792d46696c652d",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "OpenPGP Armored GPG",
-        "extension":  ".gpg",
-        "category":  "System",
-        "header":  "2d2d2d2d2d424547494e20504750204d4553534147452d2d2d2d2d",
-        "footer":  "2d2d2d2d2d454e4420504750204d4553534147452d2d2d2d2d",
-        "max_size":  67108864
-    },
-    {
-        "format":  "OpenPGP Armored PGP",
-        "extension":  ".pgp",
-        "category":  "System",
-        "header":  "2d2d2d2d2d424547494e2050475020",
-        "footer":  "2d2d2d2d2d454e442050475020",
-        "max_size":  67108864
-    },
-    {
-        "format":  "GnuPG Keybox KBX",
-        "extension":  ".kbx",
-        "category":  "System",
-        "header":  "00000020010100024b425866",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "MaxMind GeoIP MMDB",
-        "extension":  ".mmdb",
-        "category":  "Database",
-        "header":  "abcdef4d61784d696e642e636f6d",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "CBOR Binary Data",
-        "extension":  ".cbor",
-        "category":  "Database",
-        "header":  "d9d9f7a1",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "NumPy Array NPY",
-        "extension":  ".npy",
-        "category":  "Database",
-        "header":  "934e554d5059",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Python Pickle PKL",
-        "extension":  ".pkl",
-        "category":  "Database",
-        "header":  "80049500",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ONNX Neural Model",
-        "extension":  ".onnx",
-        "category":  "Database",
-        "header":  "08071204",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "TensorFlow Lite TFLITE",
-        "extension":  ".tflite",
-        "category":  "Database",
-        "header":  "54464c33",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "GGUF LLM Weights",
-        "extension":  ".gguf",
-        "category":  "Database",
-        "header":  "47475546",
-        "footer":  "",
-        "max_size":  34359738368
-    },
-    {
-        "format":  "GGML LLM Weights",
-        "extension":  ".ggml",
-        "category":  "Database",
-        "header":  "67676d6c",
-        "footer":  "",
-        "max_size":  17179869184
-    },
-    {
-        "format":  "HuggingFace SafeTensors",
-        "extension":  ".safetensors",
-        "category":  "Database",
-        "header":  "7b225f5f6d6574616461746122",
-        "footer":  "",
-        "max_size":  17179869184
-    },
-    {
-        "format":  "CoreML Model",
-        "extension":  ".mlmodel",
-        "category":  "Database",
-        "header":  "08011204",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "R Data Archive RDA",
-        "extension":  ".rda",
-        "category":  "Database",
-        "header":  "524458320a",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Stata Dataset DTA",
-        "extension":  ".dta",
-        "category":  "Database",
-        "header":  "3c73746174615f6474613e",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "SPSS Portable POR",
-        "extension":  ".por",
-        "category":  "Database",
-        "header":  "4153434949205350535320504f5254",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "SAS Dataset SAS7BDAT",
-        "extension":  ".sas7bdat",
-        "category":  "Database",
-        "header":  "000000000000000000000000c2ea8160",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "SAS Transport XPT",
-        "extension":  ".xpt",
-        "category":  "Database",
-        "header":  "484541444552205245434f52442a2a2a",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Apache Arrow Feather",
-        "extension":  ".feather",
-        "category":  "Database",
-        "header":  "46454131",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Blosc2 Compressed B2ND",
-        "extension":  ".b2nd",
-        "category":  "Archive",
-        "header":  "02013300",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "CERN ROOT Data",
-        "extension":  ".root",
-        "category":  "Database",
-        "header":  "726f6f74",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Genomics BAM Alignment",
-        "extension":  ".bam",
-        "category":  "Database",
-        "header":  "1f8b0804",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Genomics CRAM Alignment",
-        "extension":  ".cram",
-        "category":  "Database",
-        "header":  "4352414d",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "NCBI Sequence SRA",
-        "extension":  ".sra",
-        "category":  "Database",
-        "header":  "4e4342492e737261",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Applied Biosystems AB1",
-        "extension":  ".ab1",
-        "category":  "Database",
-        "header":  "41424946",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Standard Chromatogram SCF",
-        "extension":  ".scf",
-        "category":  "Database",
-        "header":  "2e736366",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "454 Sequencing SFF",
-        "extension":  ".sff",
-        "category":  "Database",
-        "header":  "2e736666",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Oxford Nanopore FAST5",
-        "extension":  ".fast5",
-        "category":  "Database",
-        "header":  "894844460d0a1a0a",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Oxford Nanopore POD5",
-        "extension":  ".pod5",
-        "category":  "Database",
-        "header":  "8b504f440d0a1a0a",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Cryo-EM Map MRC",
-        "extension":  ".mrc",
-        "category":  "Database",
-        "header":  "4d415020",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Neuroimaging NIfTI NII",
-        "extension":  ".nii",
-        "category":  "Database",
-        "header":  "5c01000000000000",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "NRRD Medical Volume",
-        "extension":  ".nrrd",
-        "category":  "Database",
-        "header":  "4e52524430303034",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "VTK Legacy Mesh",
-        "extension":  ".vtk",
-        "category":  "Document",
-        "header":  "232076746b204461746146696c65",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "NetCDF Classic CDF",
-        "extension":  ".cdf",
-        "category":  "Database",
-        "header":  "43444601",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "GRIB Weather GRB",
-        "extension":  ".grb",
-        "category":  "Database",
-        "header":  "47524942",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Windows Shortcut LNK",
-        "extension":  ".lnk",
-        "category":  "System",
-        "header":  "4c0000000114020000000000c000000000000046",
-        "footer":  "",
-        "max_size":  1048576
-    },
-    {
-        "format":  "POSIX TAR Archive",
-        "extension":  ".tar",
-        "category":  "Archive",
-        "header":  "7573746172003030",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Bzip2 TAR TBZ2",
-        "extension":  ".tbz2",
-        "category":  "Archive",
-        "header":  "425a6839314159265359",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "XZ TAR TXZ",
-        "extension":  ".txz",
-        "category":  "Archive",
-        "header":  "fd377a585a00",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Zstandard TAR TZST",
-        "extension":  ".tzst",
-        "category":  "Archive",
-        "header":  "28b52ffd",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Lzip Archive LZ",
-        "extension":  ".lz",
-        "category":  "Archive",
-        "header":  "4c5a4950",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "LZMA Stream",
-        "extension":  ".lzma",
-        "category":  "Archive",
-        "header":  "5d00008000",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "LZOP Compressed LZO",
-        "extension":  ".lzo",
-        "category":  "Archive",
-        "header":  "894c5a4f000d0a1a0a",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Amiga LZX Archive",
-        "extension":  ".lzx",
-        "category":  "Archive",
-        "header":  "4c5a5800",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "ARJ Archive",
-        "extension":  ".arj",
-        "category":  "Archive",
-        "header":  "60ea1e001e01",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ZOO Archive",
-        "extension":  ".zoo",
-        "category":  "Archive",
-        "header":  "5a4f4f20",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "SQX Archive",
-        "extension":  ".sqx",
-        "category":  "Archive",
-        "header":  "2d7371782d",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "UHARC Archive UHA",
-        "extension":  ".uha",
-        "category":  "Archive",
-        "header":  "55484106",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "ZPAQ Archive",
-        "extension":  ".zpaq",
-        "category":  "Archive",
-        "header":  "376b5374a03183d38c",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "PeaZip PEA Archive",
-        "extension":  ".pea",
-        "category":  "Archive",
-        "header":  "ea010000504541",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "DAR Disk Archive",
-        "extension":  ".dar",
-        "category":  "Archive",
-        "header":  "0000007b00000001",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "XAR Archive",
-        "extension":  ".xar",
-        "category":  "Archive",
-        "header":  "78617221",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Apple Disk Image DMG",
-        "extension":  ".dmg",
-        "category":  "DiskImage",
-        "header":  "7801730d626260",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "VMware Snapshot VMSN",
-        "extension":  ".vmsn",
-        "category":  "DiskImage",
-        "header":  "d2bed2be",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "VMware NVRAM",
-        "extension":  ".nvram",
-        "category":  "System",
-        "header":  "4d52564e",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Hyper-V Differencing AVHD",
-        "extension":  ".avhd",
-        "category":  "DiskImage",
-        "header":  "636f6e6563746978",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "Hyper-V Differencing AVHDX",
-        "extension":  ".avhdx",
-        "category":  "DiskImage",
-        "header":  "7668647866696c65",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "QEMU Enhanced Disk QED",
-        "extension":  ".qed",
-        "category":  "DiskImage",
-        "header":  "51454400",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "SMART Forensic S01",
-        "extension":  ".s01",
-        "category":  "DiskImage",
-        "header":  "455646090d0aff00",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "Logical Evidence L01",
-        "extension":  ".l01",
-        "category":  "DiskImage",
-        "header":  "4c5646090d0aff00",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "Logical Evidence Lx01",
-        "extension":  ".lx01",
-        "category":  "DiskImage",
-        "header":  "4c5646320d0a8100",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "FTK Logical AD1",
-        "extension":  ".ad1",
-        "category":  "DiskImage",
-        "header":  "41445345474d454e54454446494c45",
-        "footer":  "",
-        "max_size":  21474836480
-    },
-    {
-        "format":  "Linux Shared Object SO",
-        "extension":  ".so",
-        "category":  "Executable",
-        "header":  "7f454c46",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Windows Program DB PDB",
-        "extension":  ".pdb",
-        "category":  "Executable",
-        "header":  "4d6963726f736f667420432f432b2b204d534620372e3030",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Java Module JMOD",
-        "extension":  ".jmod",
-        "category":  "Archive",
-        "header":  "4a4d0100",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "PHP Archive PHAR",
-        "extension":  ".phar",
-        "category":  "Archive",
-        "header":  "3c3f70687020",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Electron ASAR Archive",
-        "extension":  ".asar",
-        "category":  "Archive",
-        "header":  "0400000000000000",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Flatpak Bundle",
-        "extension":  ".flatpak",
-        "category":  "Archive",
-        "header":  "4f5354726565",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "ActiveX Control OCX",
-        "extension":  ".ocx",
-        "category":  "Executable",
-        "header":  "4d5a900003",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "COM Type Library TLB",
-        "extension":  ".tlb",
-        "category":  "Executable",
-        "header":  "4d53465402000100",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Windows Package Resource PRI",
-        "extension":  ".pri",
-        "category":  "System",
-        "header":  "6d726d5f707269",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Windows Event Trace ETL",
-        "extension":  ".etl",
-        "category":  "System",
-        "header":  "456c6646696c6500",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Legacy Windows Event EVT",
-        "extension":  ".evt",
-        "category":  "System",
-        "header":  "300000004c664c65",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Windows Error Report WER",
-        "extension":  ".wer",
-        "category":  "System",
-        "header":  "fffe560065007200730069006f006e003d00",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Heap Minidump HDMP",
-        "extension":  ".hdmp",
-        "category":  "System",
-        "header":  "4d444d50",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Kernel Dump KDMP",
-        "extension":  ".kdmp",
-        "category":  "System",
-        "header":  "5041474544553634",
-        "footer":  "",
-        "max_size":  17179869184
-    },
-    {
-        "format":  "Web Archive WARC",
-        "extension":  ".warc",
-        "category":  "Archive",
-        "header":  "574152432f312e",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "RocksDB/LevelDB SST",
-        "extension":  ".sst",
-        "category":  "Database",
-        "header":  "57fb808b247547db",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Unreal/Quake PAK Archive",
-        "extension":  ".pak",
-        "category":  "Archive",
-        "header":  "5041434b",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Unity Web/Bundle UNITY3D",
-        "extension":  ".unity3d",
-        "category":  "Archive",
-        "header":  "556e697479465300",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "RPG Maker RGSSAD",
-        "extension":  ".rgssad",
-        "category":  "Archive",
-        "header":  "52475353414400",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "RenPy Archive RPA",
-        "extension":  ".rpa",
-        "category":  "Archive",
-        "header":  "5250412d332e3020",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "KiriKiri Archive XP3",
-        "extension":  ".xp3",
-        "category":  "Archive",
-        "header":  "5850330d0a200a1a",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "Bethesda Archive BSA",
-        "extension":  ".bsa",
-        "category":  "Archive",
-        "header":  "42534100",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Bethesda Archive BA2",
-        "extension":  ".ba2",
-        "category":  "Archive",
-        "header":  "42544458",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Bethesda Master ESM",
-        "extension":  ".esm",
-        "category":  "Misc",
-        "header":  "54455334",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "NetImmerse Mesh NIF",
-        "extension":  ".nif",
-        "category":  "Document",
-        "header":  "47616d656272796f2046696c65",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Havok Physics HKX",
-        "extension":  ".hkx",
-        "category":  "Misc",
-        "header":  "57e0e05710c0c010",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Granny 3D GR2",
-        "extension":  ".gr2",
-        "category":  "Document",
-        "header":  "b867b0caf86db10f",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Valve Package VPK",
-        "extension":  ".vpk",
-        "category":  "Archive",
-        "header":  "3412aa55",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Valve GCF Cache",
-        "extension":  ".gcf",
-        "category":  "Archive",
-        "header":  "0100000001000000",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Source Engine Model MDL",
-        "extension":  ".mdl",
-        "category":  "Document",
-        "header":  "49445354",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Valve Texture VTF",
-        "extension":  ".vtf",
-        "category":  "Image",
-        "header":  "56544600",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Blizzard Archive MPQ",
-        "extension":  ".mpq",
-        "category":  "Archive",
-        "header":  "4d50511a",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Blizzard Texture BLP",
-        "extension":  ".blp",
-        "category":  "Image",
-        "header":  "424c5032",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "World of Warcraft WMO",
-        "extension":  ".wmo",
-        "category":  "Misc",
-        "header":  "5245564d04000000",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Bohemia Archive PBO",
-        "extension":  ".pbo",
-        "category":  "Archive",
-        "header":  "007372655600",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Rockstar Archive RPF",
-        "extension":  ".rpf",
-        "category":  "Archive",
-        "header":  "52504637",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "GTA V Fragment YFT",
-        "extension":  ".yft",
-        "category":  "Misc",
-        "header":  "52534337",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "GTA V Text GXT2",
-        "extension":  ".gxt2",
-        "category":  "Misc",
-        "header":  "47585432",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "GTA V Audio AWC",
-        "extension":  ".awc",
-        "category":  "Audio",
-        "header":  "41444154",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Xbox Executable XBE",
-        "extension":  ".xbe",
-        "category":  "Executable",
-        "header":  "58424548",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Xbox 360 Executable XEX",
-        "extension":  ".xex",
-        "category":  "Executable",
-        "header":  "58455832",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Switch Homebrew NRO",
-        "extension":  ".nro",
-        "category":  "Executable",
-        "header":  "4e524f30",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Switch Executable NSO",
-        "extension":  ".nso",
-        "category":  "Executable",
-        "header":  "4e534f30",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Switch Content NCA",
-        "extension":  ".nca",
-        "category":  "Archive",
-        "header":  "4e434133",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "Switch Package NSP",
-        "extension":  ".nsp",
-        "category":  "Archive",
-        "header":  "50465330",
-        "footer":  "",
-        "max_size":  17179869184
-    },
-    {
-        "format":  "Switch Cartridge XCI",
-        "extension":  ".xci",
-        "category":  "DiskImage",
-        "header":  "48454144",
-        "footer":  "",
-        "max_size":  34359738368
-    },
-    {
-        "format":  "3DS Installable CIA",
-        "extension":  ".cia",
-        "category":  "Archive",
-        "header":  "2020000000000000",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Nintendo DS ROM NDS",
-        "extension":  ".nds",
-        "category":  "DiskImage",
-        "header":  "24ffae51699aa221",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Nintendo NES ROM",
-        "extension":  ".nes",
-        "category":  "DiskImage",
-        "header":  "4e45531a",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Nintendo 64 Z64",
-        "extension":  ".z64",
-        "category":  "DiskImage",
-        "header":  "80371240",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Nintendo 64 N64",
-        "extension":  ".n64",
-        "category":  "DiskImage",
-        "header":  "40123780",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Nintendo 64 V64",
-        "extension":  ".v64",
-        "category":  "DiskImage",
-        "header":  "37804012",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Dolphin GCZ Image",
-        "extension":  ".gcz",
-        "category":  "DiskImage",
-        "header":  "b10bc001",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "PSP EBOOT PBP",
-        "extension":  ".pbp",
-        "category":  "Executable",
-        "header":  "00504250",
-        "footer":  "",
-        "max_size":  2147483648
-    },
-    {
-        "format":  "PlayStation PARAM SFO",
-        "extension":  ".sfo",
-        "category":  "System",
-        "header":  "00505346",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "GameCube/Wii DOL",
-        "extension":  ".dol",
-        "category":  "Executable",
-        "header":  "000001000000",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Nintendo Yaz0 YAZ0",
-        "extension":  ".yaz0",
-        "category":  "Archive",
-        "header":  "59617a30",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Nintendo BYML",
-        "extension":  ".byml",
-        "category":  "Misc",
-        "header":  "42590002",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Nintendo SARC Archive",
-        "extension":  ".sarc",
-        "category":  "Archive",
-        "header":  "53415243",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Nintendo BFRES Model",
-        "extension":  ".bfres",
-        "category":  "Misc",
-        "header":  "46524553",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Wii U Stream BFSTM",
-        "extension":  ".bfstm",
-        "category":  "Audio",
-        "header":  "4653544d",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "3DS Stream BCSTM",
-        "extension":  ".bcstm",
-        "category":  "Audio",
-        "header":  "4353544d",
-        "footer":  "",
-        "max_size":  134217728
-    },
-    {
-        "format":  "Wii Stream BRSTM",
-        "extension":  ".brstm",
-        "category":  "Audio",
-        "header":  "5253544d",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Wii U Wave BFWAV",
-        "extension":  ".bfwav",
-        "category":  "Audio",
-        "header":  "46574156",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "3DS Wave BCWAV",
-        "extension":  ".bcwav",
-        "category":  "Audio",
-        "header":  "43574156",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Wii Wave BRWAV",
-        "extension":  ".brwav",
-        "category":  "Audio",
-        "header":  "52574156",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Switch Texture BNTX",
-        "extension":  ".bntx",
-        "category":  "Image",
-        "header":  "424e5458",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Embedded OpenType EOT",
-        "extension":  ".eot",
-        "category":  "Font",
-        "header":  "02000200",
-        "footer":  "",
-        "max_size":  33554432
-    },
-    {
-        "format":  "PostScript Font PFB",
-        "extension":  ".pfb",
-        "category":  "Font",
-        "header":  "8001000025215053",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "PostScript Font PFA",
-        "extension":  ".pfa",
-        "category":  "Font",
-        "header":  "252150532d41646f6265466f6e74",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Adobe Font Metrics AFM",
-        "extension":  ".afm",
-        "category":  "Font",
-        "header":  "5374617274466f6e744d657472696373",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "Bitmap Font BDF",
-        "extension":  ".bdf",
-        "category":  "Font",
-        "header":  "5354415254464f4e5420",
-        "footer":  "454e44464f4e54",
-        "max_size":  33554432
-    },
-    {
-        "format":  "X11 Portable Font PCF",
-        "extension":  ".pcf",
-        "category":  "Font",
-        "header":  "01666370",
-        "footer":  "",
-        "max_size":  33554432
-    },
-    {
-        "format":  "Windows Bitmap Font FNT",
-        "extension":  ".fnt",
-        "category":  "Font",
-        "header":  "000200000000436f7079",
-        "footer":  "",
-        "max_size":  16777216
-    },
-    {
-        "format":  "macOS Datafork Font DFONT",
-        "extension":  ".dfont",
-        "category":  "Font",
-        "header":  "0000010000000100",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Unix Static Library A",
-        "extension":  ".a",
-        "category":  "Archive",
-        "header":  "213c617263683e0a",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Source RPM SRPM",
-        "extension":  ".srpm",
-        "category":  "Archive",
-        "header":  "edabeedb",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Snap SquashFS Package",
-        "extension":  ".snap",
-        "category":  "Archive",
-        "header":  "68737173",
-        "footer":  "",
-        "max_size":  4294967296
-    },
-    {
-        "format":  "Snappy Stream SNAPPY",
-        "extension":  ".snappy",
-        "category":  "Archive",
-        "header":  "ff060000734e61705059",
-        "footer":  "",
-        "max_size":  1073741824
-    },
-    {
-        "format":  "Split Windows Image SWM",
-        "extension":  ".swm",
-        "category":  "Archive",
-        "header":  "4d5357494d000000",
-        "footer":  "",
-        "max_size":  10737418240
-    },
-    {
-        "format":  "macOS Dynamic Library DYLIB",
-        "extension":  ".dylib",
-        "category":  "Executable",
-        "header":  "cffaedfe",
-        "footer":  "",
-        "max_size":  536870912
-    },
-    {
-        "format":  "Android Optimized DEX ODEX",
-        "extension":  ".odex",
-        "category":  "Executable",
-        "header":  "6465790a30333600",
-        "footer":  "",
-        "max_size":  268435456
-    },
-    {
-        "format":  "Firefox Bookmark JSONLZ4",
-        "extension":  ".jsonlz4",
-        "category":  "Archive",
-        "header":  "6d6f7a4c7a343000",
-        "footer":  "",
-        "max_size":  67108864
-    },
-    {
-        "format":  "Nikon N-RAW Video",
-        "extension":  ".nraw",
-        "category":  "Video",
-        "header":  "00000018667479706e726177",
-        "footer":  "",
-        "max_size":  17179869184
-    },
-    {
-        "format":  "Nikon NEV RAW Video",
-        "extension":  ".nev",
-        "category":  "Video",
-        "header":  "00000018667479706e657620",
-        "footer":  "",
-        "max_size":  17179869184
-    }
+[
+  {
+    "format": "Adobe DNG RAW",
+    "extension": ".dng",
+    "category": "Image",
+    "header": "49492a00",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Nikon NEF RAW",
+    "extension": ".nef",
+    "category": "Image",
+    "header": "4d4d002a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Nikon NRW RAW",
+    "extension": ".nrw",
+    "category": "Image",
+    "header": "49492a000800",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Sony ARW RAW",
+    "extension": ".arw",
+    "category": "Image",
+    "header": "49492a0008000000",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Sony SRF RAW",
+    "extension": ".srf",
+    "category": "Image",
+    "header": "4d4d002a00000008",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Leica RWL RAW",
+    "extension": ".rwl",
+    "category": "Image",
+    "header": "49495500",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Capture One EIP",
+    "extension": ".eip",
+    "category": "Image",
+    "header": "504b0304",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Apple QuickTake QTK",
+    "extension": ".qtk",
+    "category": "Image",
+    "header": "716b746b",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "JPEG XR Image",
+    "extension": ".jxr",
+    "category": "Image",
+    "header": "4949bc01",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Better Portable Graphics BPG",
+    "extension": ".bpg",
+    "category": "Image",
+    "header": "425047fb",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Free Lossless Image FLIF",
+    "extension": ".flif",
+    "category": "Image",
+    "header": "464c4946",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "MNG Animation",
+    "extension": ".mng",
+    "category": "Image",
+    "header": "8a4d4e470d0a1a0a",
+    "footer": "4d454e44",
+    "max_size": 268435456
+  },
+  {
+    "format": "JNG Image",
+    "extension": ".jng",
+    "category": "Image",
+    "header": "8b4a4e470d0a1a0a",
+    "footer": "49454e44",
+    "max_size": 134217728
+  },
+  {
+    "format": "APNG Animated PNG",
+    "extension": ".apng",
+    "category": "Image",
+    "header": "89504e470d0a1a0a",
+    "footer": "49454e44ae426082",
+    "max_size": 134217728
+  },
+  {
+    "format": "Enhanced Metafile EMF",
+    "extension": ".emf",
+    "category": "Image",
+    "header": "010000006c000000",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Compressed EMF EMZ",
+    "extension": ".emz",
+    "category": "Image",
+    "header": "1f8b0800",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Computer Graphics Metafile CGM",
+    "extension": ".cgm",
+    "category": "Image",
+    "header": "00204245474d46",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "HPGL Plotter PLT",
+    "extension": ".plt",
+    "category": "Image",
+    "header": "494e3b5350",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "HPGL Vector",
+    "extension": ".hpgl",
+    "category": "Image",
+    "header": "1b252d313233343558",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "GIMP XCF Image",
+    "extension": ".xcf",
+    "category": "Image",
+    "header": "67696d702078636620",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Photoshop Brush ABR",
+    "extension": ".abr",
+    "category": "Image",
+    "header": "000600023842494d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Photoshop Style ASL",
+    "extension": ".asl",
+    "category": "Image",
+    "header": "00023842534c",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Photoshop Custom Shape CSH",
+    "extension": ".csh",
+    "category": "Image",
+    "header": "6375736800000002",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Photoshop Gradient GRD",
+    "extension": ".grd",
+    "category": "Image",
+    "header": "38424752",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Photoshop Pattern PAT",
+    "extension": ".pat",
+    "category": "Image",
+    "header": "38425054",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Photoshop Swatch ACO",
+    "extension": ".aco",
+    "category": "Image",
+    "header": "00010001",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Adobe Swatch Exchange ASE",
+    "extension": ".ase",
+    "category": "Image",
+    "header": "4153454600010000",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "CorelDRAW CDR",
+    "extension": ".cdr",
+    "category": "Image",
+    "header": "52494646",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Corel Photo-Paint CPT",
+    "extension": ".cpt",
+    "category": "Image",
+    "header": "4350543746494c45",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Affinity Photo",
+    "extension": ".afphoto",
+    "category": "Image",
+    "header": "00ff4b410b000000",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Clip Studio Paint CLIP",
+    "extension": ".clip",
+    "category": "Image",
+    "header": "4353464348554e4b",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "PaintTool SAI",
+    "extension": ".sai",
+    "category": "Image",
+    "header": "5341492d",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "PaintTool SAI2",
+    "extension": ".sai2",
+    "category": "Image",
+    "header": "53414932",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Figma Local FIG",
+    "extension": ".fig",
+    "category": "Image",
+    "header": "6669672d6b697769",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Truevision TGA",
+    "extension": ".tga",
+    "category": "Image",
+    "header": "0000020000000000",
+    "footer": "54525545564953494f4e2d5846494c452e00",
+    "max_size": 134217728
+  },
+  {
+    "format": "Radiance HDR",
+    "extension": ".hdr",
+    "category": "Image",
+    "header": "233f52414449414e43450a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Silicon Graphics SGI",
+    "extension": ".sgi",
+    "category": "Image",
+    "header": "01da01010003",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "SGI RGB Image",
+    "extension": ".rgb",
+    "category": "Image",
+    "header": "01da00010003",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Sun Raster RAS",
+    "extension": ".ras",
+    "category": "Image",
+    "header": "59a66a95",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Portable Bitmap PBM",
+    "extension": ".pbm",
+    "category": "Image",
+    "header": "50340a",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Portable Graymap PGM",
+    "extension": ".pgm",
+    "category": "Image",
+    "header": "50350a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Portable Pixmap PPM",
+    "extension": ".ppm",
+    "category": "Image",
+    "header": "50360a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Portable Arbitrary Map PAM",
+    "extension": ".pam",
+    "category": "Image",
+    "header": "50370a5749445448",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Portable FloatMap PFM",
+    "extension": ".pfm",
+    "category": "Image",
+    "header": "50460a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "NASA FITS Image",
+    "extension": ".fits",
+    "category": "Image",
+    "header": "53494d504c4520203d",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "FlashPix FPX",
+    "extension": ".fpx",
+    "category": "Image",
+    "header": "d0cf11e0a1b11ae1",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Kodak Photo CD PCD",
+    "extension": ".pcd",
+    "category": "Image",
+    "header": "5043445f495049",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Kodak Cineon CIN",
+    "extension": ".cin",
+    "category": "Image",
+    "header": "802a5fd7",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "ASTC Texture",
+    "extension": ".astc",
+    "category": "Image",
+    "header": "13aba15c",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "ETC PKM Texture",
+    "extension": ".pkm",
+    "category": "Image",
+    "header": "504b4d20",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "PowerVR Texture PVR",
+    "extension": ".pvr",
+    "category": "Image",
+    "header": "50565203",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIF Image Sequence",
+    "extension": ".heifs",
+    "category": "Image",
+    "header": "00000018667479706d736631",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "HEIC Image Sequence",
+    "extension": ".heics",
+    "category": "Image",
+    "header": "000000186674797068657663",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "AVCI Image",
+    "extension": ".avci",
+    "category": "Image",
+    "header": "000000186674797061766369",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "AVCS Sequence",
+    "extension": ".avcs",
+    "category": "Image",
+    "header": "000000186674797061766373",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "JPEG 2000 Codestream J2K",
+    "extension": ".j2k",
+    "category": "Image",
+    "header": "ff4fff51",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "JPEG 2000 JPM",
+    "extension": ".jpm",
+    "category": "Image",
+    "header": "0000000c6a5020200d0a870a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Apple Audiobook M4B",
+    "extension": ".m4b",
+    "category": "Audio",
+    "header": "00000020667479704d344220",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Apple Protected M4P",
+    "extension": ".m4p",
+    "category": "Audio",
+    "header": "00000020667479704d345020",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "iPhone Ringtone M4R",
+    "extension": ".m4r",
+    "category": "Audio",
+    "header": "00000020667479704d344120",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "3GPP2 Video 3G2",
+    "extension": ".3g2",
+    "category": "Video",
+    "header": "000000186674797033673261",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "3GPP2 Video 3GP2",
+    "extension": ".3gp2",
+    "category": "Video",
+    "header": "000000186674797033673262",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Flash Audio F4A",
+    "extension": ".f4a",
+    "category": "Audio",
+    "header": "000000186674797066346120",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Flash Audiobook F4B",
+    "extension": ".f4b",
+    "category": "Audio",
+    "header": "000000186674797066346220",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Flash Protected F4P",
+    "extension": ".f4p",
+    "category": "Video",
+    "header": "000000186674797066347020",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Sony Mobile MQV",
+    "extension": ".mqv",
+    "category": "Video",
+    "header": "00000018667479706d717420",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Smooth Streaming ISMV",
+    "extension": ".ismv",
+    "category": "Video",
+    "header": "000000186674797069736f6d",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MPEG-4 Raw MP4V",
+    "extension": ".mp4v",
+    "category": "Video",
+    "header": "000001b0",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Mobile Video K3G",
+    "extension": ".k3g",
+    "category": "Video",
+    "header": "00000018667479706b646469",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "SK Telecom SKM",
+    "extension": ".skm",
+    "category": "Video",
+    "header": "0000001866747970736b6d32",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Insta360 Video INSV",
+    "extension": ".insv",
+    "category": "Video",
+    "header": "00000018667479706d703432",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "GoPro Low-Res LRV",
+    "extension": ".lrv",
+    "category": "Video",
+    "header": "00000018667479706d703431",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "DJI Low-Res LRF",
+    "extension": ".lrf",
+    "category": "Video",
+    "header": "0000001c667479706d703432",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Canon Cinema RAW CRM",
+    "extension": ".crm",
+    "category": "Video",
+    "header": "000000186674797063727820",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "ARRI Alexa ARI",
+    "extension": ".ari",
+    "category": "Video",
+    "header": "41525249",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Bink Video BIK",
+    "extension": ".bik",
+    "category": "Video",
+    "header": "42494b69",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Bink 2 Video BK2",
+    "extension": ".bk2",
+    "category": "Video",
+    "header": "4b423269",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Smacker Video SMK",
+    "extension": ".smk",
+    "category": "Video",
+    "header": "534d4b32",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "id RoQ Video",
+    "extension": ".roq",
+    "category": "Video",
+    "header": "8410ffffffff1e00",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Indeo/VP8/AV1 IVF",
+    "extension": ".ivf",
+    "category": "Video",
+    "header": "444b49460000",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "YUV4MPEG2 Y4M",
+    "extension": ".y4m",
+    "category": "Video",
+    "header": "595556344d5045473220",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "NUT Multimedia Container",
+    "extension": ".nut",
+    "category": "Video",
+    "header": "6e75742f6d756c74696d65646961",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "MPEG-2 Elementary M2V",
+    "extension": ".m2v",
+    "category": "Video",
+    "header": "000001b3",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "H.264 Annex-B Stream",
+    "extension": ".h264",
+    "category": "Video",
+    "header": "0000000167",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "H.265 HEVC Annex-B",
+    "extension": ".h265",
+    "category": "Video",
+    "header": "000000014001",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "HEVC Elementary Stream",
+    "extension": ".hevc",
+    "category": "Video",
+    "header": "0000000140010c",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "DVD VOB Video",
+    "extension": ".vob",
+    "category": "Video",
+    "header": "000001ba",
+    "footer": "000001b9",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Blu-ray AVCHD M2TS",
+    "extension": ".m2ts",
+    "category": "Video",
+    "header": "000000004740",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Windows Recorded TV WTV",
+    "extension": ".wtv",
+    "category": "Video",
+    "header": "b7d800203749da11a64e0007e95eed8d",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Microsoft DVR-MS",
+    "extension": ".dvr-ms",
+    "category": "Video",
+    "header": "3026b2758e66cf11a6d900aa0062ce6c",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Ogg Video OGV",
+    "extension": ".ogv",
+    "category": "Video",
+    "header": "4f6767530002",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Matroska Audio MKA",
+    "extension": ".mka",
+    "category": "Audio",
+    "header": "1a45dfa3",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "RealMedia Variable RMVB",
+    "extension": ".rmvb",
+    "category": "Video",
+    "header": "2e524d46",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "RealAudio RA",
+    "extension": ".ra",
+    "category": "Audio",
+    "header": "2e7261fd",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Dolby Digital AC3",
+    "extension": ".ac3",
+    "category": "Audio",
+    "header": "0b77",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Dolby Digital Plus EAC3",
+    "extension": ".eac3",
+    "category": "Audio",
+    "header": "0b7701",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Meridian Lossless MLP",
+    "extension": ".mlp",
+    "category": "Audio",
+    "header": "f8726fbb",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Dolby TrueHD THD",
+    "extension": ".thd",
+    "category": "Audio",
+    "header": "f8726fba",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "AMR Narrowband Audio",
+    "extension": ".amr",
+    "category": "Audio",
+    "header": "2321414d520a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "AMR Wideband AWB",
+    "extension": ".awb",
+    "category": "Audio",
+    "header": "2321414d522d57420a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Creative Voice VOC",
+    "extension": ".voc",
+    "category": "Audio",
+    "header": "437265617469766520566f6963652046696c651a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "NeXT/Sun Audio SND",
+    "extension": ".snd",
+    "category": "Audio",
+    "header": "2e736e64",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "NIST SPHERE Audio",
+    "extension": ".nist",
+    "category": "Audio",
+    "header": "4e4953545f31410a",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "IRCAM Soundfile",
+    "extension": ".ircam",
+    "category": "Audio",
+    "header": "64a30100",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Ensoniq PARIS PAF",
+    "extension": ".paf",
+    "category": "Audio",
+    "header": "20706166",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Amiga 8SVX Audio",
+    "extension": ".8svx",
+    "category": "Audio",
+    "header": "464f524d",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Kontakt Instrument NKI",
+    "extension": ".nki",
+    "category": "Audio",
+    "header": "2f5c204e4920",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Logic EXS24 Sampler",
+    "extension": ".exs",
+    "category": "Audio",
+    "header": "0101000054424f4a",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Propellerhead REX2 Loop",
+    "extension": ".rx2",
+    "category": "Audio",
+    "header": "43415420",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "FastTracker II XM",
+    "extension": ".xm",
+    "category": "Audio",
+    "header": "457874656e646564204d6f64756c653a20",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "ScreamTracker 3 S3M",
+    "extension": ".s3m",
+    "category": "Audio",
+    "header": "5343524d",
+    "footer": "",
+    "max_size": 67108864,
+    "offset": 44
+  },
+  {
+    "format": "ProTracker Module MOD",
+    "extension": ".mod",
+    "category": "Audio",
+    "header": "4d2e4b2e",
+    "footer": "",
+    "max_size": 67108864,
+    "offset": 1080
+  },
+  {
+    "format": "MultiTracker MTM",
+    "extension": ".mtm",
+    "category": "Audio",
+    "header": "4d544d10",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Unreal Music UMX",
+    "extension": ".umx",
+    "category": "Audio",
+    "header": "c1832a9e",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "PlayStation Sound PSF",
+    "extension": ".psf",
+    "category": "Audio",
+    "header": "50534601",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "NES Sound Format NSF",
+    "extension": ".nsf",
+    "category": "Audio",
+    "header": "4e45534d1a01",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Game Boy Sound GBS",
+    "extension": ".gbs",
+    "category": "Audio",
+    "header": "47425301",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "PC Engine Sound HES",
+    "extension": ".hes",
+    "category": "Audio",
+    "header": "4845534d",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "MSX Sound KSS",
+    "extension": ".kss",
+    "category": "Audio",
+    "header": "4b534343",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Atari 8-bit SAP",
+    "extension": ".sap",
+    "category": "Audio",
+    "header": "5341500d0a",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "ZX Spectrum AY",
+    "extension": ".ay",
+    "category": "Audio",
+    "header": "5a584159454d554c",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Sega Genesis GYM",
+    "extension": ".gym",
+    "category": "Audio",
+    "header": "47594d58",
+    "footer": "",
+    "max_size": 33554432
+  },
+  {
+    "format": "CRI ADX Audio",
+    "extension": ".adx",
+    "category": "Audio",
+    "header": "80000024031204",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "CRI AHX Voice",
+    "extension": ".ahx",
+    "category": "Audio",
+    "header": "80000024100001",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "CRI HCA Audio",
+    "extension": ".hca",
+    "category": "Audio",
+    "header": "48434100",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "FMOD Sound Bank FSB",
+    "extension": ".fsb",
+    "category": "Audio",
+    "header": "46534235",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Wwise SoundBank BNK",
+    "extension": ".bnk",
+    "category": "Audio",
+    "header": "424b4844",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Wwise Package PCK",
+    "extension": ".pck",
+    "category": "Audio",
+    "header": "414b504b",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "After Effects Project",
+    "extension": ".aep",
+    "category": "Document",
+    "header": "52494658",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "FL Studio Mobile FLM",
+    "extension": ".flm",
+    "category": "Document",
+    "header": "464c4d42",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "REAPER Project RPP",
+    "extension": ".rpp",
+    "category": "Document",
+    "header": "3c5245415045525f50524f4a454354",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "AutoCAD DXF ASCII",
+    "extension": ".dxf",
+    "category": "Document",
+    "header": "300d0a53454354494f4e",
+    "footer": "454f46",
+    "max_size": 268435456
+  },
+  {
+    "format": "STEP ISO-10303 CAD",
+    "extension": ".step",
+    "category": "Document",
+    "header": "49534f2d31303330332d32313b",
+    "footer": "454e442d49534f2d31303330332d32313b",
+    "max_size": 536870912
+  },
+  {
+    "format": "STL ASCII 3D Mesh",
+    "extension": ".stl",
+    "category": "Document",
+    "header": "736f6c696420",
+    "footer": "656e64736f6c6964",
+    "max_size": 268435456
+  },
+  {
+    "format": "Wavefront OBJ 3D",
+    "extension": ".obj",
+    "category": "Document",
+    "header": "2320426c656e646572",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Stanford PLY 3D",
+    "extension": ".ply",
+    "category": "Document",
+    "header": "706c790a666f726d617420",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Autodesk 3DS Mesh",
+    "extension": ".3ds",
+    "category": "Document",
+    "header": "02000a000000",
+    "footer": "",
+    "max_size": 268435456,
+    "offset": 6
+  },
+  {
+    "format": "Cinema 4D Project C4D",
+    "extension": ".c4d",
+    "category": "Document",
+    "header": "50584346",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Maya ASCII MA",
+    "extension": ".ma",
+    "category": "Document",
+    "header": "2f2f4d617961204153434949",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Maya Binary MB",
+    "extension": ".mb",
+    "category": "Document",
+    "header": "464f5234",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "LightWave Scene LWS",
+    "extension": ".lws",
+    "category": "Document",
+    "header": "4c5753430a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Pixar USD Binary USDC",
+    "extension": ".usdc",
+    "category": "Document",
+    "header": "5058522d55534443",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Pixar USD ASCII USDA",
+    "extension": ".usda",
+    "category": "Document",
+    "header": "237573646120",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "glTF JSON 3D",
+    "extension": ".gltf",
+    "category": "Document",
+    "header": "7b0a202022617373657422",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "VRM Avatar Model",
+    "extension": ".vrm",
+    "category": "Document",
+    "header": "676c5446",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "MikuMikuDance PMX",
+    "extension": ".pmx",
+    "category": "Document",
+    "header": "504d5820",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "MikuMikuDance PMD",
+    "extension": ".pmd",
+    "category": "Document",
+    "header": "506d640000803f",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "MikuMikuDance VMD",
+    "extension": ".vmd",
+    "category": "Document",
+    "header": "566f63616c6f6964204d6f74696f6e",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Biovision Motion BVH",
+    "extension": ".bvh",
+    "category": "Document",
+    "header": "484945524152434859",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Alembic 3D Cache ABC",
+    "extension": ".abc",
+    "category": "Document",
+    "header": "4f67617761",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "OpenVDB Volume VDB",
+    "extension": ".vdb",
+    "category": "Document",
+    "header": "2042445600000000",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Houdini Scene HIP",
+    "extension": ".hip",
+    "category": "Document",
+    "header": "48495020",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Houdini Geometry BGEO",
+    "extension": ".bgeo",
+    "category": "Document",
+    "header": "4267656f",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ZBrush Project ZPR",
+    "extension": ".zpr",
+    "category": "Document",
+    "header": "5a4272757368",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Substance Designer SBS",
+    "extension": ".sbs",
+    "category": "Document",
+    "header": "3c7061636b616765",
+    "footer": "3c2f7061636b6167653e",
+    "max_size": 268435456
+  },
+  {
+    "format": "CATIA Part CATPart",
+    "extension": ".catpart",
+    "category": "Document",
+    "header": "56355f43465632",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Rhino 3D Model 3DM",
+    "extension": ".3dm",
+    "category": "Document",
+    "header": "33442047656f6d657472792046696c65",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ASTM E57 Point Cloud",
+    "extension": ".e57",
+    "category": "Document",
+    "header": "4153544d2d453537",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "ASPRS LiDAR LAS",
+    "extension": ".las",
+    "category": "Document",
+    "header": "4c415346",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Autodesk ReCap RCP",
+    "extension": ".rcp",
+    "category": "Document",
+    "header": "52435020",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Autodesk ReCap Scan RCS",
+    "extension": ".rcs",
+    "category": "Document",
+    "header": "52435320",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "OGC GeoPackage GPKG",
+    "extension": ".gpkg",
+    "category": "Database",
+    "header": "53514c69746520666f726d6174203300",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "QGIS Project QGS",
+    "extension": ".qgs",
+    "category": "Document",
+    "header": "3c21444f435459504520716769733e",
+    "footer": "3c2f716769733e",
+    "max_size": 134217728
+  },
+  {
+    "format": "ESRI Shape Index SHX",
+    "extension": ".shx",
+    "category": "Document",
+    "header": "0000270a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Windows Write WRI",
+    "extension": ".wri",
+    "category": "Document",
+    "header": "31be000000ab0000",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Email Message EML",
+    "extension": ".eml",
+    "category": "Document",
+    "header": "52657475726e2d506174683a20",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Apple Mail EMLX",
+    "extension": ".emlx",
+    "category": "Document",
+    "header": "52656365697665643a20",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Outlook Express DBX",
+    "extension": ".dbx",
+    "category": "Database",
+    "header": "cfad12fe",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Eudora Mailbox MBX",
+    "extension": ".mbx",
+    "category": "Document",
+    "header": "46726f6d203f3f3f",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Lotus Notes Template NTF",
+    "extension": ".ntf",
+    "category": "Database",
+    "header": "1a0000040000",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Personal Address Book PAB",
+    "extension": ".pab",
+    "category": "Database",
+    "header": "2142444e",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Windows Address Book WAB",
+    "extension": ".wab",
+    "category": "Database",
+    "header": "9c41cb7a",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Outlook AutoComplete NK2",
+    "extension": ".nk2",
+    "category": "Database",
+    "header": "0df0adba",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "vCard Contact VCF",
+    "extension": ".vcf",
+    "category": "Document",
+    "header": "424547494e3a5643415244",
+    "footer": "454e443a5643415244",
+    "max_size": 16777216
+  },
+  {
+    "format": "iCalendar Event ICS",
+    "extension": ".ics",
+    "category": "Document",
+    "header": "424547494e3a5643414c454e444152",
+    "footer": "454e443a5643414c454e444152",
+    "max_size": 16777216
+  },
+  {
+    "format": "Mobipocket E-Book MOBI",
+    "extension": ".mobi",
+    "category": "Document",
+    "header": "424f4f4b4d4f4249",
+    "footer": "",
+    "max_size": 268435456,
+    "offset": 60
+  },
+  {
+    "format": "Palm Resource PRC",
+    "extension": ".prc",
+    "category": "Document",
+    "header": "5445587452454164",
+    "footer": "",
+    "max_size": 134217728,
+    "offset": 60
+  },
+  {
+    "format": "Kindle KFX E-Book",
+    "extension": ".kfx",
+    "category": "Document",
+    "header": "ea44524d494f4e45",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Comic Book RAR CBR",
+    "extension": ".cbr",
+    "category": "Archive",
+    "header": "526172211a07",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Comic Book 7z CB7",
+    "extension": ".cb7",
+    "category": "Archive",
+    "header": "377abcaf271c",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Comic Book TAR CBT",
+    "extension": ".cbt",
+    "category": "Archive",
+    "header": "757374617200",
+    "footer": "",
+    "max_size": 1073741824,
+    "offset": 257
+  },
+  {
+    "format": "OneNote Package ONEPKG",
+    "extension": ".onepkg",
+    "category": "Archive",
+    "header": "4d534346",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ITSS Help ITS",
+    "extension": ".its",
+    "category": "Document",
+    "header": "49545346",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "DjVu Document DJV",
+    "extension": ".djv",
+    "category": "Document",
+    "header": "41542654464f524d",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "MS Access Jet MDB",
+    "extension": ".mdb",
+    "category": "Database",
+    "header": "000100005374616e64617264204a6574204442",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "MS Access ACE ACCDB",
+    "extension": ".accdb",
+    "category": "Database",
+    "header": "000100005374616e6461726420414345204442",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "ESE Jet Blue Database EDB",
+    "extension": ".edb",
+    "category": "Database",
+    "header": "efcdab89",
+    "footer": "",
+    "max_size": 10737418240,
+    "offset": 4
+  },
+  {
+    "format": "Windows Shim Database SDB",
+    "extension": ".sdb",
+    "category": "Database",
+    "header": "73646266",
+    "footer": "",
+    "max_size": 67108864,
+    "offset": 8
+  },
+  {
+    "format": "MySQL Table Def FRM",
+    "extension": ".frm",
+    "category": "Database",
+    "header": "fe010a0c",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "MySQL MyISAM Index MYI",
+    "extension": ".myi",
+    "category": "Database",
+    "header": "fefe0701",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "SQL Server Primary MDF",
+    "extension": ".mdf",
+    "category": "Database",
+    "header": "010f00000000000000000000000000000000000000000100",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "SQL Server Log LDF",
+    "extension": ".ldf",
+    "category": "Database",
+    "header": "010f00000000000000000000000000000000000000000200",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "SQL Server Secondary NDF",
+    "extension": ".ndf",
+    "category": "Database",
+    "header": "010f00000000000000000000000000000000000000000300",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Firebird Database FDB",
+    "extension": ".fdb",
+    "category": "Database",
+    "header": "01003930",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "FileMaker Pro 7 FP7",
+    "extension": ".fp7",
+    "category": "Database",
+    "header": "0001000000020001000500020002c0",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "KeePass 1.x Vault KDB",
+    "extension": ".kdb",
+    "category": "Database",
+    "header": "03d9a29a65fb4bb5",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Password Safe v3 PSAFE3",
+    "extension": ".psafe3",
+    "category": "Database",
+    "header": "50575333",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Java Crypto Keystore JCEKS",
+    "extension": ".jceks",
+    "category": "System",
+    "header": "cececece",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "PKCS#12 Certificate P12",
+    "extension": ".p12",
+    "category": "System",
+    "header": "0201033082",
+    "footer": "",
+    "max_size": 16777216,
+    "offset": 4
+  },
+  {
+    "format": "ASN.1 DER Certificate",
+    "extension": ".der",
+    "category": "System",
+    "header": "a003020102",
+    "footer": "",
+    "max_size": 16777216,
+    "offset": 8
+  },
+  {
+    "format": "X.509 Certificate CER",
+    "extension": ".cer",
+    "category": "System",
+    "header": "2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d",
+    "footer": "2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d",
+    "max_size": 16777216
+  },
+  {
+    "format": "PEM Private Key",
+    "extension": ".pem",
+    "category": "System",
+    "header": "2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d",
+    "footer": "2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d",
+    "max_size": 16777216
+  },
+  {
+    "format": "PuTTY Private Key PPK",
+    "extension": ".ppk",
+    "category": "System",
+    "header": "50755454592d557365722d4b65792d46696c652d",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "OpenPGP Armored GPG",
+    "extension": ".gpg",
+    "category": "System",
+    "header": "2d2d2d2d2d424547494e20504750204d4553534147452d2d2d2d2d",
+    "footer": "2d2d2d2d2d454e4420504750204d4553534147452d2d2d2d2d",
+    "max_size": 67108864
+  },
+  {
+    "format": "OpenPGP Armored PGP",
+    "extension": ".pgp",
+    "category": "System",
+    "header": "2d2d2d2d2d424547494e2050475020",
+    "footer": "2d2d2d2d2d454e442050475020",
+    "max_size": 67108864
+  },
+  {
+    "format": "GnuPG Keybox KBX",
+    "extension": ".kbx",
+    "category": "System",
+    "header": "00000020010100024b425866",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "MaxMind GeoIP MMDB",
+    "extension": ".mmdb",
+    "category": "Database",
+    "header": "abcdef4d61784d696e642e636f6d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "CBOR Binary Data",
+    "extension": ".cbor",
+    "category": "Database",
+    "header": "d9d9f7a1",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "NumPy Array NPY",
+    "extension": ".npy",
+    "category": "Database",
+    "header": "934e554d5059",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Python Pickle PKL",
+    "extension": ".pkl",
+    "category": "Database",
+    "header": "800495",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ONNX Neural Model",
+    "extension": ".onnx",
+    "category": "Database",
+    "header": "08071204",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "TensorFlow Lite TFLITE",
+    "extension": ".tflite",
+    "category": "Database",
+    "header": "54464c33",
+    "footer": "",
+    "max_size": 1073741824,
+    "offset": 4
+  },
+  {
+    "format": "GGUF LLM Weights",
+    "extension": ".gguf",
+    "category": "Database",
+    "header": "47475546",
+    "footer": "",
+    "max_size": 34359738368
+  },
+  {
+    "format": "GGML LLM Weights",
+    "extension": ".ggml",
+    "category": "Database",
+    "header": "67676d6c",
+    "footer": "",
+    "max_size": 17179869184
+  },
+  {
+    "format": "HuggingFace SafeTensors",
+    "extension": ".safetensors",
+    "category": "Database",
+    "header": "7b225f5f6d6574616461746122",
+    "footer": "",
+    "max_size": 17179869184,
+    "offset": 8
+  },
+  {
+    "format": "CoreML Model",
+    "extension": ".mlmodel",
+    "category": "Database",
+    "header": "08011204",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "R Data Archive RDA",
+    "extension": ".rda",
+    "category": "Database",
+    "header": "524458320a",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Stata Dataset DTA",
+    "extension": ".dta",
+    "category": "Database",
+    "header": "3c73746174615f6474613e",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "SPSS Portable POR",
+    "extension": ".por",
+    "category": "Database",
+    "header": "4153434949205350535320504f5254",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "SAS Dataset SAS7BDAT",
+    "extension": ".sas7bdat",
+    "category": "Database",
+    "header": "000000000000000000000000c2ea8160",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "SAS Transport XPT",
+    "extension": ".xpt",
+    "category": "Database",
+    "header": "484541444552205245434f52442a2a2a",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Apache Arrow Feather",
+    "extension": ".feather",
+    "category": "Database",
+    "header": "46454131",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Blosc2 Compressed B2ND",
+    "extension": ".b2nd",
+    "category": "Archive",
+    "header": "02013300",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "CERN ROOT Data",
+    "extension": ".root",
+    "category": "Database",
+    "header": "726f6f74",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Genomics BAM Alignment",
+    "extension": ".bam",
+    "category": "Database",
+    "header": "1f8b0804",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Genomics CRAM Alignment",
+    "extension": ".cram",
+    "category": "Database",
+    "header": "4352414d",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "NCBI Sequence SRA",
+    "extension": ".sra",
+    "category": "Database",
+    "header": "4e4342492e737261",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Applied Biosystems AB1",
+    "extension": ".ab1",
+    "category": "Database",
+    "header": "41424946",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Standard Chromatogram SCF",
+    "extension": ".scf",
+    "category": "Database",
+    "header": "2e736366",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "454 Sequencing SFF",
+    "extension": ".sff",
+    "category": "Database",
+    "header": "2e736666",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Oxford Nanopore FAST5",
+    "extension": ".fast5",
+    "category": "Database",
+    "header": "894844460d0a1a0a",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Oxford Nanopore POD5",
+    "extension": ".pod5",
+    "category": "Database",
+    "header": "8b504f440d0a1a0a",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Cryo-EM Map MRC",
+    "extension": ".mrc",
+    "category": "Database",
+    "header": "4d415020",
+    "footer": "",
+    "max_size": 2147483648,
+    "offset": 208
+  },
+  {
+    "format": "Neuroimaging NIfTI NII",
+    "extension": ".nii",
+    "category": "Database",
+    "header": "6e2b3100",
+    "footer": "",
+    "max_size": 1073741824,
+    "offset": 344
+  },
+  {
+    "format": "NRRD Medical Volume",
+    "extension": ".nrrd",
+    "category": "Database",
+    "header": "4e52524430303034",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "VTK Legacy Mesh",
+    "extension": ".vtk",
+    "category": "Document",
+    "header": "232076746b204461746146696c65",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "NetCDF Classic CDF",
+    "extension": ".cdf",
+    "category": "Database",
+    "header": "43444601",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "GRIB Weather GRB",
+    "extension": ".grb",
+    "category": "Database",
+    "header": "47524942",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Windows Shortcut LNK",
+    "extension": ".lnk",
+    "category": "System",
+    "header": "4c0000000114020000000000c000000000000046",
+    "footer": "",
+    "max_size": 1048576
+  },
+  {
+    "format": "POSIX TAR Archive",
+    "extension": ".tar",
+    "category": "Archive",
+    "header": "7573746172003030",
+    "footer": "",
+    "max_size": 10737418240,
+    "offset": 257
+  },
+  {
+    "format": "Bzip2 TAR TBZ2",
+    "extension": ".tbz2",
+    "category": "Archive",
+    "header": "425a6839314159265359",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "XZ TAR TXZ",
+    "extension": ".txz",
+    "category": "Archive",
+    "header": "fd377a585a00",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Zstandard TAR TZST",
+    "extension": ".tzst",
+    "category": "Archive",
+    "header": "28b52ffd",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Lzip Archive LZ",
+    "extension": ".lz",
+    "category": "Archive",
+    "header": "4c5a4950",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "LZMA Stream",
+    "extension": ".lzma",
+    "category": "Archive",
+    "header": "5d00008000",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "LZOP Compressed LZO",
+    "extension": ".lzo",
+    "category": "Archive",
+    "header": "894c5a4f000d0a1a0a",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Amiga LZX Archive",
+    "extension": ".lzx",
+    "category": "Archive",
+    "header": "4c5a5800",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "ARJ Archive",
+    "extension": ".arj",
+    "category": "Archive",
+    "header": "60ea1e001e01",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ZOO Archive",
+    "extension": ".zoo",
+    "category": "Archive",
+    "header": "5a4f4f20",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "SQX Archive",
+    "extension": ".sqx",
+    "category": "Archive",
+    "header": "2d7371782d",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "UHARC Archive UHA",
+    "extension": ".uha",
+    "category": "Archive",
+    "header": "55484106",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "ZPAQ Archive",
+    "extension": ".zpaq",
+    "category": "Archive",
+    "header": "376b5374a03183d38c",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "PeaZip PEA Archive",
+    "extension": ".pea",
+    "category": "Archive",
+    "header": "ea010000504541",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "DAR Disk Archive",
+    "extension": ".dar",
+    "category": "Archive",
+    "header": "0000007b00000001",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "XAR Archive",
+    "extension": ".xar",
+    "category": "Archive",
+    "header": "78617221",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Apple Disk Image DMG",
+    "extension": ".dmg",
+    "category": "DiskImage",
+    "header": "7801730d626260",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "VMware Snapshot VMSN",
+    "extension": ".vmsn",
+    "category": "DiskImage",
+    "header": "d2bed2be",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "VMware NVRAM",
+    "extension": ".nvram",
+    "category": "System",
+    "header": "4d52564e",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Hyper-V Differencing AVHD",
+    "extension": ".avhd",
+    "category": "DiskImage",
+    "header": "636f6e6563746978",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Hyper-V Differencing AVHDX",
+    "extension": ".avhdx",
+    "category": "DiskImage",
+    "header": "7668647866696c65",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "QEMU Enhanced Disk QED",
+    "extension": ".qed",
+    "category": "DiskImage",
+    "header": "51454400",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "SMART Forensic S01",
+    "extension": ".s01",
+    "category": "DiskImage",
+    "header": "455646090d0aff00",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Logical Evidence L01",
+    "extension": ".l01",
+    "category": "DiskImage",
+    "header": "4c5646090d0aff00",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Logical Evidence Lx01",
+    "extension": ".lx01",
+    "category": "DiskImage",
+    "header": "4c5646320d0a8100",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "FTK Logical AD1",
+    "extension": ".ad1",
+    "category": "DiskImage",
+    "header": "41445345474d454e54454446494c45",
+    "footer": "",
+    "max_size": 21474836480
+  },
+  {
+    "format": "Linux Shared Object SO",
+    "extension": ".so",
+    "category": "Executable",
+    "header": "7f454c46",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Windows Program DB PDB",
+    "extension": ".pdb",
+    "category": "Executable",
+    "header": "4d6963726f736f667420432f432b2b204d534620372e3030",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Java Module JMOD",
+    "extension": ".jmod",
+    "category": "Archive",
+    "header": "4a4d0100",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "PHP Archive PHAR",
+    "extension": ".phar",
+    "category": "Archive",
+    "header": "3c3f70687020",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Electron ASAR Archive",
+    "extension": ".asar",
+    "category": "Archive",
+    "header": "7b2266696c6573223a",
+    "footer": "",
+    "max_size": 2147483648,
+    "offset": 16
+  },
+  {
+    "format": "Flatpak Bundle",
+    "extension": ".flatpak",
+    "category": "Archive",
+    "header": "4f5354726565",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "ActiveX Control OCX",
+    "extension": ".ocx",
+    "category": "Executable",
+    "header": "4d5a900003",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "COM Type Library TLB",
+    "extension": ".tlb",
+    "category": "Executable",
+    "header": "4d53465402000100",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Windows Package Resource PRI",
+    "extension": ".pri",
+    "category": "System",
+    "header": "6d726d5f707269",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Windows Event Trace ETL",
+    "extension": ".etl",
+    "category": "System",
+    "header": "020011c0",
+    "footer": "",
+    "max_size": 1073741824,
+    "offset": 72
+  },
+  {
+    "format": "Legacy Windows Event EVT",
+    "extension": ".evt",
+    "category": "System",
+    "header": "300000004c664c65",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Windows Error Report WER",
+    "extension": ".wer",
+    "category": "System",
+    "header": "fffe560065007200730069006f006e003d00",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Heap Minidump HDMP",
+    "extension": ".hdmp",
+    "category": "System",
+    "header": "4d444d50",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Kernel Dump KDMP",
+    "extension": ".kdmp",
+    "category": "System",
+    "header": "5041474544553634",
+    "footer": "",
+    "max_size": 17179869184
+  },
+  {
+    "format": "Web Archive WARC",
+    "extension": ".warc",
+    "category": "Archive",
+    "header": "574152432f312e",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "RocksDB/LevelDB SST",
+    "extension": ".sst",
+    "category": "Database",
+    "header": "57fb808b247547db",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Unreal/Quake PAK Archive",
+    "extension": ".pak",
+    "category": "Archive",
+    "header": "5041434b",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Unity Web/Bundle UNITY3D",
+    "extension": ".unity3d",
+    "category": "Archive",
+    "header": "556e697479465300",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "RPG Maker RGSSAD",
+    "extension": ".rgssad",
+    "category": "Archive",
+    "header": "52475353414400",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "RenPy Archive RPA",
+    "extension": ".rpa",
+    "category": "Archive",
+    "header": "5250412d332e3020",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "KiriKiri Archive XP3",
+    "extension": ".xp3",
+    "category": "Archive",
+    "header": "5850330d0a200a1a",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "Bethesda Archive BSA",
+    "extension": ".bsa",
+    "category": "Archive",
+    "header": "42534100",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Bethesda Archive BA2",
+    "extension": ".ba2",
+    "category": "Archive",
+    "header": "42544458",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Bethesda Master ESM",
+    "extension": ".esm",
+    "category": "Misc",
+    "header": "54455334",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "NetImmerse Mesh NIF",
+    "extension": ".nif",
+    "category": "Document",
+    "header": "47616d656272796f2046696c65",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Havok Physics HKX",
+    "extension": ".hkx",
+    "category": "Misc",
+    "header": "57e0e05710c0c010",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Granny 3D GR2",
+    "extension": ".gr2",
+    "category": "Document",
+    "header": "b867b0caf86db10f",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Valve Package VPK",
+    "extension": ".vpk",
+    "category": "Archive",
+    "header": "3412aa55",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Valve GCF Cache",
+    "extension": ".gcf",
+    "category": "Archive",
+    "header": "0100000001000000",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Source Engine Model MDL",
+    "extension": ".mdl",
+    "category": "Document",
+    "header": "49445354",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Valve Texture VTF",
+    "extension": ".vtf",
+    "category": "Image",
+    "header": "56544600",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Blizzard Archive MPQ",
+    "extension": ".mpq",
+    "category": "Archive",
+    "header": "4d50511a",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Blizzard Texture BLP",
+    "extension": ".blp",
+    "category": "Image",
+    "header": "424c5032",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "World of Warcraft WMO",
+    "extension": ".wmo",
+    "category": "Misc",
+    "header": "5245564d04000000",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Bohemia Archive PBO",
+    "extension": ".pbo",
+    "category": "Archive",
+    "header": "007372655600",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Rockstar Archive RPF",
+    "extension": ".rpf",
+    "category": "Archive",
+    "header": "52504637",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "GTA V Fragment YFT",
+    "extension": ".yft",
+    "category": "Misc",
+    "header": "52534337",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "GTA V Text GXT2",
+    "extension": ".gxt2",
+    "category": "Misc",
+    "header": "47585432",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "GTA V Audio AWC",
+    "extension": ".awc",
+    "category": "Audio",
+    "header": "41444154",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Xbox Executable XBE",
+    "extension": ".xbe",
+    "category": "Executable",
+    "header": "58424548",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Xbox 360 Executable XEX",
+    "extension": ".xex",
+    "category": "Executable",
+    "header": "58455832",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Switch Homebrew NRO",
+    "extension": ".nro",
+    "category": "Executable",
+    "header": "4e524f30",
+    "footer": "",
+    "max_size": 268435456,
+    "offset": 16
+  },
+  {
+    "format": "Switch Executable NSO",
+    "extension": ".nso",
+    "category": "Executable",
+    "header": "4e534f30",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Switch Content NCA",
+    "extension": ".nca",
+    "category": "Archive",
+    "header": "4e434133",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "Switch Package NSP",
+    "extension": ".nsp",
+    "category": "Archive",
+    "header": "50465330",
+    "footer": "",
+    "max_size": 17179869184
+  },
+  {
+    "format": "Switch Cartridge XCI",
+    "extension": ".xci",
+    "category": "DiskImage",
+    "header": "48454144",
+    "footer": "",
+    "max_size": 34359738368
+  },
+  {
+    "format": "3DS Installable CIA",
+    "extension": ".cia",
+    "category": "Archive",
+    "header": "2020000000000000",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Nintendo DS ROM NDS",
+    "extension": ".nds",
+    "category": "DiskImage",
+    "header": "24ffae51699aa221",
+    "footer": "",
+    "max_size": 536870912,
+    "offset": 192
+  },
+  {
+    "format": "Nintendo NES ROM",
+    "extension": ".nes",
+    "category": "DiskImage",
+    "header": "4e45531a",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Nintendo 64 Z64",
+    "extension": ".z64",
+    "category": "DiskImage",
+    "header": "80371240",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Nintendo 64 N64",
+    "extension": ".n64",
+    "category": "DiskImage",
+    "header": "40123780",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Nintendo 64 V64",
+    "extension": ".v64",
+    "category": "DiskImage",
+    "header": "37804012",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Dolphin GCZ Image",
+    "extension": ".gcz",
+    "category": "DiskImage",
+    "header": "b10bc001",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "PSP EBOOT PBP",
+    "extension": ".pbp",
+    "category": "Executable",
+    "header": "00504250",
+    "footer": "",
+    "max_size": 2147483648
+  },
+  {
+    "format": "PlayStation PARAM SFO",
+    "extension": ".sfo",
+    "category": "System",
+    "header": "00505346",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "GameCube/Wii DOL",
+    "extension": ".dol",
+    "category": "Executable",
+    "header": "000001000000",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Nintendo Yaz0 YAZ0",
+    "extension": ".yaz0",
+    "category": "Archive",
+    "header": "59617a30",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Nintendo BYML",
+    "extension": ".byml",
+    "category": "Misc",
+    "header": "42590002",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Nintendo SARC Archive",
+    "extension": ".sarc",
+    "category": "Archive",
+    "header": "53415243",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Nintendo BFRES Model",
+    "extension": ".bfres",
+    "category": "Misc",
+    "header": "46524553",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Wii U Stream BFSTM",
+    "extension": ".bfstm",
+    "category": "Audio",
+    "header": "4653544d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "3DS Stream BCSTM",
+    "extension": ".bcstm",
+    "category": "Audio",
+    "header": "4353544d",
+    "footer": "",
+    "max_size": 134217728
+  },
+  {
+    "format": "Wii Stream BRSTM",
+    "extension": ".brstm",
+    "category": "Audio",
+    "header": "5253544d",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Wii U Wave BFWAV",
+    "extension": ".bfwav",
+    "category": "Audio",
+    "header": "46574156",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "3DS Wave BCWAV",
+    "extension": ".bcwav",
+    "category": "Audio",
+    "header": "43574156",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Wii Wave BRWAV",
+    "extension": ".brwav",
+    "category": "Audio",
+    "header": "52574156",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Switch Texture BNTX",
+    "extension": ".bntx",
+    "category": "Image",
+    "header": "424e5458",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Embedded OpenType EOT",
+    "extension": ".eot",
+    "category": "Font",
+    "header": "02000200",
+    "footer": "",
+    "max_size": 33554432,
+    "offset": 8
+  },
+  {
+    "format": "PostScript Font PFB",
+    "extension": ".pfb",
+    "category": "Font",
+    "header": "8001000025215053",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "PostScript Font PFA",
+    "extension": ".pfa",
+    "category": "Font",
+    "header": "252150532d41646f6265466f6e74",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Adobe Font Metrics AFM",
+    "extension": ".afm",
+    "category": "Font",
+    "header": "5374617274466f6e744d657472696373",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "Bitmap Font BDF",
+    "extension": ".bdf",
+    "category": "Font",
+    "header": "5354415254464f4e5420",
+    "footer": "454e44464f4e54",
+    "max_size": 33554432
+  },
+  {
+    "format": "X11 Portable Font PCF",
+    "extension": ".pcf",
+    "category": "Font",
+    "header": "01666370",
+    "footer": "",
+    "max_size": 33554432
+  },
+  {
+    "format": "Windows Bitmap Font FNT",
+    "extension": ".fnt",
+    "category": "Font",
+    "header": "000200000000436f7079",
+    "footer": "",
+    "max_size": 16777216
+  },
+  {
+    "format": "macOS Datafork Font DFONT",
+    "extension": ".dfont",
+    "category": "Font",
+    "header": "0000010000000100",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Unix Static Library A",
+    "extension": ".a",
+    "category": "Archive",
+    "header": "213c617263683e0a",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Source RPM SRPM",
+    "extension": ".srpm",
+    "category": "Archive",
+    "header": "edabeedb",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Snap SquashFS Package",
+    "extension": ".snap",
+    "category": "Archive",
+    "header": "68737173",
+    "footer": "",
+    "max_size": 4294967296
+  },
+  {
+    "format": "Snappy Stream SNAPPY",
+    "extension": ".snappy",
+    "category": "Archive",
+    "header": "ff060000734e61705059",
+    "footer": "",
+    "max_size": 1073741824
+  },
+  {
+    "format": "Split Windows Image SWM",
+    "extension": ".swm",
+    "category": "Archive",
+    "header": "4d5357494d000000",
+    "footer": "",
+    "max_size": 10737418240
+  },
+  {
+    "format": "macOS Dynamic Library DYLIB",
+    "extension": ".dylib",
+    "category": "Executable",
+    "header": "cffaedfe",
+    "footer": "",
+    "max_size": 536870912
+  },
+  {
+    "format": "Android Optimized DEX ODEX",
+    "extension": ".odex",
+    "category": "Executable",
+    "header": "6465790a30333600",
+    "footer": "",
+    "max_size": 268435456
+  },
+  {
+    "format": "Firefox Bookmark JSONLZ4",
+    "extension": ".jsonlz4",
+    "category": "Archive",
+    "header": "6d6f7a4c7a343000",
+    "footer": "",
+    "max_size": 67108864
+  },
+  {
+    "format": "Nikon N-RAW Video",
+    "extension": ".nraw",
+    "category": "Video",
+    "header": "00000018667479706e726177",
+    "footer": "",
+    "max_size": 17179869184
+  },
+  {
+    "format": "Nikon NEV RAW Video",
+    "extension": ".nev",
+    "category": "Video",
+    "header": "00000018667479706e657620",
+    "footer": "",
+    "max_size": 17179869184
+  }
 ]

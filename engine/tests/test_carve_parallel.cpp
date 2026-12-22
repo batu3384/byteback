@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace byteback;
@@ -535,4 +536,58 @@ TEST(CarveParallelCoordinator, ResumeAfterCancelFindsSameFilesAsOneRun) {
     std::set<Key> both = first;
     both.insert(second.begin(), second.end());
     EXPECT_EQ(both, whole);
+}
+
+// Wave 4 Track A: CarvingEngine::setCarveWorkerCount is wired to banded
+// parallel workers and MUST recover files straddling exact band edges (both
+// split headers and split bodies) with zero truncation and zero duplicates.
+TEST(CarveParallel, WorkerCountGetterAndBoundaryStraddlingFilesExact) {
+    constexpr size_t kMiB = 1024u * 1024u;
+    constexpr size_t kDisk = 32u * kMiB; // 4 workers -> bands at 8, 16, 24 MiB
+    const auto png = testfix::buildMinimalValidPng();
+    static const uint8_t pdf[] = "%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF";
+
+    std::vector<uint8_t> img(kDisk, 0);
+    // 1. Inside band 0
+    std::memcpy(img.data() + 1u * kMiB, png.data(), png.size());
+    // 2. Header itself straddles the exact 8 MiB band edge (4 bytes before, 4 bytes after!)
+    const size_t splitHdrOff = 8u * kMiB - 4u;
+    std::memcpy(img.data() + splitHdrOff, png.data(), png.size());
+    // 3. Large PNG whose body spans across the 16 MiB band edge (starts at 16 MiB - 1024, ends at 16 MiB + 8192)
+    {
+        static const uint8_t sig[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        static const uint8_t iend[] = {0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+                                       0xAE, 0x42, 0x60, 0x82};
+        const size_t off = 16u * kMiB - 1024u;
+        std::memcpy(img.data() + off, sig, sizeof(sig));
+        std::memcpy(img.data() + off + 9216u, iend, sizeof(iend));
+    }
+    // 4. PDF straddling the 24 MiB band edge
+    const size_t splitPdfOff = 24u * kMiB - 8u;
+    std::memcpy(img.data() + splitPdfOff, pdf, sizeof(pdf) - 1);
+
+    auto scanWith = [&](unsigned workers) {
+        DiskReader reader;
+        reader.attachMemoryVolume(std::vector<uint8_t>(img));
+        CarvingEngine carver;
+        EXPECT_TRUE(carver.loadSignatures(""));
+        carver.setCarveWorkerCount(workers);
+        EXPECT_EQ(carver.carveWorkerCount(), workers);
+
+        using Rec = std::tuple<uint64_t, uint64_t, uint64_t, std::string, std::string>;
+        std::vector<Rec> out;
+        std::atomic<bool> running{true};
+        EXPECT_TRUE(carver.scan(reader, [&](const FileRecord& fr) {
+            if (fr.id >= 0) {
+                out.emplace_back(fr.startSector, fr.startByteOffset, fr.sizeBytes, fr.extension, fr.contentHash);
+            }
+        }, &running));
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+
+    const auto seq = scanWith(1);
+    const auto par = scanWith(4);
+    ASSERT_EQ(seq.size(), 4u);
+    EXPECT_EQ(par, seq);
 }

@@ -143,3 +143,78 @@ TEST(SignatureHygiene, OverlayRejectsUnparseableJson) {
     ASSERT_TRUE(CarvingEngine::setSignatureOverlay(""));
     std::filesystem::remove_all(dir);
 }
+
+// Wave 4 Track A: Real hygiene gate across embedded + all shipped resource JSONs.
+TEST(SignatureHygiene, ResourceCatalogNoPoisonOrHallucinatedMagicsAndValidOffsets) {
+    const auto resources = std::filesystem::path(__FILE__).parent_path()
+                               .parent_path().parent_path() / "resources";
+    struct ResourceReset {
+        ~ResourceReset() { CarvingEngine::setResourceSignatureDir(""); }
+    } reset;
+    ASSERT_GT(CarvingEngine::setResourceSignatureDir(resources.u8string()), 0);
+
+    CarvingEngine carver;
+    ASSERT_TRUE(carver.loadSignatures(""));
+    const auto& sigs = carver.getSignatures();
+
+    const std::vector<uint8_t> tenSpaces(10, 0x20);
+    const std::vector<uint8_t> fakeKdbx1 = {0x03, 0x4B, 0x44, 0x42, 0x58};
+    const std::vector<uint8_t> fakeKdbx2 = {0x03, 0x4B, 0x44, 0x53, 0x58};
+    const std::vector<uint8_t> fttyBytes = {0x66, 0x74, 0x74, 0x79};
+    const std::vector<std::string> forbidden = {
+        "From ", "---\n", "# ", "elif", ":status", "import ", "package ",
+        "Received:", "<svg", "#!AMR", "Microsoft", " Manager", "REDIS",
+        "<html", "<?xml", "\\document", "From:", "#!/",
+    };
+
+    std::set<std::string> verifiedOffsets;
+    for (const auto& sig : sigs) {
+        ASSERT_FALSE(sig.header.empty()) << sig.format;
+        ASSERT_GT(sig.maxSize, 0u) << sig.format;
+        if (sig.extension != ".bmp" && sig.extension != ".ac3") {
+            ASSERT_GE(sig.header.size(), 3u) << "micro header: " << sig.format;
+        }
+        EXPECT_NE(sig.header, tenSpaces) << "poison 10-space header: " << sig.format;
+        EXPECT_NE(sig.header, fakeKdbx1) << "hallucinated KDBX header: " << sig.format;
+        EXPECT_NE(sig.header, fakeKdbx2) << "hallucinated KDSX header: " << sig.format;
+        // Must never contain the "ftty" typo bytes
+        for (size_t i = 0; i + 4 <= sig.header.size(); ++i) {
+            EXPECT_FALSE(std::equal(fttyBytes.begin(), fttyBytes.end(), sig.header.begin() + i))
+                << "ftty typo in " << sig.format;
+        }
+        for (const auto& f : forbidden) {
+            EXPECT_FALSE(sig.header.size() == f.size() &&
+                         std::equal(f.begin(), f.end(), sig.header.begin()))
+                << "forbidden text magic in " << sig.format;
+        }
+        if (sig.extension == ".tar") { EXPECT_EQ(sig.headerOffset, 257u); verifiedOffsets.insert("tar"); }
+        if (sig.extension == ".cbt") { EXPECT_EQ(sig.headerOffset, 257u); verifiedOffsets.insert("cbt"); }
+        if (sig.extension == ".mrc") { EXPECT_EQ(sig.headerOffset, 208u); verifiedOffsets.insert("mrc"); }
+        if (sig.extension == ".mod") { EXPECT_EQ(sig.headerOffset, 1080u); verifiedOffsets.insert("mod"); }
+        if (sig.extension == ".s3m") { EXPECT_EQ(sig.headerOffset, 44u); verifiedOffsets.insert("s3m"); }
+        if (sig.extension == ".mobi") { EXPECT_EQ(sig.headerOffset, 60u); verifiedOffsets.insert("mobi"); }
+        if (sig.extension == ".prc") { EXPECT_EQ(sig.headerOffset, 60u); verifiedOffsets.insert("prc"); }
+        if (sig.extension == ".nro") { EXPECT_EQ(sig.headerOffset, 16u); verifiedOffsets.insert("nro"); }
+        if (sig.extension == ".ace") { EXPECT_EQ(sig.headerOffset, 7u); verifiedOffsets.insert("ace"); }
+        if (sig.extension == ".edb") { EXPECT_EQ(sig.headerOffset, 4u); verifiedOffsets.insert("edb"); }
+        if (sig.extension == ".sdb") { EXPECT_EQ(sig.headerOffset, 8u); verifiedOffsets.insert("sdb"); }
+        if (sig.extension == ".tflite") { EXPECT_EQ(sig.headerOffset, 4u); verifiedOffsets.insert("tflite"); }
+        if (sig.extension == ".r3d") { EXPECT_EQ(sig.headerOffset, 4u); verifiedOffsets.insert("r3d"); }
+        if (sig.extension == ".nds") { EXPECT_EQ(sig.headerOffset, 192u); verifiedOffsets.insert("nds"); }
+        if (sig.extension == ".dcm") { EXPECT_EQ(sig.headerOffset, 128u); verifiedOffsets.insert("dcm"); }
+        if (sig.extension == ".mrw") {
+            EXPECT_EQ(sig.headerOffset, 0u);
+            ASSERT_EQ(sig.header.size(), 4u);
+            EXPECT_EQ(sig.header[0], 0x00);
+            EXPECT_EQ(sig.header[1], 'M');
+            EXPECT_EQ(sig.header[2], 'R');
+            EXPECT_EQ(sig.header[3], 'M');
+            verifiedOffsets.insert("mrw");
+        }
+        // RTF must NOT have the broken 1-byte '}' footer
+        if (sig.extension == ".rtf") {
+            EXPECT_TRUE(sig.footer.empty()) << "RTF must use balanced-brace parser, not 1-byte '}' footer";
+        }
+    }
+    EXPECT_EQ(verifiedOffsets.size(), 16u);
+}

@@ -287,25 +287,187 @@ StructuralParseResult parseRiff(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parseMpegTs(const uint8_t* data, size_t size) {
+StructuralParseResult parseRtfBounded(const uint8_t* prefix, size_t prefixLen,
+                                      uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 4 * 188) return r;
-    for (int stride : {188, 192}) {
-        const size_t off = (stride == 192) ? 4u : 0u;
-        if (off + 4 > size || data[off] != 0x47) continue;
-        size_t packets = 0, bad = 0;
-        for (size_t pos = off; pos + 188 <= size; pos += stride) {
-            if (data[pos] == 0x47) { ++packets; bad = 0; }
-            else if (++bad >= 3) break;
+    if (!prefix || prefixLen < 6) return r;
+    if (prefix[0] != '{' || prefix[1] != '\\' || prefix[2] != 'r' ||
+        prefix[3] != 't' || prefix[4] != 'f') {
+        return r;
+    }
+    const uint8_t c5 = prefix[5];
+    if (!((c5 >= '0' && c5 <= '9') || c5 == '\\' || c5 == '{' || c5 == '}' ||
+          c5 == ' ' || c5 == '\r' || c5 == '\n' || c5 == '\t')) {
+        return r;
+    }
+
+    const uint64_t limit = std::min<uint64_t>(
+        std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen)), 64ull << 20);
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+
+    int depth = 0;
+    uint64_t pos = 0;
+    uint64_t binSkip = 0;
+    uint32_t nulRun = 0;
+    // Escape parsing states across chunk boundaries:
+    // 0 = normal, 1 = saw '\', 2 = saw "\b", 3 = saw "\bi", 4 = saw "\bin",
+    // 5 = reading \bin decimal digits (optional leading '-')
+    int escState = 0;
+    bool binNeg = false;
+    bool binHasDigit = false;
+    uint64_t binVal = 0;
+
+    std::vector<uint8_t> chunk(65536);
+    while (pos < limit) {
+        if (binSkip > 0) {
+            if (binSkip > limit - pos) return r;
+            pos += binSkip;
+            binSkip = 0;
+            nulRun = 0;
+            if (pos >= limit) break;
+        }
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(chunk.size()), limit - pos));
+        if (take == 0 || !sw.read(pos, take, chunk.data())) break;
+
+        for (uint32_t i = 0; i < take; ++i) {
+            const uint8_t b = chunk[i];
+            const uint64_t absPos = pos + i;
+
+            if (binSkip > 0) {
+                --binSkip;
+                continue;
+            }
+
+            if (b == 0) {
+                if (++nulRun >= 16) return r; // corrupt/binary slack
+            } else {
+                nulRun = 0;
+            }
+
+            if (escState != 0) {
+                if (escState == 1) {
+                    if (b == '\\' || b == '{' || b == '}') {
+                        escState = 0; // literal escaped brace or backslash
+                        continue;
+                    }
+                    if (b == 'b') {
+                        escState = 2;
+                        continue;
+                    }
+                    escState = 0;
+                    // Fall through only if b is unescaped delimiter? No, control symbol consumed.
+                    continue;
+                } else if (escState == 2) {
+                    if (b == 'i') { escState = 3; continue; }
+                    escState = 0;
+                } else if (escState == 3) {
+                    if (b == 'n') {
+                        escState = 4;
+                        binNeg = false;
+                        binHasDigit = false;
+                        binVal = 0;
+                        continue;
+                    }
+                    escState = 0;
+                } else if (escState == 4) {
+                    if (b == '-') {
+                        binNeg = true;
+                        escState = 5;
+                        continue;
+                    }
+                    if (b >= '0' && b <= '9') {
+                        binHasDigit = true;
+                        binVal = static_cast<uint64_t>(b - '0');
+                        escState = 5;
+                        continue;
+                    }
+                    escState = 0;
+                } else if (escState == 5) {
+                    if (b >= '0' && b <= '9') {
+                        binHasDigit = true;
+                        if (binVal <= (limit >> 3)) binVal = binVal * 10ull + static_cast<uint64_t>(b - '0');
+                        continue;
+                    }
+                    escState = 0;
+                    if (binHasDigit && !binNeg && binVal > 0) {
+                        // A single space delimiter after \binN is consumed before the N raw bytes;
+                        // any other delimiter byte IS the first byte of the binary payload.
+                        if (b == ' ') {
+                            binSkip = binVal;
+                            continue;
+                        }
+                        binSkip = binVal - 1;
+                        continue;
+                    }
+                    // Otherwise fall through to process `b` normally (e.g. '{', '}', '\\').
+                }
+            }
+
+            if (b == '\\') {
+                escState = 1;
+            } else if (b == '{') {
+                if (++depth > 4096) return r;
+            } else if (b == '}') {
+                --depth;
+                if (depth < 0) return r;
+                if (depth == 0) {
+                    if (absPos < 6) return r;
+                    r.valid = true;
+                    r.size = absPos + 1;
+                    r.extension = "rtf";
+                    r.confidence = 92;
+                    return r;
+                }
+            }
+        }
+        pos += take;
+    }
+    return r;
+}
+
+StructuralParseResult parseRtf(const uint8_t* data, size_t size) {
+    return parseRtfBounded(data, size, size, nullptr);
+}
+
+StructuralParseResult parseMpegTsStreaming(const uint8_t* prefix, size_t prefixLen,
+                                           uint64_t maxBytes, const BoundedReadFn& readAt) {
+    StructuralParseResult r;
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 4 * 188 || limit < 4 * 188) return r;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+
+    for (uint32_t stride : {188u, 192u}) {
+        const uint64_t off = (stride == 192u) ? 4ull : 0ull;
+        if (off + 4 > prefixLen || prefix[off] != 0x47) continue;
+        // Quick prefix sanity: require >= 4 valid sync packets in prefix before streaming.
+        uint64_t packets = 0;
+        uint32_t bad = 0;
+        uint64_t pos = off;
+        while (pos + 188 <= limit) {
+            uint8_t sync = 0;
+            if (!sw.read(pos, 1, &sync)) break;
+            if (sync == 0x47) {
+                ++packets;
+                bad = 0;
+            } else if (++bad >= 3) {
+                break;
+            }
+            pos += stride;
+            if (packets >= (4ull << 30) / stride) break;
         }
         if (packets >= 4) {
             r.valid = true;
-            r.size = static_cast<uint64_t>(packets) * stride;
+            r.size = packets * stride;
             r.confidence = 65;
             return r;
         }
     }
     return r;
+}
+
+StructuralParseResult parseMpegTs(const uint8_t* data, size_t size) {
+    return parseMpegTsStreaming(data, size, size, nullptr);
 }
 
 StructuralParseResult parseSevenZip(const uint8_t* data, size_t size) {
@@ -858,33 +1020,51 @@ StructuralParseResult parseRarBounded(const uint8_t* probe, size_t probeSize,
     return r;
 }
 
-StructuralParseResult parseGzip(const uint8_t* data, size_t size) {
+StructuralParseResult parseGzipStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 18) return r;
-    if (data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 || (data[3] & 0xE0u) != 0) return r;
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 18 || limit < 18) return r;
+    if (prefix[0] != 0x1F || prefix[1] != 0x8B || prefix[2] != 0x08 || (prefix[3] & 0xE0u) != 0) return r;
 
-    size_t consumed = 0;
-    size_t outLimit = 64u << 20; // cap uncompressed sink bytes against zip bombs
-    size_t totalOut = 0;
-    uint8_t sink[4096];
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    uint64_t consumed = 0;
+    // Cap uncompressed sink bytes against zip bombs while permitting real multi-MB archives.
+    const uint64_t outLimit = std::min<uint64_t>(
+        2ull << 30, std::max<uint64_t>(64ull << 20, limit * 16ull));
+    uint64_t totalOut = 0;
+    std::vector<uint8_t> inBuf(65536);
+    uint8_t sink[16384];
 
-    while (consumed + 18 <= size &&
-           data[consumed] == 0x1F && data[consumed + 1] == 0x8B &&
-           data[consumed + 2] == 0x08 && (data[consumed + 3] & 0xE0u) == 0) {
+    while (consumed + 18 <= limit) {
+        uint8_t mhdr[4];
+        if (!sw.read(consumed, 4, mhdr)) break;
+        if (mhdr[0] != 0x1F || mhdr[1] != 0x8B || mhdr[2] != 0x08 || (mhdr[3] & 0xE0u) != 0) break;
+
         z_stream zs{};
-        zs.next_in = const_cast<Bytef*>(data + consumed);
-        zs.avail_in = static_cast<uInt>(std::min<size_t>(size - consumed, 0x7FFFFFFFu));
         if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) break;
+        uint64_t inPos = consumed;
+        uint64_t memberIn = 0;
         int ret = Z_OK;
         while (ret == Z_OK) {
+            if (zs.avail_in == 0) {
+                if (inPos >= limit) break;
+                const uint32_t want = static_cast<uint32_t>(
+                    std::min<uint64_t>(static_cast<uint64_t>(inBuf.size()), limit - inPos));
+                if (want == 0 || !sw.read(inPos, want, inBuf.data())) break;
+                zs.next_in = inBuf.data();
+                zs.avail_in = want;
+                inPos += want;
+            }
+            const uInt beforeIn = zs.avail_in;
             zs.next_out = sink;
             zs.avail_out = sizeof(sink);
             ret = inflate(&zs, Z_NO_FLUSH);
-            totalOut += sizeof(sink) - zs.avail_out;
+            memberIn += static_cast<uint64_t>(beforeIn - zs.avail_in);
+            totalOut += static_cast<uint64_t>(sizeof(sink) - zs.avail_out);
             if (totalOut > outLimit) { ret = Z_DATA_ERROR; break; }
-            if (zs.avail_in == 0 && ret == Z_OK) break;
+            if (zs.avail_in == 0 && inPos >= limit && ret == Z_OK) break;
         }
-        const size_t memberIn = static_cast<size_t>(zs.total_in);
         inflateEnd(&zs);
         if (ret != Z_STREAM_END || memberIn < 18) break;
         consumed += memberIn;
@@ -898,65 +1078,108 @@ StructuralParseResult parseGzip(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parseBz2(const uint8_t* data, size_t size) {
+StructuralParseResult parseGzip(const uint8_t* data, size_t size) {
+    return parseGzipStreaming(data, size, size, nullptr);
+}
+
+StructuralParseResult parseBz2Streaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 14) return r;
-    if (data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' || data[3] < '1' || data[3] > '9') return r;
+    const uint64_t limit = std::min<uint64_t>(
+        std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen)), 256ull << 20);
+    if (!prefix || prefixLen < 14 || limit < 14) return r;
+    if (prefix[0] != 'B' || prefix[1] != 'Z' || prefix[2] != 'h' || prefix[3] < '1' || prefix[3] > '9') return r;
     static const uint8_t kBlkMagic[6] = {0x31, 0x41, 0x59, 0x26, 0x53, 0x59};
-    if (std::memcmp(data + 4, kBlkMagic, 6) != 0) return r;
+    if (std::memcmp(prefix + 4, kBlkMagic, 6) != 0) return r;
 
     // Locate bit-aligned 48-bit EOS magic 0x177245385090 + 32-bit combined CRC.
     constexpr uint64_t kEosMagic = 0x177245385090ull;
-    const size_t scanLimit = std::min<size_t>(size, 1u << 20);
-    for (size_t i = 10; i + 10 <= scanLimit; ++i) {
-        uint64_t w = (static_cast<uint64_t>(data[i]) << 56) |
-                     (static_cast<uint64_t>(data[i + 1]) << 48) |
-                     (static_cast<uint64_t>(data[i + 2]) << 40) |
-                     (static_cast<uint64_t>(data[i + 3]) << 32) |
-                     (static_cast<uint64_t>(data[i + 4]) << 24) |
-                     (static_cast<uint64_t>(data[i + 5]) << 16) |
-                     (static_cast<uint64_t>(data[i + 6]) << 8) |
-                     static_cast<uint64_t>(data[i + 7]);
-        for (int shift = 0; shift < 8; ++shift) {
-            const uint64_t cand = (w >> (16 - shift)) & 0xFFFFFFFFFFFFull;
-            if (cand == kEosMagic) {
-                const uint64_t totalBits = static_cast<uint64_t>(i) * 8 + static_cast<uint64_t>(shift) + 48 + 32;
-                const uint64_t totalBytes = (totalBits + 7) / 8;
-                if (totalBytes <= size) {
-                    r.valid = true;
-                    r.size = totalBytes;
-                    r.extension = "bz2";
-                    r.confidence = 85;
-                    return r;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    std::vector<uint8_t> buf(65536 + 10);
+    uint64_t pos = 10;
+    while (pos + 10 <= limit) {
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(buf.size()), limit - pos));
+        if (take < 10 || !sw.read(pos, take, buf.data())) break;
+        const uint32_t scanEnd = take - 10;
+        for (uint32_t i = 0; i <= scanEnd; ++i) {
+            const uint64_t w = (static_cast<uint64_t>(buf[i]) << 56) |
+                               (static_cast<uint64_t>(buf[i + 1]) << 48) |
+                               (static_cast<uint64_t>(buf[i + 2]) << 40) |
+                               (static_cast<uint64_t>(buf[i + 3]) << 32) |
+                               (static_cast<uint64_t>(buf[i + 4]) << 24) |
+                               (static_cast<uint64_t>(buf[i + 5]) << 16) |
+                               (static_cast<uint64_t>(buf[i + 6]) << 8) |
+                               static_cast<uint64_t>(buf[i + 7]);
+            for (int shift = 0; shift < 8; ++shift) {
+                const uint64_t cand = (w >> (16 - shift)) & 0xFFFFFFFFFFFFull;
+                if (cand == kEosMagic) {
+                    const uint64_t totalBits = (pos + i) * 8ull + static_cast<uint64_t>(shift) + 48ull + 32ull;
+                    const uint64_t totalBytes = (totalBits + 7ull) / 8ull;
+                    if (totalBytes <= limit) {
+                        r.valid = true;
+                        r.size = totalBytes;
+                        r.extension = "bz2";
+                        r.confidence = 85;
+                        return r;
+                    }
                 }
             }
         }
+        if (take <= 10) break;
+        pos += take - 9; // keep 9-byte overlap for straddling EOS magic
+    }
+    return r;
+}
+
+StructuralParseResult parseBz2(const uint8_t* data, size_t size) {
+    return parseBz2Streaming(data, size, size, nullptr);
+}
+
+StructuralParseResult parseXzStreaming(const uint8_t* prefix, size_t prefixLen,
+                                       uint64_t maxBytes, const BoundedReadFn& readAt) {
+    StructuralParseResult r;
+    static const uint8_t kXzMagic[6] = {0xFD, '7', 'z', 'X', 'Z', 0x00};
+    const uint64_t limit = std::min<uint64_t>(
+        std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen)), 256ull << 20);
+    if (!prefix || prefixLen < 32 || limit < 32 || std::memcmp(prefix, kXzMagic, 6) != 0) return r;
+    if (prefix[6] != 0 || (prefix[7] & 0xF0u) != 0) return r;
+    const uint32_t hdrCrc = static_cast<uint32_t>(crc32(0, prefix + 6, 2));
+    if (hdrCrc != rd32(prefix + 8, true)) return r;
+
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    std::vector<uint8_t> buf(65536 + 12);
+    uint64_t pos = 12;
+    while (pos + 12 <= limit) {
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(buf.size()), limit - pos));
+        if (take < 12 || !sw.read(pos, take, buf.data())) break;
+        for (uint32_t off = 0; off + 12 <= take; off += 4) {
+            if (buf[off + 10] != 'Y' || buf[off + 11] != 'Z') continue;
+            if (buf[off + 8] != prefix[6] || buf[off + 9] != prefix[7]) continue;
+            const uint32_t ftrCrc = static_cast<uint32_t>(crc32(0, buf.data() + off + 4, 6));
+            if (ftrCrc == rd32(buf.data() + off, true)) {
+                const uint64_t backwardBytes = (static_cast<uint64_t>(rd32(buf.data() + off + 4, true)) + 1ull) * 4ull;
+                const uint64_t absPos = pos + off;
+                if (backwardBytes > absPos - 12) continue;
+                r.valid = true;
+                r.size = absPos + 12;
+                r.extension = "xz";
+                r.confidence = 92;
+                return r;
+            }
+        }
+        if (take <= 12) break;
+        // Advance on a 4-byte boundary keeping 8-byte overlap.
+        const uint32_t advance = ((take - 8) / 4u) * 4u;
+        if (advance == 0) break;
+        pos += advance;
     }
     return r;
 }
 
 StructuralParseResult parseXz(const uint8_t* data, size_t size) {
-    StructuralParseResult r;
-    static const uint8_t kXzMagic[6] = {0xFD, '7', 'z', 'X', 'Z', 0x00};
-    if (!data || size < 32 || std::memcmp(data, kXzMagic, 6) != 0) return r;
-    if (data[6] != 0 || (data[7] & 0xF0u) != 0) return r;
-    const uint32_t hdrCrc = static_cast<uint32_t>(crc32(0, data + 6, 2));
-    if (hdrCrc != rd32(data + 8, true)) return r;
-
-    // Scan 4-byte aligned offsets for the CRC-verified XZ Stream Footer ("YZ").
-    for (size_t pos = 12; pos + 12 <= size; pos += 4) {
-        if (data[pos + 10] != 'Y' || data[pos + 11] != 'Z') continue;
-        if (data[pos + 8] != data[6] || data[pos + 9] != data[7]) continue;
-        const uint32_t ftrCrc = static_cast<uint32_t>(crc32(0, data + pos + 4, 6));
-        if (ftrCrc == rd32(data + pos, true)) {
-            r.valid = true;
-            r.size = pos + 12;
-            r.extension = "xz";
-            r.confidence = 92;
-            return r;
-        }
-    }
-    return r;
+    return parseXzStreaming(data, size, size, nullptr);
 }
 
 StructuralParseResult parseZstdBounded(const uint8_t* probe, size_t probeSize,
@@ -1240,28 +1463,33 @@ StructuralParseResult parseElf(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parsePcap(const uint8_t* data, size_t size) {
+StructuralParseResult parsePcapStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 40) return r;
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 40 || limit < 40) return r;
     // Microsecond magics plus the nanosecond variants 0xA1B23C4D (same
     // header layout; only the timestamp resolution differs).
-    const bool le = (data[0] == 0xD4 && data[1] == 0xC3 && data[2] == 0xB2 && data[3] == 0xA1) ||
-                    (data[0] == 0x4D && data[1] == 0x3C && data[2] == 0xB2 && data[3] == 0xA1);
-    const bool be = (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0xC3 && data[3] == 0xD4) ||
-                    (data[0] == 0xA1 && data[1] == 0xB2 && data[2] == 0x3C && data[3] == 0x4D);
+    const bool le = (prefix[0] == 0xD4 && prefix[1] == 0xC3 && prefix[2] == 0xB2 && prefix[3] == 0xA1) ||
+                    (prefix[0] == 0x4D && prefix[1] == 0x3C && prefix[2] == 0xB2 && prefix[3] == 0xA1);
+    const bool be = (prefix[0] == 0xA1 && prefix[1] == 0xB2 && prefix[2] == 0xC3 && prefix[3] == 0xD4) ||
+                    (prefix[0] == 0xA1 && prefix[1] == 0xB2 && prefix[2] == 0x3C && prefix[3] == 0x4D);
     if (!le && !be) return r;
-    const uint16_t vMaj = rd16(data + 4, le);
-    const uint16_t vMin = rd16(data + 6, le);
-    const uint32_t snaplen = rd32(data + 16, le);
+    const uint16_t vMaj = rd16(prefix + 4, le);
+    const uint16_t vMin = rd16(prefix + 6, le);
+    const uint32_t snaplen = rd32(prefix + 16, le);
     if (vMaj != 2 || vMin != 4 || snaplen == 0 || snaplen > (16u << 20)) return r;
 
-    size_t pos = 24;
-    int packets = 0;
-    while (pos + 16 <= size && packets < 100000) {
-        const uint32_t incl = rd32(data + pos + 8, le);
-        const uint32_t orig = rd32(data + pos + 12, le);
-        if (incl == 0 || incl > snaplen || incl > orig || 16ull + incl > size - pos) break;
-        pos += 16 + incl;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    uint64_t pos = 24;
+    uint64_t packets = 0;
+    while (pos + 16 <= limit && packets < 2000000ull) {
+        uint8_t ph[16];
+        if (!sw.read(pos, 16, ph)) break;
+        const uint32_t incl = rd32(ph + 8, le);
+        const uint32_t orig = rd32(ph + 12, le);
+        if (incl == 0 || incl > snaplen || incl > orig || 16ull + incl > limit - pos) break;
+        pos += 16ull + incl;
         ++packets;
     }
     if (packets == 0) return r;
@@ -1272,21 +1500,32 @@ StructuralParseResult parsePcap(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parsePcapng(const uint8_t* data, size_t size) {
+StructuralParseResult parsePcap(const uint8_t* data, size_t size) {
+    return parsePcapStreaming(data, size, size, nullptr);
+}
+
+StructuralParseResult parsePcapngStreaming(const uint8_t* prefix, size_t prefixLen,
+                                           uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 28) return r;
-    if (data[0] != 0x0A || data[1] != 0x0D || data[2] != 0x0D || data[3] != 0x0A) return r;
-    const uint32_t bom = rd32(data + 8, true);
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 28 || limit < 28) return r;
+    if (prefix[0] != 0x0A || prefix[1] != 0x0D || prefix[2] != 0x0D || prefix[3] != 0x0A) return r;
+    const uint32_t bom = rd32(prefix + 8, true);
     const bool le = (bom == 0x1A2B3C4Du);
     const bool be = (bom == 0x4D3C2B1Au);
     if (!le && !be) return r;
 
-    size_t pos = 0;
-    int blocks = 0;
-    while (pos + 12 <= size && blocks < 100000) {
-        const uint32_t totalLen = rd32(data + pos + 4, le);
-        if (totalLen < 12 || (totalLen & 3u) != 0 || totalLen > size - pos) break;
-        if (rd32(data + pos + totalLen - 4, le) != totalLen) break;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    uint64_t pos = 0;
+    uint64_t blocks = 0;
+    while (pos + 12 <= limit && blocks < 2000000ull) {
+        uint8_t bh[8];
+        if (!sw.read(pos, 8, bh)) break;
+        const uint32_t totalLen = rd32(bh + 4, le);
+        if (totalLen < 12 || (totalLen & 3u) != 0 || totalLen > limit - pos) break;
+        uint8_t bt[4];
+        if (!sw.read(pos + totalLen - 4, 4, bt)) break;
+        if (rd32(bt, le) != totalLen) break;
         pos += totalLen;
         ++blocks;
     }
@@ -1296,6 +1535,10 @@ StructuralParseResult parsePcapng(const uint8_t* data, size_t size) {
     r.extension = "pcapng";
     r.confidence = 88;
     return r;
+}
+
+StructuralParseResult parsePcapng(const uint8_t* data, size_t size) {
+    return parsePcapngStreaming(data, size, size, nullptr);
 }
 
 StructuralParseResult parseEvtx(const uint8_t* data, size_t size) {
@@ -1328,24 +1571,32 @@ StructuralParseResult parseAiff(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parseMidi(const uint8_t* data, size_t size) {
+StructuralParseResult parseMidiStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 22 || std::memcmp(data, "MThd", 4) != 0) return r;
-    if (rd32(data + 4, false) != 6u) return r;
-    const uint16_t ntrks = rd16(data + 10, false);
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 22 || limit < 22 || std::memcmp(prefix, "MThd", 4) != 0) return r;
+    if (rd32(prefix + 4, false) != 6u) return r;
+    const uint16_t ntrks = rd16(prefix + 10, false);
     if (ntrks == 0 || ntrks > 256) return r;
-    size_t pos = 14;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    uint64_t pos = 14;
     for (uint16_t t = 0; t < ntrks; ++t) {
-        if (pos + 8 > size || std::memcmp(data + pos, "MTrk", 4) != 0) return r;
-        const uint32_t tlen = rd32(data + pos + 4, false);
-        if (8ull + tlen > size - pos) return r;
-        pos += 8 + tlen;
+        uint8_t th[8];
+        if (pos + 8 > limit || !sw.read(pos, 8, th) || std::memcmp(th, "MTrk", 4) != 0) return r;
+        const uint32_t tlen = rd32(th + 4, false);
+        if (8ull + tlen > limit - pos) return r;
+        pos += 8ull + tlen;
     }
     r.valid = true;
     r.size = pos;
     r.extension = "mid";
     r.confidence = 88;
     return r;
+}
+
+StructuralParseResult parseMidi(const uint8_t* data, size_t size) {
+    return parseMidiStreaming(data, size, size, nullptr);
 }
 
 StructuralParseResult parseWoff(const uint8_t* data, size_t size) {
@@ -1653,36 +1904,38 @@ StructuralParseResult parseSfnt(const uint8_t* data, size_t size) {
     return r;
 }
 
-StructuralParseResult parseLha(const uint8_t* data, size_t size) {
+StructuralParseResult parseLhaStreaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt) {
     StructuralParseResult r;
-    if (!data || size < 24) return r;
-    // Members concatenate; a single zero byte terminates the archive. Sizes
-    // are header arithmetic, so a member's packed payload may extend past the
-    // probe — only member HEADERS must lie inside it. When the probe ends
-    // before the terminator, the bound is the end of the last complete
-    // member: a truncated-but-extractable prefix beats a phantom.
-    size_t pos = 0;
+    const uint64_t limit = std::max<uint64_t>(maxBytes, static_cast<uint64_t>(prefixLen));
+    if (!prefix || prefixLen < 24 || limit < 24) return r;
+    StreamWindow sw(prefix, prefixLen, limit, readAt);
+    uint64_t pos = 0;
     int members = 0;
     for (;;) {
-        if (pos + 24 > size) break;
-        if (data[pos] == 0) { // archive terminator
+        if (pos >= limit) break;
+        uint8_t b0 = 0;
+        if (!sw.read(pos, 1, &b0)) break;
+        if (b0 == 0) { // archive terminator
             if (members > 0) ++pos;
             break;
         }
-        const uint8_t hdrLen = data[pos];
-        if (data[pos + 2] != 0x2D || data[pos + 3] != 0x6C || data[pos + 6] != 0x2D) break;
-        if (data[pos + 4] != 'h' || !((data[pos + 5] >= '0' && data[pos + 5] <= '7') || data[pos + 5] == 'd')) break;
-        if (1ull + hdrLen > size - pos) break;
-        const uint32_t packed = rd32(data + pos + 7, true);
-        const uint32_t orig = rd32(data + pos + 11, true);
+        if (pos + 24 > limit) break;
+        uint8_t mh[24];
+        if (!sw.read(pos, 24, mh)) break;
+        const uint8_t hdrLen = mh[0];
+        if (mh[2] != 0x2D || mh[3] != 0x6C || mh[6] != 0x2D) break;
+        if (mh[4] != 'h' || !((mh[5] >= '0' && mh[5] <= '7') || mh[5] == 'd')) break;
+        if (1ull + hdrLen > limit - pos) break;
+        const uint32_t packed = rd32(mh + 7, true);
+        const uint32_t orig = rd32(mh + 11, true);
         if (packed == 0 && orig == 0) break;
         if (packed > (512u << 20)) break;
-        const uint8_t level = data[pos + 20];
+        const uint8_t level = mh[20];
         if (level > 2) break;
-        // header end: level 0/1 lay out name after byte 21; hdrLen counts bytes after byte 1.
-        const uint64_t memberEnd = static_cast<uint64_t>(pos) + 1ull + hdrLen + packed;
-        if (memberEnd > (1ull << 31)) break;
-        pos = static_cast<size_t>(memberEnd);
+        const uint64_t memberEnd = pos + 1ull + hdrLen + packed;
+        if (memberEnd > (2ull << 30)) break;
+        pos = memberEnd;
         ++members;
         if (members >= 65536) break;
     }
@@ -1692,6 +1945,10 @@ StructuralParseResult parseLha(const uint8_t* data, size_t size) {
     r.extension = "lha";
     r.confidence = 80;
     return r;
+}
+
+StructuralParseResult parseLha(const uint8_t* data, size_t size) {
+    return parseLhaStreaming(data, size, size, nullptr);
 }
 
 StructuralParseResult parseJxlBounded(const uint8_t* probe, size_t probeSize,

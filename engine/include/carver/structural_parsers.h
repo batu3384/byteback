@@ -1,9 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace byteback {
 namespace carver {
@@ -30,6 +33,95 @@ StructuralParseResult parseMp4Mov(const uint8_t* data, size_t size);
 // readAt(offset, len, out) must return false on failure. Sizes are relative
 // to the carve start (probeAbsOffset).
 using BoxHeaderReader = std::function<bool(uint64_t offset, uint32_t len, uint8_t* out)>;
+
+// Carve-relative streaming reader: reads `len` bytes at `relOffset` (offset 0 =
+// candidate file start) into `out`. Returns true only when all `len` bytes are
+// available and copied.
+using BoundedReadFn = std::function<bool(uint64_t relOffset, uint32_t len, uint8_t* out)>;
+
+// Buffered streaming window over an in-RAM prefix plus an optional disk-backed
+// BoundedReadFn. Reads inside [0, prefixLen) are zero-IO memcpy; sequential
+// walks past prefixLen coalesce into 64 KiB cache reads under a strict fetch
+// budget so hostile/corrupt inputs can never trigger unbounded disk I/O.
+struct StreamWindow {
+    const uint8_t* prefix = nullptr;
+    size_t prefixLen = 0;
+    uint64_t maxBytes = 0;
+    BoundedReadFn readAt;
+    uint64_t fetchBudget = 65536;
+
+    std::vector<uint8_t> cache;
+    uint64_t cacheStart = 0;
+    size_t cacheLen = 0;
+
+    StreamWindow(const uint8_t* p, size_t pLen, uint64_t maxB, BoundedReadFn fn,
+                 uint64_t budget = 65536)
+        : prefix(p),
+          prefixLen(pLen),
+          maxBytes(std::max<uint64_t>(maxB, static_cast<uint64_t>(pLen))),
+          readAt(std::move(fn)),
+          fetchBudget(budget) {}
+
+    bool read(uint64_t relOff, uint32_t len, uint8_t* out) {
+        if (len == 0) return true;
+        if (relOff > maxBytes || static_cast<uint64_t>(len) > maxBytes - relOff) return false;
+        if (prefix && relOff < prefixLen && static_cast<uint64_t>(len) <= prefixLen - relOff) {
+            std::memcpy(out, prefix + static_cast<size_t>(relOff), len);
+            return true;
+        }
+        if (cacheLen > 0 && relOff >= cacheStart && relOff < cacheStart + cacheLen &&
+            static_cast<uint64_t>(len) <= (cacheStart + cacheLen) - relOff) {
+            std::memcpy(out, cache.data() + static_cast<size_t>(relOff - cacheStart), len);
+            return true;
+        }
+        if (!readAt || fetchBudget == 0) return false;
+        if (len <= 32768u) {
+            const uint32_t want = static_cast<uint32_t>(
+                std::min<uint64_t>(65536ull, maxBytes - relOff));
+            if (want >= len) {
+                cache.resize(want);
+                --fetchBudget;
+                if (readAt(relOff, want, cache.data())) {
+                    cacheStart = relOff;
+                    cacheLen = want;
+                    std::memcpy(out, cache.data(), len);
+                    return true;
+                }
+                cacheLen = 0;
+                if (want > len && fetchBudget > 0) {
+                    --fetchBudget;
+                    return readAt(relOff, len, out);
+                }
+                return false;
+            }
+        }
+        --fetchBudget;
+        return readAt(relOff, len, out);
+    }
+
+    // Verify a tail/anchor byte range is readable when a header declares a size
+    // extending beyond prefixLen (when readAt is present).
+    bool verifyReadable(uint64_t relOff, uint32_t len) {
+        uint8_t tmp[64];
+        if (len == 0 || len > sizeof(tmp)) return false;
+        return read(relOff, len, tmp);
+    }
+
+    bool verifyTailIfBeyondPrefix(uint64_t totalSize) {
+        if (totalSize == 0 || totalSize > maxBytes) return false;
+        if (totalSize <= prefixLen) return true;
+        if (!readAt) return false;
+        uint8_t tail = 0;
+        return read(totalSize - 1, 1, &tail);
+    }
+};
+
+// Balanced-brace RTF structural parser (ignores escaped \{ / \}, handles \\
+// and \binN binary payloads, tracks nesting depth from {\rtf until depth == 0).
+StructuralParseResult parseRtfBounded(const uint8_t* prefix, size_t prefixLen,
+                                      uint64_t maxBytes, const BoundedReadFn& readAt);
+StructuralParseResult parseRtf(const uint8_t* data, size_t size);
+
 StructuralParseResult parseIsobmffBounded(const uint8_t* probe, size_t probeSize,
                                           uint64_t probeAbsOffset, uint64_t maxBytes,
                                           const BoxHeaderReader& readAt);
@@ -84,6 +176,8 @@ StructuralParseResult parseMxfBounded(const uint8_t* probe, size_t probeSize,
 
 // LHA/LHZ level-0/1 headers carry packed size; JPEG XL container walks boxes.
 StructuralParseResult parseLha(const uint8_t* data, size_t size);
+StructuralParseResult parseLhaStreaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt);
 StructuralParseResult parseJxlBounded(const uint8_t* probe, size_t probeSize,
                                       uint64_t probeAbsOffset, uint64_t maxBytes,
                                       const BoxHeaderReader& readAt);
@@ -102,6 +196,8 @@ StructuralParseResult parseRiff(const uint8_t* data, size_t size);
 
 // MPEG-TS: packet sync walk at 188/192-byte stride until sync is lost.
 StructuralParseResult parseMpegTs(const uint8_t* data, size_t size);
+StructuralParseResult parseMpegTsStreaming(const uint8_t* prefix, size_t prefixLen,
+                                           uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // 7-Zip: StartHeader carries NextHeaderOffset/Size -> exact total size.
 StructuralParseResult parseSevenZip(const uint8_t* data, size_t size);
@@ -119,12 +215,18 @@ StructuralParseResult parseRarBounded(const uint8_t* probe, size_t probeSize,
 
 // GZIP: zlib inflate stream-end exact bound (supports concatenated members).
 StructuralParseResult parseGzip(const uint8_t* data, size_t size);
+StructuralParseResult parseGzipStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // BZIP2: validates BZh[1-9] + block magic, locates 48-bit EOS magic + CRC.
 StructuralParseResult parseBz2(const uint8_t* data, size_t size);
+StructuralParseResult parseBz2Streaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // XZ: verifies Stream Header + CRC-verified Stream Footer ("YZ").
 StructuralParseResult parseXz(const uint8_t* data, size_t size);
+StructuralParseResult parseXzStreaming(const uint8_t* prefix, size_t prefixLen,
+                                       uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // ZSTD: walks frame header + block headers (no decompression) to exact frame end.
 StructuralParseResult parseZstdBounded(const uint8_t* probe, size_t probeSize,
@@ -144,7 +246,11 @@ StructuralParseResult parseElf(const uint8_t* data, size_t size);
 
 // PCAP / PCAPNG: walks packet / block headers to exact capture end.
 StructuralParseResult parsePcap(const uint8_t* data, size_t size);
+StructuralParseResult parsePcapStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt);
 StructuralParseResult parsePcapng(const uint8_t* data, size_t size);
+StructuralParseResult parsePcapngStreaming(const uint8_t* prefix, size_t prefixLen,
+                                           uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // Windows Event Log (.evtx): ElfFile header + numberOfChunks * 64 KiB.
 StructuralParseResult parseEvtx(const uint8_t* data, size_t size);
@@ -152,6 +258,8 @@ StructuralParseResult parseEvtx(const uint8_t* data, size_t size);
 // AIFF / MIDI / WOFF / WOFF2 / FLV / ASF(WMV) exact container bounds.
 StructuralParseResult parseAiff(const uint8_t* data, size_t size);
 StructuralParseResult parseMidi(const uint8_t* data, size_t size);
+StructuralParseResult parseMidiStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt);
 StructuralParseResult parseWoff(const uint8_t* data, size_t size);
 StructuralParseResult parseFlvBounded(const uint8_t* probe, size_t probeSize,
                                       uint64_t probeAbsOffset, uint64_t maxBytes,
@@ -186,8 +294,14 @@ StructuralParseResult parsePrefetch(const uint8_t* data, size_t size);
 
 // FLAC metadata + frame-sync walk, CAF chunk walk, FLP two-chunk bound.
 StructuralParseResult parseFlac(const uint8_t* data, size_t size);
+StructuralParseResult parseFlacStreaming(const uint8_t* prefix, size_t prefixLen,
+                                         uint64_t maxBytes, const BoundedReadFn& readAt);
 StructuralParseResult parseCaf(const uint8_t* data, size_t size);
+StructuralParseResult parseCafStreaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt);
 StructuralParseResult parseFlp(const uint8_t* data, size_t size);
+StructuralParseResult parseFlpStreaming(const uint8_t* prefix, size_t prefixLen,
+                                        uint64_t maxBytes, const BoundedReadFn& readAt);
 
 // WavPack block chain, Monkey's Audio descriptor sizes, Musepack SV8 packets.
 StructuralParseResult parseWavpack(const uint8_t* data, size_t size);
@@ -208,11 +322,19 @@ StructuralParseResult parseSwf(const uint8_t* data, size_t size);
 // disk/forensic images, and length-prefixed binary formats).
 bool hasExtendedStructuralParser(const std::string& ext);
 StructuralParseResult parseExtendedFormat(const std::string& ext, const uint8_t* data, size_t size);
+StructuralParseResult parseExtendedFormatStreaming(const std::string& ext,
+                                                   const uint8_t* prefix, size_t prefixLen,
+                                                   uint64_t maxDiskBytes,
+                                                   const BoundedReadFn& readAt);
 
 // Phase J companion structural parsers for 195+ open binary, scientific, media,
 // archive, 3D, database, font, and system formats.
 bool hasProFormatParser(const std::string& ext);
 StructuralParseResult parseProFormat(const std::string& ext, const uint8_t* data, size_t size);
+StructuralParseResult parseProFormatStreaming(const std::string& ext,
+                                              const uint8_t* prefix, size_t prefixLen,
+                                              uint64_t maxDiskBytes,
+                                              const BoundedReadFn& readAt);
 
 } // namespace carver
 } // namespace byteback

@@ -78,6 +78,7 @@ public:
 
     // ponytail: test hook; 0 = auto (hardware, max 4)
     void setCarveWorkerCount(unsigned count) { carveWorkers_ = count; }
+    unsigned carveWorkerCount() const { return carveWorkers_; }
 
     // ponytail: per-scan BGC budget test hook
     void setBgcBudget(int budget) { bgcBudget_ = budget; }
