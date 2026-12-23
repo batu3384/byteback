@@ -17,27 +17,37 @@ struct VideoFrame {
     uint64_t offset = 0;  // byte offset inside the mdat payload stream
     uint32_t length = 0;  // total access-unit bytes (length prefixes included)
     bool keyframe = false;
-    int track = 0;        // 0 = video, 1 = ADTS AAC audio, 2 = LPCM audio
+    int track = 0;        // 0 = video, 1 = AAC audio, 2 = LPCM audio
+    int32_t ctsOffset = 0; // signed composition time offset (PTS - DTS) for ctts v1
+    bool rawAac = false;  // true when track == 1 carries raw AAC payload (no ADTS header)
 };
 
 struct CodecProfile {
-    enum Codec { Avc, Hevc, ProRes, Mjpeg } codec = Avc;
+    enum Codec { Avc, Hevc, ProRes, Mjpeg, Av1 } codec = Avc;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t timescale = 90000;
     uint32_t frameDuration = 3000;
-    std::vector<uint8_t> spsPps; // length-prefixed SPS+PPS NALs, avcC/hvcC source
+    std::vector<uint8_t> spsPps; // length-prefixed SPS+PPS NALs, avcC/hvcC/av1C source
     std::string proresFourcc = "apcn"; // Apple ProRes variant (apcn/apch/apcs/apco/ap4h)
     uint32_t lpcmSampleRate = 48000;
     uint16_t lpcmChannels = 2;
     uint16_t lpcmBitsPerSample = 16;
+    std::string lpcmFourcc = "sowt"; // sowt (LE16) / twos (BE16) / in24 / in32 / lpcm
+    bool hasLpcmAudio = false;       // donor/container indicates interleaved LPCM audio
+    bool hasAacAudio = false;        // donor/container indicates AAC audio
+    uint32_t aacSampleRate = 48000;
+    uint8_t aacChannels = 2;
+    uint8_t aacObjectType = 2;       // MPEG-4 Audio Object Type (2 = AAC LC)
+    std::vector<uint8_t> insta360Trailer; // optional trailing Insta360 UUID gyro/metadata block
 };
 
 class VideoReconstructor {
 public:
     // Split a candidate mdat payload into access units. Leading SPS/PPS NALs
-    // are skipped (they belong to the codec profile, not a frame). The walk
-    // stops at the first structurally invalid NAL — trailing junk is excluded.
+    // are skipped (they belong to the codec profile, not a frame). Consecutive
+    // multi-slice NALs belonging to the same coded picture are grouped into a
+    // single VideoFrame. The walk stops at the first structurally invalid NAL.
     std::vector<VideoFrame> classifyAvc(const uint8_t* data, size_t size) const;
 
     // Repack frames contiguously as [ftyp][mdat][moov]. Empty result when no
@@ -48,7 +58,7 @@ public:
 
     // Zero-RAM-cap streaming movie assembly: streams [ftyp][64-bit mdat][moov]
     // one frame at a time for multi-gigabyte 4K/60fps recordings (AVC, HEVC,
-    // Apple ProRes, MJPEG + AAC/LPCM audio tracks).
+    // Apple ProRes, MJPEG, AV1 + AAC/LPCM audio tracks, ctts v1, 64-bit mvhd/tkhd/mdhd).
     bool assembleMovieStreaming(
         const CodecProfile& profile,
         const std::vector<VideoFrame>& frames,
@@ -56,12 +66,23 @@ public:
         const std::function<bool(const uint8_t*, size_t)>& writeChunk,
         uint64_t* totalBytesOut = nullptr) const;
 
+    // End-to-end ACR 2.0 camera clip reconstruction from a raw/unfinalized/moovless
+    // recording buffer: detects camera profile (Sony XAVC, Canon CRM, GoPro, DJI,
+    // Insta360), handles unfinalized mdat (size == 0 / largesize == 0), demuxes
+    // interleaved telemetry/LPCM/AAC, chains scattered clusters via
+    // reconstructMoovlessFragmentedVideo when needed, synthesizes ctts + 10-bit hvcC,
+    // and preserves trailing Insta360 gyro UUID metadata when present.
+    std::vector<uint8_t> reconstructCameraClip(
+        const uint8_t* data, size_t size,
+        const CodecProfile* donorProfile = nullptr,
+        uint32_t clusterSize = 32768u) const;
+
     // Test/verification hook: read frame `index` back out of an assembled movie
     // using its own stsz/co64 tables. Empty when the tables are inconsistent.
     std::vector<uint8_t> extractFrameBytes(const std::vector<uint8_t>& movie, size_t index) const;
 
-    // Test/verification hook for the audio track: read audio sample `index`
-    // back using the audio trak stsz/co64 tables (second trak).
+    // Test/verification hook for the audio track: read audio sample/chunk `index`
+    // back using the audio trak stsz/stsc/co64 tables (second trak).
     std::vector<uint8_t> extractAudioBytes(const std::vector<uint8_t>& movie, size_t index) const;
 };
 
@@ -82,7 +103,11 @@ struct AvcWalkResult {
 
 // Walk like classifyAvc but keep the trailing partial-NAL state needed to
 // chain continuation clusters when the stream is fragmented on disk.
-AvcWalkResult walkAvcStream(const uint8_t* data, size_t size, bool lenientFinal = false);
+// Supports multi-slice 4K/8K picture grouping and multi-track camera interleave
+// demuxing (GoPro gpmd/DEVC, DJI djmd, Sony rtmd, ADTS AAC, LPCM, raw AAC).
+AvcWalkResult walkAvcStream(const uint8_t* data, size_t size, bool lenientFinal = false,
+                            const CodecProfile* ref = nullptr,
+                            bool allowInterleaveResync = true);
 
 // Score a continuation candidate cluster: skip `skip` bytes (they complete
 // the partial NAL), then count valid complete frames that follow. 0 = reject.
@@ -111,9 +136,25 @@ ReconstructionOutcome analyzeAvcMdatPayload(const uint8_t* payload, size_t size,
                                                  const CodecProfile* ref = nullptr);
 
 // HEVC variants: length-prefixed H.265 access units (2-byte NAL header).
-AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal = false);
+AvcWalkResult walkHevcStream(const uint8_t* data, size_t size, bool lenientFinal = false,
+                             const CodecProfile* ref = nullptr,
+                             bool allowInterleaveResync = true);
 ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size,
                                                   const CodecProfile* ref = nullptr);
+
+// Synthesize B-frame composition time offsets (VideoFrame::ctsOffset) from
+// H.264 slice pic_order_cnt_lsb values (pic_order_cnt_type == 0) per ITU-T
+// H.264 §8.2.1.1 so assembleMovie emits a valid ISO/IEC 14496-12 ctts v1 box.
+// Returns true when non-zero B-frame reordering offsets were populated.
+bool populateAvcCtsOffsets(const uint8_t* payload, size_t size,
+                           const CodecProfile& profile,
+                           std::vector<VideoFrame>& frames);
+
+// Build an ISO/IEC 14496-15 §8.3.3.1.2 hvcC decoder configuration record from
+// length-prefixed VPS/SPS/PPS NALs, populating real chromaFormat, bit depths
+// (8/10/12-bit, 4:2:0/4:2:2/4:4:4), and profile/tier/level from SPS.
+bool buildHevcDecoderConfigRecord(const std::vector<uint8_t>& paramNals,
+                                  std::vector<uint8_t>& out);
 
 // Apple ProRes (icpf) & Motion-JPEG (FFD8..FFD9) pro camera classifiers.
 ReconstructionOutcome analyzeProResMdatPayload(const uint8_t* payload, size_t size,
@@ -121,34 +162,61 @@ ReconstructionOutcome analyzeProResMdatPayload(const uint8_t* payload, size_t si
 ReconstructionOutcome analyzeMjpegMdatPayload(const uint8_t* payload, size_t size,
                                               const CodecProfile* ref = nullptr);
 
-// Streaming multi-GiB AVC/HEVC mdat analyzer: walks up to 4 GiB in 16 MiB
-// windows without loading the full video into RAM.
+// Streaming multi-GiB AVC/HEVC/ProRes/MJPEG mdat analyzer: walks up to 64 GiB
+// in 16 MiB windows without loading the full video into RAM.
 ReconstructionOutcome analyzeVideoMdatStreaming(
     uint64_t mdatPayloadLen, bool hevc, const CodecProfile* ref,
     const std::function<size_t(uint64_t relOff, uint8_t* dst, size_t want)>& readAt);
 
 // Extract a codec profile from an intact MP4/MOV sibling (moov walk:
-// trak -> mdia -> minf -> stbl -> stsd -> avc1/hvc1 -> avcC/hvcC, timescale
-// from mdhd). Cameras usually keep SPS/PPS only in avcC, so when moov is
-// lost a same-volume sibling profile is often the only correct key.
+// trak -> mdia -> minf -> stbl -> stsd -> avc1/hvc1/av01/prores/mjpeg + audio
+// mp4a/LPCM tracks with srat sample-rate box support, timescale from mdhd).
 // spsPps is converted to length-prefixed form matching inline harvest.
 bool harvestReferenceProfile(const uint8_t* data, size_t size, CodecProfile& out);
 
 
 // Locate the first mdat payload inside a carved video file buffer
-// (ftyp/wide boxes first). Returns false when no mdat header is found.
+// (ftyp/wide boxes first; supports 32-bit size==0 and 64-bit largesize==0
+// unfinalized mdat headers). Returns false when no mdat header is found.
 bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, uint64_t& payloadLen);
+
+// Unfinalized camera MP4/MOV detection (battery pull / drone crash where mdat
+// has atomSize == 0 or 64-bit largesize == 0 and no moov box was written).
+// Defined in engine/src/carver/parsers/mp4_carver.cpp.
+bool isUnfinalizedCameraMp4(const uint8_t* data, size_t len);
+
+struct UnfinalizedMp4Probe {
+    bool valid = false;
+    uint64_t mdatPayloadOffset = 0;
+    bool wide64Mdat = false;
+    std::string brand;
+    std::string extension;
+};
+
+// Probe a buffer for an unfinalized camera MP4/MOV header (ftyp + mdat size==0
+// or size==1,largesize==0 without moov) and report the exact mdat payload start.
+bool probeUnfinalizedCameraMp4(const uint8_t* data, size_t len, UnfinalizedMp4Probe& out);
+
+// Bounded-reader scan for unfinalized camera clips: verifies both the unfinalized
+// ftyp+mdat(size==0) container header AND that recognizable camera media payload
+// (AVC/HEVC NAL, ProRes icpf, MJPEG SOI, Canon CMP1/CRX, or AV1 OBU) begins at
+// mdatPayloadOffset (rejecting arbitrary filler so strict carving stays clean).
+UnfinalizedMp4Probe scanUnfinalizedCameraMp4(
+    const uint8_t* probe, size_t probeSize,
+    uint64_t probeAbsOffset, uint64_t maxBytes,
+    const std::function<bool(uint64_t offset, uint32_t len, uint8_t* out)>& readAt);
 
 // Parsed sample-table evidence from a surviving standalone moov atom. Camera
 // moov atoms are the strongest oracle for de-interleaving clustered streams:
 // they give exact logical sample offsets/sizes, but not physical disk runs.
-enum class MoovSampleKind { Avc, Hevc, Devc, ProRes, Mjpeg, Lpcm };
+enum class MoovSampleKind { Avc, Hevc, Devc, ProRes, Mjpeg, Lpcm, Aac, Rtmd, Djmd, Av1 };
 
 struct MoovSample {
     uint64_t offset = 0;      // absolute offset in the original logical file
     uint32_t size = 0;
     MoovSampleKind kind = MoovSampleKind::Avc;
     bool keyframe = false;
+    int32_t ctsOffset = 0;    // optional ctts composition time offset
 };
 
 struct MoovSampleIndex {
@@ -171,6 +239,26 @@ public:
     uint64_t clusterCount() const { return clusterCount_; }
     MoovClusterValidation check(uint64_t logicalCluster, const uint8_t* data, size_t size) const;
 
+    // Wrap-around lookup across all logical clusters starting at `startHint`
+    // (wrapping around to [0, startHint)). Returns matching logical cluster or -1.
+    int64_t findMatchingLogicalCluster(const uint8_t* data, size_t size,
+                                       uint64_t startHint = 0) const;
+
+    struct WrapAroundWalkResult {
+        bool complete = false;
+        std::vector<uint64_t> physicalClusters; // logicalCluster -> physical cluster index
+        size_t anchored = 0;
+        size_t wrappedCount = 0; // logical clusters resolved via wrap-around (< startPhysCluster)
+    };
+
+    // Match logical clusters to physical disk clusters with circular wrap-around
+    // support (handles dashcam/camera files wrapping from end-of-card to low clusters).
+    WrapAroundWalkResult walkWrapAround(
+        uint64_t startPhysCluster,
+        uint64_t totalPhysClusters,
+        const std::function<size_t(uint64_t physCluster, uint8_t* dst, size_t want)>& readCluster,
+        uint64_t maxProbeClusters = 0) const;
+
 private:
     struct Anchor {
         uint64_t offset = 0;
@@ -183,9 +271,8 @@ private:
 };
 
 // Convert a validated logical sample table into the existing recovery JSON
-// model. payloadOff is the logical mdat payload offset; only video samples are
-// materialized by the current recovery path (audio/GPMF remain validation
-// evidence, not output tracks).
+// model. payloadOff is the logical mdat payload offset; preserves both video
+// samples (track 0) and recovered AAC/LPCM audio track samples (tracks 1/2).
 ReconstructionOutcome analyzeMoovSampleIndex(const MoovSampleIndex& index, uint64_t payloadOff);
 
 // ACR (Advanced Camera Recovery) camera-specific stream profiles & moovless
@@ -196,7 +283,8 @@ enum class CameraProfile { Generic = 0, SonyXavc, CanonCrm, Insta360Insv, GoPro,
 CameraProfile detectCameraProfile(const uint8_t* data, size_t size);
 
 // Camera-aware cluster continuation scorer (awards profile bonuses for Sony XAVC
-// RTMD/LPCM interleaves, Canon XF-AVC/CRM markers, and Insta360/HEVC boundaries).
+// RTMD/LPCM interleaves, Canon CMP1/CRX Cinema RAW Light chunks, AV1 OBUs, and
+// Insta360/HEVC boundaries).
 int scoreCameraClusterContinuation(CameraProfile profile, const uint8_t* data, size_t size,
                                    uint32_t skip, bool hevc);
 

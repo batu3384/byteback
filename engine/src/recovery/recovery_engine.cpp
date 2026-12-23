@@ -16,10 +16,13 @@
 #include "carver/video_reconstructor.h"
 #include "io/volume_mapper_win.h"
 #include "io/hex_bind.h"
+#include "zlib.h"
+#include "zstd.h"
 #include <fstream>
 #include <iostream>
 #include <filesystem>
 #include <algorithm>
+#include <cstring>
 
 namespace byteback {
 
@@ -133,6 +136,183 @@ uint64_t evidenceClampedSize(const FileRecord& record, uint32_t sectorSize) {
         cap = std::min(cap, span);
     }
     return std::min<uint64_t>(record.sizeBytes, cap);
+}
+
+// Sequential/seekable logical byte reader over a FileRecord's residentData or multi-run extents.
+// Amortizes run traversal to O(1) for sequential streaming (WOF chunks, EFS 64 KiB chunks).
+struct RecordStreamCursor {
+    DiskReader* reader = nullptr;
+    const FileRecord* record = nullptr;
+    uint32_t sectorSize = 512;
+    bool* zeroFilled = nullptr;
+
+    size_t curRun = 0;
+    uint64_t curRunLogicalStart = 0;
+    uint64_t totalSpan = 0;
+
+    RecordStreamCursor(DiskReader& r, const FileRecord& rec, uint32_t ss, bool& zf)
+        : reader(&r), record(&rec), sectorSize(ss ? ss : 512u), zeroFilled(&zf) {
+        if (!record->residentData.empty()) {
+            totalSpan = record->residentData.size();
+        } else {
+            for (const auto& run : record->runs) {
+                const uint64_t rb = dataRunPayloadBytes(run, sectorSize, 0);
+                totalSpan = (totalSpan > UINT64_MAX - rb) ? UINT64_MAX : (totalSpan + rb);
+            }
+        }
+    }
+
+    bool readAt(uint64_t logicalOff, uint32_t len, uint8_t* dst) {
+        if (len == 0) return true;
+        if (!dst || logicalOff > totalSpan || len > totalSpan - logicalOff) return false;
+        if (!record->residentData.empty()) {
+            std::memcpy(dst, record->residentData.data() + static_cast<size_t>(logicalOff), len);
+            return true;
+        }
+        if (!reader || (!reader->isOpen() && !reader->hasRaidBackend())) return false;
+
+        if (logicalOff < curRunLogicalStart) {
+            curRun = 0;
+            curRunLogicalStart = 0;
+        }
+        while (curRun < record->runs.size()) {
+            const uint64_t rLen = dataRunPayloadBytes(record->runs[curRun], sectorSize, 0);
+            if (logicalOff < curRunLogicalStart + rLen) break;
+            curRunLogicalStart += rLen;
+            ++curRun;
+        }
+
+        uint32_t done = 0;
+        uint64_t pos = logicalOff;
+        size_t idx = curRun;
+        uint64_t runStart = curRunLogicalStart;
+        while (done < len && idx < record->runs.size()) {
+            const auto& run = record->runs[idx];
+            const uint64_t rLen = dataRunPayloadBytes(run, sectorSize, 0);
+            if (rLen == 0) { ++idx; continue; }
+            const uint64_t inRun = pos - runStart;
+            const uint32_t take = static_cast<uint32_t>(
+                std::min<uint64_t>(len - done, rLen - inRun));
+            if (run.startSector == UINT64_MAX) {
+                std::memset(dst + done, 0, take);
+            } else {
+                const uint64_t diskOff = run.startSector * static_cast<uint64_t>(sectorSize) + inRun;
+                resilientRead(*reader, diskOff, take, dst + done, sectorSize, *zeroFilled);
+            }
+            done += take;
+            pos += take;
+            if (pos >= runStart + rLen) {
+                runStart += rLen;
+                ++idx;
+            }
+        }
+        curRun = idx;
+        curRunLogicalStart = runStart;
+        return done == len;
+    }
+};
+
+// Decompress at least `needBytes` of a Btrfs compressed extent (handling CoW sub-extents
+// where the on-disk compressed extent's full ram_bytes exceeds `byteOffset + byteCount`).
+bool inflateBtrfsExtentPrefix(uint8_t codec, const uint8_t* in, size_t inSize,
+                              uint64_t needBytes, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!in || inSize == 0 || needBytes == 0 || needBytes > (64ull << 20)) return false;
+
+    if (btrfs::btrfsInflateExtent(codec, in, inSize, out, static_cast<size_t>(needBytes))) {
+        return true;
+    }
+
+    if (codec == btrfs::kCompressZlib) {
+        out.assign(static_cast<size_t>(needBytes), 0);
+        z_stream zs{};
+        zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(in));
+        zs.avail_in = static_cast<uInt>(inSize);
+        zs.next_out = reinterpret_cast<Bytef*>(out.data());
+        zs.avail_out = static_cast<uInt>(needBytes);
+        if (inflateInit(&zs) != Z_OK) {
+            out.clear();
+            return false;
+        }
+        const int rc = inflate(&zs, Z_NO_FLUSH);
+        const uLong got = zs.total_out;
+        inflateEnd(&zs);
+        if ((rc == Z_OK || rc == Z_STREAM_END || rc == Z_BUF_ERROR) && got >= needBytes) {
+            out.resize(static_cast<size_t>(got));
+            return true;
+        }
+        out.clear();
+        return false;
+    }
+
+    if (codec == btrfs::kCompressZstd) {
+        const unsigned long long frameSz = ZSTD_getFrameContentSize(in, inSize);
+        if (frameSz != ZSTD_CONTENTSIZE_ERROR && frameSz != ZSTD_CONTENTSIZE_UNKNOWN &&
+            frameSz >= needBytes && frameSz <= (64ull << 20)) {
+            out.assign(static_cast<size_t>(frameSz), 0);
+            const size_t got = ZSTD_decompress(out.data(), out.size(), in, inSize);
+            if (!ZSTD_isError(got) && got >= needBytes) {
+                out.resize(got);
+                return true;
+            }
+            out.clear();
+            return false;
+        }
+        ZSTD_DStream* ds = ZSTD_createDStream();
+        if (!ds) return false;
+        ZSTD_initDStream(ds);
+        out.assign(static_cast<size_t>(needBytes), 0);
+        ZSTD_inBuffer zin{in, inSize, 0};
+        ZSTD_outBuffer zout{out.data(), out.size(), 0};
+        bool ok = false;
+        while (zout.pos < zout.size) {
+            const size_t ret = ZSTD_decompressStream(ds, &zout, &zin);
+            if (ZSTD_isError(ret)) break;
+            if (zout.pos >= needBytes) { ok = true; break; }
+            if (ret == 0 || zin.pos >= zin.size) break;
+        }
+        ZSTD_freeDStream(ds);
+        if (ok) {
+            out.resize(zout.pos);
+            return true;
+        }
+        out.clear();
+        return false;
+    }
+
+    if (codec == btrfs::kCompressLzo) {
+        // Btrfs LZO stores independent 4 KiB pages; round up to full page boundary.
+        const uint64_t pageRounded = (needBytes + 4095ull) & ~4095ull;
+        if (pageRounded <= (64ull << 20) &&
+            btrfs::btrfsInflateExtent(codec, in, inSize, out, static_cast<size_t>(pageRounded))) {
+            return true;
+        }
+    }
+
+    out.clear();
+    return false;
+}
+
+bool decodeHexString(const std::string& hexStr, std::vector<uint8_t>& out) {
+    out.clear();
+    if (hexStr.empty() || (hexStr.size() % 2) != 0) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.reserve(hexStr.size() / 2);
+    for (size_t i = 0; i < hexStr.size(); i += 2) {
+        const int hi = nib(hexStr[i]);
+        const int lo = nib(hexStr[i + 1]);
+        if (hi < 0 || lo < 0) {
+            out.clear();
+            return false;
+        }
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
 }
 
 } // namespace
@@ -480,7 +660,8 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         return recoverReconstructedVideo(reader, record, destDir, onProgress, isRunning);
     }
 
-    // Transparent NTFS WOF CompactOS recovery (XPRESS4K / XPRESS8K / XPRESS16K / LZX-32K).
+    // Transparent streaming NTFS WOF CompactOS recovery (4K/8K/16K XPRESS, 32K LZX).
+    // Streams chunk-by-chunk directly to outFile with ~128 KiB constant RAM (no 512 MiB cap).
     if (record.reconstructJson.find("\"ntfs_wof\":") != std::string::npos) {
         auto jsonU64 = [&](const char* key, uint64_t& outVal) -> bool {
             const std::string pat = std::string("\"") + key + "\":";
@@ -493,36 +674,34 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         if (jsonU64("ntfs_wof", algVal) && algVal <= 3u) {
             jsonU64("uncompressedSize", uncompSz);
             jsonU64("compressedSize", compSz);
-            std::vector<uint8_t> compBytes;
-            if (!record.residentData.empty()) {
-                compBytes = record.residentData;
-            } else if (!record.runs.empty() && (reader.isOpen() || reader.hasRaidBackend())) {
-                const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
-                const uint64_t maxCap = compSz > 0 ? std::min<uint64_t>(compSz, 512ull << 20)
-                                                   : std::min<uint64_t>(evidenceClampedSize(record, ss), 512ull << 20);
-                compBytes.reserve(static_cast<size_t>(maxCap));
-                for (const auto& run : record.runs) {
-                    if (compBytes.size() >= maxCap) break;
-                    const uint64_t rLen = dataRunPayloadBytes(run, ss, 0);
-                    const uint64_t want = std::min<uint64_t>(rLen, maxCap - compBytes.size());
-                    if (want == 0) continue;
-                    const size_t base = compBytes.size();
-                    compBytes.resize(base + static_cast<size_t>(want), 0);
-                    if (run.startSector != UINT64_MAX) {
-                        resilientRead(reader, run.startSector * ss, static_cast<uint32_t>(want),
-                                      compBytes.data() + base, ss, result.zeroFilled);
-                    }
-                }
-            }
-            if (compSz > 0 && compBytes.size() > compSz) {
-                compBytes.resize(static_cast<size_t>(compSz));
-            }
-            std::vector<uint8_t> plain;
-            if (!ntfs::decompressWofStream(compBytes.data(), compBytes.size(), uncompSz,
-                                           static_cast<ntfs::WofAlgorithm>(algVal), plain)) {
+            const auto alg = static_cast<ntfs::WofAlgorithm>(algVal);
+            const uint32_t chunkSz = ntfs::wofChunkSize(alg);
+            const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+
+            RecordStreamCursor tableCur(reader, record, ss, result.zeroFilled);
+            RecordStreamCursor dataCur(reader, record, ss, result.zeroFilled);
+            const uint64_t streamBytes = compSz > 0
+                ? std::min<uint64_t>(compSz, dataCur.totalSpan)
+                : dataCur.totalSpan;
+            if (chunkSz == 0 || uncompSz == 0 || uncompSz > (64ull << 30) || streamBytes == 0) {
                 result.error = "NTFS WOF decompression failed";
                 return result;
             }
+
+            const uint64_t numChunks = (uncompSz + chunkSz - 1ull) / chunkSz;
+            const bool wideOffsets = (uncompSz >= (4ull << 30));
+            const size_t entryBytes = wideOffsets ? 8u : 4u;
+            const uint64_t tableEntries = numChunks > 0 ? (numChunks - 1ull) : 0ull;
+            if (tableEntries > UINT64_MAX / entryBytes) {
+                result.error = "NTFS WOF decompression failed";
+                return result;
+            }
+            const uint64_t tableBytes = tableEntries * entryBytes;
+            if (tableBytes > streamBytes) {
+                result.error = "NTFS WOF decompression failed";
+                return result;
+            }
+
             std::filesystem::create_directories(utf8Path(destDir));
             if (!applyUniquePath(result, destDir, record.name)) return result;
             std::ofstream outFile(utf8Path(result.destPath), std::ios::binary | std::ios::out | std::ios::trunc);
@@ -530,25 +709,127 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 result.error = "Could not open destination file: " + result.destPath;
                 return result;
             }
-            if (std::any_of(plain.begin(), plain.end(), [](uint8_t b) { return b != 0; })) {
-                result.allZeros = false;
-            }
-            outFile.write(reinterpret_cast<const char*>(plain.data()), static_cast<std::streamsize>(plain.size()));
+
+            constexpr size_t kTableWindowBytes = 65536u; // exact multiple of 4 and 8
+            std::vector<uint8_t> tableWin(kTableWindowBytes);
+            uint64_t tableWinStart = UINT64_MAX;
+            size_t tableWinLen = 0;
+
+            auto readTableEntry = [&](uint64_t idx, uint64_t& valOut) -> bool {
+                const uint64_t off = idx * entryBytes;
+                if (tableWinStart == UINT64_MAX || off < tableWinStart ||
+                    off - tableWinStart + entryBytes > tableWinLen) {
+                    const uint32_t want = static_cast<uint32_t>(
+                        std::min<uint64_t>(kTableWindowBytes, tableBytes - off));
+                    if (want < entryBytes || !tableCur.readAt(off, want, tableWin.data())) return false;
+                    tableWinStart = off;
+                    tableWinLen = want;
+                }
+                const uint8_t* p = tableWin.data() + static_cast<size_t>(off - tableWinStart);
+                if (wideOffsets) {
+                    uint64_t v = 0;
+                    for (int b = 0; b < 8; ++b) v |= static_cast<uint64_t>(p[b]) << (8 * b);
+                    valOut = v;
+                } else {
+                    valOut = static_cast<uint64_t>(p[0]) |
+                             (static_cast<uint64_t>(p[1]) << 8) |
+                             (static_cast<uint64_t>(p[2]) << 16) |
+                             (static_cast<uint64_t>(p[3]) << 24);
+                }
+                return true;
+            };
+
+            std::vector<uint8_t> compChunk;
+            std::vector<uint8_t> plainChunk(chunkSz);
             crypto::Md5 md5ctx;
             crypto::Sha256 sha256ctx;
-            md5ctx.update(plain.data(), plain.size());
-            sha256ctx.update(plain.data(), plain.size());
+            uint64_t bytesWritten = 0;
+            uint64_t prevEnd = 0;
+            bool decompFailed = false;
+            bool writeFailed = false;
+            bool cancelled = false;
+
+            for (uint64_t c = 0; c < numChunks; ++c) {
+                if (isRunning && !(*isRunning)) { cancelled = true; break; }
+                uint64_t endOff = 0;
+                if (c < tableEntries) {
+                    if (!readTableEntry(c, endOff)) { decompFailed = true; break; }
+                } else {
+                    endOff = streamBytes - tableBytes;
+                }
+                if (endOff < prevEnd || endOff > streamBytes - tableBytes) {
+                    decompFailed = true;
+                    break;
+                }
+                const uint64_t cLen64 = endOff - prevEnd;
+                const uint64_t dstOff = c * static_cast<uint64_t>(chunkSz);
+                const size_t wantLen = static_cast<size_t>(
+                    std::min<uint64_t>(chunkSz, uncompSz - dstOff));
+                if (cLen64 == 0 || cLen64 > std::max<uint64_t>(static_cast<uint64_t>(chunkSz) * 2ull, 65536ull)) {
+                    decompFailed = true;
+                    break;
+                }
+                const uint32_t cLen = static_cast<uint32_t>(cLen64);
+                compChunk.resize(cLen);
+                if (!dataCur.readAt(tableBytes + prevEnd, cLen, compChunk.data())) {
+                    decompFailed = true;
+                    break;
+                }
+
+                if (cLen == wantLen) {
+                    std::memcpy(plainChunk.data(), compChunk.data(), wantLen);
+                } else if (alg == ntfs::WofAlgorithm::Xpress4K ||
+                           alg == ntfs::WofAlgorithm::Xpress8K ||
+                           alg == ntfs::WofAlgorithm::Xpress16K) {
+                    if (!ntfs::xpressHuffmanDecompress(compChunk.data(), cLen, plainChunk.data(), wantLen)) {
+                        decompFailed = true;
+                        break;
+                    }
+                } else if (alg == ntfs::WofAlgorithm::Lzx) {
+                    if (!ntfs::lzx32kDecompress(compChunk.data(), cLen, plainChunk.data(), wantLen)) {
+                        decompFailed = true;
+                        break;
+                    }
+                } else {
+                    decompFailed = true;
+                    break;
+                }
+
+                if (result.allZeros &&
+                    std::any_of(plainChunk.data(), plainChunk.data() + wantLen,
+                                [](uint8_t b) { return b != 0; })) {
+                    result.allZeros = false;
+                }
+                outFile.write(reinterpret_cast<const char*>(plainChunk.data()),
+                              static_cast<std::streamsize>(wantLen));
+                if (!outFile.good()) { writeFailed = true; break; }
+                md5ctx.update(plainChunk.data(), wantLen);
+                sha256ctx.update(plainChunk.data(), wantLen);
+                bytesWritten += wantLen;
+                prevEnd = endOff;
+                if (onProgress && (bytesWritten == uncompSz || (bytesWritten % (1u << 20) < wantLen))) {
+                    onProgress(bytesWritten, uncompSz);
+                }
+            }
+
             outFile.flush();
-            const bool wf = !outFile.good();
+            if (!outFile.good()) writeFailed = true;
             outFile.close();
-            if (onProgress) onProgress(plain.size(), plain.size());
-            finishRecoverWrite(result, plain.size(), md5ctx.finalHex(), record, false,
-                               wf || outFile.fail(), sha256ctx.finalHex(), repairEnabled);
+            if (decompFailed) {
+                std::error_code ec;
+                std::filesystem::remove(utf8Path(result.destPath), ec);
+                result.error = "NTFS WOF decompression failed";
+                return result;
+            }
+            if (onProgress && !cancelled && !writeFailed) onProgress(bytesWritten, uncompSz);
+            finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record, cancelled,
+                               writeFailed || outFile.fail(), sha256ctx.finalHex(), repairEnabled);
             return result;
         }
     }
 
-    // Transparent NTFS EFS recovery when a matching .PFX certificate is loaded.
+    // Transparent streaming NTFS EFS recovery when a matching .PFX certificate is loaded.
+    // Stream-decrypts AES-256-CBC in 64 KiB chunks directly to outFile (no 512 MiB cap).
     if (record.reconstructJson.find("\"ntfs_efs\":\"") != std::string::npos && ntfs::hasGlobalEfsPfx()) {
         const std::string pat = "\"ntfs_efs\":\"";
         const size_t hs = record.reconstructJson.find(pat);
@@ -556,49 +837,24 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         if (hs != std::string::npos && he != std::string::npos) {
             const std::string hexStr = record.reconstructJson.substr(hs + pat.size(), he - hs - pat.size());
             std::vector<uint8_t> efsRaw;
-            efsRaw.reserve(hexStr.size() / 2);
-            auto nib = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                return -1;
-            };
-            bool hexOk = (hexStr.size() % 2 == 0) && !hexStr.empty();
-            for (size_t i = 0; hexOk && i < hexStr.size(); i += 2) {
-                const int hi = nib(hexStr[i]), lo = nib(hexStr[i + 1]);
-                if (hi < 0 || lo < 0) hexOk = false;
-                else efsRaw.push_back(static_cast<uint8_t>((hi << 4) | lo));
-            }
+            const bool hexOk = decodeHexString(hexStr, efsRaw);
             const auto efsMeta = hexOk ? ntfs::parseEfsMetadata(efsRaw.data(), efsRaw.size()) : ntfs::EfsMetadata{};
             std::vector<uint8_t> fek;
+            struct KeyScrubber {
+                std::vector<uint8_t>& buf;
+                ~KeyScrubber() {
+                    volatile uint8_t* p = buf.data();
+                    for (size_t i = 0; i < buf.size(); ++i) p[i] = 0;
+                }
+            } fekScrub{fek};
+
             if (efsMeta.valid && ntfs::unwrapEfsFekWithGlobalPfx(efsMeta, fek) && fek.size() == 32u) {
                 const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
                 const uint64_t realSz = record.sizeBytes;
                 const uint64_t alignedNeed = ((realSz + 15ull) / 16ull) * 16ull;
-                std::vector<uint8_t> cipher;
-                if (!record.residentData.empty()) {
-                    cipher = record.residentData;
-                } else if (!record.runs.empty() && (reader.isOpen() || reader.hasRaidBackend())) {
-                    const uint64_t cap = std::min<uint64_t>(alignedNeed, 512ull << 20);
-                    cipher.reserve(static_cast<size_t>(cap));
-                    for (const auto& run : record.runs) {
-                        if (cipher.size() >= cap) break;
-                        const uint64_t rLen = dataRunPayloadBytes(run, ss, 0);
-                        const uint64_t want = std::min<uint64_t>(rLen, cap - cipher.size());
-                        if (want == 0) continue;
-                        const size_t base = cipher.size();
-                        cipher.resize(base + static_cast<size_t>(want), 0);
-                        if (run.startSector != UINT64_MAX) {
-                            resilientRead(reader, run.startSector * ss, static_cast<uint32_t>(want),
-                                          cipher.data() + base, ss, result.zeroFilled);
-                        }
-                    }
-                }
-                std::vector<uint8_t> plain;
-                const bool decOk = ntfs::decryptEfsAes256File(fek.data(), cipher.data(), cipher.size(), realSz, plain);
-                volatile uint8_t* fp = fek.data();
-                for (size_t i = 0; i < fek.size(); ++i) fp[i] = 0;
-                if (decOk) {
+                RecordStreamCursor streamCur(reader, record, ss, result.zeroFilled);
+
+                if (realSz == 0 || streamCur.totalSpan >= alignedNeed) {
                     std::filesystem::create_directories(utf8Path(destDir));
                     if (!applyUniquePath(result, destDir, record.name)) return result;
                     std::ofstream outFile(utf8Path(result.destPath), std::ios::binary | std::ios::out | std::ios::trunc);
@@ -606,24 +862,187 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                         result.error = "Could not open destination file: " + result.destPath;
                         return result;
                     }
-                    if (std::any_of(plain.begin(), plain.end(), [](uint8_t b) { return b != 0; })) {
-                        result.allZeros = false;
-                    }
-                    outFile.write(reinterpret_cast<const char*>(plain.data()), static_cast<std::streamsize>(plain.size()));
+
+                    constexpr uint64_t kEfsStreamChunk = 65536ull; // exact multiple of 512B and 16B
+                    std::vector<uint8_t> cipherBuf(static_cast<size_t>(kEfsStreamChunk));
+                    std::vector<uint8_t> plainBuf(static_cast<size_t>(kEfsStreamChunk));
+                    KeyScrubber plainScrub{plainBuf};
+
                     crypto::Md5 md5ctx;
                     crypto::Sha256 sha256ctx;
-                    md5ctx.update(plain.data(), plain.size());
-                    sha256ctx.update(plain.data(), plain.size());
+                    uint64_t offset = 0;
+                    uint64_t bytesWritten = 0;
+                    bool decFailed = false;
+                    bool writeFailed = false;
+                    bool cancelled = false;
+
+                    while (offset < alignedNeed) {
+                        if (isRunning && !(*isRunning)) { cancelled = true; break; }
+                        const uint32_t chunkLen = static_cast<uint32_t>(
+                            std::min<uint64_t>(kEfsStreamChunk, alignedNeed - offset));
+                        if (!streamCur.readAt(offset, chunkLen, cipherBuf.data())) {
+                            decFailed = true;
+                            break;
+                        }
+                        if (!ntfs::decryptEfsAes256Stream(fek.data(), offset,
+                                                          cipherBuf.data(), plainBuf.data(), chunkLen)) {
+                            decFailed = true;
+                            break;
+                        }
+                        const uint64_t emitLen = (offset < realSz)
+                            ? std::min<uint64_t>(chunkLen, realSz - offset) : 0ull;
+                        if (emitLen > 0) {
+                            if (result.allZeros &&
+                                std::any_of(plainBuf.data(), plainBuf.data() + static_cast<size_t>(emitLen),
+                                            [](uint8_t b) { return b != 0; })) {
+                                result.allZeros = false;
+                            }
+                            outFile.write(reinterpret_cast<const char*>(plainBuf.data()),
+                                          static_cast<std::streamsize>(emitLen));
+                            if (!outFile.good()) { writeFailed = true; break; }
+                            md5ctx.update(plainBuf.data(), static_cast<size_t>(emitLen));
+                            sha256ctx.update(plainBuf.data(), static_cast<size_t>(emitLen));
+                            bytesWritten += emitLen;
+                        }
+                        offset += chunkLen;
+                        if (onProgress && (bytesWritten == realSz || (bytesWritten % (1u << 20) < chunkLen))) {
+                            onProgress(bytesWritten, realSz);
+                        }
+                    }
+
                     outFile.flush();
-                    const bool wf = !outFile.good();
+                    if (!outFile.good()) writeFailed = true;
                     outFile.close();
-                    if (onProgress) onProgress(plain.size(), plain.size());
-                    finishRecoverWrite(result, plain.size(), md5ctx.finalHex(), record, false,
-                                       wf || outFile.fail(), sha256ctx.finalHex(), repairEnabled);
-                    return result;
+                    if (!decFailed) {
+                        if (onProgress && !cancelled && !writeFailed) onProgress(bytesWritten, realSz);
+                        finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record, cancelled,
+                                           writeFailed || outFile.fail(), sha256ctx.finalHex(), repairEnabled);
+                        return result;
+                    }
+                    std::error_code ec;
+                    std::filesystem::remove(utf8Path(result.destPath), ec);
                 }
             }
         }
+    }
+
+    // Transparent streaming NTFS Data Deduplication (.ccc chunk store / inline stream map) recovery.
+    if (record.residentData.empty() &&
+        (record.source == "ntfs_dedup" ||
+         record.reconstructJson.find("\"ntfs_dedup\":") != std::string::npos)) {
+        auto jsonU64 = [&](const char* key, uint64_t& outVal) -> bool {
+            const std::string pat = std::string("\"") + key + "\":";
+            const size_t at = record.reconstructJson.find(pat);
+            if (at == std::string::npos) return false;
+            outVal = std::strtoull(record.reconstructJson.c_str() + at + pat.size(), nullptr, 10);
+            return true;
+        };
+        uint64_t containerId = 0, streamMapOff = 0, streamMapLen = 0, partOff = 0;
+        jsonU64("containerId", containerId);
+        jsonU64("streamMapOff", streamMapOff);
+        jsonU64("streamMapLen", streamMapLen);
+        jsonU64("partOff", partOff);
+
+        std::vector<ntfs::DedupContainerSource> containers;
+        if ((reader.isOpen() || reader.hasRaidBackend()) &&
+            ntfs::collectNtfsDedupContainers(reader, partOff, containers)) {
+            std::vector<ntfs::DedupChunkRef> chunks;
+            const std::string inlineKey = "\"inlineHex\":\"";
+            const size_t is = record.reconstructJson.find(inlineKey);
+            const size_t ie = (is != std::string::npos)
+                ? record.reconstructJson.find('"', is + inlineKey.size())
+                : std::string::npos;
+            if (is != std::string::npos && ie != std::string::npos) {
+                std::vector<uint8_t> mapBytes;
+                if (decodeHexString(record.reconstructJson.substr(is + inlineKey.size(), ie - is - inlineKey.size()),
+                                    mapBytes)) {
+                    ntfs::parseDedupStreamMap(mapBytes.data(), mapBytes.size(), chunks);
+                }
+            } else if (streamMapLen > 0 && streamMapLen <= (16u << 20)) {
+                const ntfs::DedupContainerSource* mapCont = nullptr;
+                for (const auto& c : containers) {
+                    if (c.containerId == containerId && containerId != 0) { mapCont = &c; break; }
+                }
+                if (!mapCont && !containers.empty()) mapCont = &containers[0];
+                if (mapCont) {
+                    std::vector<uint8_t> rawMap(static_cast<size_t>(streamMapLen));
+                    bool mapOk = false;
+                    if (!mapCont->resident.empty()) {
+                        if (streamMapOff <= mapCont->resident.size() &&
+                            streamMapLen <= mapCont->resident.size() - streamMapOff) {
+                            std::memcpy(rawMap.data(),
+                                        mapCont->resident.data() + static_cast<size_t>(streamMapOff),
+                                        static_cast<size_t>(streamMapLen));
+                            mapOk = true;
+                        }
+                    } else if (!mapCont->runs.empty()) {
+                        mapOk = ntfs::readBytesFromRuns(reader, mapCont->runs, streamMapOff,
+                                                        static_cast<uint32_t>(streamMapLen), rawMap.data());
+                    }
+                    if (mapOk) {
+                        if (rawMap.size() >= 24 &&
+                            (std::memcmp(rawMap.data(), "CKHR", 4) == 0 ||
+                             std::memcmp(rawMap.data(), "Ckhr", 4) == 0)) {
+                            std::vector<uint8_t> decMap;
+                            if (ntfs::decompressDedupChunk(rawMap.data(), rawMap.size(), 0, 0, decMap)) {
+                                rawMap = std::move(decMap);
+                            }
+                        }
+                        ntfs::parseDedupStreamMap(rawMap.data(), rawMap.size(), chunks);
+                    }
+                }
+            }
+
+            if (!chunks.empty()) {
+                std::filesystem::create_directories(utf8Path(destDir));
+                if (!applyUniquePath(result, destDir, record.name)) return result;
+                std::ofstream outFile(utf8Path(result.destPath), std::ios::binary | std::ios::out | std::ios::trunc);
+                if (!outFile.is_open()) {
+                    result.error = "Could not open destination file: " + result.destPath;
+                    return result;
+                }
+
+                crypto::Md5 md5ctx;
+                crypto::Sha256 sha256ctx;
+                uint64_t bytesWritten = 0;
+                bool writeFailed = false;
+                bool cancelled = false;
+                const uint64_t targetSize = record.sizeBytes;
+
+                const bool ok = ntfs::reconstructDedupFileStreaming(
+                    reader, chunks, containers, targetSize,
+                    [&](const uint8_t* data, size_t len) -> bool {
+                        if (isRunning && !(*isRunning)) { cancelled = true; return false; }
+                        if (result.allZeros &&
+                            std::any_of(data, data + len, [](uint8_t b) { return b != 0; })) {
+                            result.allZeros = false;
+                        }
+                        outFile.write(reinterpret_cast<const char*>(data),
+                                      static_cast<std::streamsize>(len));
+                        if (!outFile.good()) { writeFailed = true; return false; }
+                        md5ctx.update(data, len);
+                        sha256ctx.update(data, len);
+                        bytesWritten += len;
+                        if (onProgress) onProgress(bytesWritten, targetSize > 0 ? targetSize : bytesWritten);
+                        return true;
+                    });
+
+                outFile.flush();
+                if (!outFile.good()) writeFailed = true;
+                outFile.close();
+                if (!ok && !cancelled && !writeFailed) {
+                    std::error_code ec;
+                    std::filesystem::remove(utf8Path(result.destPath), ec);
+                    result.error = "NTFS Dedup chunk reconstruction failed";
+                    return result;
+                }
+                finishRecoverWrite(result, bytesWritten, md5ctx.finalHex(), record, cancelled,
+                                   writeFailed || outFile.fail(), sha256ctx.finalHex(), repairEnabled);
+                return result;
+            }
+        }
+        result.error = "NTFS Dedup chunk store or stream map not found";
+        return result;
     }
 
     if (!record.residentData.empty()) {
@@ -922,9 +1341,11 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
         // BGC/carve records: the file truly starts startByteOffset bytes into
         // the first run — skip them or the stitched file that validated at
         // scan time recovers with sector-floor garbage in front.
+        // For Btrfs compressed extents, run.byteOffset is `dataOff` inside the
+        // DECOMPRESSED buffer (NOT a physical skip on the compressed stream!).
         uint64_t runOffsetBytes = run.startSector * sectorSize;
         uint64_t skip = 0;
-        if (run.startSector != UINT64_MAX) {
+        if (run.startSector != UINT64_MAX && run.btrfsCompression == 0) {
             const uint64_t phys = run.sectorCount * static_cast<uint64_t>(sectorSize);
             const uint64_t requestedSkip = run.byteOffset > 0
                 ? run.byteOffset
@@ -1028,16 +1449,27 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
             // logical size comes straight from the run, not payloadBytes.
             const uint64_t logicalSize = run.byteCount > 0 ? run.byteCount : runSizeBytes;
             const uint64_t logicalCap = std::min<uint64_t>(logicalSize, totalBytes - bytesWritten);
-            if (physBytes > (64ull << 20) || physBytes > UINT32_MAX || logicalSize > (64ull << 20)) break;
+            const uint64_t btrfsSkip = (run.btrfsCompression != 0) ? run.byteOffset : 0ull;
+            if (btrfsSkip > (64ull << 20) || logicalSize > (64ull << 20) ||
+                btrfsSkip + logicalSize > (64ull << 20) ||
+                physBytes > (64ull << 20) || physBytes > UINT32_MAX) {
+                break;
+            }
             std::vector<uint8_t> phys(static_cast<size_t>(physBytes));
             resilientRead(reader, runOffsetBytes, static_cast<uint32_t>(physBytes),
                           phys.data(), sectorSize, result.zeroFilled);
             std::vector<uint8_t> logical;
+            size_t sliceOff = 0;
             if (run.btrfsCompression != 0) {
-                if (!btrfs::btrfsInflateExtent(run.btrfsCompression, phys.data(), phys.size(),
-                                               logical, static_cast<size_t>(logicalSize))) {
+                const uint64_t needInflate = btrfsSkip + logicalSize;
+                if (!inflateBtrfsExtentPrefix(run.btrfsCompression, phys.data(), phys.size(),
+                                              needInflate, logical) ||
+                    logical.size() < needInflate) {
                     logical.assign(static_cast<size_t>(logicalSize), 0);
+                    sliceOff = 0;
                     result.zeroFilled = true;
+                } else {
+                    sliceOff = static_cast<size_t>(btrfsSkip);
                 }
             } else if (run.zfsCodec != zfs::kCompOff && run.zfsCodec != zfs::kCompOn) {
                 if (!zfs::zfsInflateBlock(run.zfsCodec, phys.data(), phys.size(), logical,
@@ -1054,16 +1486,18 @@ RecoveryResult RecoveryEngine::recoverFile(DiskReader& reader, const FileRecord&
                 if (logical.size() < logicalSize)
                     logical.resize(static_cast<size_t>(logicalSize), 0);
             }
-            size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, logical.size()));
+            const size_t availSlice = logical.size() > sliceOff ? logical.size() - sliceOff : 0u;
+            const size_t emit = static_cast<size_t>(std::min<uint64_t>(logicalCap, availSlice));
+            const uint8_t* emitPtr = logical.data() + sliceOff;
             if (result.allZeros &&
-                std::any_of(logical.data(), logical.data() + emit,
+                std::any_of(emitPtr, emitPtr + emit,
                             [](uint8_t b) { return b != 0; }))
                 result.allZeros = false;
-            outFile.write(reinterpret_cast<const char*>(logical.data()),
+            outFile.write(reinterpret_cast<const char*>(emitPtr),
                           static_cast<std::streamsize>(emit));
             if (!outFile.good()) break;
-            md5ctx.update(logical.data(), emit);
-            sha256ctx.update(logical.data(), emit);
+            md5ctx.update(emitPtr, emit);
+            sha256ctx.update(emitPtr, emit);
             bytesWritten += emit;
             runBytesRead += emit;
             if (onProgress) onProgress(bytesWritten, totalBytes);

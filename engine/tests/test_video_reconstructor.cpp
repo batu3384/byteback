@@ -1638,3 +1638,879 @@ TEST(MediaRepairPhase2, DonorJpegRawIfdAndStandaloneApi) {
     std::filesystem::remove(refPath, ec);
     std::filesystem::remove(outPath, ec);
 }
+
+// ============================================================================
+// Wave 4 Track C: ACR 2.0 Camera Video Reconstruction Regression Tests
+// ============================================================================
+
+namespace {
+
+struct Acr2BitWriter {
+    std::vector<uint8_t> bytes;
+    int used = 0;
+
+    void bit(bool b) {
+        if (used == 0) bytes.push_back(0);
+        if (b) bytes.back() |= static_cast<uint8_t>(0x80u >> used);
+        used = (used + 1) % 8;
+    }
+    void bits(uint32_t v, int n) {
+        for (int i = n - 1; i >= 0; --i) bit(((v >> i) & 1u) != 0);
+    }
+    void ue(uint32_t v) {
+        const uint32_t x = v + 1u;
+        int n = 0;
+        while ((1u << (n + 1)) <= x) ++n;
+        for (int i = 0; i < n; ++i) bit(false);
+        bits(x, n + 1);
+    }
+    void se(int32_t v) {
+        const uint32_t code = (v <= 0)
+            ? static_cast<uint32_t>(-2 * static_cast<int64_t>(v))
+            : static_cast<uint32_t>(2 * static_cast<int64_t>(v) - 1);
+        ue(code);
+    }
+    void rbspTrailing() {
+        bit(true);
+        while (used != 0) bit(false);
+    }
+};
+
+std::vector<uint8_t> ebspEscape(const std::vector<uint8_t>& rbsp) {
+    std::vector<uint8_t> enc;
+    enc.reserve(rbsp.size() + 8);
+    int zeros = 0;
+    for (uint8_t b : rbsp) {
+        if (zeros == 2 && b <= 3) {
+            enc.push_back(0x03);
+            zeros = 0;
+        }
+        enc.push_back(b);
+        zeros = (b == 0) ? (zeros + 1) : 0;
+    }
+    return enc;
+}
+
+uint32_t acr2Be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+uint64_t acr2Be64(const uint8_t* p) {
+    return (static_cast<uint64_t>(acr2Be32(p)) << 32) | acr2Be32(p + 4);
+}
+
+bool findAtomInMovie(const std::vector<uint8_t>& movie, const char type[4],
+                     size_t& payloadOut, uint32_t& payloadLenOut) {
+    for (size_t i = 0; i + 8 <= movie.size(); ++i) {
+        if (std::memcmp(movie.data() + i + 4, type, 4) == 0) {
+            const uint32_t sz = acr2Be32(movie.data() + i);
+            if (sz >= 8 && i + sz <= movie.size()) {
+                payloadOut = i + 8;
+                payloadLenOut = sz - 8;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Build a real High-Profile 1920x1080 H.264 SPS (120x68 MBs = 1920x1088,
+// cropped bottom by 4*2 = 8 -> 1920x1080) with scaling list (signed se(v)
+// delta_scale = -8), VUI 59.94 fps timing, and 00 00 03 EBSP escaping.
+std::vector<uint8_t> buildRealHighProfile1080pAvcSps(bool withScalingList = true,
+                                                     bool withVui60 = true) {
+    Acr2BitWriter bw;
+    bw.bits(100, 8); // profile_idc = High (100)
+    bw.bits(0, 8);   // constraint flags
+    bw.bits(42, 8);  // level_idc = 4.2
+    bw.ue(0);        // seq_parameter_set_id
+    bw.ue(1);        // chroma_format_idc = 1 (4:2:0)
+    bw.ue(0);        // bit_depth_luma_minus8 = 0
+    bw.ue(0);        // bit_depth_chroma_minus8 = 0
+    bw.bit(false);   // qpprime_y_zero_transform_bypass_flag
+    bw.bit(withScalingList); // seq_scaling_matrix_present_flag
+    if (withScalingList) {
+        // Scaling list 0 present with delta_scale = -8 (nextScale = 0 -> default matrix);
+        // signed se(-8) = codeNum 16 (buggy readUe() treated it as +16 and desynced!).
+        bw.bit(true);
+        bw.se(-8);
+        for (int i = 1; i < 8; ++i) bw.bit(false);
+    }
+    bw.ue(0);   // log2_max_frame_num_minus4 = 0 (4 bits)
+    bw.ue(0);   // pic_order_cnt_type = 0
+    bw.ue(2);   // log2_max_pic_order_cnt_lsb_minus4 = 2 (6 bits, max = 64)
+    bw.ue(2);   // max_num_ref_frames
+    bw.bit(false); // gaps_in_frame_num_value_allowed_flag
+    bw.ue(119); // pic_width_in_mbs_minus1 -> 120 * 16 = 1920
+    bw.ue(67);  // pic_height_in_map_units_minus1 -> 68 * 16 = 1088
+    bw.bit(true); // frame_mbs_only_flag = 1
+    bw.bit(true); // direct_8x8_inference_flag
+    bw.bit(true); // frame_cropping_flag = 1
+    bw.ue(0);     // crop_left
+    bw.ue(0);     // crop_right
+    bw.ue(0);     // crop_top
+    bw.ue(4);     // crop_bottom -> 4 * CropUnitY(2) = 8 -> 1088 - 8 = 1080!
+    bw.bit(withVui60); // vui_parameters_present_flag
+    if (withVui60) {
+        bw.bit(false); // aspect_ratio_info_present_flag
+        bw.bit(false); // overscan_info_present_flag
+        bw.bit(false); // video_signal_type_present_flag
+        bw.bit(false); // chroma_loc_info_present_flag
+        bw.bit(true);  // timing_info_present_flag
+        bw.bits(1, 32);      // num_units_in_tick = 1 (31 zero bits -> guaranteed 00 00 03 EBSP!)
+        bw.bits(120, 32);    // time_scale = 120 -> 120 / (2 * 1) = 60 fps -> 1500 ticks @ 90kHz
+        bw.bit(true);  // fixed_frame_rate_flag
+    }
+    bw.rbspTrailing();
+
+    const auto ebsp = ebspEscape(bw.bytes);
+    std::vector<uint8_t> nal;
+    nal.push_back(0x67);
+    nal.insert(nal.end(), ebsp.begin(), ebsp.end());
+    return nal;
+}
+
+// Build a real H.264 slice NAL with exact ITU-T H.264 §7.3.3 slice_header fields
+// matching buildRealHighProfile1080pAvcSps (frame_num=4 bits, poc_lsb=6 bits).
+std::vector<uint8_t> buildRealAvcSliceNal(bool idr, uint8_t nalRefIdc,
+                                          uint32_t firstMb, uint32_t sliceType,
+                                          uint32_t ppsId, uint32_t frameNum,
+                                          uint32_t pocLsb, size_t padPayloadBytes = 48,
+                                          uint8_t padFill = 0xAA) {
+    Acr2BitWriter bw;
+    bw.ue(firstMb);
+    bw.ue(sliceType);
+    bw.ue(ppsId);
+    bw.bits(frameNum & 0xFu, 4);
+    if (idr) bw.ue(0); // idr_pic_id
+    bw.bits(pocLsb & 0x3Fu, 6);
+    bw.rbspTrailing();
+    auto payload = ebspEscape(bw.bytes);
+    payload.insert(payload.end(), padPayloadBytes, padFill);
+
+    std::vector<uint8_t> nal;
+    nal.push_back(static_cast<uint8_t>(((nalRefIdc & 3u) << 5) | (idr ? 5u : 1u)));
+    nal.insert(nal.end(), payload.begin(), payload.end());
+    return nal;
+}
+
+void appendLengthPrefixedNal(std::vector<uint8_t>& dst, const std::vector<uint8_t>& nal) {
+    appendBe32t(dst, static_cast<uint32_t>(nal.size()));
+    dst.insert(dst.end(), nal.begin(), nal.end());
+}
+
+// Build a real 10-bit 4:2:2 HEVC SPS (Main 4:2:2 10 profile_idc=4, level=153,
+// 3840x2168 cropped to 3840x2160, bit_depth_luma=10, bit_depth_chroma=10, VUI 60fps).
+std::vector<uint8_t> buildHevc10Bit422Sps() {
+    Acr2BitWriter bw;
+    bw.bits(0, 4); // sps_video_parameter_set_id
+    bw.bits(0, 3); // sps_max_sub_layers_minus1 = 0
+    bw.bit(true);  // sps_temporal_id_nesting_flag
+    // profile_tier_level general (96 bits)
+    bw.bits(0, 2);           // general_profile_space = 0
+    bw.bit(true);            // general_tier_flag = 1 (High Tier)
+    bw.bits(4, 5);           // general_profile_idc = 4 (RExt: Main 4:2:2 10)
+    bw.bits(0x08000000u, 32);// compatibility flags
+    bw.bits(0xB0000000u, 32);// constraint indicator flags high 32
+    bw.bits(0x0000u, 16);    // constraint indicator flags low 16
+    bw.bits(153, 8);         // general_level_idc = 153 (Level 5.1)
+    bw.ue(0);                // sps_seq_parameter_set_id
+    bw.ue(2);                // chroma_format_idc = 2 (4:2:2!)
+    bw.ue(3840);             // pic_width_in_luma_samples
+    bw.ue(2168);             // pic_height_in_luma_samples (cropped to 2160)
+    bw.bit(true);            // conformance_window_flag
+    bw.ue(0); bw.ue(0);      // conf_win_left/right
+    bw.ue(0); bw.ue(8);      // conf_win_bottom = 8 * subH(1) = 8 -> 2160!
+    bw.ue(2);                // bit_depth_luma_minus8 = 2 (10-bit!)
+    bw.ue(2);                // bit_depth_chroma_minus8 = 2 (10-bit!)
+    bw.ue(4);                // log2_max_pic_order_cnt_lsb_minus4
+    bw.bit(false);           // sps_sub_layer_ordering_info_present_flag
+    bw.ue(4); bw.ue(2); bw.ue(0); // ordering info
+    bw.ue(0); bw.ue(3);      // luma coding block sizes
+    bw.ue(0); bw.ue(3);      // transform block sizes
+    bw.ue(1); bw.ue(1);      // max transform hierarchy depth
+    bw.bit(false);           // scaling_list_enabled_flag
+    bw.bit(true);            // amp_enabled_flag
+    bw.bit(true);            // sample_adaptive_offset_enabled_flag
+    bw.bit(false);           // pcm_enabled_flag
+    bw.ue(0);                // num_short_term_ref_pic_sets
+    bw.bit(false);           // long_term_ref_pics_present_flag
+    bw.bit(true);            // sps_temporal_mvp_enabled_flag
+    bw.bit(true);            // strong_intra_smoothing_enabled_flag
+    bw.bit(true);            // vui_parameters_present_flag
+    bw.bit(false);           // aspect_ratio_info
+    bw.bit(false);           // overscan_info
+    bw.bit(false);           // video_signal_type
+    bw.bit(false);           // chroma_loc_info
+    bw.bit(false); bw.bit(false); bw.bit(false); // neutral/field_seq/frame_field
+    bw.bit(false);           // default_display_window_flag
+    bw.bit(true);            // vui_timing_info_present_flag
+    bw.bits(1, 32);          // num_units_in_tick = 1
+    bw.bits(60, 32);         // time_scale = 60 -> 60 fps -> 1500 ticks @ 90kHz
+    bw.rbspTrailing();
+
+    const auto ebsp = ebspEscape(bw.bytes);
+    std::vector<uint8_t> nal;
+    nal.push_back(static_cast<uint8_t>(33 << 1));
+    nal.push_back(0x01);
+    nal.insert(nal.end(), ebsp.begin(), ebsp.end());
+    return nal;
+}
+
+std::vector<uint8_t> buildHevcSliceNal(uint8_t nalType, bool firstSliceInPic,
+                                       size_t payloadBytes, uint8_t fill) {
+    std::vector<uint8_t> nal;
+    nal.push_back(static_cast<uint8_t>(nalType << 1));
+    nal.push_back(0x01);
+    // Byte 2 bit 7 = first_slice_segment_in_pic_flag (H.265 §7.3.6.1).
+    nal.push_back(static_cast<uint8_t>((firstSliceInPic ? 0x80u : 0x00u) | (fill & 0x7Fu)));
+    nal.insert(nal.end(), payloadBytes, fill);
+    return nal;
+}
+
+} // namespace
+
+TEST(VideoReconstructorAcr2, AvcSpsEbspScalingListAndCroppingDecodesExact1920x1080) {
+    const auto sps = buildRealHighProfile1080pAvcSps(/*withScalingList=*/true, /*withVui60=*/true);
+    // Confirm the test SPS genuinely contains 00 00 03 emulation-prevention bytes!
+    bool hasEbsp = false;
+    for (size_t i = 0; i + 2 < sps.size(); ++i) {
+        if (sps[i] == 0x00 && sps[i + 1] == 0x00 && sps[i + 2] == 0x03) {
+            hasEbsp = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(hasEbsp) << "test fixture must exercise 00 00 03 EBSP stripping";
+
+    uint32_t w = 0, h = 0;
+    ASSERT_TRUE(parseAvcSpsDimensions(sps.data(), sps.size(), w, h));
+    EXPECT_EQ(w, 1920u);
+    EXPECT_EQ(h, 1080u); // MUST be 1080, NOT uncropped 1088!
+
+    uint32_t ts = 0, dur = 0;
+    ASSERT_TRUE(parseAvcSpsTiming(sps.data(), sps.size(), ts, dur));
+    EXPECT_EQ(ts, 90000u);
+    EXPECT_EQ(dur, 1500u); // 90000 / 60 = 1500
+
+    // Negative / corrupt SPS checks: forbidden_zero_bit set, wrong NAL type, truncated.
+    auto badForbidden = sps;
+    badForbidden[0] |= 0x80;
+    EXPECT_FALSE(parseAvcSpsDimensions(badForbidden.data(), badForbidden.size(), w, h));
+    auto badType = sps;
+    badType[0] = 0x68; // PPS, not SPS
+    EXPECT_FALSE(parseAvcSpsDimensions(badType.data(), badType.size(), w, h));
+    EXPECT_FALSE(parseAvcSpsDimensions(sps.data(), 4, w, h));
+}
+
+TEST(VideoReconstructorAcr2, Hevc10Bit422SpsPopulatesRealHvcC) {
+    const auto sps = buildHevc10Bit422Sps();
+
+    HevcSpsInfo info;
+    ASSERT_TRUE(parseHevcSpsInfo(sps.data(), sps.size(), info));
+    EXPECT_EQ(info.generalProfileIdc, 4u);
+    EXPECT_TRUE(info.generalTierFlag);
+    EXPECT_EQ(info.generalLevelIdc, 153u);
+    EXPECT_EQ(info.chromaFormatIdc, 2u);      // 4:2:2!
+    EXPECT_EQ(info.bitDepthLumaMinus8, 2u);   // 10-bit!
+    EXPECT_EQ(info.bitDepthChromaMinus8, 2u); // 10-bit!
+    EXPECT_EQ(info.width, 3840u);
+    EXPECT_EQ(info.height, 2160u);            // 2168 - 8 conformance crop!
+    EXPECT_TRUE(info.hasTiming);
+    EXPECT_EQ(info.timescale, 90000u);
+    EXPECT_EQ(info.frameDuration, 1500u);     // 60 fps
+
+    // Assemble a real HEVC movie and verify the emitted hvcC box carries
+    // chromaFormat=2, bitDepthLumaMinus8=2, bitDepthChromaMinus8=2!
+    std::vector<uint8_t> paramNals;
+    appendHevcNal(paramNals, 32, 16, 0x61); // VPS
+    appendLengthPrefixedNal(paramNals, sps);
+    appendHevcNal(paramNals, 34, 8, 0x63);  // PPS
+
+    std::vector<uint8_t> hvcC;
+    ASSERT_TRUE(buildHevcDecoderConfigRecord(paramNals, hvcC));
+    ASSERT_GE(hvcC.size(), 23u);
+    EXPECT_EQ(hvcC[1] & 0x1Fu, 4u);  // general_profile_idc = 4
+    EXPECT_EQ((hvcC[1] >> 5) & 1u, 1u); // general_tier_flag = 1
+    EXPECT_EQ(hvcC[12], 153u);       // general_level_idc = 153
+    EXPECT_EQ(hvcC[16] & 0x03u, 2u); // chromaFormat = 2 (4:2:2)
+    EXPECT_EQ(hvcC[17] & 0x07u, 2u); // bitDepthLumaMinus8 = 2 (10-bit)
+    EXPECT_EQ(hvcC[18] & 0x07u, 2u); // bitDepthChromaMinus8 = 2 (10-bit)
+
+    std::vector<uint8_t> mdat;
+    appendLengthPrefixedNal(mdat, buildHevcSliceNal(19, true, 120, 0x21));
+    CodecProfile prof;
+    prof.codec = CodecProfile::Hevc;
+    prof.width = info.width;
+    prof.height = info.height;
+    prof.timescale = info.timescale;
+    prof.frameDuration = info.frameDuration;
+    prof.spsPps = paramNals;
+
+    VideoReconstructor rec;
+    const auto walk = walkHevcStream(mdat.data(), mdat.size(), true);
+    ASSERT_EQ(walk.frames.size(), 1u);
+    const auto movie = rec.assembleMovie(prof, walk.frames, mdat);
+    ASSERT_FALSE(movie.empty());
+
+    size_t hvccAt = 0;
+    uint32_t hvccLen = 0;
+    ASSERT_TRUE(findAtomInMovie(movie, "hvcC", hvccAt, hvccLen));
+    ASSERT_GE(hvccLen, 23u);
+    EXPECT_EQ(movie[hvccAt + 16] & 0x03u, 2u);
+    EXPECT_EQ(movie[hvccAt + 17] & 0x07u, 2u);
+    EXPECT_EQ(movie[hvccAt + 18] & 0x07u, 2u);
+
+    // Negative check: corrupt forbidden_zero_bit fails parseHevcSpsInfo.
+    auto badSps = sps;
+    badSps[0] |= 0x80;
+    EXPECT_FALSE(parseHevcSpsInfo(badSps.data(), badSps.size(), info));
+}
+
+TEST(VideoReconstructorAcr2, MultiSlice4KGroupingCombinesFourSlicesPerPicture) {
+    // 1) AVC: 3 pictures x 4 slices/picture (first_mb_in_slice = 0, 30, 60, 90) = 12 NALs -> 3 frames!
+    {
+        const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+        std::vector<uint8_t> stream;
+        appendLengthPrefixedNal(stream, sps);
+        appendNalt(stream, 0x68, 4, 0x43); // PPS
+
+        std::vector<std::pair<size_t, size_t>> expectedPics;
+        for (uint32_t pic = 0; pic < 3; ++pic) {
+            const size_t picStart = stream.size();
+            const bool isIdr = (pic == 0);
+            const uint32_t sliceType = isIdr ? 2u : 0u; // I or P
+            for (uint32_t s = 0; s < 4; ++s) {
+                const auto nal = buildRealAvcSliceNal(
+                    isIdr, isIdr ? 3u : 2u, s * 30u, sliceType, 0u, pic, pic * 2u, 40, static_cast<uint8_t>(0x30 + pic * 4 + s));
+                EXPECT_EQ(avcSliceStartsNewPicture(nal.data(), nal.size()), s == 0);
+                appendLengthPrefixedNal(stream, nal);
+            }
+            expectedPics.emplace_back(picStart, stream.size() - picStart);
+        }
+
+        VideoReconstructor rec;
+        const auto clsFrames = rec.classifyAvc(stream.data(), stream.size());
+        ASSERT_EQ(clsFrames.size(), 3u) << "4-slice AVC pictures must group into 3 frames, not 12";
+        const auto walk = walkAvcStream(stream.data(), stream.size(), true);
+        ASSERT_EQ(walk.frames.size(), 3u);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(walk.frames[i].offset, expectedPics[i].first);
+            EXPECT_EQ(walk.frames[i].length, expectedPics[i].second);
+            EXPECT_EQ(walk.frames[i].keyframe, i == 0);
+        }
+
+        const auto outcome = analyzeAvcMdatPayload(stream.data(), stream.size());
+        ASSERT_TRUE(outcome.ok);
+        EXPECT_EQ(outcome.frameCount, 3);
+        EXPECT_EQ(outcome.keyframes, 1);
+    }
+
+    // 2) HEVC: 3 pictures x 4 slices/picture (first_slice_segment_in_pic_flag = 1, 0, 0, 0) -> 3 frames!
+    {
+        const auto sps = buildHevc10Bit422Sps();
+        std::vector<uint8_t> stream;
+        appendHevcNal(stream, 32, 14, 0x61);
+        appendLengthPrefixedNal(stream, sps);
+        appendHevcNal(stream, 34, 6, 0x63);
+
+        std::vector<std::pair<size_t, size_t>> expectedPics;
+        for (uint32_t pic = 0; pic < 3; ++pic) {
+            const size_t picStart = stream.size();
+            const uint8_t nalType = (pic == 0) ? 19u : 1u; // IDR_W_RADL / TRAIL_R
+            for (uint32_t s = 0; s < 4; ++s) {
+                const auto nal = buildHevcSliceNal(nalType, s == 0, 44, static_cast<uint8_t>(0x10 + pic * 4 + s));
+                EXPECT_EQ(hevcSliceStartsNewPicture(nal.data(), nal.size()), s == 0);
+                appendLengthPrefixedNal(stream, nal);
+            }
+            expectedPics.emplace_back(picStart, stream.size() - picStart);
+        }
+
+        const auto walk = walkHevcStream(stream.data(), stream.size(), true);
+        ASSERT_EQ(walk.frames.size(), 3u) << "4-slice HEVC pictures must group into 3 frames, not 12";
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(walk.frames[i].offset, expectedPics[i].first);
+            EXPECT_EQ(walk.frames[i].length, expectedPics[i].second);
+            EXPECT_EQ(walk.frames[i].keyframe, i == 0);
+        }
+    }
+}
+
+TEST(VideoReconstructorAcr2, BFramePocSequenceEmitsSignedVersion1CttsBox) {
+    const auto sps = buildRealHighProfile1080pAvcSps(/*withScalingList=*/false, /*withVui60=*/false);
+    AvcSpsInfo spsInfo;
+    ASSERT_TRUE(parseAvcSpsInfo(sps.data(), sps.size(), spsInfo));
+
+    std::vector<uint8_t> spsPps;
+    appendLengthPrefixedNal(spsPps, sps);
+    appendNalt(spsPps, 0x68, 4, 0x43);
+
+    // Classic closed-GOP I P B B P B B decode order (POCs: 0, 6, 2, 4, 12, 8, 10).
+    struct Spec { bool idr; uint8_t refIdc; uint32_t sliceType; uint32_t frameNum; uint32_t poc; };
+    const std::vector<Spec> seq = {
+        {true,  3, 2, 0,  0}, // I  -> display 0 (cts = 0)
+        {false, 2, 0, 1,  6}, // P  -> display 3 (cts = +6000)
+        {false, 0, 1, 2,  2}, // B  -> display 1 (cts = -3000)
+        {false, 0, 1, 2,  4}, // B  -> display 2 (cts = -3000)
+        {false, 2, 0, 2, 12}, // P  -> display 6 (cts = +6000)
+        {false, 0, 1, 3,  8}, // B  -> display 4 (cts = -3000)
+        {false, 0, 1, 3, 10}, // B  -> display 5 (cts = -3000)
+    };
+
+    std::vector<uint8_t> payload = spsPps;
+    for (const auto& s : seq) {
+        const auto nal = buildRealAvcSliceNal(s.idr, s.refIdc, 0, s.sliceType, 0, s.frameNum, s.poc);
+        uint32_t parsedPoc = 999;
+        ASSERT_TRUE(avcSlicePicOrderCntLsb(nal.data(), nal.size(), spsInfo, parsedPoc));
+        EXPECT_EQ(parsedPoc, s.poc);
+        appendLengthPrefixedNal(payload, nal);
+    }
+
+    CodecProfile prof;
+    prof.codec = CodecProfile::Avc;
+    prof.width = 1920;
+    prof.height = 1080;
+    prof.timescale = 90000;
+    prof.frameDuration = 3000;
+    prof.spsPps = spsPps;
+
+    auto walk = walkAvcStream(payload.data(), payload.size(), true);
+    ASSERT_EQ(walk.frames.size(), seq.size());
+    ASSERT_TRUE(populateAvcCtsOffsets(payload.data(), payload.size(), prof, walk.frames));
+
+    const std::vector<int32_t> expectedCts = {0, 6000, -3000, -3000, 6000, -3000, -3000};
+    for (size_t i = 0; i < expectedCts.size(); ++i) {
+        EXPECT_EQ(walk.frames[i].ctsOffset, expectedCts[i]) << "frame " << i;
+    }
+
+    VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(prof, walk.frames, payload);
+    ASSERT_FALSE(movie.empty());
+
+    // Locate ctts inside stbl and validate version=1 signed int32_t RLE entries.
+    size_t cttsAt = 0;
+    uint32_t cttsLen = 0;
+    ASSERT_TRUE(findAtomInMovie(movie, "ctts", cttsAt, cttsLen));
+    ASSERT_GE(cttsLen, 8u);
+    EXPECT_EQ(movie[cttsAt], 1u) << "ctts must be version 1 for signed int32_t B-frame offsets";
+    const uint32_t entryCount = acr2Be32(movie.data() + cttsAt + 4);
+    EXPECT_EQ(entryCount, 5u); // (1,0), (1,+6000), (2,-3000), (1,+6000), (2,-3000)
+    ASSERT_EQ(cttsLen, 8u + entryCount * 8u);
+    EXPECT_EQ(acr2Be32(movie.data() + cttsAt + 8), 1u);
+    EXPECT_EQ(static_cast<int32_t>(acr2Be32(movie.data() + cttsAt + 12)), 0);
+    EXPECT_EQ(acr2Be32(movie.data() + cttsAt + 16), 1u);
+    EXPECT_EQ(static_cast<int32_t>(acr2Be32(movie.data() + cttsAt + 20)), 6000);
+    EXPECT_EQ(acr2Be32(movie.data() + cttsAt + 24), 2u);
+    EXPECT_EQ(static_cast<int32_t>(acr2Be32(movie.data() + cttsAt + 28)), -3000);
+}
+
+TEST(VideoReconstructorAcr2, InterleavedTelemetryLpcm96kHzAndRawAacDemuxWithoutOverflow) {
+    const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+    std::vector<uint8_t> spsPps;
+    appendLengthPrefixedNal(spsPps, sps);
+    appendNalt(spsPps, 0x68, 4, 0x43);
+
+    // Build interleaved camera mdat:
+    //   [SPS][PPS][Frame 0 (IDR)][Frame 1 (P)]
+    //   [GoPro GPMF "DEVC" telemetry packet]
+    //   [DJI "djmd" telemetry packet]
+    //   [Sony SMPTE 336M RTMD KLV packet]
+    //   [96 kHz 16-bit stereo Big-Endian LPCM "twos" chunk (1920 bytes)]
+    //   [Frame 2 (IDR)][Frame 3 (P)]
+    std::vector<uint8_t> stream = spsPps;
+    std::vector<std::pair<size_t, size_t>> videoSpans;
+    auto pushPic = [&](bool idr, uint32_t fn, uint32_t poc, uint8_t fill) {
+        const size_t at = stream.size();
+        appendLengthPrefixedNal(stream, buildRealAvcSliceNal(idr, idr ? 3u : 2u, 0, idr ? 2u : 0u, 0, fn, poc, 180, fill));
+        videoSpans.emplace_back(at, stream.size() - at);
+    };
+
+    pushPic(true, 0, 0, 0x11);
+    pushPic(false, 1, 2, 0x22);
+
+    // GoPro GPMF DEVC nested container: "DEVC" + type(0) + structSize(1) + repeat(32) + 32 bytes payload
+    stream.insert(stream.end(), {'D', 'E', 'V', 'C', 0x00, 0x01, 0x00, 0x20});
+    stream.insert(stream.end(), 32, 0x47);
+
+    // DJI djmd box-framed telemetry: [u32be 40]["djmd"][32 bytes]
+    appendBe32t(stream, 40);
+    stream.insert(stream.end(), {'d', 'j', 'm', 'd'});
+    stream.insert(stream.end(), 32, 0x44);
+
+    // Sony SMPTE 336M / RDD 18 RTMD KLV: 16-byte UL + BER length (0x20 = 32) + 32 bytes
+    const uint8_t smpteUl[16] = {
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01,
+        0x0C, 0x02, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00
+    };
+    stream.insert(stream.end(), smpteUl, smpteUl + 16);
+    stream.push_back(0x20); // BER short-form length = 32
+    stream.insert(stream.end(), 32, 0x53);
+
+    // 96 kHz 16-bit stereo Big-Endian LPCM ("twos") audio chunk (480 stereo frames = 1920 bytes).
+    const size_t lpcmAt = stream.size();
+    std::vector<uint8_t> lpcmChunk(1920);
+    for (size_t i = 0; i < lpcmChunk.size(); ++i) {
+        lpcmChunk[i] = static_cast<uint8_t>((i * 73u + 0x91u) & 0xFFu);
+    }
+    stream.insert(stream.end(), lpcmChunk.begin(), lpcmChunk.end());
+
+    pushPic(true, 0, 0, 0x33);
+    pushPic(false, 1, 2, 0x44);
+
+    CodecProfile donor;
+    donor.codec = CodecProfile::Avc;
+    donor.width = 1920;
+    donor.height = 1080;
+    donor.timescale = 90000;
+    donor.frameDuration = 3000;
+    donor.spsPps = spsPps;
+    donor.hasLpcmAudio = true;
+    donor.lpcmSampleRate = 96000; // > 65535 Hz! Would overflow uint32_t << 16 without fix!
+    donor.lpcmChannels = 2;
+    donor.lpcmBitsPerSample = 16;
+    donor.lpcmFourcc = "twos";
+
+    const auto walk = walkAvcStream(stream.data(), stream.size(), true, &donor, true);
+    size_t vidCnt = 0, lpcmCnt = 0;
+    for (const auto& f : walk.frames) {
+        if (f.track == 0) ++vidCnt;
+        else if (f.track == 2) ++lpcmCnt;
+    }
+    ASSERT_EQ(vidCnt, 4u) << "walk must continue past GoPro DEVC, DJI djmd, Sony rtmd, and LPCM chunks";
+    ASSERT_EQ(lpcmCnt, 1u) << "LPCM chunk must be demuxed as track 2";
+
+    VideoReconstructor rec;
+    const auto movie = rec.assembleMovie(donor, walk.frames, stream);
+    ASSERT_FALSE(movie.empty());
+
+    for (size_t i = 0; i < videoSpans.size(); ++i) {
+        const auto got = rec.extractFrameBytes(movie, i);
+        ASSERT_EQ(got.size(), videoSpans[i].second) << "video frame " << i;
+        EXPECT_EQ(std::memcmp(got.data(), stream.data() + videoSpans[i].first, got.size()), 0);
+    }
+
+    const auto gotLpcm = rec.extractAudioBytes(movie, 0);
+    ASSERT_EQ(gotLpcm.size(), lpcmChunk.size());
+    EXPECT_EQ(std::memcmp(gotLpcm.data(), lpcmChunk.data(), lpcmChunk.size()), 0);
+
+    // Verify 96 kHz LPCM "twos" sample entry did NOT overflow 16.16 samplerate
+    // (wrote 0) and emitted exact 96000 Hz in the ISO/IEC 14496-12 'srat' box!
+    size_t twosAt = 0, sratAt = 0;
+    uint32_t twosLen = 0, sratLen = 0;
+    ASSERT_TRUE(findAtomInMovie(movie, "twos", twosAt, twosLen));
+    ASSERT_GE(twosLen, 28u);
+    EXPECT_EQ(acr2Be32(movie.data() + twosAt + 24), 0u) << "96 kHz must write 0 in 16.16 field, not overflow";
+    ASSERT_TRUE(findAtomInMovie(movie, "srat", sratAt, sratLen));
+    ASSERT_GE(sratLen, 8u);
+    EXPECT_EQ(acr2Be32(movie.data() + sratAt + 4), 96000u);
+
+    // Verify harvestReferenceProfile round-trips 96 kHz LPCM donor metadata cleanly!
+    CodecProfile harvested;
+    ASSERT_TRUE(harvestReferenceProfile(movie.data(), movie.size(), harvested));
+    EXPECT_TRUE(harvested.hasLpcmAudio);
+    EXPECT_EQ(harvested.lpcmSampleRate, 96000u);
+    EXPECT_EQ(harvested.lpcmFourcc, "twos");
+    EXPECT_EQ(harvested.lpcmChannels, 2u);
+    EXPECT_EQ(harvested.lpcmBitsPerSample, 16u);
+
+    // Raw ADTS-less AAC interleave (without LPCM donor): skipped cleanly without stopping video walk!
+    const auto walkNoLpcm = walkAvcStream(stream.data(), stream.size(), true, nullptr, true);
+    size_t vidOnlyCnt = 0;
+    for (const auto& f : walkNoLpcm.frames) {
+        if (f.track == 0) ++vidOnlyCnt;
+    }
+    EXPECT_EQ(vidOnlyCnt, 4u);
+    (void)lpcmAt;
+}
+
+TEST(VideoReconstructorAcr2, UnfinalizedMdatSizeZeroAnd64BitVersion1Timing) {
+    const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+    std::vector<uint8_t> mdatPayload;
+    appendLengthPrefixedNal(mdatPayload, sps);
+    appendNalt(mdatPayload, 0x68, 4, 0x43);
+    appendLengthPrefixedNal(mdatPayload, buildRealAvcSliceNal(true, 3, 0, 2, 0, 0, 0, 200, 0x11));
+    appendLengthPrefixedNal(mdatPayload, buildRealAvcSliceNal(false, 2, 0, 0, 0, 1, 2, 160, 0x22));
+
+    // 1) 32-bit unfinalized mdat (size == 0) — battery pull / drone crash
+    std::vector<uint8_t> unfin32;
+    appendBe32t(unfin32, 24);
+    unfin32.insert(unfin32.end(), {'f', 't', 'y', 'p', 'm', 'p', '4', '2'});
+    unfin32.insert(unfin32.end(), 12, 0);
+    appendBe32t(unfin32, 0); // atomSize == 0!
+    unfin32.insert(unfin32.end(), {'m', 'd', 'a', 't'});
+    unfin32.insert(unfin32.end(), mdatPayload.begin(), mdatPayload.end());
+
+    // Add Insta360 UUID trailer at EOF to verify end-to-end trailer preservation in reconstructCameraClip.
+    static constexpr uint8_t kInstaMagic[16] = {
+        0x8d, 0xb4, 0x2d, 0x69, 0x4c, 0xcc, 0x41, 0x87,
+        0x90, 0xed, 0xff, 0x43, 0x9f, 0xe0, 0x26, 0xbf
+    };
+    std::vector<uint8_t> unfinWithInsta = unfin32;
+    unfinWithInsta.insert(unfinWithInsta.end(), 16, 0xEE);
+    unfinWithInsta.insert(unfinWithInsta.end(), kInstaMagic, kInstaMagic + 16);
+
+    EXPECT_TRUE(isUnfinalizedCameraMp4(unfin32.data(), unfin32.size()));
+    UnfinalizedMp4Probe probe32;
+    ASSERT_TRUE(probeUnfinalizedCameraMp4(unfin32.data(), unfin32.size(), probe32));
+    EXPECT_EQ(probe32.mdatPayloadOffset, 32u);
+    EXPECT_FALSE(probe32.wide64Mdat);
+
+    // Strict parseIsobmffBounded still rejects size==0 (preserving raw carve policy).
+    EXPECT_FALSE(parseIsobmffBounded(unfin32.data(), unfin32.size(), 0, unfin32.size(), nullptr).valid);
+
+    // scanUnfinalizedCameraMp4 accepts real AVC payload, rejects arbitrary 0xAB filler!
+    const auto scanned = scanUnfinalizedCameraMp4(unfin32.data(), unfin32.size(), 0, unfin32.size(), nullptr);
+    EXPECT_TRUE(scanned.valid);
+    EXPECT_EQ(scanned.mdatPayloadOffset, 32u);
+
+    std::vector<uint8_t> fillerUnfin(128, 0xAB);
+    std::memcpy(fillerUnfin.data(), unfin32.data(), 32);
+    EXPECT_FALSE(scanUnfinalizedCameraMp4(fillerUnfin.data(), fillerUnfin.size(), 0, fillerUnfin.size(), nullptr).valid);
+
+    // 2) 64-bit unfinalized mdat (size32 == 1, largesize64 == 0) — Sony/Canon/QT placeholder
+    std::vector<uint8_t> unfin64;
+    appendBe32t(unfin64, 24);
+    unfin64.insert(unfin64.end(), {'f', 't', 'y', 'p', 'q', 't', ' ', ' '});
+    unfin64.insert(unfin64.end(), 12, 0);
+    appendBe32t(unfin64, 1); // largesize marker
+    unfin64.insert(unfin64.end(), {'m', 'd', 'a', 't'});
+    appendBe32t(unfin64, 0); appendBe32t(unfin64, 0); // largesize == 0!
+    unfin64.insert(unfin64.end(), mdatPayload.begin(), mdatPayload.end());
+    EXPECT_TRUE(isUnfinalizedCameraMp4(unfin64.data(), unfin64.size()));
+    UnfinalizedMp4Probe probe64;
+    ASSERT_TRUE(probeUnfinalizedCameraMp4(unfin64.data(), unfin64.size(), probe64));
+    EXPECT_TRUE(probe64.wide64Mdat);
+    EXPECT_EQ(probe64.mdatPayloadOffset, 40u);
+
+    // VideoReconstructor::reconstructCameraClip reconstructs unfinalized clip end-to-end!
+    VideoReconstructor rec;
+    const auto rebuilt = rec.reconstructCameraClip(unfin32.data(), unfin32.size());
+    ASSERT_FALSE(rebuilt.empty());
+    const auto pr = parseIsobmffBounded(rebuilt.data(), rebuilt.size(), 0, rebuilt.size(), nullptr);
+    ASSERT_TRUE(pr.valid);
+    EXPECT_GE(pr.confidence, 90);
+    EXPECT_FALSE(rec.extractFrameBytes(rebuilt, 0).empty());
+    EXPECT_FALSE(rec.extractFrameBytes(rebuilt, 1).empty());
+
+    // Finalized movie is NOT flagged as unfinalized!
+    EXPECT_FALSE(isUnfinalizedCameraMp4(rebuilt.data(), rebuilt.size()));
+
+    // Insta360 trailer preserved when present on an unfinalized clip!
+    const auto rebuiltInsta = rec.reconstructCameraClip(unfinWithInsta.data(), unfinWithInsta.size());
+    ASSERT_GT(rebuiltInsta.size(), rebuilt.size());
+    EXPECT_EQ(detectCameraProfile(rebuiltInsta.data(), rebuiltInsta.size()), CameraProfile::Insta360Insv);
+
+    // 3) >UINT32_MAX duration -> 64-bit version=1 mvhd, tkhd, mdhd + co64!
+    CodecProfile longProf;
+    longProf.codec = CodecProfile::Avc;
+    longProf.width = 1920;
+    longProf.height = 1080;
+    longProf.timescale = 90000;
+    longProf.frameDuration = 3000000000u; // 2 frames * 3e9 = 6,000,000,000 > UINT32_MAX!
+    appendLengthPrefixedNal(longProf.spsPps, sps);
+    appendNalt(longProf.spsPps, 0x68, 4, 0x43);
+
+    const auto walk2 = walkAvcStream(mdatPayload.data(), mdatPayload.size(), true);
+    ASSERT_EQ(walk2.frames.size(), 2u);
+    const auto longMovie = rec.assembleMovie(longProf, walk2.frames, mdatPayload);
+    ASSERT_FALSE(longMovie.empty());
+
+    size_t mvhdAt = 0, tkhdAt = 0, mdhdAt = 0, co64At = 0;
+    uint32_t mvhdLen = 0, tkhdLen = 0, mdhdLen = 0, co64Len = 0;
+    ASSERT_TRUE(findAtomInMovie(longMovie, "mvhd", mvhdAt, mvhdLen));
+    ASSERT_TRUE(findAtomInMovie(longMovie, "tkhd", tkhdAt, tkhdLen));
+    ASSERT_TRUE(findAtomInMovie(longMovie, "mdhd", mdhdAt, mdhdLen));
+    ASSERT_TRUE(findAtomInMovie(longMovie, "co64", co64At, co64Len));
+    EXPECT_EQ(longMovie[mvhdAt], 1u) << "mvhd must switch to version 1 when duration > UINT32_MAX";
+    EXPECT_EQ(longMovie[tkhdAt], 1u) << "tkhd must switch to version 1 when duration > UINT32_MAX";
+    EXPECT_EQ(longMovie[mdhdAt], 1u) << "mdhd must switch to version 1 when duration > UINT32_MAX";
+    EXPECT_EQ(acr2Be64(longMovie.data() + mvhdAt + 24), 6000000000ull);
+    EXPECT_EQ(acr2Be64(longMovie.data() + tkhdAt + 28), 6000000000ull);
+    EXPECT_EQ(acr2Be64(longMovie.data() + mdhdAt + 24), 6000000000ull);
+    EXPECT_TRUE(parseIsobmffBounded(longMovie.data(), longMovie.size(), 0, longMovie.size(), nullptr).valid);
+
+    CodecProfile longHarvest;
+    ASSERT_TRUE(harvestReferenceProfile(longMovie.data(), longMovie.size(), longHarvest));
+    EXPECT_EQ(longHarvest.timescale, 90000u);
+
+    // 4) Virtual 5 GiB (>4 GiB) analyzeVideoMdatStreaming walks past the old 4 GiB ceiling!
+    constexpr uint32_t kVirtualProResFrameSize = 32u << 20; // 32 MiB per ProRes frame
+    constexpr uint64_t kVirtual5GiB = 160ull * kVirtualProResFrameSize; // 5 GiB exact
+    auto virtualRead = [&](uint64_t relOff, uint8_t* dst, size_t want) -> size_t {
+        if (relOff >= kVirtual5GiB) return 0;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(want, kVirtual5GiB - relOff));
+        std::memset(dst, 0x22, n);
+        // Synthesize icpf header at every 32 MiB frame boundary that intersects [relOff, relOff+n).
+        const uint64_t firstFrame = relOff / kVirtualProResFrameSize;
+        const uint64_t lastFrame = (relOff + n - 1) / kVirtualProResFrameSize;
+        for (uint64_t fi = firstFrame; fi <= lastFrame; ++fi) {
+            const uint64_t fStart = fi * kVirtualProResFrameSize;
+            if (fStart >= relOff && fStart + 28 <= relOff + n) {
+                uint8_t* h = dst + static_cast<size_t>(fStart - relOff);
+                h[0] = (kVirtualProResFrameSize >> 24) & 0xFF;
+                h[1] = (kVirtualProResFrameSize >> 16) & 0xFF;
+                h[2] = (kVirtualProResFrameSize >> 8) & 0xFF;
+                h[3] = kVirtualProResFrameSize & 0xFF;
+                std::memcpy(h + 4, "icpf", 4);
+                h[8] = 0; h[9] = 28;
+                h[16] = 0x0F; h[17] = 0x00; // 3840
+                h[18] = 0x08; h[19] = 0x70; // 2160
+            }
+        }
+        return n;
+    };
+    const auto stream5g = analyzeVideoMdatStreaming(kVirtual5GiB, false, nullptr, virtualRead);
+    ASSERT_TRUE(stream5g.ok);
+    EXPECT_EQ(stream5g.frameCount, 160);
+    EXPECT_EQ(stream5g.packedVideoBytes, kVirtual5GiB);
+}
+
+TEST(VideoReconstructorAcr2, CanonCrmAv1ObuAndMoovWalkerAudioWrapAround) {
+    // 1) Canon .crm (CMP1 box + CRX 0xFF01/0xFF02 wavelet headers) continuation scoring
+    {
+        std::vector<uint8_t> crmCmp1(128, 0);
+        crmCmp1[0] = 0; crmCmp1[1] = 0; crmCmp1[2] = 0; crmCmp1[3] = 64; // boxLen=64
+        std::memcpy(crmCmp1.data() + 4, "CMP1", 4);
+        crmCmp1[64] = 0; crmCmp1[65] = 0; crmCmp1[66] = 0; crmCmp1[67] = 64;
+        std::memcpy(crmCmp1.data() + 68, "CMP1", 4);
+        EXPECT_GE(scoreCameraClusterContinuation(CameraProfile::CanonCrm, crmCmp1.data(), crmCmp1.size(), 0, false), 3);
+
+        std::vector<uint8_t> crmCrx(128, 0);
+        crmCrx[0] = 0xFF; crmCrx[1] = 0x01; // CRX wavelet header sync
+        crmCrx[2] = 0x00; crmCrx[3] = 0x10; // hdrLen = 16
+        crmCrx[20] = 0xFF; crmCrx[21] = 0x02; // tile/plane marker
+        EXPECT_GE(scoreCameraClusterContinuation(CameraProfile::CanonCrm, crmCrx.data(), crmCrx.size(), 0, false), 4);
+
+        std::vector<uint8_t> junk(128, 0x5A);
+        EXPECT_EQ(scoreCameraClusterContinuation(CameraProfile::CanonCrm, junk.data(), junk.size(), 0, false), 0);
+    }
+
+    // 2) AV1 OBU (av01) header recognition (TD + SEQ + KEY_FRAME OBU)
+    {
+        std::vector<uint8_t> av1Unit = {
+            0x12, 0x00,                   // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
+            0x0A, 0x04, 0x00, 0x00, 0x00, 0x00, // OBU_SEQUENCE_HEADER (type=1, has_size=1, size=4)
+            0x32, 0x08, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 // OBU_FRAME (type=6, keyframe bit 7..5=000, size=8)
+        };
+        uint8_t obuType = 0;
+        uint64_t totalBytes = 0;
+        size_t payOff = 0;
+        ASSERT_TRUE(parseAv1ObuHeader(av1Unit.data(), av1Unit.size(), obuType, totalBytes, payOff));
+        EXPECT_EQ(obuType, 2u);
+        EXPECT_EQ(totalBytes, 2u);
+        EXPECT_TRUE(looksLikeAv1ObuStream(av1Unit.data(), av1Unit.size()));
+        EXPECT_TRUE(isAv1KeyframeObuPayload(av1Unit.data() + 10, 8));
+        EXPECT_GE(scoreCameraClusterContinuation(CameraProfile::Generic, av1Unit.data(), av1Unit.size(), 0, false), 2);
+
+        // Forbidden bit set must fail AV1 OBU validation.
+        std::vector<uint8_t> badAv1 = av1Unit;
+        badAv1[0] |= 0x80;
+        EXPECT_FALSE(parseAv1ObuHeader(badAv1.data(), badAv1.size(), obuType, totalBytes, payOff));
+        EXPECT_FALSE(looksLikeAv1ObuStream(badAv1.data(), badAv1.size()));
+    }
+
+    // 3) MoovClusterWalker: preserve audio tracks from recovered moov + wrap-around lookup!
+    {
+        const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+        std::vector<uint8_t> spsPps;
+        appendLengthPrefixedNal(spsPps, sps);
+        appendNalt(spsPps, 0x68, 4, 0x43);
+
+        constexpr uint32_t kCluster = 16u * 1024u;
+        std::vector<uint8_t> mdatPayload;
+        std::vector<VideoFrame> origFrames;
+        auto pushVid = [&](bool idr, uint32_t bodyBytes, uint8_t fill) {
+            VideoFrame vf;
+            vf.offset = mdatPayload.size();
+            appendLengthPrefixedNal(mdatPayload, buildRealAvcSliceNal(idr, idr ? 3u : 2u, 0, idr ? 2u : 0u, 0, 0, 0, bodyBytes, fill));
+            vf.length = static_cast<uint32_t>(mdatPayload.size() - vf.offset);
+            vf.keyframe = idr;
+            vf.track = 0;
+            origFrames.push_back(vf);
+        };
+        auto pushAdts = [&](uint32_t bodyBytes, uint8_t fill) {
+            VideoFrame af;
+            af.offset = mdatPayload.size();
+            const auto adts = buildAdtsFrame(bodyBytes, fill);
+            mdatPayload.insert(mdatPayload.end(), adts.begin(), adts.end());
+            af.length = static_cast<uint32_t>(adts.size());
+            af.keyframe = false;
+            af.track = 1;
+            origFrames.push_back(af);
+        };
+
+        // 3 clusters of interleaved video + AAC audio where every logical cluster
+        // [0..16383], [16384..32767], [32768..49151] contains a video frame start anchor!
+        pushVid(true, 16400, 0x11);
+        pushAdts(200, 0xA1);
+        pushVid(false, 16400, 0x22);
+        pushAdts(200, 0xA2);
+        pushVid(true, 10000, 0x33);
+
+        CodecProfile prof;
+        prof.codec = CodecProfile::Avc;
+        prof.width = 1920;
+        prof.height = 1080;
+        prof.timescale = 90000;
+        prof.frameDuration = 3000;
+        prof.spsPps = spsPps;
+
+        VideoReconstructor rec;
+        const auto movie = rec.assembleMovie(prof, origFrames, mdatPayload);
+        ASSERT_FALSE(movie.empty());
+        const auto moov = extractMoovAtom(movie);
+        ASSERT_FALSE(moov.empty());
+
+        MoovSampleIndex idx;
+        ASSERT_TRUE(parseMoovSampleIndex(moov.data(), moov.size(), idx));
+        size_t vidSamples = 0, aacSamples = 0;
+        for (const auto& s : idx.samples) {
+            if (s.kind == MoovSampleKind::Avc) ++vidSamples;
+            else if (s.kind == MoovSampleKind::Aac) ++aacSamples;
+        }
+        EXPECT_EQ(vidSamples, 3u);
+        EXPECT_EQ(aacSamples, 2u) << "parseMoovSampleIndex must preserve AAC audio track samples";
+        EXPECT_TRUE(idx.profile.hasAacAudio);
+
+        uint64_t mdatOff = 0, mdatLen = 0;
+        ASSERT_TRUE(locateMdatPayload(movie.data(), movie.size(), mdatOff, mdatLen));
+        const auto moovOutcome = analyzeMoovSampleIndex(idx, mdatOff);
+        ASSERT_TRUE(moovOutcome.ok);
+        EXPECT_EQ(moovOutcome.frameCount, 5) << "analyzeMoovSampleIndex must preserve both 3 video + 2 audio frames";
+
+        // Circular wrap-around physical cluster layout across 10 physical clusters:
+        // Logical 0 -> phys 8 (start), Logical 1 -> phys 2 (wrapped!), Logical 2 -> phys 1 (wrapped out-of-order!)
+        MoovClusterWalker walker(idx, kCluster);
+        ASSERT_EQ(walker.clusterCount(), 3u);
+        std::vector<std::vector<uint8_t>> physDisk(10, std::vector<uint8_t>(kCluster, 0xCC));
+        // Put a JPEG distractor at phys 9
+        physDisk[9][0] = 0xFF; physDisk[9][1] = 0xD8; physDisk[9][2] = 0xFF; physDisk[9][3] = 0xE1;
+        auto placeLogical = [&](uint64_t logIdx, size_t physIdx) {
+            const uint64_t srcOff = logIdx * kCluster;
+            const size_t avail = static_cast<size_t>(std::min<uint64_t>(kCluster, idx.mediaEnd - srcOff));
+            std::memcpy(physDisk[physIdx].data(), movie.data() + srcOff, avail);
+        };
+        placeLogical(0, 8);
+        placeLogical(1, 2);
+        placeLogical(2, 1);
+
+        EXPECT_EQ(walker.findMatchingLogicalCluster(physDisk[2].data(), physDisk[2].size(), 2), 1);
+        EXPECT_EQ(walker.findMatchingLogicalCluster(physDisk[1].data(), physDisk[1].size(), 0), 2);
+
+        const auto wrap = walker.walkWrapAround(
+            /*startPhysCluster=*/8,
+            /*totalPhysClusters=*/physDisk.size(),
+            [&](uint64_t p, uint8_t* dst, size_t want) -> size_t {
+                if (p >= physDisk.size()) return 0;
+                const size_t n = std::min<size_t>(want, physDisk[static_cast<size_t>(p)].size());
+                std::memcpy(dst, physDisk[static_cast<size_t>(p)].data(), n);
+                return n;
+            });
+        ASSERT_TRUE(wrap.complete);
+        ASSERT_EQ(wrap.physicalClusters.size(), 3u);
+        EXPECT_EQ(wrap.physicalClusters[0], 8u);
+        EXPECT_EQ(wrap.physicalClusters[1], 2u);
+        EXPECT_EQ(wrap.physicalClusters[2], 1u);
+        EXPECT_EQ(wrap.wrappedCount, 2u);
+    }
+}

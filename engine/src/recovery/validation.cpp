@@ -11,15 +11,387 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
+#include <vector>
 
 namespace byteback {
 
 namespace {
 
+constexpr std::streamoff kMaxRepairFileBytes = 128ll * 1024ll * 1024ll;
+
+uint32_t readBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+uint64_t readBe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+    return v;
+}
+
+bool isPrintableFourCC(const uint8_t* p) {
+    for (int i = 0; i < 4; ++i) {
+        if (p[i] < 0x20 || p[i] > 0x7E) return false;
+    }
+    return true;
+}
+
+bool isIsobmffExt(const std::string& ext) {
+    return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
+           ext == "qt" || ext == "3gp" || ext == "heic" || ext == "avif" ||
+           ext == "cr3" || ext == "braw";
+}
+
+bool isZipExt(const std::string& ext) {
+    return ext == "zip" || ext == "docx" || ext == "xlsx" || ext == "pptx" ||
+           ext == "odt" || ext == "ods" || ext == "odp" || ext == "epub" ||
+           ext == "jar";
+}
+
+int validateZipStream(std::ifstream& in, uint64_t fileSize,
+                      const uint8_t* head, size_t headLen,
+                      const uint8_t* tail, size_t tailLen) {
+    if (!head || headLen < 4 || fileSize < 4) return 0;
+    if (head[0] != 'P' || head[1] != 'K' || head[2] != 0x03 || head[3] != 0x04) return 0;
+    if (!tail || tailLen == 0) return carver::validateZip(head, headLen);
+
+    const uint64_t tailStart = fileSize - static_cast<uint64_t>(tailLen);
+    bool sawCentral = false;
+    bool sawTruncEocd = false;
+    for (size_t i = 0; i + 4 <= tailLen; ++i) {
+        if (tail[i] == 'P' && tail[i + 1] == 'K') {
+            if (tail[i + 2] == 0x01 && tail[i + 3] == 0x02) sawCentral = true;
+            if (tail[i + 2] == 0x05 && tail[i + 3] == 0x06 && i + 22 > tailLen) sawTruncEocd = true;
+        }
+    }
+
+    const auto eocd = carver::detail::locateZipEocd(tail, tailLen);
+    if (!eocd.found) {
+        if (sawTruncEocd && sawCentral) return 70;
+        if (sawTruncEocd) return 50;
+        if (sawCentral) return 60;
+        return 30;
+    }
+
+    const uint64_t absCdEndLimit = tailStart + static_cast<uint64_t>(eocd.cdEndLimit);
+    if (eocd.cdSize < 46ull || eocd.cdOffset > absCdEndLimit ||
+        eocd.cdSize > absCdEndLimit - eocd.cdOffset) {
+        return sawCentral ? 65 : 55;
+    }
+
+    auto readAt = [&](uint64_t offset, uint8_t* dst, size_t len) -> bool {
+        if (offset > fileSize || len > fileSize - offset) return false;
+        if (offset + len <= headLen) {
+            std::memcpy(dst, head + static_cast<size_t>(offset), len);
+            return true;
+        }
+        if (offset >= tailStart && offset + len <= fileSize) {
+            std::memcpy(dst, tail + static_cast<size_t>(offset - tailStart), len);
+            return true;
+        }
+        in.clear();
+        if (!in.seekg(static_cast<std::streamoff>(offset), std::ios::beg)) return false;
+        in.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+        return static_cast<size_t>(in.gcount()) == len;
+    };
+
+    const uint64_t cdReadLen = std::min<uint64_t>(eocd.cdSize, uint64_t{4u << 20});
+    std::vector<uint8_t> cdBuf(static_cast<size_t>(cdReadLen));
+    if (!readAt(eocd.cdOffset, cdBuf.data(), cdBuf.size())) return 55;
+    if (cdBuf.size() < 46 || cdBuf[0] != 'P' || cdBuf[1] != 'K' ||
+        cdBuf[2] != 0x01 || cdBuf[3] != 0x02) {
+        return sawCentral ? 65 : 55;
+    }
+
+    size_t pos = 0;
+    size_t walked = 0;
+    while (pos + 46 <= cdBuf.size() && walked < 256) {
+        if (cdBuf[pos] != 'P' || cdBuf[pos + 1] != 'K' ||
+            cdBuf[pos + 2] != 0x01 || cdBuf[pos + 3] != 0x02) {
+            return 65;
+        }
+        const uint16_t nameLen = static_cast<uint16_t>(carver::readLe(cdBuf.data() + pos + 28, 2));
+        const uint16_t extraLen = static_cast<uint16_t>(carver::readLe(cdBuf.data() + pos + 30, 2));
+        const uint16_t commentLen = static_cast<uint16_t>(carver::readLe(cdBuf.data() + pos + 32, 2));
+        const uint32_t localOff32 = carver::readLe(cdBuf.data() + pos + 42, 4);
+        const size_t step = 46u + nameLen + extraLen + commentLen;
+        if (pos + step > cdBuf.size()) {
+            if (cdReadLen < eocd.cdSize && walked > 0) break;
+            return 65;
+        }
+        if (localOff32 != 0xFFFFFFFFu && walked < 32) {
+            uint8_t sig[4]{};
+            if (!readAt(static_cast<uint64_t>(localOff32), sig, 4) ||
+                sig[0] != 'P' || sig[1] != 'K' || sig[2] != 0x03 || sig[3] != 0x04) {
+                return 65;
+            }
+        }
+        pos += step;
+        ++walked;
+    }
+    return walked > 0 ? 95 : 65;
+}
+
+int validatePdfStream(std::ifstream& in, uint64_t fileSize,
+                      const uint8_t* head, size_t headLen,
+                      const uint8_t* tail, size_t tailLen) {
+    if (!head || headLen < 8 || fileSize < 8) return 0;
+    if (std::memcmp(head, "%PDF-", 5) != 0) return 0;
+    if (head[5] < '0' || head[5] > '9') return 20;
+    if (!tail || tailLen == 0) return carver::validatePdf(head, headLen);
+
+    bool sawObj = false;
+    for (size_t i = 0; i + 3 < headLen; ++i) {
+        if (head[i] == 'o' && head[i + 1] == 'b' && head[i + 2] == 'j') {
+            sawObj = true;
+            break;
+        }
+    }
+    if (!sawObj) {
+        for (size_t i = 0; i + 3 < tailLen; ++i) {
+            if (tail[i] == 'o' && tail[i + 1] == 'b' && tail[i + 2] == 'j') {
+                sawObj = true;
+                break;
+            }
+        }
+    }
+
+    size_t eofPos = tailLen;
+    size_t sxPos = tailLen;
+    uint64_t xrefOff64 = 0;
+    bool sawEof = false;
+    const size_t eofScan = tailLen > 2048 ? tailLen - 2048 : 0;
+    for (size_t i = eofScan; i + 5 <= tailLen; ++i) {
+        if (std::memcmp(tail + i, "%%EOF", 5) == 0) {
+            sawEof = true;
+            break;
+        }
+    }
+    if (!sawObj && !sawEof) return 25;
+    if (!sawEof) return 55;
+    if (!sawObj) return 50;
+
+    if (!carver::detail::parsePdfTailStartxref(tail, tailLen, eofPos, sxPos, xrefOff64)) {
+        return 70;
+    }
+    if (xrefOff64 >= fileSize) return 65;
+
+    uint8_t probe[64]{};
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(probe), fileSize - xrefOff64));
+    if (want < 4) return 65;
+    in.clear();
+    if (!in.seekg(static_cast<std::streamoff>(xrefOff64), std::ios::beg)) return 65;
+    in.read(reinterpret_cast<char*>(probe), static_cast<std::streamsize>(want));
+    const size_t got = static_cast<size_t>(in.gcount());
+    if (got < 4) return 65;
+    if (carver::detail::isPdfXrefTableAt(probe, got, 0) ||
+        carver::detail::isPdfObjectHeaderAt(probe, got, 0)) {
+        return 92;
+    }
+    return 65;
+}
+
+bool isTiffRawExt(const std::string& ext) {
+    return ext == "tif" || ext == "tiff" || ext == "dng" || ext == "nef" ||
+           ext == "arw" || ext == "orf" || ext == "rw2" || ext == "cr2";
+}
+
+bool containsPngIend(const uint8_t* data, size_t size) {
+    static const uint8_t kIendChunk[12] = {
+        0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82
+    };
+    if (!data || size < sizeof(kIendChunk)) return false;
+    for (size_t i = size - sizeof(kIendChunk); ; --i) {
+        if (std::memcmp(data + i, kIendChunk, sizeof(kIendChunk)) == 0) return true;
+        if (i == 0) break;
+    }
+    return false;
+}
+
+bool hasBoxInSlice(const uint8_t* data, size_t size, const char fourcc[4]) {
+    if (!data || size < 8) return false;
+    for (size_t i = size - 8; ; --i) {
+        if (std::memcmp(data + i + 4, fourcc, 4) == 0) {
+            uint64_t boxSize = readBe32(data + i);
+            uint64_t hdrSize = 8;
+            if (boxSize == 1) {
+                if (i + 16 <= size) {
+                    boxSize = readBe64(data + i + 8);
+                    hdrSize = 16;
+                } else {
+                    boxSize = 0;
+                }
+            }
+            if (boxSize >= hdrSize && boxSize <= static_cast<uint64_t>(size - i)) {
+                return true;
+            }
+        }
+        if (i == 0) break;
+    }
+    return false;
+}
+
+int scoreIsobmffFlags(const std::string& ext, bool hasFtyp, bool hasWideOpener,
+                      bool hasMoov, bool hasMeta, bool hasMdat, bool mdatTruncated) {
+    bool openerOk = hasFtyp;
+    if (ext == "braw") openerOk = hasFtyp || (hasWideOpener && hasMdat);
+    else if (ext == "mov" || ext == "qt") openerOk = hasFtyp || hasWideOpener || hasMoov;
+    if (!openerOk) return 0;
+
+    if (ext == "heic" || ext == "avif") {
+        if (hasMeta || hasMoov) return mdatTruncated ? 50 : 90;
+        return 40;
+    }
+    // MP4/MOV/M4V/M4A/QT/3GP/CR3/BRAW require a valid moov atom (head or tail).
+    if (hasMoov) {
+        if (mdatTruncated) return 50;
+        return hasMdat ? 90 : 80;
+    }
+    return 45; // truncated / moov-less video must score < 60
+}
+
+int validateIsobmffBuffer(const std::string& ext, const uint8_t* data, size_t size) {
+    if (!data || size < 8) return 0;
+    bool hasFtyp = false;
+    bool hasWideOpener = false;
+    bool hasMoov = false;
+    bool hasMeta = false;
+    bool hasMdat = false;
+    bool mdatTruncated = false;
+
+    size_t off = 0;
+    for (int boxes = 0; boxes < 4096 && off + 8 <= size; ++boxes) {
+        if (!isPrintableFourCC(data + off + 4)) break;
+        uint64_t boxSize = readBe32(data + off);
+        uint64_t hdrSize = 8;
+        if (boxSize == 1) {
+            if (off + 16 > size) break;
+            boxSize = readBe64(data + off + 8);
+            hdrSize = 16;
+        } else if (boxSize == 0) {
+            boxSize = static_cast<uint64_t>(size - off);
+        }
+        if (boxSize < hdrSize) break;
+        const bool truncated = boxSize > static_cast<uint64_t>(size - off);
+        const char* type = reinterpret_cast<const char*>(data + off + 4);
+        if (std::memcmp(type, "ftyp", 4) == 0) hasFtyp = true;
+        else if (off == 0 && std::memcmp(type, "wide", 4) == 0) hasWideOpener = true;
+        else if (std::memcmp(type, "moov", 4) == 0 && !truncated) hasMoov = true;
+        else if (std::memcmp(type, "meta", 4) == 0 && !truncated) hasMeta = true;
+        else if (std::memcmp(type, "mdat", 4) == 0) {
+            hasMdat = true;
+            if (truncated) mdatTruncated = true;
+        }
+        if (truncated) break;
+        off += static_cast<size_t>(boxSize);
+    }
+
+    const size_t tailScan = std::min<size_t>(size, 65536u);
+    if (!hasMoov && hasBoxInSlice(data + (size - tailScan), tailScan, "moov")) hasMoov = true;
+    if (!hasMeta && (ext == "heic" || ext == "avif") &&
+        hasBoxInSlice(data + (size - tailScan), tailScan, "meta")) {
+        hasMeta = true;
+    }
+
+    return scoreIsobmffFlags(ext, hasFtyp, hasWideOpener, hasMoov, hasMeta, hasMdat, mdatTruncated);
+}
+
+int validateIsobmffStream(std::ifstream& in, uint64_t fileSize, const std::string& ext,
+                          const uint8_t* head, size_t headLen,
+                          const uint8_t* tail, size_t tailLen) {
+    if (!head || headLen < 8 || fileSize < 8) return 0;
+    bool hasFtyp = false;
+    bool hasWideOpener = false;
+    bool hasMoov = false;
+    bool hasMeta = false;
+    bool hasMdat = false;
+    bool mdatTruncated = false;
+
+    auto readAt = [&](uint64_t offset, uint8_t* dst, size_t len) -> bool {
+        if (offset > fileSize || len > fileSize - offset) return false;
+        if (offset + len <= headLen) {
+            std::memcpy(dst, head + static_cast<size_t>(offset), len);
+            return true;
+        }
+        in.clear();
+        if (!in.seekg(static_cast<std::streamoff>(offset), std::ios::beg)) return false;
+        in.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+        return static_cast<size_t>(in.gcount()) == len;
+    };
+
+    uint64_t off = 0;
+    uint8_t hdr[16];
+    for (int boxes = 0; boxes < 4096 && off + 8 <= fileSize; ++boxes) {
+        if (!readAt(off, hdr, 8)) break;
+        if (!isPrintableFourCC(hdr + 4)) break;
+        uint64_t boxSize = readBe32(hdr);
+        uint64_t hdrSize = 8;
+        if (boxSize == 1) {
+            if (!readAt(off, hdr, 16)) break;
+            boxSize = readBe64(hdr + 8);
+            hdrSize = 16;
+        } else if (boxSize == 0) {
+            boxSize = fileSize - off;
+        }
+        if (boxSize < hdrSize) break;
+        const bool truncated = boxSize > (fileSize - off);
+        const char* type = reinterpret_cast<const char*>(hdr + 4);
+        if (std::memcmp(type, "ftyp", 4) == 0) hasFtyp = true;
+        else if (off == 0 && std::memcmp(type, "wide", 4) == 0) hasWideOpener = true;
+        else if (std::memcmp(type, "moov", 4) == 0 && !truncated) hasMoov = true;
+        else if (std::memcmp(type, "meta", 4) == 0 && !truncated) hasMeta = true;
+        else if (std::memcmp(type, "mdat", 4) == 0) {
+            hasMdat = true;
+            if (truncated) mdatTruncated = true;
+        }
+        if (truncated) break;
+        off += boxSize;
+    }
+
+    // Tail sample fallback (e.g. unaligned box chain with valid moov/meta in tail).
+    if (!hasMoov && tail && tailLen >= 8 && hasBoxInSlice(tail, tailLen, "moov")) hasMoov = true;
+    if (!hasMeta && (ext == "heic" || ext == "avif") &&
+        tail && tailLen >= 8 && hasBoxInSlice(tail, tailLen, "meta")) {
+        hasMeta = true;
+    }
+
+    return scoreIsobmffFlags(ext, hasFtyp, hasWideOpener, hasMoov, hasMeta, hasMdat, mdatTruncated);
+}
+
+bool bufferHasMoovAtom(const uint8_t* data, size_t size) {
+    if (!data || size < 16) return false;
+    size_t off = 0;
+    for (int boxes = 0; boxes < 4096 && off + 8 <= size; ++boxes) {
+        if (!isPrintableFourCC(data + off + 4)) break;
+        uint64_t boxSize = readBe32(data + off);
+        uint64_t hdrSize = 8;
+        if (boxSize == 1) {
+            if (off + 16 > size) break;
+            boxSize = readBe64(data + off + 8);
+            hdrSize = 16;
+        } else if (boxSize == 0) {
+            boxSize = static_cast<uint64_t>(size - off);
+        }
+        if (boxSize < hdrSize) break;
+        const bool truncated = boxSize > static_cast<uint64_t>(size - off);
+        if (std::memcmp(data + off + 4, "moov", 4) == 0 && !truncated) return true;
+        if (truncated) break;
+        off += static_cast<size_t>(boxSize);
+    }
+    const size_t tailScan = std::min<size_t>(size, 65536u);
+    return hasBoxInSlice(data + (size - tailScan), tailScan, "moov");
+}
+
 int dispatchValidator(const std::string& ext, const uint8_t* data, size_t size) {
     using namespace carver;
     if (ext == "jpg" || ext == "jpeg") return validateJpeg(data, size);
-    if (ext == "png") return validatePng(data, size);
+    if (ext == "png") {
+        const int score = validatePng(data, size);
+        if (score >= 60 && !containsPngIend(data, size)) return 45;
+        return score;
+    }
     if (ext == "zip" || ext == "docx" || ext == "xlsx" || ext == "pptx" ||
         ext == "odt" || ext == "ods" || ext == "odp" || ext == "epub" ||
         ext == "jar") return validateZip(data, size);
@@ -36,8 +408,7 @@ int dispatchValidator(const std::string& ext, const uint8_t* data, size_t size) 
         }
         return -1;
     }
-    if (ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "m4a" ||
-        ext == "qt" || ext == "3gp") return validateMp4(data, size);
+    if (isIsobmffExt(ext)) return validateIsobmffBuffer(ext, data, size);
     return -1; // no structural validator — do not fail on unknown types
 }
 
@@ -57,14 +428,13 @@ bool hasStructuralValidator(const std::string& ext) {
            ext == "ods" || ext == "odp" || ext == "epub" || ext == "jar" ||
            ext == "pdf" || ext == "gz" || ext == "gzip" || ext == "tgz" ||
            ext == "riff" || ext == "bmp" || ext == "ts" || ext == "sqlite" ||
-           ext == "db" || ext == "mp4" || ext == "mov" || ext == "m4v" ||
-           ext == "m4a" || ext == "qt" || ext == "3gp";
+           ext == "db" || isIsobmffExt(ext);
 }
 
 bool needsTailSample(const std::string& ext) {
     return ext == "zip" || ext == "docx" || ext == "xlsx" || ext == "pptx" ||
            ext == "odt" || ext == "ods" || ext == "odp" || ext == "epub" ||
-           ext == "jar" || ext == "pdf";
+           ext == "jar" || ext == "pdf" || ext == "png" || isIsobmffExt(ext);
 }
 
 void checkSizeConsistency(RecoveryResult& result, const FileRecord& record) {
@@ -124,29 +494,56 @@ void validateRecoveredStructure(RecoveryResult& result, const FileRecord& record
         return;
     }
 
-    // ZIP EOCD / PDF %%EOF live at the file end. First-1-MiB-only used to
-    // fail intact archives larger than the head window.
+    // ZIP EOCD / PDF %%EOF / PNG IEND / ISOBMFF tail moov live at the file end.
+    // First-1-MiB-only used to fail intact archives/videos or falsely pass
+    // truncated files larger than the head window.
+    std::vector<uint8_t> tail;
+    uint64_t totalFileSize = n;
     if (needsTailSample(ext)) {
         in.clear();
         in.seekg(0, std::ios::end);
         const std::streamoff endPos = in.tellg();
+        if (endPos > 0) totalFileSize = static_cast<uint64_t>(endPos);
         if (endPos > static_cast<std::streamoff>(n)) {
             constexpr std::streamoff kTail = 64 * 1024;
             const std::streamoff tailOff = endPos > kTail ? endPos - kTail : 0;
             in.clear();
             if (in.seekg(tailOff)) {
                 const size_t tailCap = static_cast<size_t>(endPos - tailOff);
-                std::vector<uint8_t> tail(tailCap);
+                tail.resize(tailCap);
                 in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tailCap));
                 const size_t tn = static_cast<size_t>(in.gcount());
-                buf.resize(n + tn);
-                if (tn > 0) std::memcpy(buf.data() + n, tail.data(), tn);
-                n += tn;
+                tail.resize(tn);
             }
         }
     }
 
-    const int score = validateCarvedBuffer(ext, buf.data(), n);
+    int score = 0;
+    if (ext == "png") {
+        const int headScore = carver::validatePng(buf.data(), n);
+        if (headScore < 60) {
+            score = headScore;
+        } else {
+            const bool hasIend = containsPngIend(buf.data(), n) ||
+                                 (!tail.empty() && containsPngIend(tail.data(), tail.size()));
+            score = hasIend ? std::max<int>(headScore, 98) : 45;
+        }
+    } else if (isIsobmffExt(ext)) {
+        score = validateIsobmffStream(in, totalFileSize, ext, buf.data(), n,
+                                      tail.empty() ? nullptr : tail.data(), tail.size());
+    } else if (isZipExt(ext) && !tail.empty()) {
+        score = validateZipStream(in, totalFileSize, buf.data(), n, tail.data(), tail.size());
+    } else if (ext == "pdf" && !tail.empty()) {
+        score = validatePdfStream(in, totalFileSize, buf.data(), n, tail.data(), tail.size());
+    } else {
+        if (!tail.empty()) {
+            buf.resize(n + tail.size());
+            std::memcpy(buf.data() + n, tail.data(), tail.size());
+            n += tail.size();
+        }
+        score = validateCarvedBuffer(ext, buf.data(), n);
+    }
+
     result.validationScore = score;
     if (score >= 0 && score < 60) {
         result.validationError = result.validationError.empty()
@@ -193,6 +590,26 @@ bool writeRepairedSidecar(RecoveryResult& result, const std::vector<uint8_t>& bu
     return true;
 }
 
+bool readFileForRepair(const std::string& path, std::vector<uint8_t>& buf) {
+    if (path.empty()) return false;
+    std::ifstream in(utf8Path(path), std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamoff sz = in.tellg();
+    // 128 MiB cap keeps repair memory transient for one file;
+    // larger media is left bit-exact even when the user opted in.
+    if (sz <= 0 || sz > kMaxRepairFileBytes) return false;
+    const size_t n = static_cast<size_t>(sz);
+    in.seekg(0);
+    try {
+        buf.resize(n);
+    } catch (const std::bad_alloc&) {
+        buf.clear();
+        return false;
+    }
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
+    return static_cast<size_t>(in.gcount()) == n;
+}
+
 // Read the whole recovered file, run the phase-1C repair pass and, when the
 // pass produced a repaired byte stream, write it as a _repaired sidecar.
 // destPath always keeps the recovered bytes (forensic default).
@@ -201,19 +618,8 @@ void repairWith(RecoveryResult& result, const FileRecord& record,
                 repair::RepairOutcome (*fn)(const uint8_t*, size_t)) {
     const std::string ext = extensionFromRecord(record);
     if (ext != extA && (!extB || ext != extB)) return;
-    if (result.destPath.empty()) return;
-    std::ifstream in(utf8Path(result.destPath), std::ios::binary | std::ios::ate);
-    if (!in) return;
-    const std::streamoff sz = in.tellg();
-    // shortcut: 128 MiB cap keeps repair memory transient for one file;
-    // larger media is left bit-exact even when the user opted in.
-    if (sz <= 0 || sz > static_cast<std::streamoff>(128 << 20)) return;
-    const size_t n = static_cast<size_t>(sz);
-    in.seekg(0);
-    std::vector<uint8_t> buf(n);
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
-    if (static_cast<size_t>(in.gcount()) != n) return;
-    in.close();
+    std::vector<uint8_t> buf;
+    if (!readFileForRepair(result.destPath, buf)) return;
     repair::RepairOutcome outcome = fn(buf.data(), buf.size());
     if (!outcome.repaired || outcome.data.empty()) return;
     writeRepairedSidecar(result, outcome.data);
@@ -227,19 +633,32 @@ void maybeRepairPngOnDisk(RecoveryResult& result, const FileRecord& record) {
     repairWith(result, record, "png", nullptr, &repair::repairPng);
 }
 
+void maybeRepairTiffRawOnDisk(RecoveryResult& result, const FileRecord& record) {
+    const std::string ext = extensionFromRecord(record);
+    if (!isTiffRawExt(ext)) return;
+    std::vector<uint8_t> buf;
+    if (!readFileForRepair(result.destPath, buf)) return;
+    repair::RepairOutcome outcome = repair::repairTiffRaw(buf.data(), buf.size());
+    if (!outcome.repaired || outcome.data.empty()) return;
+    writeRepairedSidecar(result, outcome.data);
+}
+
+void maybeRepairMp4OnDisk(RecoveryResult& result, const FileRecord& record) {
+    const std::string ext = extensionFromRecord(record);
+    if (ext != "mp4" && ext != "mov" && ext != "m4v") return;
+    std::vector<uint8_t> buf;
+    if (!readFileForRepair(result.destPath, buf)) return;
+    if (bufferHasMoovAtom(buf.data(), buf.size())) return; // intact moov present
+    repair::RepairOutcome outcome =
+        repair::repairMp4WithReference(buf.data(), buf.size(), nullptr, 0);
+    if (!outcome.repaired || outcome.data.empty()) return;
+    writeRepairedSidecar(result, outcome.data);
+}
+
 void maybeRebuildPdfXrefOnDisk(RecoveryResult& result, const FileRecord& record) {
     if (extensionFromRecord(record) != "pdf") return;
-    if (result.destPath.empty()) return;
-    std::ifstream in(utf8Path(result.destPath), std::ios::binary | std::ios::ate);
-    if (!in) return;
-    const std::streamoff sz = in.tellg();
-    if (sz <= 0 || sz > static_cast<std::streamoff>(16 << 20)) return;
-    const size_t n = static_cast<size_t>(sz);
-    in.seekg(0);
-    std::vector<uint8_t> buf(n);
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
-    if (static_cast<size_t>(in.gcount()) != n) return;
-    in.close();
+    std::vector<uint8_t> buf;
+    if (!readFileForRepair(result.destPath, buf)) return;
     if (!carver::rebuildMissingPdfXref(buf)) return;
     writeRepairedSidecar(result, buf);
 }
@@ -250,17 +669,8 @@ void maybeRebuildZipDirectoryOnDisk(RecoveryResult& result, const FileRecord& re
         ext != "odt" && ext != "ods" && ext != "odp" && ext != "epub" && ext != "jar") {
         return;
     }
-    if (result.destPath.empty()) return;
-    std::ifstream in(utf8Path(result.destPath), std::ios::binary | std::ios::ate);
-    if (!in) return;
-    const std::streamoff sz = in.tellg();
-    if (sz <= 0 || sz > static_cast<std::streamoff>(16 << 20)) return;
-    const size_t n = static_cast<size_t>(sz);
-    in.seekg(0);
-    std::vector<uint8_t> buf(n);
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
-    if (static_cast<size_t>(in.gcount()) != n) return;
-    in.close();
+    std::vector<uint8_t> buf;
+    if (!readFileForRepair(result.destPath, buf)) return;
     if (!carver::rebuildMissingZipDirectory(buf)) return;
     writeRepairedSidecar(result, buf);
 }
@@ -272,6 +682,8 @@ void applyPostRecoveryValidation(RecoveryResult& result, const FileRecord& recor
     if (repairEnabled) {
         maybeRepairJpegOnDisk(result, record);
         maybeRepairPngOnDisk(result, record);
+        maybeRepairTiffRawOnDisk(result, record);
+        maybeRepairMp4OnDisk(result, record);
         maybeRebuildPdfXrefOnDisk(result, record);
         maybeRebuildZipDirectoryOnDisk(result, record);
     }

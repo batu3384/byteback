@@ -205,21 +205,93 @@ bool isVideoRecord(const FileRecord& record) {
            ext == "mpg" || ext == "mpeg" || ext == "m4v" || ext == "3gp" || ext == "ts";
 }
 
-// ponytail: MJPEG-in-AVI / MP4 covr / mdat IDR sniff; no H.264 decode.
-bool findEmbeddedJpeg(const uint8_t* data, size_t size, size_t& outOff, size_t& outLen) {
-    if (!data || size < 4) return false;
-    const size_t limit = std::min(size, size_t{512 * 1024});
+// ponytail: MJPEG-in-AVI / MP4 covr / RAW embedded preview walker; no H.264 decode.
+// Proper JPEG marker-segment walker: parses segment lengths (skipping APP1/APPn
+// EXIF segments so nested EXIF thumbnails FF D8..FF D9 never prematurely truncate
+// the outer JPEG), advances past SOS byte-stuffing (FF 00) and RST0..RST7 to the
+// real outer EOI (FF D9), and requires both SOF and SOS with score >= 75.
+bool findEmbeddedJpeg(const uint8_t* data, size_t size, size_t& outOff, size_t& outLen,
+                      size_t maxScanBytes = kVideoHeadMaxBytes) {
+    if (!data || size < 8) return false;
+    const size_t limit = std::min<size_t>(size, maxScanBytes ? maxScanBytes : size);
+
+    auto isPlausibleFirstMarker = [](uint8_t m) -> bool {
+        if (m == 0xFF) return true; // fill byte before marker
+        if (m >= 0xE0 && m <= 0xEF) return true; // APP0..APP15
+        if (m == 0xDB || m == 0xC4 || m == 0xFE || m == 0xDD || m == 0xDA) return true;
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC8) return true; // SOFn / DAC
+        return false;
+    };
+
     for (size_t i = 0; i + 4 < limit; ++i) {
         if (data[i] != 0xFF || data[i + 1] != 0xD8 || data[i + 2] != 0xFF) continue;
-        for (size_t j = i + 4; j + 1 < limit; ++j) {
-            if (data[j] == 0xFF && data[j + 1] == 0xD9) {
-                const size_t len = j + 2 - i;
-                if (byteback::carver::validateJpeg(data + i, len) >= 50) {
-                    outOff = i;
-                    outLen = len;
-                    return true;
-                }
+        if (!isPlausibleFirstMarker(data[i + 3])) continue;
+
+        bool sawSof = false;
+        bool sawSos = false;
+        bool valid = true;
+        size_t endPos = 0;
+        size_t pos = i + 2;
+
+        while (pos + 2 <= limit) {
+            if (data[pos] != 0xFF) { valid = false; break; }
+            while (pos + 1 < limit && data[pos + 1] == 0xFF) ++pos;
+            if (pos + 1 >= limit) { valid = false; break; }
+            const uint8_t marker = data[pos + 1];
+            if (marker == 0x00 || marker == 0xD8) { valid = false; break; }
+            if (marker == 0xD9) {
+                endPos = pos + 2;
                 break;
+            }
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                pos += 2;
+                continue;
+            }
+
+            const bool isApp = (marker >= 0xE0 && marker <= 0xEF);
+            const bool isSof = (marker >= 0xC0 && marker <= 0xCF &&
+                                marker != 0xC4 && marker != 0xC8 && marker != 0xCC);
+            const bool isKnownSeg = isApp || isSof || marker == 0xDB || marker == 0xC4 ||
+                                    marker == 0xFE || marker == 0xDA || marker == 0xDD ||
+                                    marker == 0xDC || marker == 0xDE || marker == 0xDF ||
+                                    marker == 0xCC;
+            if (!isKnownSeg) { valid = false; break; }
+
+            if (pos + 4 > limit) { valid = false; break; }
+            const uint16_t segLen = static_cast<uint16_t>((data[pos + 2] << 8) | data[pos + 3]);
+            if (segLen < 2 || pos + 2u + segLen > limit) { valid = false; break; }
+
+            if (isSof) sawSof = true;
+            if (marker == 0xDA) {
+                sawSos = true;
+                pos += 2u + segLen;
+                // Advance through entropy-coded scan data past FF 00 stuffing and RST0..RST7.
+                while (pos + 1 < limit) {
+                    if (data[pos] != 0xFF) { ++pos; continue; }
+                    size_t ff = pos;
+                    while (ff + 1 < limit && data[ff + 1] == 0xFF) ++ff;
+                    if (ff + 1 >= limit) { pos = limit; break; }
+                    const uint8_t nextM = data[ff + 1];
+                    if (nextM == 0x00 || (nextM >= 0xD0 && nextM <= 0xD7)) {
+                        pos = ff + 2;
+                        continue;
+                    }
+                    // Hand control back to outer marker parser (EOI or next progressive scan).
+                    pos = ff;
+                    break;
+                }
+                continue;
+            }
+            // Skip complete segment payload (cleanly bypassing nested APP1 EXIF thumbnails).
+            pos += 2u + segLen;
+        }
+
+        if (valid && endPos > i + 4 && sawSof && sawSos) {
+            const size_t len = endPos - i;
+            if (byteback::carver::validateJpeg(data + i, len) >= 75) {
+                outOff = i;
+                outLen = len;
+                return true;
             }
         }
     }
@@ -252,7 +324,7 @@ bool tryImagePayload(const uint8_t* payload, size_t len, std::vector<uint8_t>& i
         if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) {
             size_t off = 0;
             size_t jlen = 0;
-            if (!findEmbeddedJpeg(p, n, off, jlen)) continue;
+            if (!findEmbeddedJpeg(p, n, off, jlen, n)) continue;
             imgOut.assign(p + off, p + off + jlen);
             mimeOut = "image/jpeg";
             return true;
@@ -524,6 +596,114 @@ bool readRecordPrefix(DiskReader& reader, const FileRecord& record, std::vector<
     return false;
 }
 
+bool readRecordRange(DiskReader& reader, const FileRecord& record, uint64_t offset,
+                     size_t maxLen, std::vector<uint8_t>& out) {
+    out.clear();
+    if (maxLen == 0) return false;
+
+    if (!record.residentData.empty()) {
+        uint64_t total = record.residentData.size();
+        if (record.sizeBytes > 0) total = std::min<uint64_t>(total, record.sizeBytes);
+        if (offset >= total) return false;
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(maxLen, total - offset));
+        out.assign(record.residentData.begin() + static_cast<std::ptrdiff_t>(offset),
+                   record.residentData.begin() + static_cast<std::ptrdiff_t>(offset + take));
+        return !out.empty();
+    }
+
+    if (!reader.isOpen() && !reader.hasRaidBackend()) return false;
+    uint32_t sectorSize = reader.getSectorSize();
+    if (sectorSize == 0) sectorSize = 512;
+
+    if (record.sizeBytes > 0 && offset >= record.sizeBytes) return false;
+    uint64_t want = maxLen;
+    if (record.sizeBytes > 0) want = std::min<uint64_t>(want, record.sizeBytes - offset);
+    if (want == 0) return false;
+
+    if (!record.runs.empty()) {
+        uint64_t logicalPos = 0;
+        bool firstRun = true;
+        for (const auto& run : record.runs) {
+            if (out.size() >= want) break;
+            uint64_t runStartBytes = 0;
+            uint64_t runBytes = 0;
+            const bool sparse = (run.startSector == UINT64_MAX);
+            if (sparse) {
+                runBytes = static_cast<uint64_t>(run.sectorCount) * sectorSize;
+            } else {
+                runStartBytes = run.startSector * sectorSize + run.byteOffset;
+                runBytes = run.byteCount > 0
+                    ? run.byteCount
+                    : static_cast<uint64_t>(run.sectorCount) * sectorSize;
+                if (firstRun && record.startByteOffset > 0 && run.byteOffset == 0) {
+                    const uint64_t skip = std::min<uint64_t>(record.startByteOffset, runBytes);
+                    runStartBytes += skip;
+                    runBytes -= skip;
+                }
+            }
+            firstRun = false;
+
+            if (logicalPos + runBytes <= offset) {
+                logicalPos += runBytes;
+                continue;
+            }
+            const uint64_t inRunSkip = (offset > logicalPos) ? (offset - logicalPos) : 0ull;
+            const uint64_t take = std::min<uint64_t>(runBytes - inRunSkip, want - out.size());
+            if (take == 0) {
+                logicalPos += runBytes;
+                continue;
+            }
+            if (sparse) {
+                out.insert(out.end(), static_cast<size_t>(take), 0);
+            } else if (run.apfsCryptoId != 0) {
+                const uint64_t unitStart = (inRunSkip / 512ull) * 512ull;
+                const uint64_t unitSkip = inRunSkip - unitStart;
+                const uint64_t readLen = std::min<uint64_t>(
+                    runBytes - unitStart, ((unitSkip + take + 511ull) / 512ull) * 512ull);
+                std::vector<uint8_t> buf(static_cast<size_t>(readLen));
+                auto res = reader.readBytes(runStartBytes + unitStart,
+                                            static_cast<uint32_t>(readLen), buf.data());
+                if (!res.success || res.bytesRead <= unitSkip) return !out.empty();
+                if (const uint8_t* vek = reader.apfsVek()) {
+                    uint64_t uno = run.apfsCryptoId + (unitStart / 512ull);
+                    const size_t units = static_cast<size_t>(res.bytesRead) / 512u;
+                    for (size_t k = 0; k < units; ++k, ++uno) {
+                        uint8_t tweak[16] = {};
+                        for (int b = 0; b < 8; ++b) tweak[b] = static_cast<uint8_t>(uno >> (8 * b));
+                        crypto::xtsAes128Crypt(vek, tweak, buf.data() + k * 512u,
+                                               buf.data() + k * 512u, 512u, false);
+                    }
+                }
+                const size_t avail = static_cast<size_t>(
+                    std::min<uint64_t>(take, res.bytesRead - unitSkip));
+                out.insert(out.end(),
+                           buf.begin() + static_cast<std::ptrdiff_t>(unitSkip),
+                           buf.begin() + static_cast<std::ptrdiff_t>(unitSkip + avail));
+            } else {
+                std::vector<uint8_t> buf(static_cast<size_t>(take));
+                auto res = reader.readBytes(runStartBytes + inRunSkip,
+                                            static_cast<uint32_t>(take), buf.data());
+                if (!res.success || res.bytesRead == 0) return !out.empty();
+                const size_t avail = static_cast<size_t>(std::min<uint64_t>(take, res.bytesRead));
+                out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(avail));
+            }
+            logicalPos += runBytes;
+        }
+        return !out.empty();
+    }
+
+    if (record.startSector > 0 || record.sizeBytes > 0) {
+        const uint64_t start = record.startSector * sectorSize + record.startByteOffset + offset;
+        std::vector<uint8_t> buf(static_cast<size_t>(want));
+        auto res = reader.readBytes(start, static_cast<uint32_t>(want), buf.data());
+        if (!res.success || res.bytesRead == 0) return false;
+        const size_t copy = static_cast<size_t>(std::min<uint64_t>(want, res.bytesRead));
+        out.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(copy));
+        return !out.empty();
+    }
+    return false;
+}
+
 bool isRawCameraOrTiff(const std::string& ext, const uint8_t* data, size_t size) {
     if (ext == "cr2" || ext == "nef" || ext == "arw" || ext == "dng" || ext == "orf" ||
         ext == "rw2" || ext == "raf" || ext == "cr3" || ext == "tif" || ext == "tiff") {
@@ -534,6 +714,8 @@ bool isRawCameraOrTiff(const std::string& ext, const uint8_t* data, size_t size)
             (data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2A)) {
             return true;
         }
+        if (size >= 12 && std::memcmp(data + 4, "ftypcrx ", 8) == 0) return true;
+        if (size >= 16 && std::memcmp(data, "FUJIFILMCCD-RAW ", 16) == 0) return true;
     }
     return false;
 }
@@ -559,7 +741,7 @@ bool inflateRawDeflate(const uint8_t* src, size_t srcLen, std::string& out, size
         const size_t take = std::min<size_t>(produced, maxOut - out.size());
         out.append(reinterpret_cast<const char*>(buf), take);
         if (ret == Z_STREAM_END) break;
-        if (zs.avail_in == 0 && ret == Z_OK) break;
+        if (zs.avail_in == 0 && ret == Z_OK && zs.avail_out > 0) break;
     }
     inflateEnd(&zs);
     return !out.empty();
@@ -603,6 +785,25 @@ std::string stripXmlToPlainText(const std::string& xml, size_t maxChars) {
     return text;
 }
 
+bool extractOfficeXmlEntry(const uint8_t* payload, size_t avail, uint16_t method,
+                           uint32_t compSize, FilePreviewResult& out) {
+    const size_t feed = (compSize > 0 && compSize <= avail) ? compSize : avail;
+    std::string xml;
+    if (method == 0) {
+        xml.assign(reinterpret_cast<const char*>(payload), std::min<size_t>(feed, 256u * 1024u));
+    } else if (method == 8) {
+        inflateRawDeflate(payload, feed, xml, 256u * 1024u);
+    }
+    std::string plain = stripXmlToPlainText(xml, 32u * 1024u);
+    if (!plain.empty()) {
+        out.data.assign(plain.begin(), plain.end());
+        out.kind = "text";
+        out.mime = "text/plain";
+        return true;
+    }
+    return false;
+}
+
 bool tryOfficeXmlTextPreview(DiskReader& reader, const FileRecord& record,
                              const std::string& ext, FilePreviewResult& out) {
     if (!isOfficeZipExt(ext)) return false;
@@ -613,7 +814,7 @@ bool tryOfficeXmlTextPreview(DiskReader& reader, const FileRecord& record,
     std::vector<uint8_t> zipHead;
     const std::vector<uint8_t>* buf = &out.data;
     if (record.sizeBytes > out.data.size() &&
-        readRecordPrefix(reader, record, zipHead, 512 * 1024)) {
+        readRecordPrefix(reader, record, zipHead, 512u * 1024u)) {
         buf = &zipHead;
     }
     const uint8_t* d = buf->data();
@@ -624,6 +825,7 @@ bool tryOfficeXmlTextPreview(DiskReader& reader, const FileRecord& record,
     else if (ext == "odt" || ext == "ods" || ext == "odp") target = "content.xml";
     const size_t targetLen = std::strlen(target);
 
+    // Path 1: Fast local-header walk in the 512 KiB prefix (also rescues EOCD-less archives).
     size_t pos = 0;
     for (int entries = 0; entries < 256 && pos + 30 <= sz; ++entries) {
         if (d[pos] != 'P' || d[pos + 1] != 'K' || d[pos + 2] != 0x03 || d[pos + 3] != 0x04) break;
@@ -632,27 +834,12 @@ bool tryOfficeXmlTextPreview(DiskReader& reader, const FileRecord& record,
         const uint32_t compSize = readLe32(d + pos + 18);
         const uint16_t nameLen = static_cast<uint16_t>(d[pos + 26] | (d[pos + 27] << 8));
         const uint16_t extraLen = static_cast<uint16_t>(d[pos + 28] | (d[pos + 29] << 8));
-        const size_t dataOff = pos + 30 + nameLen + extraLen;
+        const size_t dataOff = pos + 30u + nameLen + extraLen;
         if (dataOff > sz) break;
         const bool match = (nameLen == targetLen &&
                             std::memcmp(d + pos + 30, target, targetLen) == 0);
         if (match) {
-            const size_t avail = sz - dataOff;
-            const size_t feed = (compSize > 0 && compSize <= avail) ? compSize : avail;
-            std::string xml;
-            if (method == 0) {
-                xml.assign(reinterpret_cast<const char*>(d + dataOff), std::min<size_t>(feed, 256 * 1024));
-            } else if (method == 8) {
-                inflateRawDeflate(d + dataOff, feed, xml, 256 * 1024);
-            }
-            std::string plain = stripXmlToPlainText(xml, 32 * 1024);
-            if (!plain.empty()) {
-                out.data.assign(plain.begin(), plain.end());
-                out.kind = "text";
-                out.mime = "text/plain";
-                return true;
-            }
-            return false;
+            return extractOfficeXmlEntry(d + dataOff, sz - dataOff, method, compSize, out);
         }
         if ((flags & 0x08u) != 0 && compSize == 0) {
             // Data descriptor used: scan forward for next local file header signature.
@@ -671,6 +858,106 @@ bool tryOfficeXmlTextPreview(DiskReader& reader, const FileRecord& record,
             pos = dataOff + compSize;
         }
     }
+
+    // Path 2: ZIP EOCD + Central Directory lookup (up to 16 MiB) for image-heavy
+    // .docx/.pptx/.xlsx archives where XML content appears past the 512 KiB prefix.
+    uint64_t fileSize = record.sizeBytes;
+    if (!record.residentData.empty()) {
+        fileSize = record.sizeBytes > 0
+            ? std::min<uint64_t>(record.sizeBytes, record.residentData.size())
+            : static_cast<uint64_t>(record.residentData.size());
+    }
+    constexpr uint64_t kMaxOfficeZipBytes = 16ull * 1024ull * 1024ull;
+    if (fileSize <= 30ull || fileSize > kMaxOfficeZipBytes) return false;
+
+    const size_t tailWant = static_cast<size_t>(std::min<uint64_t>(fileSize, 65557ull));
+    const uint64_t tailOff = fileSize - tailWant;
+    std::vector<uint8_t> tailBuf;
+    if (!readRecordRange(reader, record, tailOff, tailWant, tailBuf) || tailBuf.size() < 22) {
+        return false;
+    }
+
+    auto rd16le = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0] | (p[1] << 8));
+    };
+
+    bool foundEocd = false;
+    uint32_t cdSize = 0;
+    uint32_t cdOffset = 0;
+    for (size_t i = tailBuf.size() - 22u; ; --i) {
+        if (tailBuf[i] == 'P' && tailBuf[i + 1] == 'K' &&
+            tailBuf[i + 2] == 0x05 && tailBuf[i + 3] == 0x06) {
+            const uint16_t commentLen = rd16le(tailBuf.data() + i + 20);
+            if (i + 22u + commentLen <= tailBuf.size()) {
+                cdSize = readLe32(tailBuf.data() + i + 12);
+                cdOffset = readLe32(tailBuf.data() + i + 16);
+                if (cdSize > 0 && cdSize <= 4u * 1024u * 1024u &&
+                    cdOffset < fileSize && cdSize <= fileSize - cdOffset) {
+                    foundEocd = true;
+                    break;
+                }
+            }
+        }
+        if (i == 0) break;
+    }
+    if (!foundEocd) return false;
+
+    std::vector<uint8_t> cdOwned;
+    const uint8_t* cdPtr = nullptr;
+    size_t cdLen = 0;
+    if (cdOffset >= tailOff && (cdOffset - tailOff) + cdSize <= tailBuf.size()) {
+        cdPtr = tailBuf.data() + static_cast<size_t>(cdOffset - tailOff);
+        cdLen = cdSize;
+    } else {
+        if (!readRecordRange(reader, record, cdOffset, cdSize, cdOwned) || cdOwned.size() < 46) {
+            return false;
+        }
+        cdPtr = cdOwned.data();
+        cdLen = cdOwned.size();
+    }
+
+    size_t cpos = 0;
+    for (int entries = 0; entries < 4096 && cpos + 46u <= cdLen; ++entries) {
+        if (cdPtr[cpos] != 'P' || cdPtr[cpos + 1] != 'K' ||
+            cdPtr[cpos + 2] != 0x01 || cdPtr[cpos + 3] != 0x02) {
+            break;
+        }
+        const uint16_t method = rd16le(cdPtr + cpos + 10);
+        const uint32_t compSize = readLe32(cdPtr + cpos + 20);
+        const uint16_t nameLen = rd16le(cdPtr + cpos + 28);
+        const uint16_t extraLen = rd16le(cdPtr + cpos + 30);
+        const uint16_t commentLen = rd16le(cdPtr + cpos + 32);
+        const uint32_t localOff = readLe32(cdPtr + cpos + 42);
+        const size_t nextCpos = cpos + 46u + nameLen + extraLen + commentLen;
+        if (nextCpos > cdLen) break;
+
+        const bool match = (nameLen == targetLen &&
+                            std::memcmp(cdPtr + cpos + 46u, target, targetLen) == 0);
+        if (match && static_cast<uint64_t>(localOff) + 30ull <= fileSize) {
+            // Read local header + entry payload (capped at 2 MiB for preview safety).
+            const size_t payloadCap = std::min<size_t>(
+                compSize > 0 ? static_cast<size_t>(compSize) : 256u * 1024u,
+                2u * 1024u * 1024u);
+            const size_t wantEntry = 30u + nameLen + 1024u + payloadCap;
+            std::vector<uint8_t> entryBuf;
+            if (!readRecordRange(reader, record, localOff, wantEntry, entryBuf) ||
+                entryBuf.size() < 30u) {
+                return false;
+            }
+            if (entryBuf[0] != 'P' || entryBuf[1] != 'K' ||
+                entryBuf[2] != 0x03 || entryBuf[3] != 0x04) {
+                return false;
+            }
+            const uint16_t locNameLen = rd16le(entryBuf.data() + 26);
+            const uint16_t locExtraLen = rd16le(entryBuf.data() + 28);
+            const size_t dataOff = 30u + locNameLen + locExtraLen;
+            if (dataOff >= entryBuf.size()) return false;
+            return extractOfficeXmlEntry(entryBuf.data() + dataOff,
+                                         entryBuf.size() - dataOff,
+                                         method, compSize, out);
+        }
+        cpos = nextCpos;
+    }
     return false;
 }
 
@@ -685,7 +972,7 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
     classifyPreview(record, out.data.data(), out.data.size(), out.kind, out.mime);
 
     const std::string ext = extensionOf(record);
-    // High-resolution image preview when caller supplies a larger buffer (up to 4 MiB).
+    // High-resolution image preview when caller supplies a larger buffer (up to 32 MiB).
     if (out.kind == "image" && maxBytes > out.data.size() &&
         (record.sizeBytes == 0 || record.sizeBytes > out.data.size())) {
         const size_t fullCap = std::min<size_t>(maxBytes, kImagePreviewMaxBytes);
@@ -696,21 +983,34 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
     }
 
     // Camera RAW / TIFF embedded JPEG thumbnail extraction (CR2, NEF, ARW, DNG, ORF, RW2, RAF, CR3).
-    // If no embedded JPEG exists in a TIFF/RAW container, preserve the raw container bytes as
-    // image/tiff so Windows WIC (with Raw Image Extension) can decode it directly.
+    // Scan window up to 4 MiB (bounded by maxBytes when caller requests a larger cap / file size)
+    // so 2-3 MB DSLR/mirrorless embedded JPEG previews render cleanly.
     if (isRawCameraOrTiff(ext, out.data.data(), out.data.size())) {
+        constexpr size_t kRawPreviewScanMaxBytes = 4u * 1024u * 1024u;
+        const size_t callerCap = maxBytes ? maxBytes : kPreviewMaxBytes;
+        const size_t rawScanCap = (callerCap > kPreviewMaxBytes)
+            ? std::min<size_t>(callerCap, kRawPreviewScanMaxBytes)
+            : kRawPreviewScanMaxBytes;
         std::vector<uint8_t> rawHead;
         const std::vector<uint8_t>* buf = &out.data;
-        if (record.sizeBytes > out.data.size() &&
-            readRecordPrefix(reader, record, rawHead, 1024 * 1024)) {
+        if (out.data.size() < rawScanCap &&
+            (record.sizeBytes == 0 || record.sizeBytes > out.data.size()) &&
+            readRecordPrefix(reader, record, rawHead, rawScanCap) &&
+            rawHead.size() > out.data.size()) {
             buf = &rawHead;
         }
         size_t off = 0, len = 0;
-        if (findEmbeddedJpeg(buf->data(), buf->size(), off, len)) {
+        if (findEmbeddedJpeg(buf->data(), buf->size(), off, len, rawScanCap)) {
             applyEmbeddedJpegSlice(out, *buf, off, len);
         } else if (out.kind != "image") {
             out.kind = "image";
-            out.mime = "image/tiff";
+            const bool isCr3 = (ext == "cr3") ||
+                (out.data.size() >= 12 && std::memcmp(out.data.data() + 4, "ftypcrx ", 8) == 0);
+            const bool isRaf = (ext == "raf") ||
+                (out.data.size() >= 16 && std::memcmp(out.data.data(), "FUJIFILMCCD-RAW ", 16) == 0);
+            if (isCr3) out.mime = "image/x-canon-cr3";
+            else if (isRaf) out.mime = "image/x-fuji-raf";
+            else out.mime = "image/tiff";
             if (maxBytes > out.data.size() && record.sizeBytes > out.data.size()) {
                 std::vector<uint8_t> fullRaw;
                 const size_t fullCap = std::min<size_t>(maxBytes, kImagePreviewMaxBytes);
@@ -822,6 +1122,14 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
         const uint8_t* sp = targetStream.empty() ? (p + std::min<size_t>(512, n)) : targetStream.data();
         const size_t sn = targetStream.empty() ? (n > 512 ? n - 512 : 0) : targetStream.size();
 
+        // For genuine MS-DOC WordDocument streams carrying the 0xA5EC FibBase magic,
+        // skip the binary FIB header up to fcMin (offset 0x18) where body text starts.
+        size_t scanStart = 0;
+        if (!targetStream.empty() && sn >= 0x20 && rd16(sp) == 0xA5ECu) {
+            const uint32_t fcMin = readLe32(sp + 0x18);
+            if (fcMin >= 0x20u && fcMin < sn) scanStart = static_cast<size_t>(fcMin);
+        }
+
         auto appendUtf8 = [](std::string& dst, uint32_t cp) {
             if (cp < 0x80u) {
                 dst.push_back(static_cast<char>(cp));
@@ -834,44 +1142,53 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
                 dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
             }
         };
-        auto cp1254ToUnicode = [](uint8_t b) -> uint32_t {
-            switch (b) {
-            case 0xD0: return 0x011E; // Ğ
-            case 0xDD: return 0x0130; // İ
-            case 0xDE: return 0x015E; // Ş
-            case 0xF0: return 0x011F; // ğ
-            case 0xFD: return 0x0131; // ı
-            case 0xFE: return 0x015F; // ş
-            default:   return b;      // Latin-1 subset (Ç, Ö, Ü, ç, ö, ü match Unicode directly)
-            }
-        };
         auto isPrintableUnicode = [](uint16_t u) -> bool {
             if (u == '\t' || u == '\r' || u == '\n') return true;
             if (u >= 0x20 && u < 0x7F) return true;
-            if (u >= 0x00A0 && u <= 0x024F) return true; // Latin-1 + Latin Extended-A/B (Turkish/European)
+            // Latin-1 letters (excluding × 0xD7, ÷ 0xF7) + Latin Extended-A (Turkish/European)
+            if (u >= 0x00C0 && u <= 0x017F && u != 0x00D7 && u != 0x00F7) return true;
             return false;
+        };
+        auto isWordCharUnicode = [](uint16_t u) -> bool {
+            if (u == ' ' || u == '\t' || u == '\r' || u == '\n') return true;
+            if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')) return true;
+            if (u >= 0x00C0 && u <= 0x017F && u != 0x00D7 && u != 0x00F7) return true;
+            return false;
+        };
+        auto isLatin1Letter = [](uint8_t b) -> bool {
+            // Standard ISO-8859-1 / Windows-1252 accented letters; never 0xFF (FAT sentinel).
+            return (b >= 0xC0 && b <= 0xFE && b != 0xD7 && b != 0xF7);
+        };
+        auto isOleMetadataName = [](const std::string& run) -> bool {
+            return run.find("Root Entry") != std::string::npos ||
+                   run.find("WordDocument") != std::string::npos ||
+                   run.find("SummaryInformation") != std::string::npos ||
+                   run.find("CompObj") != std::string::npos ||
+                   run.find("ObjectPool") != std::string::npos;
         };
 
         std::string extracted;
         extracted.reserve(4096);
-        // Pass 1: UTF-16LE Unicode runs (full BMP Latin/Turkish support).
-        for (size_t i = 0; i + 1 < sn && extracted.size() < 12288; ) {
+        // Pass 1: UTF-16LE Unicode runs (full BMP Latin/Turkish/European support).
+        for (size_t i = scanStart; i + 1 < sn && extracted.size() < 12288; ) {
             const uint16_t u0 = rd16(sp + i);
             if (isPrintableUnicode(u0) && u0 >= 0x20) {
                 std::string run;
                 size_t chars = 0;
+                size_t asciiCount = 0;
+                size_t wordChars = 0;
                 size_t j = i;
                 while (j + 1 < sn && chars < 512) {
                     const uint16_t u = rd16(sp + j);
                     if (!isPrintableUnicode(u)) break;
+                    if (u < 0x80) ++asciiCount;
+                    if (isWordCharUnicode(u)) ++wordChars;
                     appendUtf8(run, u == '\r' ? '\n' : u);
                     ++chars;
                     j += 2;
                 }
-                if (chars >= 5 &&
-                    run.find("Root Entry") == std::string::npos &&
-                    run.find("WordDocument") == std::string::npos &&
-                    run.find("SummaryInformation") == std::string::npos) {
+                if (chars >= 5 && asciiCount * 2u >= chars && wordChars * 2u >= chars &&
+                    !isOleMetadataName(run)) {
                     if (!extracted.empty() && extracted.back() != '\n') extracted.push_back('\n');
                     extracted += run;
                 }
@@ -880,25 +1197,36 @@ FilePreviewResult readFilePreview(DiskReader& reader, const FileRecord& record, 
                 ++i;
             }
         }
-        // Pass 2: Fallback CP1254/CP1252 single-byte runs for older 8-bit Word/Excel streams.
+        // Pass 2: Fallback 8-bit ASCII / Windows-1252 (ISO-8859-1) runs per [MS-DOC]
+        // compressed text rules. Rejects binary high-byte runs (>= 0xC0) so binary
+        // structs/sentinels are never misinterpreted as Turkish CP1254.
         if (extracted.size() < 24) {
-            for (size_t i = 0; i < sn && extracted.size() < 12288; ) {
+            for (size_t i = scanStart; i < sn && extracted.size() < 12288; ) {
                 const uint8_t b0 = sp[i];
-                if ((b0 >= 0x20 && b0 < 0x7F) || b0 >= 0xC0) {
+                if (b0 >= 0x20 && b0 < 0x7F) {
                     std::string run;
                     size_t chars = 0;
+                    size_t asciiCount = 0;
+                    size_t alphaSpaceCount = 0;
                     size_t j = i;
                     while (j < sn && chars < 512) {
                         const uint8_t b = sp[j];
-                        if (b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b < 0x7F) || b >= 0xC0) {
-                            appendUtf8(run, b == '\r' ? '\n' : cp1254ToUnicode(b));
-                            ++chars;
-                            ++j;
-                        } else {
-                            break;
+                        const bool isAscii = (b == '\t' || b == '\r' || b == '\n' ||
+                                              (b >= 0x20 && b < 0x7F));
+                        const bool isLatin = !isAscii && isLatin1Letter(b);
+                        if (!isAscii && !isLatin) break;
+                        if (isAscii) ++asciiCount;
+                        if (b == ' ' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) {
+                            ++alphaSpaceCount;
                         }
+                        appendUtf8(run, b == '\r' ? '\n' : static_cast<uint32_t>(b));
+                        ++chars;
+                        ++j;
                     }
-                    if (chars >= 8) {
+                    if (chars >= 8 &&
+                        asciiCount * 5u >= chars * 4u &&
+                        alphaSpaceCount * 2u >= chars &&
+                        !isOleMetadataName(run)) {
                         if (!extracted.empty() && extracted.back() != '\n') extracted.push_back('\n');
                         extracted += run;
                     }

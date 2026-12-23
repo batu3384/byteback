@@ -1,5 +1,6 @@
 #include "recovery/preview_reader.h"
 #include "byteback_io.h"
+#include "zlib.h"
 
 #include <gtest/gtest.h>
 #include <cstring>
@@ -13,16 +14,38 @@ std::vector<uint8_t> minimalJpeg() {
     std::vector<uint8_t> jpeg;
     jpeg.push_back(0xFF);
     jpeg.push_back(0xD8);
+    // DQT
     jpeg.push_back(0xFF);
     jpeg.push_back(0xDB);
     jpeg.push_back(0x00);
     jpeg.push_back(0x03);
     jpeg.push_back(0x00);
+    // SOF0: 8x8 1-component baseline frame header
+    jpeg.push_back(0xFF);
+    jpeg.push_back(0xC0);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x0B);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x11);
+    jpeg.push_back(0x00);
+    // SOS
     jpeg.push_back(0xFF);
     jpeg.push_back(0xDA);
     jpeg.push_back(0x00);
-    jpeg.push_back(0x02);
-    for (int i = 0; i < 20; ++i) jpeg.push_back(0x00);
+    jpeg.push_back(0x08);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x01);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x00);
+    jpeg.push_back(0x3F);
+    jpeg.push_back(0x00);
+    for (int i = 0; i < 20; ++i) jpeg.push_back(0x11);
     jpeg.push_back(0xFF);
     jpeg.push_back(0xD9);
     return jpeg;
@@ -515,4 +538,347 @@ TEST(PreviewReader, ZipAndTarArchiveContentListing) {
     EXPECT_EQ(tprev.kind, "text");
     const std::string ttext(tprev.data.begin(), tprev.data.end());
     EXPECT_NE(ttext.find("logs/system.log"), std::string::npos) << ttext;
+}
+
+TEST(PreviewReader, EmbeddedJpegWithApp1ExifThumbnailReturnsFullOuterJpeg) {
+    // Build an outer JPEG that embeds an APP1 EXIF segment containing a complete
+    // nested thumbnail JPEG (FF D8 ... FF D9). A naive FF D9 scanner truncates
+    // right at the inner EXIF thumbnail's FF D9; the marker walker must skip APP1
+    // cleanly and return the FULL outer JPEG through the real outer FF D9!
+    const auto innerThumb = minimalJpeg();
+
+    std::vector<uint8_t> app1Payload = {'E', 'x', 'i', 'f', 0x00, 0x00,
+                                        'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00};
+    app1Payload.insert(app1Payload.end(), innerThumb.begin(), innerThumb.end());
+
+    std::vector<uint8_t> outerJpeg;
+    auto pushBe16 = [&](uint16_t v) {
+        outerJpeg.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        outerJpeg.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xD8); // Outer SOI
+    // APP1 containing nested EXIF thumbnail (FF D8 ... FF D9)
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xE1);
+    pushBe16(static_cast<uint16_t>(2u + app1Payload.size()));
+    outerJpeg.insert(outerJpeg.end(), app1Payload.begin(), app1Payload.end());
+    // Outer DQT
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xDB);
+    pushBe16(67);
+    outerJpeg.push_back(0x00);
+    outerJpeg.insert(outerJpeg.end(), 64, 16);
+    // Outer SOF0 (640x480)
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xC0);
+    pushBe16(11);
+    outerJpeg.push_back(8);
+    pushBe16(480); pushBe16(640);
+    outerJpeg.push_back(1);
+    outerJpeg.push_back(1); outerJpeg.push_back(0x11); outerJpeg.push_back(0);
+    // Outer SOS
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xDA);
+    pushBe16(8);
+    outerJpeg.push_back(1);
+    outerJpeg.push_back(1); outerJpeg.push_back(0x00);
+    outerJpeg.push_back(0); outerJpeg.push_back(63); outerJpeg.push_back(0);
+    // Entropy scan containing byte-stuffed FF 00 and RST0 marker (FF D0)
+    outerJpeg.insert(outerJpeg.end(), 32, 0x42);
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0x00); // stuffed FF
+    outerJpeg.insert(outerJpeg.end(), 16, 0x55);
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xD0); // RST0
+    outerJpeg.insert(outerJpeg.end(), 48, 0x77);
+    outerJpeg.push_back(0xFF); outerJpeg.push_back(0xD9); // REAL outer EOI
+
+    // 1) Inside a Canon CR2 RAW container
+    {
+        std::vector<uint8_t> cr2(128, 0);
+        cr2[0] = 'I'; cr2[1] = 'I'; cr2[2] = 0x2A; cr2[3] = 0x00;
+        cr2[4] = 0x10;
+        cr2[8] = 'C'; cr2[9] = 'R';
+        cr2.insert(cr2.end(), outerJpeg.begin(), outerJpeg.end());
+        cr2.insert(cr2.end(), 64, 0xCC); // trailing RAW CFA bytes
+
+        DiskReader reader;
+        FileRecord rec;
+        rec.name = "IMG_EXIF.CR2";
+        rec.category = "Image";
+        rec.extension = "cr2";
+        rec.sizeBytes = cr2.size();
+        rec.residentData = std::move(cr2);
+
+        FilePreviewResult preview = readFilePreview(reader, rec);
+        EXPECT_TRUE(preview.success) << preview.error;
+        EXPECT_EQ(preview.kind, "image");
+        EXPECT_EQ(preview.mime, "image/jpeg");
+        EXPECT_EQ(preview.data, outerJpeg)
+            << "Must return FULL outer JPEG (with SOF+SOS+outer EOI), not truncated APP1 fragment";
+    }
+
+    // 2) Inside an MP4 covr/data atom
+    {
+        std::vector<uint8_t> dataPayload(8, 0);
+        dataPayload.insert(dataPayload.end(), {0, 0, 0, 13});
+        dataPayload.insert(dataPayload.end(), outerJpeg.begin(), outerJpeg.end());
+        std::vector<uint8_t> ilst, moov, mp4;
+        appendAtom(ilst, "data", dataPayload);
+        appendAtom(moov, "ilst", ilst);
+        appendAtom(mp4, "ftyp", minimalFtypPayload());
+        appendAtom(mp4, "moov", moov);
+        appendAtom(mp4, "mdat", {0x00});
+
+        DiskReader reader;
+        FileRecord rec;
+        rec.name = "clip_exif.mp4";
+        rec.category = "Video";
+        rec.sizeBytes = mp4.size();
+        rec.residentData = std::move(mp4);
+
+        FilePreviewResult preview = readFilePreview(reader, rec);
+        EXPECT_TRUE(preview.success) << preview.error;
+        EXPECT_EQ(preview.kind, "image");
+        EXPECT_EQ(preview.mime, "image/jpeg");
+        EXPECT_EQ(preview.data, outerJpeg);
+    }
+}
+
+TEST(PreviewReader, RawLargeEmbeddedPreviewBeyond512KiBAndNonTiffFallbackMimes) {
+    // 1) Embedded JPEG placed at offset 600 KiB inside a CR2 (beyond old 512 KiB limit).
+    {
+        const auto jpeg = minimalJpeg();
+        constexpr size_t kOffset = 600u * 1024u;
+        const size_t totalSz = ((kOffset + jpeg.size() + 4096u + 511u) / 512u) * 512u;
+        std::vector<uint8_t> cr2(totalSz, 0);
+        cr2[0] = 'I'; cr2[1] = 'I'; cr2[2] = 0x2A; cr2[3] = 0x00;
+        cr2[4] = 0x10;
+        std::memcpy(cr2.data() + kOffset, jpeg.data(), jpeg.size());
+
+        DiskReader reader;
+        reader.attachMemoryVolume(cr2);
+        FileRecord rec;
+        rec.name = "HIGHRES.CR2";
+        rec.category = "Image";
+        rec.extension = "cr2";
+        rec.startSector = 0;
+        rec.sizeBytes = cr2.size();
+
+        FilePreviewResult preview = readFilePreview(reader, rec, 4u * 1024u * 1024u);
+        EXPECT_TRUE(preview.success) << preview.error;
+        EXPECT_EQ(preview.kind, "image");
+        EXPECT_EQ(preview.mime, "image/jpeg");
+        EXPECT_EQ(preview.data, jpeg);
+    }
+
+    // 2) Canon CR3 without embedded JPEG -> image/x-canon-cr3 (NOT image/tiff).
+    {
+        std::vector<uint8_t> cr3;
+        appendAtom(cr3, "ftyp", {'c', 'r', 'x', ' ', 0, 0, 0, 1, 'c', 'r', 'x', ' '});
+        appendAtom(cr3, "mdat", std::vector<uint8_t>(128, 0x33));
+
+        DiskReader reader;
+        FileRecord rec;
+        rec.name = "IMG_0001.CR3";
+        rec.category = "Image";
+        rec.extension = "cr3";
+        rec.sizeBytes = cr3.size();
+        rec.residentData = std::move(cr3);
+
+        FilePreviewResult preview = readFilePreview(reader, rec);
+        EXPECT_TRUE(preview.success) << preview.error;
+        EXPECT_EQ(preview.kind, "image");
+        EXPECT_EQ(preview.mime, "image/x-canon-cr3");
+    }
+
+    // 3) Fujifilm RAF without embedded JPEG -> image/x-fuji-raf (NOT image/tiff).
+    {
+        std::vector<uint8_t> raf(256, 0);
+        std::memcpy(raf.data(), "FUJIFILMCCD-RAW ", 16);
+
+        DiskReader reader;
+        FileRecord rec;
+        rec.name = "DSCF0001.RAF";
+        rec.category = "Image";
+        rec.extension = "raf";
+        rec.sizeBytes = raf.size();
+        rec.residentData = std::move(raf);
+
+        FilePreviewResult preview = readFilePreview(reader, rec);
+        EXPECT_TRUE(preview.success) << preview.error;
+        EXPECT_EQ(preview.kind, "image");
+        EXPECT_EQ(preview.mime, "image/x-fuji-raf");
+    }
+}
+
+TEST(PreviewReader, ImageHeavyDocxPast512KiBExtractsDocumentXmlViaCentralDirectory) {
+    // Build a >600 KiB valid ZIP (.docx) starting with a 620 KiB media entry so
+    // word/document.xml sits well past the 512 KiB prefix window, deflated with
+    // raw DEFLATE (method 8) and indexed by ZIP Central Directory + EOCD at tail.
+    const std::string imgName = "word/media/image1.jpg";
+    const std::vector<uint8_t> imgPayload(620u * 1024u, 0x5A);
+
+    const std::string docName = "word/document.xml";
+    const std::string xml =
+        "<w:document><w:body><w:p><w:r><w:t>"
+        "Byteback Large DOCX Preview Verified"
+        "</w:t></w:r></w:p></w:body></w:document>";
+
+    // Raw DEFLATE (windowBits = -MAX_WBITS) of xml payload
+    std::vector<uint8_t> deflatedXml(xml.size() + 64u);
+    z_stream zs{};
+    ASSERT_EQ(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY), Z_OK);
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(xml.data()));
+    zs.avail_in = static_cast<uInt>(xml.size());
+    zs.next_out = deflatedXml.data();
+    zs.avail_out = static_cast<uInt>(deflatedXml.size());
+    ASSERT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+    deflatedXml.resize(zs.total_out);
+    deflateEnd(&zs);
+
+    std::vector<uint8_t> zip;
+    auto push16 = [&](uint16_t v) {
+        zip.push_back(static_cast<uint8_t>(v & 0xFFu));
+        zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto push32 = [&](uint32_t v) {
+        zip.push_back(static_cast<uint8_t>(v & 0xFFu));
+        zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        zip.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        zip.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+
+    // Local entry 1: word/media/image1.jpg (stored, 620 KiB)
+    const uint32_t off1 = static_cast<uint32_t>(zip.size());
+    push32(0x04034B50u);
+    push16(20); push16(0); push16(0); // ver, flags, method=0
+    push16(0); push16(0); push32(0);
+    push32(static_cast<uint32_t>(imgPayload.size()));
+    push32(static_cast<uint32_t>(imgPayload.size()));
+    push16(static_cast<uint16_t>(imgName.size()));
+    push16(0);
+    zip.insert(zip.end(), imgName.begin(), imgName.end());
+    zip.insert(zip.end(), imgPayload.begin(), imgPayload.end());
+
+    // Local entry 2: word/document.xml (method=8 deflate, sits at >620 KiB!)
+    const uint32_t off2 = static_cast<uint32_t>(zip.size());
+    ASSERT_GT(off2, 512u * 1024u);
+    push32(0x04034B50u);
+    push16(20); push16(0); push16(8); // ver, flags, method=8 (deflate)
+    push16(0); push16(0); push32(0);
+    push32(static_cast<uint32_t>(deflatedXml.size()));
+    push32(static_cast<uint32_t>(xml.size()));
+    push16(static_cast<uint16_t>(docName.size()));
+    push16(4); // non-zero local extra field to test local header parsing
+    zip.insert(zip.end(), docName.begin(), docName.end());
+    zip.insert(zip.end(), {0x01, 0x02, 0x03, 0x04});
+    zip.insert(zip.end(), deflatedXml.begin(), deflatedXml.end());
+
+    // Central Directory
+    const uint32_t cdOff = static_cast<uint32_t>(zip.size());
+    auto appendCdEntry = [&](const std::string& name, uint16_t method,
+                             uint32_t compSz, uint32_t uncompSz, uint32_t locOff) {
+        push32(0x02014B50u);
+        push16(20); push16(20); push16(0); push16(method);
+        push16(0); push16(0); push32(0);
+        push32(compSz); push32(uncompSz);
+        push16(static_cast<uint16_t>(name.size()));
+        push16(0); push16(0); push16(0); push16(0); push32(0);
+        push32(locOff);
+        zip.insert(zip.end(), name.begin(), name.end());
+    };
+    appendCdEntry(imgName, 0, static_cast<uint32_t>(imgPayload.size()),
+                  static_cast<uint32_t>(imgPayload.size()), off1);
+    appendCdEntry(docName, 8, static_cast<uint32_t>(deflatedXml.size()),
+                  static_cast<uint32_t>(xml.size()), off2);
+    const uint32_t cdSize = static_cast<uint32_t>(zip.size()) - cdOff;
+
+    // EOCD
+    push32(0x06054B50u);
+    push16(0); push16(0);
+    push16(2); push16(2);
+    push32(cdSize);
+    push32(cdOff);
+    push16(0);
+
+    // Disk-backed volume test (sector-aligned startSector = 2)
+    std::vector<uint8_t> vol(((zip.size() + 2048u) / 512u) * 512u, 0);
+    std::memcpy(vol.data() + 1024u, zip.data(), zip.size());
+
+    DiskReader reader;
+    reader.attachMemoryVolume(std::move(vol));
+    FileRecord rec;
+    rec.name = "brochure.docx";
+    rec.category = "Document";
+    rec.extension = "docx";
+    rec.startSector = 2;
+    rec.sizeBytes = zip.size();
+
+    FilePreviewResult preview = readFilePreview(reader, rec);
+    EXPECT_TRUE(preview.success) << preview.error;
+    EXPECT_EQ(preview.kind, "text");
+    EXPECT_EQ(preview.mime, "text/plain");
+    const std::string text(preview.data.begin(), preview.data.end());
+    EXPECT_NE(text.find("Byteback Large DOCX Preview Verified"), std::string::npos) << text;
+}
+
+TEST(PreviewReader, Ole2BinaryHighBytesNotDecodedAsTurkishCp1254) {
+    // Construct an OLE2 .doc whose WordDocument stream contains ONLY binary bytes
+    // >= 0xC0 (e.g. FAT sentinels / struct pointers 0xD0 0xDD 0xDE 0xF0 0xFD 0xFE 0xFF).
+    // Preview must remain "binary" rather than hallucinating Turkish CP1254 gibberish!
+    std::vector<uint8_t> doc(512 * 4, 0);
+    auto wr16 = [&](size_t off, uint16_t v) { doc[off] = v & 0xFF; doc[off + 1] = (v >> 8) & 0xFF; };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        doc[off] = v & 0xFF; doc[off + 1] = (v >> 8) & 0xFF;
+        doc[off + 2] = (v >> 16) & 0xFF; doc[off + 3] = (v >> 24) & 0xFF;
+    };
+    const uint8_t sig[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    std::memcpy(doc.data(), sig, 8);
+    wr16(24, 0x003E); wr16(26, 0x0003); wr16(28, 0xFFFE);
+    wr16(30, 9); wr16(32, 6);
+    wr32(44, 1); wr32(48, 1); wr32(56, 4096);
+    wr32(60, 0xFFFFFFFEu); wr32(68, 0xFFFFFFFEu);
+    wr32(76, 0);
+    for (size_t i = 1; i < 109; ++i) wr32(76 + i * 4, 0xFFFFFFFFu);
+
+    wr32(512 + 0, 0xFFFFFFFDu);
+    wr32(512 + 4, 0xFFFFFFFEu);
+    wr32(512 + 8, 0xFFFFFFFEu);
+
+    const std::string rootName = "Root Entry";
+    for (size_t i = 0; i < rootName.size(); ++i) wr16(1024 + i * 2, static_cast<uint8_t>(rootName[i]));
+    wr16(1024 + 64, static_cast<uint16_t>((rootName.size() + 1) * 2));
+    doc[1024 + 66] = 5;
+    wr32(1024 + 116, 0xFFFFFFFEu);
+
+    const size_t wdDir = 1024 + 128;
+    const std::string wdName = "WordDocument";
+    for (size_t i = 0; i < wdName.size(); ++i) wr16(wdDir + i * 2, static_cast<uint8_t>(wdName[i]));
+    wr16(wdDir + 64, static_cast<uint16_t>((wdName.size() + 1) * 2));
+    doc[wdDir + 66] = 2;
+    wr32(wdDir + 116, 2);
+    wr32(wdDir + 120, 4096);
+
+    const uint8_t binaryPattern[8] = {0xD0, 0xDD, 0xDE, 0xF0, 0xFD, 0xFE, 0xFF, 0xFF};
+    for (size_t i = 0; i < 256; ++i) doc[1536 + i] = binaryPattern[i % 8];
+
+    DiskReader reader;
+    FileRecord rec;
+    rec.name = "binary_only.doc";
+    rec.category = "Document";
+    rec.extension = "doc";
+    rec.sizeBytes = doc.size();
+    rec.residentData = doc;
+
+    FilePreviewResult preview = readFilePreview(reader, rec);
+    EXPECT_TRUE(preview.success);
+    EXPECT_EQ(preview.kind, "binary") << "Binary high bytes >= 0xC0 must not be misinterpreted as text";
+
+    // Now place genuine 8-bit ASCII/Latin-1 text ("Quarterly Report Caf\xE9 2026")
+    // inside WordDocument and verify clean extraction as UTF-8 text.
+    std::memset(doc.data() + 1536, 0, 512);
+    const std::string latinText = "Quarterly Financial Report - Caf\xE9 2026";
+    std::memcpy(doc.data() + 1536 + 32, latinText.data(), latinText.size());
+    rec.residentData = doc;
+
+    FilePreviewResult textPreview = readFilePreview(reader, rec);
+    EXPECT_TRUE(textPreview.success);
+    EXPECT_EQ(textPreview.kind, "text");
+    const std::string extracted(textPreview.data.begin(), textPreview.data.end());
+    EXPECT_NE(extracted.find("Quarterly Financial Report - Caf\xC3\xA9 2026"), std::string::npos) << extracted;
 }
