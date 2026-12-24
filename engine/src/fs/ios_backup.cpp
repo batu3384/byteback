@@ -13,7 +13,9 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
 
@@ -31,6 +33,16 @@ namespace byteback {
 namespace {
 
 constexpr uint32_t kIsoSector = 2048u;
+// Largest 2048-byte multiple strictly below 4 GiB (ECMA-119 §6.5.1 multi-extent boundary).
+constexpr uint32_t kMaxIsoExtentBytes = 0xFFFFF800u;
+constexpr uint64_t kMaxIsoLba = 0xFFFFFFFFull;
+constexpr uint64_t kMaxIsoVolumeBytes = kMaxIsoLba * static_cast<uint64_t>(kIsoSector);
+
+void scrubMem(void* p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) q[i] = 0;
+}
 
 void putBoth16(uint8_t* p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -62,7 +74,7 @@ void putIsoDate7(uint8_t* p, int64_t unixSec) {
 #else
     gmtime_r(&t, &tmv);
 #endif
-    p[0] = static_cast<uint8_t>(std::max(0, std::min(255, tmv.tm_year)));
+    p[0] = static_cast<uint8_t>(std::max<int>(0, std::min<int>(255, tmv.tm_year)));
     p[1] = static_cast<uint8_t>(tmv.tm_mon + 1);
     p[2] = static_cast<uint8_t>(tmv.tm_mday);
     p[3] = static_cast<uint8_t>(tmv.tm_hour);
@@ -110,12 +122,16 @@ std::vector<uint8_t> utf8ToUtf16Be(const std::string& s, size_t maxUnits) {
 struct DirNode {
     std::string name;
     std::map<std::string, std::unique_ptr<DirNode>> dirs;
+    struct FileExtent {
+        uint32_t startLba = 0;
+        uint32_t byteLength = 0;
+    };
     struct FileRef {
         std::string name;
         size_t entryIdx = 0;
-        uint32_t startLba = 0;
-        uint32_t sizeBytes = 0;
+        uint64_t sizeBytes = 0;
         int64_t mtime = 0;
+        std::vector<FileExtent> extents;
     };
     std::vector<FileRef> files;
     uint32_t lba = 0;
@@ -168,7 +184,17 @@ uint32_t serializeDirPlaceholder(DirNode* node, uint32_t selfLba, uint32_t paren
         appendDirRecord(buf, cLba, cSz, 0, 0x02u, utf8ToUtf16Be(child->name, 64));
     }
     for (const auto& f : node->files) {
-        appendDirRecord(buf, f.startLba, f.sizeBytes, f.mtime, 0x00u, utf8ToUtf16Be(f.name, 64));
+        const auto encodedName = utf8ToUtf16Be(f.name, 64);
+        if (f.extents.empty()) {
+            appendDirRecord(buf, 0u, 0u, f.mtime, 0x00u, encodedName);
+        } else {
+            for (size_t ei = 0; ei < f.extents.size(); ++ei) {
+                // ECMA-119 §6.5.1: bit 7 (0x80) = non-final extent of multi-extent file.
+                const uint8_t flags = (ei + 1u < f.extents.size()) ? 0x80u : 0x00u;
+                appendDirRecord(buf, f.extents[ei].startLba, f.extents[ei].byteLength,
+                                f.mtime, flags, encodedName);
+            }
+        }
     }
     if (buf.size() % kIsoSector != 0) {
         buf.resize(((buf.size() + kIsoSector - 1) / kIsoSector) * kIsoSector, 0);
@@ -181,6 +207,7 @@ uint32_t serializeDirPlaceholder(DirNode* node, uint32_t selfLba, uint32_t paren
 struct BackingExtent {
     uint64_t isoOffset = 0;
     uint64_t byteLength = 0;
+    uint64_t fileOffset = 0;
     std::string hostPath;
     bool encrypted = false;
     uint8_t aesKey[32]{};
@@ -194,9 +221,16 @@ public:
           capacity_(totalCapacity), key_(std::move(key)) {}
 
     ~LogicalIsoVolume() override {
+        {
+            std::lock_guard<std::mutex> lk(cacheMu_);
+            for (auto& node : lruList_) {
+                if (node.stream.is_open()) node.stream.close();
+            }
+            lruMap_.clear();
+            lruList_.clear();
+        }
         for (auto& ex : extents_) {
-            volatile uint8_t* p = ex.aesKey;
-            for (size_t i = 0; i < sizeof(ex.aesKey); ++i) p[i] = 0;
+            scrubMem(ex.aesKey, sizeof(ex.aesKey));
         }
     }
 
@@ -206,7 +240,7 @@ public:
         std::vector<uint8_t> out(avail, 0);
         size_t pos = 0;
         while (pos < avail) {
-            const uint64_t cur = static_cast<uint64_t>(offset) + pos;
+            const uint64_t cur = static_cast<uint64_t>(offset) + static_cast<uint64_t>(pos);
             if (cur < meta_.size()) {
                 const size_t take = static_cast<size_t>(std::min<uint64_t>(avail - pos, meta_.size() - cur));
                 std::memcpy(out.data() + pos, meta_.data() + cur, take);
@@ -233,38 +267,43 @@ public:
                 continue;
             }
             const size_t take = static_cast<size_t>(std::min<uint64_t>(avail - pos, it->byteLength - rel));
-            std::ifstream f(utf8Path(it->hostPath), std::ios::binary);
-            if (f.is_open()) {
-                if (!it->encrypted) {
-                    f.seekg(static_cast<std::streamoff>(rel), std::ios::beg);
-                    f.read(reinterpret_cast<char*>(out.data() + pos), static_cast<std::streamsize>(take));
+            const uint64_t hostOff = it->fileOffset + rel;
+            if (!it->encrypted) {
+                readHostRange(it->hostPath, hostOff, out.data() + pos, take);
+            } else {
+                // Random-access AES-256-CBC decryption (zero IV at block 0; previous ciphertext block otherwise).
+                const uint64_t blkStart = (hostOff / 16ull) * 16ull;
+                const uint64_t blkEnd = ((hostOff + take + 15ull) / 16ull) * 16ull;
+                const size_t ctLen = static_cast<size_t>(blkEnd - blkStart);
+                uint8_t iv[16]{};
+                std::vector<uint8_t> ct(ctLen, 0), pt(ctLen, 0);
+                size_t got = 0;
+                if (blkStart >= 16ull) {
+                    std::vector<uint8_t> ivAndCt(16u + ctLen, 0);
+                    const size_t totalGot = readHostRange(it->hostPath, blkStart - 16ull, ivAndCt.data(), ivAndCt.size());
+                    if (totalGot > 16u) {
+                        std::memcpy(iv, ivAndCt.data(), 16u);
+                        got = totalGot - 16u;
+                        std::memcpy(ct.data(), ivAndCt.data() + 16u, got);
+                    }
+                    scrubMem(ivAndCt.data(), ivAndCt.size());
                 } else {
-                    // Random-access AES-256-CBC decryption (zero IV at block 0; previous ciphertext block otherwise).
-                    const uint64_t blkStart = (rel / 16ull) * 16ull;
-                    const uint64_t blkEnd = ((rel + take + 15ull) / 16ull) * 16ull;
-                    const size_t ctLen = static_cast<size_t>(blkEnd - blkStart);
-                    uint8_t iv[16]{};
-                    if (blkStart >= 16ull) {
-                        f.seekg(static_cast<std::streamoff>(blkStart - 16ull), std::ios::beg);
-                        f.read(reinterpret_cast<char*>(iv), 16);
-                    }
-                    std::vector<uint8_t> ct(ctLen, 0), pt(ctLen, 0);
-                    f.seekg(static_cast<std::streamoff>(blkStart), std::ios::beg);
-                    f.read(reinterpret_cast<char*>(ct.data()), static_cast<std::streamsize>(ctLen));
-                    const size_t got = static_cast<size_t>(f.gcount());
-                    const size_t decLen = (got / 16u) * 16u;
-                    if (decLen > 0) {
-                        mbedtls_aes_context aes;
-                        mbedtls_aes_init(&aes);
-                        if (mbedtls_aes_setkey_dec(&aes, it->aesKey, 256) == 0) {
-                            mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, decLen, iv, ct.data(), pt.data());
-                            const size_t skip = static_cast<size_t>(rel - blkStart);
-                            const size_t copyN = std::min<size_t>(take, decLen > skip ? decLen - skip : 0u);
-                            if (copyN > 0) std::memcpy(out.data() + pos, pt.data() + skip, copyN);
-                        }
-                        mbedtls_aes_free(&aes);
-                    }
+                    got = readHostRange(it->hostPath, blkStart, ct.data(), ctLen);
                 }
+                const size_t decLen = (got / 16u) * 16u;
+                if (decLen > 0) {
+                    mbedtls_aes_context aes;
+                    mbedtls_aes_init(&aes);
+                    if (mbedtls_aes_setkey_dec(&aes, it->aesKey, 256) == 0) {
+                        mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, decLen, iv, ct.data(), pt.data());
+                        const size_t skip = static_cast<size_t>(hostOff - blkStart);
+                        const size_t copyN = std::min<size_t>(take, decLen > skip ? decLen - skip : 0u);
+                        if (copyN > 0) std::memcpy(out.data() + pos, pt.data() + skip, copyN);
+                    }
+                    mbedtls_aes_free(&aes);
+                }
+                scrubMem(pt.data(), pt.size());
+                scrubMem(iv, sizeof(iv));
             }
             pos += take;
         }
@@ -275,16 +314,83 @@ public:
     std::string resumeKey() const override { return key_; }
 
 private:
+    static constexpr size_t kHandleCacheCapacity = 32u;
+
+    struct CacheNode {
+        std::string path;
+        std::ifstream stream;
+    };
+
+    using LruList = std::list<CacheNode>;
+
+    LruList::iterator getOrOpenUnlocked(const std::string& hostPath) const {
+        auto mapIt = lruMap_.find(hostPath);
+        if (mapIt != lruMap_.end()) {
+            lruList_.splice(lruList_.begin(), lruList_, mapIt->second);
+            return mapIt->second;
+        }
+        while (lruList_.size() >= kHandleCacheCapacity) {
+            auto& tail = lruList_.back();
+            if (tail.stream.is_open()) tail.stream.close();
+            lruMap_.erase(tail.path);
+            lruList_.pop_back();
+        }
+        std::ifstream f(utf8Path(hostPath), std::ios::binary);
+        if (!f.is_open()) return lruList_.end();
+        lruList_.emplace_front();
+        auto nodeIt = lruList_.begin();
+        nodeIt->path = hostPath;
+        nodeIt->stream = std::move(f);
+        lruMap_[nodeIt->path] = nodeIt;
+        return nodeIt;
+    }
+
+    size_t readHostRange(const std::string& hostPath, uint64_t hostOff, uint8_t* dst, size_t want) const {
+        if (want == 0 || hostPath.empty()) return 0;
+        std::lock_guard<std::mutex> lk(cacheMu_);
+        auto nodeIt = getOrOpenUnlocked(hostPath);
+        if (nodeIt == lruList_.end()) return 0;
+
+        size_t got = 0;
+        bool ok = false;
+        if (nodeIt->stream.is_open()) {
+            nodeIt->stream.clear();
+            nodeIt->stream.seekg(static_cast<std::streamoff>(hostOff), std::ios::beg);
+            if (nodeIt->stream.good()) {
+                nodeIt->stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(want));
+                got = static_cast<size_t>(std::max<std::streamsize>(0, nodeIt->stream.gcount()));
+                ok = !nodeIt->stream.bad() && (got == want || nodeIt->stream.eof());
+            }
+        }
+        if (!ok) {
+            nodeIt->stream.close();
+            nodeIt->stream.clear();
+            nodeIt->stream.open(utf8Path(hostPath), std::ios::binary);
+            if (!nodeIt->stream.is_open()) {
+                lruMap_.erase(nodeIt->path);
+                lruList_.erase(nodeIt);
+                return 0;
+            }
+            nodeIt->stream.seekg(static_cast<std::streamoff>(hostOff), std::ios::beg);
+            if (nodeIt->stream.good()) {
+                nodeIt->stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(want));
+                got = static_cast<size_t>(std::max<std::streamsize>(0, nodeIt->stream.gcount()));
+            } else {
+                got = 0;
+            }
+        }
+        nodeIt->stream.clear();
+        return got;
+    }
+
     std::vector<uint8_t> meta_;
     std::vector<BackingExtent> extents_;
     uint64_t capacity_ = 0;
     std::string key_;
+    mutable std::mutex cacheMu_;
+    mutable LruList lruList_;
+    mutable std::unordered_map<std::string, LruList::iterator> lruMap_;
 };
-
-void scrubMem(void* p, size_t n) {
-    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) q[i] = 0;
-}
 
 uint32_t rdBe32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
@@ -392,7 +498,7 @@ struct BplistReader {
         const uint8_t hi = m >> 4;
         uint64_t cnt = 0;
         if (!readCount(pos, m & 0x0Fu, cnt)) return false;
-        if (hi == 5) {
+        if (hi == 5 || hi == 7) {
             if (cnt > offTbl - pos) return false;
             out.assign(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(cnt));
             return true;
@@ -400,9 +506,50 @@ struct BplistReader {
         if (hi == 6) {
             if (cnt > (offTbl - pos) / 2) return false;
             out.clear();
+            out.reserve(static_cast<size_t>(std::min<uint64_t>(cnt * 3ull, 65536ull)));
+            auto appendUtf8 = [&](uint32_t cp) {
+                if (cp < 0x80u) {
+                    out.push_back(static_cast<char>(cp));
+                } else if (cp < 0x800u) {
+                    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else if (cp < 0x10000u) {
+                    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else if (cp <= 0x10FFFFu) {
+                    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    out.push_back(static_cast<char>(0xEFu));
+                    out.push_back(static_cast<char>(0xBFu));
+                    out.push_back(static_cast<char>(0xBDu));
+                }
+            };
             for (uint64_t i = 0; i < cnt; ++i) {
-                const uint16_t ch = static_cast<uint16_t>((data[pos + i * 2] << 8) | data[pos + i * 2 + 1]);
-                if (ch < 0x80) out.push_back(static_cast<char>(ch));
+                const uint16_t u1 = static_cast<uint16_t>(
+                    (static_cast<uint16_t>(data[pos + i * 2]) << 8) | data[pos + i * 2 + 1]);
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    if (i + 1 < cnt) {
+                        const uint16_t u2 = static_cast<uint16_t>(
+                            (static_cast<uint16_t>(data[pos + (i + 1) * 2]) << 8) | data[pos + (i + 1) * 2 + 1]);
+                        if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                            const uint32_t cp = 0x10000u +
+                                ((static_cast<uint32_t>(u1 - 0xD800u) << 10) |
+                                 static_cast<uint32_t>(u2 - 0xDC00u));
+                            appendUtf8(cp);
+                            ++i;
+                            continue;
+                        }
+                    }
+                    appendUtf8(0xFFFDu);
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    appendUtf8(0xFFFDu);
+                } else {
+                    appendUtf8(u1);
+                }
             }
             return true;
         }
@@ -485,11 +632,25 @@ struct IosManifestPlist {
 };
 
 bool extractPlistBool(const std::string& xml, const std::string& key);
+std::string extractPlistString(const std::string& xml, const std::string& key);
+
+std::vector<uint8_t> readFileBounded(const std::filesystem::path& path, size_t maxBytes) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return {};
+    std::vector<uint8_t> buf;
+    uint8_t chunk[16384];
+    while (buf.size() < maxBytes) {
+        const size_t want = std::min<size_t>(sizeof(chunk), maxBytes - buf.size());
+        f.read(reinterpret_cast<char*>(chunk), static_cast<std::streamsize>(want));
+        const size_t got = static_cast<size_t>(f.gcount());
+        if (got == 0) break;
+        buf.insert(buf.end(), chunk, chunk + got);
+    }
+    return buf;
+}
 
 bool parseManifestPlist(const std::filesystem::path& path, IosManifestPlist& out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return false;
-    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::vector<uint8_t> raw = readFileBounded(path, 16u * 1024u * 1024u);
     if (raw.empty()) return false;
     BplistReader bp;
     if (bp.init(raw.data(), raw.size())) {
@@ -505,6 +666,27 @@ bool parseManifestPlist(const std::filesystem::path& path, IosManifestPlist& out
     out.keybag = extractPlistXmlData(xml, "BackupKeyBag");
     out.manifestKey = extractPlistXmlData(xml, "ManifestKey");
     return true;
+}
+
+void parseInfoPlist(const std::filesystem::path& path, IosBackupInfo& info) {
+    const std::vector<uint8_t> raw = readFileBounded(path, 2u * 1024u * 1024u);
+    if (raw.empty()) return;
+    BplistReader bp;
+    if (bp.init(raw.data(), raw.size())) {
+        std::map<std::string, uint64_t> root;
+        if (bp.readDict(bp.topObj, root)) {
+            if (root.count("Device Name")) bp.readString(root["Device Name"], info.deviceName);
+            if (root.count("Product Type")) bp.readString(root["Product Type"], info.productType);
+            if (root.count("Product Version")) bp.readString(root["Product Version"], info.iosVersion);
+            if (root.count("Serial Number")) bp.readString(root["Serial Number"], info.serialNumber);
+        }
+        return;
+    }
+    const std::string infoXml(raw.begin(), raw.end());
+    info.deviceName = extractPlistString(infoXml, "Device Name");
+    info.productType = extractPlistString(infoXml, "Product Type");
+    info.iosVersion = extractPlistString(infoXml, "Product Version");
+    info.serialNumber = extractPlistString(infoXml, "Serial Number");
 }
 
 // Unlock Apple iOS BackupKeyBag (double PBKDF2-SHA256/SHA1 + RFC 3394 AES-256-KeyWrap).
@@ -668,15 +850,6 @@ bool extractPlistBool(const std::string& xml, const std::string& key) {
     return tPos != std::string::npos && (nextKey == std::string::npos || tPos < nextKey);
 }
 
-std::string readTextFileHead(const std::filesystem::path& p, size_t maxBytes = 256 * 1024) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f.is_open()) return {};
-    std::string s(maxBytes, '\0');
-    f.read(s.data(), static_cast<std::streamsize>(maxBytes));
-    s.resize(static_cast<size_t>(f.gcount()));
-    return s;
-}
-
 int64_t fileMtimeUnix(const std::filesystem::path& p) {
     std::error_code ec;
     const auto ft = std::filesystem::last_write_time(p, ec);
@@ -719,8 +892,19 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
                     DirNode::FileRef ref;
                     ref.name = std::move(fname);
                     ref.entryIdx = idx;
-                    ref.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(entries[idx].sizeBytes, 0xFFFFFF00ull));
+                    ref.sizeBytes = std::min<uint64_t>(entries[idx].sizeBytes, kMaxIsoVolumeBytes);
                     ref.mtime = entries[idx].modifiedAt;
+                    if (ref.sizeBytes == 0) {
+                        ref.extents.push_back(DirNode::FileExtent{0u, 0u});
+                    } else {
+                        uint64_t rem = ref.sizeBytes;
+                        while (rem > 0) {
+                            const uint32_t chunk = static_cast<uint32_t>(
+                                std::min<uint64_t>(rem, static_cast<uint64_t>(kMaxIsoExtentBytes)));
+                            ref.extents.push_back(DirNode::FileExtent{0u, chunk});
+                            rem -= chunk;
+                        }
+                    }
                     cur->files.push_back(std::move(ref));
                 }
                 break;
@@ -744,36 +928,60 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
     // Sectors 0..15: system area, 16: PVD, 17: Joliet SVD, 18: VDT, 19+: directories, then file extents.
     std::map<const DirNode*, uint32_t> dirLbas;
     std::map<const DirNode*, uint32_t> dirSizes;
-    uint32_t nextLba = 19u;
+    uint64_t nextLba = 19ull;
     for (DirNode* d : allDirs) {
         const uint32_t sz = serializeDirPlaceholder(d, 0, 0, dirLbas, dirSizes);
-        dirLbas[d] = nextLba;
+        const uint64_t dirSectors = (static_cast<uint64_t>(sz) + kIsoSector - 1ull) / kIsoSector;
+        if (nextLba > kMaxIsoLba || dirSectors > kMaxIsoLba - nextLba) {
+            for (auto& e : entries) scrubMem(e.aesKey, sizeof(e.aesKey));
+            errOut = "logical ISO directory metadata exceeds ECMA-119 8 TiB LBA limit";
+            return nullptr;
+        }
+        dirLbas[d] = static_cast<uint32_t>(nextLba);
         dirSizes[d] = sz;
-        d->lba = nextLba;
+        d->lba = static_cast<uint32_t>(nextLba);
         d->byteSize = sz;
-        nextLba += (sz + kIsoSector - 1) / kIsoSector;
+        nextLba += dirSectors;
     }
 
     // Assign file extent LBAs sequentially after all directory sectors.
+    // Files > kMaxIsoExtentBytes are split into consecutive ECMA-119 multi-extent records.
     std::vector<BackingExtent> extents;
     extents.reserve(entries.size());
     for (DirNode* d : allDirs) {
         for (auto& f : d->files) {
             if (f.sizeBytes == 0) {
-                f.startLba = nextLba;
+                if (!f.extents.empty()) {
+                    f.extents[0].startLba = static_cast<uint32_t>(std::min<uint64_t>(nextLba, kMaxIsoLba));
+                    f.extents[0].byteLength = 0u;
+                }
                 continue;
             }
-            f.startLba = nextLba;
-            BackingExtent ex;
-            ex.isoOffset = static_cast<uint64_t>(nextLba) * kIsoSector;
-            ex.byteLength = f.sizeBytes;
-            ex.hostPath = entries[f.entryIdx].hostPath;
-            ex.encrypted = entries[f.entryIdx].encrypted;
-            if (ex.encrypted) std::memcpy(ex.aesKey, entries[f.entryIdx].aesKey, 32);
-            extents.push_back(std::move(ex));
-            nextLba += (f.sizeBytes + kIsoSector - 1) / kIsoSector;
+            uint64_t fileOff = 0;
+            for (auto& ext : f.extents) {
+                const uint64_t extSectors =
+                    (static_cast<uint64_t>(ext.byteLength) + kIsoSector - 1ull) / kIsoSector;
+                if (nextLba > kMaxIsoLba || extSectors > kMaxIsoLba - nextLba) {
+                    ext.startLba = static_cast<uint32_t>(kMaxIsoLba);
+                    ext.byteLength = 0u;
+                    continue;
+                }
+                ext.startLba = static_cast<uint32_t>(nextLba);
+                BackingExtent ex;
+                ex.isoOffset = nextLba * static_cast<uint64_t>(kIsoSector);
+                ex.byteLength = ext.byteLength;
+                ex.fileOffset = fileOff;
+                ex.hostPath = entries[f.entryIdx].hostPath;
+                ex.encrypted = entries[f.entryIdx].encrypted;
+                if (ex.encrypted) std::memcpy(ex.aesKey, entries[f.entryIdx].aesKey, 32);
+                extents.push_back(std::move(ex));
+                fileOff += ext.byteLength;
+                nextLba += extSectors;
+            }
         }
     }
+
+    const uint64_t clampedNextLba = std::min<uint64_t>(nextLba, kMaxIsoLba);
 
     // Pass 2: finalize directory blocks with real LBAs & sizes.
     std::map<const DirNode*, uint32_t> parentLbaMap;
@@ -781,7 +989,8 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
     for (DirNode* d : allDirs) {
         for (const auto& kv : d->dirs) parentLbaMap[kv.second.get()] = d->lba;
     }
-    const uint32_t metaSectors = allDirs.back()->lba + (allDirs.back()->byteSize / kIsoSector);
+    const uint64_t metaSectors = static_cast<uint64_t>(allDirs.back()->lba) +
+                                 (static_cast<uint64_t>(allDirs.back()->byteSize) / kIsoSector);
     std::vector<uint8_t> meta(static_cast<size_t>(metaSectors) * kIsoSector, 0);
 
     // Build PVD at sector 16 and Joliet SVD at sector 17, VDT at sector 18.
@@ -800,7 +1009,7 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
             const size_t n = std::min<size_t>(volumeLabel.size(), 32);
             std::memcpy(desc + 40, volumeLabel.data(), n);
         }
-        putBoth32(desc + 80, nextLba);          // Volume Space Size
+        putBoth32(desc + 80, static_cast<uint32_t>(clampedNextLba)); // Volume Space Size
         putBoth16(desc + 120, 1u);              // Volume Set Size
         putBoth16(desc + 124, 1u);              // Volume Sequence Number
         putBoth16(desc + 128, static_cast<uint16_t>(kIsoSector)); // Logical Block Size
@@ -829,7 +1038,11 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
                     d->serialized.data(), d->serialized.size());
     }
 
-    const uint64_t totalCap = static_cast<uint64_t>(nextLba) * kIsoSector;
+    for (auto& e : entries) {
+        scrubMem(e.aesKey, sizeof(e.aesKey));
+    }
+
+    const uint64_t totalCap = clampedNextLba * static_cast<uint64_t>(kIsoSector);
     return std::make_shared<LogicalIsoVolume>(std::move(meta), std::move(extents), totalCap, resumeKey);
 }
 
@@ -845,6 +1058,14 @@ std::vector<IosBackupInfo> discoverIosBackups(const std::vector<std::string>& ex
     }
     if (const char* userProf = std::getenv("USERPROFILE"); userProf && userProf[0] != '\0') {
         roots.push_back(utf8Path(userProf) / "Apple" / "MobileSync" / "Backup");
+    }
+#elif defined(__APPLE__)
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        roots.push_back(utf8Path(home) / "Library" / "Application Support" / "MobileSync" / "Backup");
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        roots.push_back(utf8Path(home) / ".local" / "share" / "MobileSync" / "Backup");
     }
 #endif
 
@@ -862,26 +1083,23 @@ std::vector<IosBackupInfo> discoverIosBackups(const std::vector<std::string>& ex
             info.backupDir = pathToUtf8(dir);
             info.id = "iosbackup:" + info.backupDir;
 
-            const std::string infoXml = readTextFileHead(dir / "Info.plist");
-            info.deviceName = extractPlistString(infoXml, "Device Name");
-            info.productType = extractPlistString(infoXml, "Product Type");
-            info.iosVersion = extractPlistString(infoXml, "Product Version");
-            info.serialNumber = extractPlistString(infoXml, "Serial Number");
+            parseInfoPlist(dir / "Info.plist", info);
             if (info.deviceName.empty()) info.deviceName = pathToUtf8(dir.filename());
 
-            const std::string manifestXml = readTextFileHead(dir / "Manifest.plist");
-            info.encrypted = extractPlistBool(manifestXml, "IsEncrypted");
+            info.encrypted = isIosBackupEncrypted(info.backupDir);
 
-            sqlite3* db = nullptr;
-            if (sqlite3_open_v2(pathToUtf8(manifestDb).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
-                sqlite3_stmt* st = nullptr;
-                if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM Files WHERE flags = 1;", -1, &st, nullptr) == SQLITE_OK) {
-                    if (sqlite3_step(st) == SQLITE_ROW) {
-                        info.fileCount = static_cast<uint64_t>(sqlite3_column_int64(st, 0));
+            if (!info.encrypted) {
+                sqlite3* db = nullptr;
+                if (sqlite3_open_v2(pathToUtf8(manifestDb).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+                    sqlite3_stmt* st = nullptr;
+                    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM Files WHERE flags = 1;", -1, &st, nullptr) == SQLITE_OK) {
+                        if (sqlite3_step(st) == SQLITE_ROW) {
+                            info.fileCount = static_cast<uint64_t>(sqlite3_column_int64(st, 0));
+                        }
+                        sqlite3_finalize(st);
                     }
-                    sqlite3_finalize(st);
+                    sqlite3_close(db);
                 }
-                sqlite3_close(db);
             }
             // Sum host payload size (bounded to avoid stalling UI on giant backups)
             uint64_t bytes = 0;
@@ -926,6 +1144,12 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backup
     }
 
     std::unordered_map<uint32_t, std::vector<uint8_t>> classKeys;
+    struct ClassKeysScrubber {
+        std::unordered_map<uint32_t, std::vector<uint8_t>>& m;
+        ~ClassKeysScrubber() {
+            for (auto& kv : m) scrubMem(kv.second.data(), kv.second.size());
+        }
+    } scrubClassKeys{classKeys};
     sqlite3* db = nullptr;
     unsigned char* sqliteMemBuf = nullptr;
 
@@ -940,6 +1164,7 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backup
         }
         uint8_t manifestAesKey[32]{};
         if (!unwrapIosKeyBlob(mp.manifestKey, classKeys, manifestAesKey)) {
+            scrubMem(manifestAesKey, sizeof(manifestAesKey));
             errOut = "could not unwrap iOS ManifestKey with unlocked keybag";
             return nullptr;
         }
@@ -949,24 +1174,31 @@ std::shared_ptr<VirtualVolume> assembleIosBackupVolume(const std::string& backup
         const bool decOk = decryptAes256CbcZeroIvUnpad(manifestAesKey, encDb.data(), encDb.size(), decDb);
         scrubMem(manifestAesKey, sizeof(manifestAesKey));
         if (!decOk || decDb.size() < 16 || std::memcmp(decDb.data(), "SQLite format 3\0", 16) != 0) {
+            scrubMem(decDb.data(), decDb.size());
             errOut = "decrypted Manifest.db is not a valid SQLite database (wrong password?)";
             return nullptr;
         }
         if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+            scrubMem(decDb.data(), decDb.size());
             errOut = "cannot open in-memory SQLite for decrypted Manifest.db";
             if (db) sqlite3_close(db);
             return nullptr;
         }
         sqliteMemBuf = static_cast<unsigned char*>(sqlite3_malloc64(decDb.size()));
         if (!sqliteMemBuf) {
+            scrubMem(decDb.data(), decDb.size());
             sqlite3_close(db);
             errOut = "out of memory loading decrypted Manifest.db";
             return nullptr;
         }
         std::memcpy(sqliteMemBuf, decDb.data(), decDb.size());
-        if (sqlite3_deserialize(db, "main", sqliteMemBuf, static_cast<sqlite3_int64>(decDb.size()),
-                                static_cast<sqlite3_int64>(decDb.size()),
+        const size_t decDbSize = decDb.size();
+        scrubMem(decDb.data(), decDb.size());
+        decDb.clear();
+        if (sqlite3_deserialize(db, "main", sqliteMemBuf, static_cast<sqlite3_int64>(decDbSize),
+                                static_cast<sqlite3_int64>(decDbSize),
                                 SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
+            scrubMem(sqliteMemBuf, decDbSize);
             sqlite3_free(sqliteMemBuf);
             sqlite3_close(db);
             errOut = "cannot deserialize decrypted iOS Manifest.db";
@@ -1056,16 +1288,118 @@ std::shared_ptr<VirtualVolume> assembleLogicalFolderVolume(
         e.sizeBytes = item.file_size(ec);
         e.modifiedAt = fileMtimeUnix(item.path());
         entries.push_back(std::move(e));
-        if (entries.size() >= 65000) break;
+        if (entries.size() >= 500000u) break;
     }
     return buildLogicalIsoVolume(volumeLabel, "folder:" + folderDir, std::move(entries), errOut);
 }
 
+namespace {
+
+bool isValidIosUdid(const std::string& udid) {
+    if (udid.size() < 8u || udid.size() > 64u) return false;
+    if (udid.front() == '-') return false;
+    for (unsigned char c : udid) {
+        const bool ok = (c >= '0' && c <= '9') ||
+                        (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F') ||
+                        c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool hasControlChars(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7Fu) return true;
+    }
+    return false;
+}
+
+#ifdef _WIN32
+std::wstring quoteWinArg(const std::wstring& arg) {
+    std::wstring out;
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(c);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2u, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+bool isTrustedNonReparseExecutable(const std::filesystem::path& exePath,
+                                   const std::filesystem::path& trustedRoot) {
+    const DWORD attrs = GetFileAttributesW(exePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+    std::filesystem::path cur = exePath.parent_path();
+    while (!cur.empty()) {
+        const DWORD dAttrs = GetFileAttributesW(cur.c_str());
+        if (dAttrs == INVALID_FILE_ATTRIBUTES || (dAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return false;
+        }
+        if (cur == trustedRoot) return true;
+        const auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+
+std::wstring findTrustedLibimobiledeviceTool(const wchar_t* exeName) {
+    namespace fs = std::filesystem;
+    wchar_t sysWinDir[MAX_PATH]{};
+    const UINT n = GetSystemWindowsDirectoryW(sysWinDir, MAX_PATH);
+    if (n < 3 || n >= MAX_PATH) return {};
+    const fs::path driveRoot = fs::path(std::wstring(sysWinDir, n)).root_path();
+    if (driveRoot.empty()) return {};
+
+    const fs::path pfRoots[2] = {
+        driveRoot / L"Program Files",
+        driveRoot / L"Program Files (x86)"
+    };
+    const wchar_t* const relDirs[] = {
+        L"libimobiledevice",
+        L"libimobiledevice\\bin",
+        L"Common Files\\Apple\\Mobile Device Support",
+        L"iMobie\\libimobiledevice",
+        L"3uTools\\libimobiledevice"
+    };
+    for (const auto& root : pfRoots) {
+        for (const wchar_t* sub : relDirs) {
+            const fs::path cand = root / sub / exeName;
+            if (isTrustedNonReparseExecutable(cand, root)) {
+                return cand.wstring();
+            }
+        }
+    }
+    return {};
+}
+#endif
+
+} // namespace
+
 std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
     std::vector<IosUsbDevice> out;
 #ifdef _WIN32
-    wchar_t found[MAX_PATH]{};
-    if (SearchPathW(nullptr, L"idevice_id.exe", nullptr, MAX_PATH, found, nullptr) == 0) {
+    const std::wstring exePath = findTrustedLibimobiledeviceTool(L"idevice_id.exe");
+    if (exePath.empty()) {
         return out;
     }
     SECURITY_ATTRIBUTES sa{};
@@ -1082,9 +1416,9 @@ std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
     si.hStdOutput = wrPipe;
     si.hStdError = wrPipe;
 
-    std::wstring cmd = std::wstring(L"\"") + found + L"\" -l";
+    std::wstring cmd = quoteWinArg(exePath) + L" -l";
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(found, cmd.data(), nullptr, nullptr, TRUE,
+    const BOOL ok = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CloseHandle(wrPipe);
     if (!ok) {
@@ -1092,17 +1426,37 @@ std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
         return out;
     }
     std::string output;
-    if (WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0) {
+    const ULONGLONG deadline = GetTickCount64() + 2000ull;
+    bool exited = false;
+    auto drainPipe = [&]() {
         char buf[1024];
         DWORD avail = 0;
         while (PeekNamedPipe(rdPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
             DWORD got = 0;
-            if (!ReadFile(rdPipe, buf, sizeof(buf), &got, nullptr) || got == 0) break;
-            output.append(buf, got);
-            if (output.size() > 16384) break;
+            const DWORD toRead = static_cast<DWORD>(std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf))));
+            if (!ReadFile(rdPipe, buf, toRead, &got, nullptr) || got == 0) break;
+            if (output.size() < 16384u) {
+                const size_t take = std::min<size_t>(got, 16384u - output.size());
+                output.append(buf, take);
+            }
         }
-    } else {
+    };
+    while (true) {
+        drainPipe();
+        const DWORD w = WaitForSingleObject(pi.hProcess, 25);
+        if (w == WAIT_OBJECT_0) {
+            drainPipe();
+            exited = true;
+            break;
+        }
+        if (w != WAIT_TIMEOUT || GetTickCount64() >= deadline) {
+            break;
+        }
+    }
+    if (!exited) {
         TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 500);
+        output.clear();
     }
     CloseHandle(rdPipe);
     CloseHandle(pi.hProcess);
@@ -1112,7 +1466,7 @@ std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
     std::string line;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.size() >= 20 && line.find(' ') == std::string::npos) {
+        if (isValidIosUdid(line)) {
             IosUsbDevice dev;
             dev.udid = line;
             dev.name = "iOS USB Device (" + line.substr(0, 8) + ")";
@@ -1124,31 +1478,47 @@ std::vector<IosUsbDevice> listConnectedIosUsbDevices() {
 }
 
 bool triggerIosUsbBackup(const std::string& udid, const std::string& destDir, std::string& errOut) {
-#ifdef _WIN32
     if (udid.empty() || destDir.empty()) {
         errOut = "UDID and destination directory are required";
         return false;
     }
-    wchar_t found[MAX_PATH]{};
-    if (SearchPathW(nullptr, L"idevicebackup2.exe", nullptr, MAX_PATH, found, nullptr) == 0) {
-        errOut = "idevicebackup2.exe not installed on PATH; use Apple Devices / iTunes local backup";
+    if (!isValidIosUdid(udid)) {
+        errOut = "invalid iOS device UDID";
         return false;
     }
-    std::wstring wudid(udid.begin(), udid.end());
-    std::wstring wdest = utf8Path(destDir).wstring();
-    std::wstring cmd = std::wstring(L"\"") + found + L"\" -u " + wudid +
-                       L" backup \"" + wdest + L"\"";
+    if (hasControlChars(destDir)) {
+        errOut = "invalid characters in destination directory";
+        return false;
+    }
+#ifdef _WIN32
+    const std::wstring exePath = findTrustedLibimobiledeviceTool(L"idevicebackup2.exe");
+    if (exePath.empty()) {
+        errOut = "idevicebackup2.exe not found in trusted system paths; use Apple Devices / iTunes local backup";
+        return false;
+    }
+    const std::wstring wudid(udid.begin(), udid.end());
+    const std::wstring wdest = utf8Path(destDir).wstring();
+    std::wstring cmd = quoteWinArg(exePath) + L" -u " + quoteWinArg(wudid) +
+                       L" backup " + quoteWinArg(wdest);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(found, cmd.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         errOut = "failed to launch idevicebackup2.exe";
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 600000);
+    const DWORD waitRc = WaitForSingleObject(pi.hProcess, 600000);
+    if (waitRc != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        errOut = (waitRc == WAIT_TIMEOUT) ? "idevicebackup2 timed out" : "failed waiting for idevicebackup2";
+        return false;
+    }
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
@@ -1159,7 +1529,6 @@ bool triggerIosUsbBackup(const std::string& udid, const std::string& destDir, st
     }
     return true;
 #else
-    (void)udid; (void)destDir;
     errOut = "direct iOS USB backup is Windows-only";
     return false;
 #endif

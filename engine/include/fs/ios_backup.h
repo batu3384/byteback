@@ -38,8 +38,8 @@ std::shared_ptr<VirtualVolume> buildLogicalIsoVolume(
     std::vector<LogicalFileEntry> entries,
     std::string& errOut);
 
-// Discover local iTunes / Apple Devices iOS backups in standard Windows roots
-// (plus any caller-supplied roots for testing).
+// Discover local iTunes / Apple Devices / Finder iOS backups in standard
+// platform roots (Windows, macOS, Linux) plus any caller-supplied roots.
 std::vector<IosBackupInfo> discoverIosBackups(const std::vector<std::string>& extraRoots = {});
 
 // Returns true when Manifest.plist in `backupDir` declares IsEncrypted = true.

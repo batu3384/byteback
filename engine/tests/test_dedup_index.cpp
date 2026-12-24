@@ -268,3 +268,136 @@ TEST(DedupIndex, LoadFromRecordsSortsUnsortedCarvesAndBuildsPrefixMaxEnd) {
     fresh.contentHash = "0123456789abcdef0123456789abcdef";
     EXPECT_FALSE(idx.markDuplicate(fresh));
 }
+
+// 100K-entry interval-tree test: a huge container spanning across >70,000
+// short files MUST still be found (proves the old kMaxWindowScan = 65536
+// blind spot is completely eliminated).
+TEST(DedupIndex, AugmentedIntervalTreeFindsLongSpanAcross100kEntries) {
+    DedupIndex idx;
+
+    // 10 GiB-scale metadata container spanning sectors [100, 20'971'620].
+    FileRecord container = makeRec("ntfs_mft", 100, 20971620);
+    container.sizeBytes = 10ull * 1024ull * 1024ull * 1024ull;
+    container.path = "/Volumes/Archive/big_container.mp4";
+    container.name = "big_container.mp4";
+    idx.observe(container);
+
+    // Insert 100,000 short metadata files strictly inside the container's span,
+    // far more than the old 65,536 linear window cap.
+    for (uint64_t i = 0; i < 100000; ++i) {
+        FileRecord small = makeRec("ntfs_mft", 1000 + i * 20, 1000 + i * 20 + 4);
+        small.sizeBytes = 2048;
+        small.name = "small.bin";
+        idx.observe(small);
+    }
+
+    // Query near the middle/end of the 10 GiB container, past all 100K short entries.
+    FileRecord carveInside = makeRec("carver", 15000000, 15000015);
+    carveInside.sizeBytes = 8192;
+    EXPECT_TRUE(idx.markDuplicate(carveInside));
+    EXPECT_EQ(carveInside.source, "carver_duplicate");
+    EXPECT_EQ(carveInside.path, "/dup_of/Volumes/Archive/big_container.mp4");
+
+    // Non-overlapping carve beyond the container must remain distinct.
+    FileRecord carveOutside = makeRec("carver", 25000000, 25000015);
+    carveOutside.sizeBytes = 8192;
+    EXPECT_FALSE(idx.markDuplicate(carveOutside));
+    EXPECT_EQ(carveOutside.source, "carver");
+}
+
+// Embedded thumbnail guard: a small enclosed carve must NOT suppress the much
+// larger parent container, yet a real full-size sibling carve overlapping both
+// MUST still mark a duplicate.
+TEST(DedupIndex, EmbeddedThumbnailDoesNotSuppressParentNorHideRealDuplicate) {
+    DedupIndex idx;
+
+    // Small embedded EXIF/preview thumbnail inside [1000, 2000].
+    FileRecord thumb = makeRec("carver", 1010, 1018);
+    thumb.sizeBytes = 4096;
+    EXPECT_FALSE(idx.markDuplicate(thumb));
+
+    // Parent container wholly enclosing the thumbnail (> 2x span) survives.
+    FileRecord parent = makeRec("carver", 1000, 2000);
+    parent.sizeBytes = 512000;
+    EXPECT_FALSE(idx.markDuplicate(parent));
+    EXPECT_EQ(parent.source, "carver");
+
+    // Second carve matching the parent (and also enclosing the thumbnail) MUST
+    // be detected as duplicate of the parent, not excused by the thumbnail.
+    FileRecord parentDup = makeRec("carver", 1000, 2000);
+    parentDup.sizeBytes = 512000;
+    EXPECT_TRUE(idx.markDuplicate(parentDup));
+    EXPECT_EQ(parentDup.source, "carver_duplicate");
+    EXPECT_EQ(parentDup.path, "/dup_of/carve");
+}
+
+// Composite (contentHash, sizeBytes) dedup: two distinct sizes sharing a 64 KiB
+// prefix hash must BOTH track independently without overwriting each other.
+TEST(DedupIndex, SamePrefixHashDifferentSizesTrackIndependently) {
+    DedupIndex idx;
+    const std::string sharedPrefixHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    FileRecord smallA = makeRec("carver", 100, 110);
+    smallA.contentHash = sharedPrefixHash;
+    smallA.sizeBytes = 65536;
+    EXPECT_FALSE(idx.markDuplicate(smallA));
+
+    FileRecord largeA = makeRec("carver", 500, 600);
+    largeA.contentHash = sharedPrefixHash;
+    largeA.sizeBytes = 500000;
+    EXPECT_FALSE(idx.markDuplicate(largeA));
+
+    // Second large file with same hash + large size MUST be duplicate of largeA.
+    FileRecord largeB = makeRec("carver", 900, 1000);
+    largeB.contentHash = sharedPrefixHash;
+    largeB.sizeBytes = 500000;
+    EXPECT_TRUE(idx.markDuplicate(largeB));
+    EXPECT_EQ(largeB.source, "carver_duplicate");
+    EXPECT_EQ(largeB.path, "/dup_of/content");
+
+    // Second small file with same hash + small size MUST be duplicate of smallA.
+    FileRecord smallB = makeRec("carver", 1200, 1210);
+    smallB.contentHash = sharedPrefixHash;
+    smallB.sizeBytes = 65536;
+    EXPECT_TRUE(idx.markDuplicate(smallB));
+    EXPECT_EQ(smallB.source, "carver_duplicate");
+}
+
+// Streaming observeHydrationRow populates metadata intervals, carve intervals,
+// stored-carve lookup, and composite content hashes with O(1) temporary RAM.
+TEST(DedupIndex, ObserveHydrationRowStreamsAllDedupState) {
+    DedupIndex idx;
+    idx.observeHydrationRow(100, 200, 0, 51200, 90, "ntfs_mft", "/docs/report.pdf", "report.pdf", "");
+    idx.observeHydrationRow(500, 520, 128, 10240, 80, "carver", "/carved/a.jpg", "a.jpg",
+                            "0123456789abcdef0123456789abcdef");
+    idx.observeHydrationRow(700, 710, 0, 4096, 30, "carver_duplicate", "/dup_of/carve", "b.jpg", "");
+
+    // Stored carve checks (exact startSector, startByteOffset, sizeBytes).
+    FileRecord storedA = makeRec("carver", 500, 520);
+    storedA.startByteOffset = 128;
+    storedA.sizeBytes = 10240;
+    EXPECT_TRUE(idx.isStoredCarve(storedA));
+
+    FileRecord storedDup = makeRec("carver", 700, 710);
+    storedDup.sizeBytes = 4096;
+    EXPECT_TRUE(idx.isStoredCarve(storedDup));
+
+    // Overlap with hydrated metadata interval.
+    FileRecord overMeta = makeRec("carver", 120, 140);
+    overMeta.sizeBytes = 10240;
+    EXPECT_TRUE(idx.markDuplicate(overMeta));
+    EXPECT_EQ(overMeta.path, "/dup_of/docs/report.pdf");
+
+    // Exact content hash + size match hydrated from carve row.
+    FileRecord sameContent = makeRec("carver", 2000, 2020);
+    sameContent.sizeBytes = 10240;
+    sameContent.contentHash = "0123456789abcdef0123456789abcdef";
+    EXPECT_TRUE(idx.markDuplicate(sameContent));
+    EXPECT_EQ(sameContent.path, "/dup_of/content");
+
+    // Different size with same hash must NOT collide.
+    FileRecord diffSize = makeRec("carver", 3000, 3040);
+    diffSize.sizeBytes = 20480;
+    diffSize.contentHash = "0123456789abcdef0123456789abcdef";
+    EXPECT_FALSE(idx.markDuplicate(diffSize));
+}

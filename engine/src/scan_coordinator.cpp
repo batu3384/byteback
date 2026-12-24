@@ -22,6 +22,7 @@
 #include "fs/ldm_parser.h"
 #include "fs/hfs_catalog.h"
 #include "carver/video_reconstructor.h"
+#include "io/simd_scan.h"
 #include "fs/apfs_container.h"
 #include "byteback_fs.h"
 #include <iostream>
@@ -37,6 +38,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace byteback {
@@ -45,6 +47,46 @@ std::atomic<const char*> g_scanPhase{"metadata"};
 std::atomic<uint64_t> g_phaseCurrent{0};
 std::atomic<uint64_t> g_phaseTotal{0};
 std::atomic<bool> g_carveInitFailed{false};
+
+namespace {
+
+thread_local ScanPhaseState* tl_activePhaseState = nullptr;
+
+inline void storePhaseName(const char* phase) {
+    if (tl_activePhaseState) {
+        tl_activePhaseState->scanPhase.store(phase, std::memory_order_relaxed);
+    } else {
+        g_scanPhase.store(phase, std::memory_order_relaxed);
+    }
+}
+
+inline void storePhaseProgress(uint64_t current, uint64_t total) {
+    if (tl_activePhaseState) {
+        tl_activePhaseState->phaseCurrent.store(current, std::memory_order_relaxed);
+        tl_activePhaseState->phaseTotal.store(total, std::memory_order_relaxed);
+    } else {
+        g_phaseCurrent.store(current, std::memory_order_relaxed);
+        g_phaseTotal.store(total, std::memory_order_relaxed);
+    }
+}
+
+inline void storeCarveInitFailed(bool failed) {
+    if (tl_activePhaseState) {
+        tl_activePhaseState->carveInitFailed.store(failed, std::memory_order_relaxed);
+    } else {
+        g_carveInitFailed.store(failed, std::memory_order_relaxed);
+    }
+}
+
+} // namespace
+
+ScanPhaseState* activeScanPhaseState() {
+    return tl_activePhaseState;
+}
+
+void setActiveScanPhaseState(ScanPhaseState* state) {
+    tl_activePhaseState = state;
+}
 
 namespace {
 
@@ -223,15 +265,30 @@ void emitXfsRecord(const std::string& path, uint64_t inodeNo, uint64_t sizeBytes
                        : "";
     fr.sizeBytes = sizeBytes;
     for (const auto& [byteOff, len] : runs) {
+        if (len == 0) continue;
         FileRecord::DataRun r;
-        r.startSector = (partitionOffsetBytes + byteOff) / sectorSize;
-        r.sectorCount = (len + sectorSize - 1) / sectorSize;
+        if (byteOff == UINT64_MAX) {
+            r.startSector = UINT64_MAX;
+            r.byteOffset = 0;
+            r.byteCount = len;
+            r.sectorCount = (len + sectorSize - 1) / sectorSize;
+            fr.runs.push_back(r);
+            continue;
+        }
+        if (byteOff > UINT64_MAX - partitionOffsetBytes) continue;
+        const uint64_t abs = partitionOffsetBytes + byteOff;
+        r.startSector = abs / sectorSize;
+        r.byteOffset = abs % sectorSize;
+        r.byteCount = len;
+        r.sectorCount = (r.byteOffset + len + sectorSize - 1) / sectorSize;
         fr.runs.push_back(r);
     }
     if (!fr.runs.empty()) {
-        fr.startSector = fr.runs.front().startSector;
-        fr.endSector = fr.runs.back().startSector + fr.runs.back().sectorCount;
-        fr.startByteOffset = (partitionOffsetBytes + runs.front().first) % sectorSize;
+        fr.startSector = (fr.runs.front().startSector == UINT64_MAX) ? 0 : fr.runs.front().startSector;
+        fr.endSector = (fr.runs.back().startSector == UINT64_MAX)
+            ? fr.startSector
+            : fr.runs.back().startSector + fr.runs.back().sectorCount;
+        fr.startByteOffset = fr.runs.front().byteOffset;
     }
     const bool unlinked = path.rfind(kXfsUnlinkedPathPrefix, 0) == 0;
     fr.status = unlinked ? 0 : 1;
@@ -638,12 +695,91 @@ uint16_t scanRdLe16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
 
-// Scan free-space ranges for standalone moov atoms whose first child is mvhd.
-// Full sample-table parsing then rejects random byte matches.
-std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
-                                                const std::vector<SectorRange>& ranges,
-                                                std::atomic<bool>* isRunning) {
-    std::vector<CameraMoovAtom> out;
+uint64_t scanRdBe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+    return v;
+}
+
+bool isProxyVideoRecord(const FileRecord& fr) {
+    auto toLower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    const std::string ext = toLower(fr.extension);
+    if (ext == "lrv" || ext == "lrf" || ext == "thm") return true;
+    const std::string name = toLower(fr.name);
+    const auto endsWith = [&](const char* suf) {
+        const size_t sl = std::strlen(suf);
+        return name.size() >= sl && name.compare(name.size() - sl, sl, suf) == 0;
+    };
+    return endsWith(".lrv") || endsWith(".lrf") || endsWith(".thm");
+}
+
+// Detect unfinalized battery-pull / crash camera recordings starting with
+// [ftyp]...[mdat size==0] (or Blackmagic BRAW [wide][mdat size==0]).
+// parseIsobmffBounded deliberately drops mdat(size==0) so raw carving does not
+// emit arbitrary disk tails; this detector forwards them to VideoReconstructor.
+bool hasUnfinalizedMdatBox(const uint8_t* data, size_t len, std::string& extOut) {
+    if (!data || len < 16) return false;
+    bool brawOpener = false;
+    std::string ext = "mp4";
+    size_t pos = 0;
+
+    const uint32_t firstLen = scanRdBe32(data);
+    if (firstLen == 8u && std::memcmp(data + 4, "wide", 4) == 0) {
+        brawOpener = true;
+        ext = "braw";
+        pos = 8;
+    } else if (firstLen >= 16u && firstLen <= 512u && firstLen <= len &&
+               std::memcmp(data + 4, "ftyp", 4) == 0) {
+        for (int k = 8; k < 12; ++k) {
+            if (data[k] < 0x20 || data[k] > 0x7E) return false;
+        }
+        if (std::memcmp(data + 8, "qt  ", 4) == 0) ext = "mov";
+        else if (std::memcmp(data + 8, "3gp", 3) == 0 || std::memcmp(data + 8, "3g2", 3) == 0) ext = "3gp";
+        else if (std::memcmp(data + 8, "M4V ", 4) == 0) ext = "m4v";
+        pos = firstLen;
+    } else {
+        return false;
+    }
+
+    for (int box = 0; box < 16 && pos + 8 <= len; ++box) {
+        uint64_t boxLen = scanRdBe32(data + pos);
+        const uint8_t* type = data + pos + 4;
+        uint64_t hdrLen = 8;
+        if (boxLen == 1u) {
+            if (pos + 16 > len) return false;
+            boxLen = scanRdBe64(data + pos + 8);
+            hdrLen = 16;
+        }
+        if (std::memcmp(type, "mdat", 4) == 0) {
+            if (boxLen == 0ull) {
+                extOut = ext;
+                return true;
+            }
+            return false; // finalized mdat size
+        }
+        if (brawOpener) return false; // BRAW places mdat immediately after wide
+        if (std::memcmp(type, "moov", 4) == 0) return false;
+        if (boxLen < hdrLen || boxLen > len - pos) return false;
+        pos += static_cast<size_t>(boxLen);
+    }
+    return false;
+}
+
+// Single-pass free-space scan for BOTH standalone moov atoms (whose first child
+// is mvhd) AND unfinalized camera recordings ([ftyp]...[mdat size==0]).
+// Uses 4 KiB SIMD zero-block skipping and defers moov parsing until candidates exist.
+void scanMoovsAndUnfinalizedMdats(DiskReader& reader,
+                                  const std::vector<SectorRange>& ranges,
+                                  bool alreadyHaveCandidates,
+                                  std::set<uint64_t>& knownCandidateStarts,
+                                  std::vector<CameraMoovAtom>& moovsOut,
+                                  std::vector<FileRecord>& unfinalizedOut,
+                                  std::atomic<bool>* isRunning) {
     const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512;
     const uint64_t diskSize = reader.getDiskSize();
     const uint64_t diskSectors = diskSize / ss;
@@ -651,8 +787,15 @@ std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
     constexpr size_t kOverlap = 64;
     constexpr uint32_t kMaxMoov = 16u << 20;
 
+    struct RawMoovLoc {
+        uint64_t diskOff = 0;
+        uint32_t boxLen = 0;
+    };
+    std::vector<RawMoovLoc> rawMoovs;
+    std::set<uint64_t> seenMoovOffs;
+
     for (const auto& range : ranges) {
-        if (out.size() >= 2048) break;
+        if (rawMoovs.size() >= 2048 && unfinalizedOut.size() >= 512) break;
         if (isRunning && !(*isRunning)) break;
         if (range.start >= diskSectors) continue;
         const uint64_t sectorCount = std::min<uint64_t>(range.count, diskSectors - range.start);
@@ -661,7 +804,7 @@ std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
         uint64_t pos = begin;
         std::vector<uint8_t> tail;
         while (pos < end) {
-            if (isRunning && !(*isRunning)) return out;
+            if (isRunning && !(*isRunning)) return;
             const uint64_t want64 = std::min<uint64_t>(kChunk, end - pos);
             const uint32_t want = static_cast<uint32_t>(want64);
             std::vector<uint8_t> fresh(want);
@@ -674,28 +817,72 @@ std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
             buf.insert(buf.end(), tail.begin(), tail.end());
             buf.insert(buf.end(), fresh.begin(), fresh.end());
             const uint64_t base = pos - tail.size();
-            for (size_t i = 4; i + 12 <= buf.size(); ++i) {
-                if (buf[i] != 'm' || std::memcmp(buf.data() + i, "moov", 4) != 0) continue;
-                if (std::memcmp(buf.data() + i + 8, "mvhd", 4) != 0) continue;
-                const uint32_t boxLen = scanRdBe32(buf.data() + i - 4);
-                if (boxLen < 96 || boxLen > kMaxMoov) continue;
-                const uint64_t typeAbs = base + i;
-                const uint64_t boxAbs = typeAbs - 4;
-                if (boxAbs < begin || boxAbs + boxLen > diskSize) continue;
-                bool duplicate = false;
-                for (const auto& prior : out) {
-                    if (prior.diskOff == boxAbs) { duplicate = true; break; }
-                }
-                if (duplicate) continue;
 
-                std::vector<uint8_t> moov(boxLen);
-                const auto mr = reader.readBytes(boxAbs, boxLen, moov.data());
-                if (!mr.success || mr.bytesRead != boxLen) continue;
-                CameraMoovAtom atom;
-                atom.diskOff = boxAbs;
-                if (!carver::parseMoovSampleIndex(moov.data(), moov.size(), atom.index)) continue;
-                out.push_back(std::move(atom));
-                if (out.size() >= 2048) break;
+            for (size_t i = 4; i + 12 <= buf.size(); ++i) {
+                if (i + 4096 <= buf.size() && simd::isAllZeroBlock(buf.data() + i, 4096)) {
+                    i += 4095;
+                    continue;
+                }
+                const uint8_t b = buf[i];
+                if (b == 'm' && rawMoovs.size() < 2048 &&
+                    std::memcmp(buf.data() + i, "moov", 4) == 0 &&
+                    std::memcmp(buf.data() + i + 8, "mvhd", 4) == 0) {
+                    const uint32_t boxLen = scanRdBe32(buf.data() + i - 4);
+                    if (boxLen >= 96 && boxLen <= kMaxMoov) {
+                        const uint64_t boxAbs = (base + i) - 4;
+                        if (boxAbs >= begin && boxAbs + boxLen <= diskSize &&
+                            seenMoovOffs.insert(boxAbs).second) {
+                            rawMoovs.push_back({boxAbs, boxLen});
+                        }
+                    }
+                    continue;
+                }
+                if ((b == 'f' && std::memcmp(buf.data() + i, "ftyp", 4) == 0) ||
+                    (b == 'w' && std::memcmp(buf.data() + i, "wide", 4) == 0)) {
+                    if (unfinalizedOut.size() >= 512) continue;
+                    const uint32_t firstLen = scanRdBe32(buf.data() + i - 4);
+                    if (b == 'f' && (firstLen < 16u || firstLen > 512u)) continue;
+                    if (b == 'w' && firstLen != 8u) continue;
+                    const uint64_t fileAbs = (base + i) - 4;
+                    if (fileAbs < begin || fileAbs >= end) continue;
+                    if (knownCandidateStarts.count(fileAbs)) continue;
+
+                    const uint64_t availInRange = end - fileAbs;
+                    if (availInRange < 4096) continue;
+                    const size_t probeWant = static_cast<size_t>(std::min<uint64_t>(65536ull, availInRange));
+                    const uint8_t* probePtr = nullptr;
+                    size_t probeLen = 0;
+                    std::vector<uint8_t> extraProbe;
+                    if (i - 4 + probeWant <= buf.size()) {
+                        probePtr = buf.data() + (i - 4);
+                        probeLen = probeWant;
+                    } else {
+                        extraProbe.resize(probeWant);
+                        const auto pr = reader.readBytes(fileAbs, static_cast<uint32_t>(probeWant), extraProbe.data());
+                        if (pr.success && pr.bytesRead >= 16) {
+                            probePtr = extraProbe.data();
+                            probeLen = pr.bytesRead;
+                        }
+                    }
+                    std::string ext;
+                    if (probePtr && hasUnfinalizedMdatBox(probePtr, probeLen, ext)) {
+                        knownCandidateStarts.insert(fileAbs);
+                        FileRecord cand;
+                        cand.id = 0;
+                        cand.startSector = fileAbs / ss;
+                        cand.startByteOffset = fileAbs % ss;
+                        cand.sizeBytes = std::min<uint64_t>(availInRange, 4ull << 30);
+                        cand.endSector = (fileAbs + cand.sizeBytes + ss - 1) / ss;
+                        cand.extension = ext;
+                        cand.name = "unfinalized_" + std::to_string(cand.startSector) + "." + ext;
+                        cand.path = "/recovered_raw/" + cand.name;
+                        cand.category = "Video";
+                        cand.source = "carver";
+                        cand.status = 0;
+                        cand.confidence = 65;
+                        unfinalizedOut.push_back(std::move(cand));
+                    }
+                }
             }
             if (buf.size() > kOverlap) {
                 tail.assign(buf.end() - static_cast<std::ptrdiff_t>(kOverlap), buf.end());
@@ -706,7 +893,18 @@ std::vector<CameraMoovAtom> scanStandaloneMoovs(DiskReader& reader,
             if (rr.bytesRead < want) break;
         }
     }
-    return out;
+
+    if (!alreadyHaveCandidates && unfinalizedOut.empty()) return;
+    for (const auto& rm : rawMoovs) {
+        if (isRunning && !(*isRunning)) break;
+        std::vector<uint8_t> moov(rm.boxLen);
+        const auto mr = reader.readBytes(rm.diskOff, rm.boxLen, moov.data());
+        if (!mr.success || mr.bytesRead != rm.boxLen) continue;
+        CameraMoovAtom atom;
+        atom.diskOff = rm.diskOff;
+        if (!carver::parseMoovSampleIndex(moov.data(), moov.size(), atom.index)) continue;
+        moovsOut.push_back(std::move(atom));
+    }
 }
 
 struct VolumeClusterGeometry {
@@ -967,38 +1165,167 @@ carver::ReconstructionOutcome tryMoovGuidedDeinterleave(
     return outcome;
 }
 
+struct HarvestedDonor {
+    carver::CodecProfile profile;
+    bool isProxy = false;
+    uint64_t fileSize = 0;
+    uint64_t startSector = 0;
+
+    uint64_t pixels() const {
+        return static_cast<uint64_t>(profile.width) * static_cast<uint64_t>(profile.height);
+    }
+};
+
+// Select the best matching reference donor profile for a candidate video.
+// Filters out .lrv/.lrf/.thm proxy donors whenever a non-proxy main clip exists
+// for that codec, and ranks main donors by highest resolution (preventing
+// low-res proxy poisoning even when raw carving lost the .lrv extension).
+const carver::CodecProfile* selectBestDonor(const std::vector<HarvestedDonor>& donors,
+                                            carver::CodecProfile::Codec codec,
+                                            const FileRecord& cand) {
+    const bool candProxy = isProxyVideoRecord(cand);
+    bool hasMain = false;
+    for (const auto& d : donors) {
+        if (d.profile.codec == codec && !d.isProxy) {
+            hasMain = true;
+            break;
+        }
+    }
+
+    const HarvestedDonor* best = nullptr;
+    for (const auto& d : donors) {
+        if (d.profile.codec != codec) continue;
+        if (!candProxy && hasMain && d.isProxy) continue;
+        if (!best) {
+            best = &d;
+            continue;
+        }
+        if (candProxy) {
+            // Proxy candidate prefers explicit proxy donor, then lower resolution.
+            if (d.isProxy != best->isProxy) {
+                if (d.isProxy) best = &d;
+                continue;
+            }
+            if (d.pixels() != best->pixels()) {
+                if (d.pixels() < best->pixels()) best = &d;
+                continue;
+            }
+        } else {
+            // Main clip candidate prefers non-proxy and higher resolution.
+            if (d.isProxy != best->isProxy) {
+                if (!d.isProxy) best = &d;
+                continue;
+            }
+            if (d.pixels() != best->pixels()) {
+                if (d.pixels() > best->pixels()) best = &d;
+                continue;
+            }
+        }
+        // Tie-breaker: closest file size to candidate (or larger donor when tied).
+        const uint64_t diffD = d.fileSize >= cand.sizeBytes ? (d.fileSize - cand.sizeBytes)
+                                                            : (cand.sizeBytes - d.fileSize);
+        const uint64_t diffB = best->fileSize >= cand.sizeBytes ? (best->fileSize - cand.sizeBytes)
+                                                                : (cand.sizeBytes - best->fileSize);
+        if (diffD < diffB || (diffD == diffB && d.fileSize > best->fileSize)) {
+            best = &d;
+        }
+    }
+    return best ? &best->profile : nullptr;
+}
+
+struct VideoObservationCollector {
+    std::vector<FileRecord> candidates;
+    std::vector<FileRecord> mainRefs;
+    std::vector<FileRecord> proxyRefs;
+
+    void observe(const FileRecord& fr) {
+        if (candidates.size() < 2048 && isVideoCarveCandidate(fr)) {
+            candidates.push_back(fr);
+            return;
+        }
+        std::string ext = fr.extension;
+        for (char& c : ext) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        const bool isMainExt = (ext == "mp4" || ext == "mov" || ext == "m4v" ||
+                                ext == "braw" || ext == "insv" || ext == "3gp");
+        const bool isProxyExt = (ext == "lrv" || ext == "lrf" || ext == "thm");
+        if (!isMainExt && !isProxyExt) return;
+        // Keep intact siblings (>= 256 KiB) as donor refs; also keep smaller
+        // FS video records (>= 64 KiB) so unfinalized moov-less FS clips can
+        // be promoted during reconstruction.
+        if (fr.sizeBytes < 64 * 1024) return;
+        if (isProxyExt || isProxyVideoRecord(fr)) {
+            if (proxyRefs.size() < 64) proxyRefs.push_back(fr);
+        } else {
+            if (mainRefs.size() < 256) mainRefs.push_back(fr);
+        }
+    }
+
+    std::vector<FileRecord> mergedRefs() const {
+        std::vector<FileRecord> out;
+        out.reserve(mainRefs.size() + proxyRefs.size());
+        out.insert(out.end(), mainRefs.begin(), mainRefs.end());
+        out.insert(out.end(), proxyRefs.begin(), proxyRefs.end());
+        return out;
+    }
+};
+
 void runVideoReconstructionPass(DiskReader& reader,
                                 const std::vector<FileRecord>& candidates,
                                 const std::vector<FileRecord>& refCandidates,
                                 const FileSystemParser::FileRecordCallback& emit,
                                 std::atomic<bool>* isRunning,
                                 const std::vector<SectorRange>* unalloc = nullptr) {
-    if (candidates.empty()) return;
     using namespace byteback::carver;
     const uint32_t sectorSize = reader.getSectorSize() ? reader.getSectorSize() : 512;
     constexpr uint64_t kHeadBufCap = 16ull << 20;
     constexpr uint64_t kStreamAnalyzeCap = 4ull << 30;
-    int emitted = 0;
 
-    // Reference profile harvest: cameras store SPS/PPS only inside moov, so
-    // a moov-less stream usually has no inline parameters at all. Probe the
-    // head (faststart moov) and tail (regular moov) of intact sibling videos
-    // on the same volume and keep the first working AVC and HEVC template.
-    CodecProfile refAvcStore, refHevcStore;
-    const CodecProfile* refAvc = nullptr;
-    const CodecProfile* refHevc = nullptr;
+    std::vector<SectorRange> wholeDiskMoovRange;
+    const std::vector<SectorRange>* moovRanges = unalloc;
+    if (!moovRanges || moovRanges->empty()) {
+        wholeDiskMoovRange.push_back({0, reader.getDiskSize() / sectorSize});
+        moovRanges = &wholeDiskMoovRange;
+    }
+    const uint64_t totalRangeBytes = totalSectorCount(*moovRanges) * static_cast<uint64_t>(sectorSize);
+
+    // Avoid a second multi-TB scan pass on huge drives that have zero video
+    // records or carve hits. Any volume with video hits, intact siblings, or
+    // <= 4 GiB scan span always runs unfinalized mdat(size==0) discovery.
+    if (candidates.empty() && refCandidates.empty() && totalRangeBytes > (4ull << 30)) {
+        return;
+    }
+
+    std::vector<FileRecord> workingCandidates = candidates;
+    std::set<uint64_t> knownCandidateStarts;
+    for (const auto& c : workingCandidates) {
+        knownCandidateStarts.insert(c.startSector * static_cast<uint64_t>(sectorSize) + c.startByteOffset);
+    }
+
+    // Reference profile harvest: collect ALL valid intact MP4/MOV/LRV donor
+    // profiles instead of stopping at the first match so a low-res .LRV proxy
+    // never poisons 4K main clips. Also promote moov-less / mdat(size==0)
+    // filesystem video records into workingCandidates.
+    std::vector<HarvestedDonor> donors;
     for (const auto& rc : refCandidates) {
-        if (refAvc && refHevc) break;
         if (isRunning && !(*isRunning)) break;
         const uint64_t rcStart = rc.startSector * static_cast<uint64_t>(sectorSize) + rc.startByteOffset;
         constexpr uint32_t kProbe = 384 * 1024;
         CodecProfile p;
         bool got = false;
+        std::vector<uint8_t> headProbe;
         {
-            std::vector<uint8_t> probe(kProbe);
-            const auto r = reader.readBytes(rcStart, kProbe, probe.data());
-            if (r.success && r.bytesRead > 4096) {
-                got = harvestReferenceProfile(probe.data(), r.bytesRead, p);
+            const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(kProbe, rc.sizeBytes));
+            if (want > 4096) {
+                headProbe.resize(want);
+                const auto r = reader.readBytes(rcStart, want, headProbe.data());
+                if (r.success && r.bytesRead > 4096) {
+                    headProbe.resize(r.bytesRead);
+                    got = harvestReferenceProfile(headProbe.data(), headProbe.size(), p);
+                } else {
+                    headProbe.clear();
+                }
             }
         }
         if (!got && rc.sizeBytes > kProbe) {
@@ -1010,29 +1337,58 @@ void runVideoReconstructionPass(DiskReader& reader,
                 got = harvestReferenceProfile(probe.data(), r.bytesRead, p);
             }
         }
-        if (!got) continue;
-        if (p.codec == CodecProfile::Avc && !refAvc) { refAvcStore = p; refAvc = &refAvcStore; }
-        if (p.codec == CodecProfile::Hevc && !refHevc) { refHevcStore = p; refHevc = &refHevcStore; }
+        if (got) {
+            const bool proxy = isProxyVideoRecord(rc);
+            bool merged = false;
+            for (auto& existing : donors) {
+                if (existing.profile.codec == p.codec &&
+                    existing.profile.width == p.width &&
+                    existing.profile.height == p.height &&
+                    existing.profile.spsPps == p.spsPps) {
+                    if (!proxy) existing.isProxy = false;
+                    if (rc.sizeBytes > existing.fileSize) existing.fileSize = rc.sizeBytes;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                donors.push_back({std::move(p), proxy, rc.sizeBytes, rc.startSector});
+            }
+        } else if (!headProbe.empty() && workingCandidates.size() < 2048 &&
+                   !knownCandidateStarts.count(rcStart)) {
+            std::string unfinExt;
+            uint64_t mOff = 0, mLen = 0;
+            if (hasUnfinalizedMdatBox(headProbe.data(), headProbe.size(), unfinExt) ||
+                locateMdatPayload(headProbe.data(), headProbe.size(), mOff, mLen)) {
+                knownCandidateStarts.insert(rcStart);
+                workingCandidates.push_back(rc);
+            }
+        }
     }
 
-    std::vector<SectorRange> wholeDiskMoovRange;
-    const std::vector<SectorRange>* moovRanges = unalloc;
-    if (!moovRanges || moovRanges->empty()) {
-        wholeDiskMoovRange.push_back({0, reader.getDiskSize() / sectorSize});
-        moovRanges = &wholeDiskMoovRange;
+    std::vector<CameraMoovAtom> standaloneMoovs;
+    std::vector<FileRecord> unfinalizedCandidates;
+    scanMoovsAndUnfinalizedMdats(reader, *moovRanges, !workingCandidates.empty(),
+                                 knownCandidateStarts, standaloneMoovs,
+                                 unfinalizedCandidates, isRunning);
+    for (auto& uc : unfinalizedCandidates) {
+        if (workingCandidates.size() >= 2048) break;
+        workingCandidates.push_back(std::move(uc));
     }
-    const auto standaloneMoovs = scanStandaloneMoovs(reader, *moovRanges, isRunning);
+    if (workingCandidates.empty()) return;
+
     const auto clusterGeometries = collectVolumeClusterGeometries(reader);
+    int emitted = 0;
 
-    for (const auto& cand : candidates) {
+    for (const auto& cand : workingCandidates) {
         if (isRunning && !(*isRunning)) break;
         if (emitted >= 512) break;
         const uint64_t fileStart = cand.startSector * static_cast<uint64_t>(sectorSize) + cand.startByteOffset;
         const uint64_t readLen = std::min<uint64_t>(cand.sizeBytes, kHeadBufCap);
-        if (readLen < 64 * 1024) continue;
+        if (readLen < 4096) continue;
         std::vector<uint8_t> buf(static_cast<size_t>(readLen));
         const auto res = reader.readBytes(fileStart, static_cast<uint32_t>(buf.size()), buf.data());
-        if (!res.success || res.bytesRead < 64 * 1024) continue;
+        if (!res.success || res.bytesRead < 4096) continue;
         buf.resize(res.bytesRead);
 
         uint64_t mdatOff = 0, mdatLen = 0;
@@ -1040,6 +1396,9 @@ void runVideoReconstructionPass(DiskReader& reader,
         const uint64_t fullMdatLen = (cand.sizeBytes > mdatOff)
             ? std::min<uint64_t>(cand.sizeBytes - mdatOff, kStreamAnalyzeCap) : mdatLen;
         const uint32_t volCluster = clusterSizeForFileStart(clusterGeometries, fileStart, sectorSize);
+
+        const CodecProfile* refAvc = selectBestDonor(donors, CodecProfile::Avc, cand);
+        const CodecProfile* refHevc = selectBestDonor(donors, CodecProfile::Hevc, cand);
 
         // Exact sample-table evidence wins over stream-shape heuristics. The
         // moov-guided path also emits the logical->physical chunk map needed
@@ -1172,7 +1531,7 @@ void runQuickScan(DiskReader& reader,
     uint64_t totalSectors = diskSectors;
     if (bounds.active()) totalSectors = bounds.sizeInSectors;
 
-    g_scanPhase.store("metadata", std::memory_order_relaxed);
+    storePhaseName("metadata");
     MonotonicMeter meter;
     uint64_t workUnits = 0;
     const uint64_t progressTotal = totalSectors > 0 ? totalSectors : 1;
@@ -1180,8 +1539,7 @@ void runQuickScan(DiskReader& reader,
     auto emitProgress = [&](uint64_t done, uint64_t estimated) {
         uint64_t mapped = mapWorkToBudget(done, estimated, progressTotal);
         if (done > 0 && mapped == 0) mapped = 1;
-        g_phaseCurrent.store(mapped, std::memory_order_relaxed);
-        g_phaseTotal.store(progressTotal, std::memory_order_relaxed);
+        storePhaseProgress(mapped, progressTotal);
         onProgress(meter.tick(mapped), progressTotal);
     };
 
@@ -1718,7 +2076,7 @@ void runCarveScanImpl(DiskReader& reader,
     uint32_t sectorSize = reader.getSectorSize();
     if (sectorSize == 0) sectorSize = 512;
 
-    g_scanPhase.store("carve", std::memory_order_relaxed);
+    storePhaseName("carve");
     std::vector<SectorRange> owned;
     std::vector<SectorRange>* ranges = precomputedRanges;
     // Precomputed ranges win whenever the caller supplies them (CA-033); an
@@ -1732,13 +2090,13 @@ void runCarveScanImpl(DiskReader& reader,
     }
     std::vector<SectorRange> carveRanges = *ranges; // copy: caller may still hold it
     if (carveRanges.empty()) {
-        g_scanPhase.store("carve_skipped", std::memory_order_relaxed);
+        storePhaseName("carve_skipped");
         return;
     }
     if (unallocatedOnly && g_unallocatedUsedFallback.load(std::memory_order_relaxed)) {
-        g_scanPhase.store("carve_fallback", std::memory_order_relaxed);
+        storePhaseName("carve_fallback");
     } else if (unallocatedOnly && g_unallocatedMapUnread.load(std::memory_order_relaxed)) {
-        g_scanPhase.store("carve_bitmap_unread", std::memory_order_relaxed);
+        storePhaseName("carve_bitmap_unread");
     }
     runCarveScanRangesImpl(reader, onFileFound, onProgress, isRunning, badSectorOut,
                            std::move(carveRanges), resumeCarveSector, allowParallelCarve, onResumeCursor);
@@ -1763,8 +2121,7 @@ void runCarveScanRangesImpl(DiskReader& reader,
     uint64_t totalCarveSectors = totalSectorCount(carveRanges);
     const uint64_t progressTotal = totalCarveSectors > 0 ? totalCarveSectors : 1;
     MonotonicMeter meter;
-    g_phaseCurrent.store(0, std::memory_order_relaxed);
-    g_phaseTotal.store(progressTotal, std::memory_order_relaxed);
+    storePhaseProgress(0, progressTotal);
 
     auto stopped = [&] { return isRunning && !(*isRunning); };
 
@@ -1786,34 +2143,44 @@ void runCarveScanRangesImpl(DiskReader& reader,
         onResumeCursor(value);
     };
 
+    constexpr int kUnifiedBgcBudget = 256;
     CarvingEngine carver;
     if (!carver.loadSignatures("")) {
         std::cerr << "Failed to load carving signatures" << std::endl;
-        g_carveInitFailed.store(true, std::memory_order_relaxed);
+        storeCarveInitFailed(true);
         return;
     }
+    // Unify sequential and parallel BGC budgets so both modes produce
+    // consistent rescue depth.
+    carver.setBgcBudget(kUnifiedBgcBudget);
 
     // ------------------------------------------------------------------
-    // A2: parallel carve over disjoint ranges.
+    // Work-stealing parallel carve over ranges & 64 MiB overlapped sub-bands.
     //
-    // Parallelizes ONLY over ranges — never band-splits inside a range.
-    // CA-006 documented why banding corrupts results: a candidate opened near
-    // a band edge cannot see its footer past the edge, so records truncate.
-    // Whole ranges preserve sequential semantics exactly: every record a
-    // range produces depends only on that range's content, so the parallel
-    // result set equals the sequential one as a MULTISET (emission order may
-    // differ; DB ids follow insertion order — documented, accepted).
+    // Any range larger than 64 MiB (131072 sectors @ 512B) — including a
+    // single whole-disk range in runFullCarveScan / runCarveOnlyScan or a
+    // 1.9 TB contiguous free span — is split into 64 MiB work-stealing
+    // sub-bands with a 1 MiB trailing overlap margin and strict [start, end)
+    // emission deduplication so all CPU cores stay saturated without losing
+    // boundary-straddling files or emitting duplicates.
     //
     // Physical drives and volume devices stay SEQUENTIAL even though clone()
-    // would succeed: they are seek-bound, so overlapping workers thrash the
-    // head and lose to one well-ordered stream (supportsParallelScan()).
+    // would succeed: they are seek-bound (supportsParallelScan()).
     // The dedup/emit path stays single-threaded by construction: workers only
-    // produce into the bounded queue; the one consumer runs the SAME
-    // callbackWrapper as the sequential path (bridge-side markDuplicate etc.
-    // unchanged).
+    // produce into the bounded queue; the one consumer runs callbackWrapper
+    // and advances the resume checkpoint monotonically across completed bands.
     // ------------------------------------------------------------------
-    // cursorBase: resume-cursor value at `start` (list sectors before it).
-    struct CarveWork { uint64_t start; uint64_t end; uint64_t cursorBase; };
+    // cursorBase: resume-cursor value at `start` (owned list sectors before it).
+    struct CarveWork {
+        uint64_t start;
+        uint64_t end;
+        uint64_t scanEnd;
+        uint64_t cursorBase;
+        bool isSubBand;
+    };
+    const uint64_t kBandSectors = std::max<uint64_t>(1ull, (64ull * 1024 * 1024) / sectorSize);
+    const uint64_t kOverlapSectors = std::max<uint64_t>(1ull, (1ull * 1024 * 1024) / sectorSize);
+
     bool parallelViable = allowParallelCarve && reader.supportsParallelScan() &&
                           reader.clone() != nullptr;
     unsigned workerCount = 0;
@@ -1821,8 +2188,8 @@ void runCarveScanRangesImpl(DiskReader& reader,
         unsigned n = g_parallelCarveWorkers.load(std::memory_order_relaxed);
         if (n == 0) {
             n = std::thread::hardware_concurrency();
-            n = n == 0 ? 2u : std::min(n, 4u);
-            n = std::max(n, 2u);
+            n = n == 0 ? 2u : std::min<unsigned>(n, 8u);
+            n = std::max<unsigned>(n, 2u);
         }
         workerCount = n;
         if (workerCount < 2) parallelViable = false;
@@ -1835,7 +2202,7 @@ void runCarveScanRangesImpl(DiskReader& reader,
     // parallel phase reports beforeWork + scanned without double counting.
     uint64_t beforeWork = 0;    // skipped sectors (progress base)
     uint64_t cursor = 0;        // cumulative sector cursor for resume math
-    uint64_t parallelTotal = 0; // sectors in the work list
+    uint64_t parallelTotal = 0; // owned sectors in the work list (excluding overlap)
     std::vector<CarveWork> work; // list order: the resume cursor depends on it
     bool cancelledDuringSkip = false;
     if (parallelViable) {
@@ -1862,27 +2229,39 @@ void runCarveScanRangesImpl(DiskReader& reader,
                     continue;
                 }
             }
-            work.push_back({rangeStart, rangeEnd, cursor});
-            parallelTotal += rangeEnd - rangeStart;
-            cursor += rangeEnd - rangeStart;
+            const uint64_t remaining = rangeEnd - rangeStart;
+            if (remaining > kBandSectors) {
+                for (uint64_t bStart = rangeStart; bStart < rangeEnd; bStart += kBandSectors) {
+                    const uint64_t bEnd = std::min<uint64_t>(bStart + kBandSectors, rangeEnd);
+                    const uint64_t bScanEnd = std::min<uint64_t>(bEnd + kOverlapSectors, rangeEnd);
+                    work.push_back({bStart, bEnd, bScanEnd, cursor, true});
+                    parallelTotal += (bEnd - bStart);
+                    cursor += (bEnd - bStart);
+                }
+            } else {
+                work.push_back({rangeStart, rangeEnd, rangeEnd, cursor, false});
+                parallelTotal += remaining;
+                cursor += remaining;
+            }
         }
-        // Parallel needs at least 2 non-trivial ranges and enough work to
-        // amortize the thread/clone startup (4 MiB floor).
+        // Parallel needs at least 2 work items (ranges or sub-bands) and enough
+        // work to amortize thread/clone startup (4 MiB floor).
         if (work.size() < 2 || parallelTotal * sectorSize < 4ull * 1024 * 1024) {
             parallelViable = false;
         }
     }
 
     if (parallelViable && !cancelledDuringSkip) {
-        // Largest ranges first so workers finish close together (ranges are
-        // pulled dynamically; this is only a scheduling hint).
+        // Largest ranges/bands first so workers finish close together;
+        // stable_sort preserves list order across equal 64 MiB sub-bands so
+        // earlier bands finish first and advance the monotonic checkpoint.
         std::vector<size_t> schedule(work.size());
         for (size_t i = 0; i < schedule.size(); ++i) schedule[i] = i;
         std::stable_sort(schedule.begin(), schedule.end(), [&](size_t x, size_t y) {
             return (work[x].end - work[x].start) > (work[y].end - work[y].start);
         });
 
-        workerCount = std::min(workerCount, static_cast<unsigned>(work.size()));
+        workerCount = std::min<unsigned>(workerCount, static_cast<unsigned>(work.size()));
         std::vector<std::unique_ptr<DiskReader>> clones;
         clones.reserve(workerCount);
         for (unsigned i = 0; i < workerCount; ++i) {
@@ -1895,9 +2274,10 @@ void runCarveScanRangesImpl(DiskReader& reader,
 
         if (parallelViable) {
             BoundedRecordQueue queue(10000);
-            // One shared BGC budget for all workers: same total as the
-            // sequential path, and scanRangeSingle's atomic path is race-free.
-            std::atomic<int> sharedBgcBudget(256);
+            // One shared BGC budget for all workers: identical to the
+            // sequential path (kUnifiedBgcBudget), and scanRangeSingle's
+            // atomic path is race-free.
+            std::atomic<int> sharedBgcBudget(kUnifiedBgcBudget);
             // Set when the emit consumer dies (callback exception): workers
             // must stop at the next range boundary instead of scanning on
             // into a queue nobody drains.
@@ -1916,12 +2296,12 @@ void runCarveScanRangesImpl(DiskReader& reader,
                 if (stopped()) return; // records after a stop are dropped; no note may pass them
                 const size_t i = it.order;
                 const uint64_t len = work[i].end - work[i].start;
-                const uint64_t rel = std::min(it.rel, len);
+                const uint64_t rel = std::min<uint64_t>(it.rel, len);
                 if (rel > relDone[i]) {
                     doneSum += rel - relDone[i];
                     relDone[i] = rel;
                 }
-                safeRel[i] = std::max(safeRel[i], std::min(it.safeRel, len));
+                safeRel[i] = std::max<uint64_t>(safeRel[i], std::min<uint64_t>(it.safeRel, len));
                 if (it.rangeDone) rangeDone[i] = 1;
                 while (firstOpen < work.size() && rangeDone[firstOpen]) ++firstOpen;
                 onProgress(meter.tick(beforeWork + doneSum), progressTotal);
@@ -1946,10 +2326,12 @@ void runCarveScanRangesImpl(DiskReader& reader,
                 }
             };
             std::atomic<int> liveWorkers(static_cast<int>(clones.size()));
+            ScanPhaseState* const parentPhaseState = activeScanPhaseState();
             std::vector<std::thread> workers;
             workers.reserve(clones.size());
             for (size_t w = 0; w < clones.size(); ++w) {
-                workers.emplace_back([&, w]() {
+                workers.emplace_back([&, w, parentPhaseState]() {
+                    ScopedScanPhaseState workerPhaseGuard(parentPhaseState);
                     LiveWorkersGuard guard{liveWorkers, queue};
                     try {
                         for (;;) {
@@ -1960,13 +2342,17 @@ void runCarveScanRangesImpl(DiskReader& reader,
                             const size_t order = schedule[n];
                             const uint64_t wStart = work[order].start;
                             const uint64_t wEnd = work[order].end;
+                            const uint64_t wScanEnd = work[order].scanEnd;
+                            const uint64_t emitFirst = work[order].isSubBand ? wStart : 0;
+                            const uint64_t emitLast = work[order].isSubBand ? wEnd : 0;
                             auto sink = [&](const FileRecord& fr) {
                                 CarveItem item;
                                 item.order = order;
                                 if (fr.id == -1 && fr.name.empty()) {
-                                    // Progress tick: chunk end + safe resume sector.
-                                    const uint64_t done = std::min(fr.startSector, wEnd);
-                                    const uint64_t safe = std::min(fr.endSector, done);
+                                    // Progress tick: chunk end + safe resume sector,
+                                    // clamped to owned band [wStart, wEnd).
+                                    const uint64_t done = std::min<uint64_t>(fr.startSector, wEnd);
+                                    const uint64_t safe = std::min<uint64_t>(fr.endSector, done);
                                     item.note = true;
                                     item.rel = done > wStart ? done - wStart : 0;
                                     item.safeRel = safe > wStart ? safe - wStart : 0;
@@ -1978,9 +2364,9 @@ void runCarveScanRangesImpl(DiskReader& reader,
                                 // scan outcome is already lost.
                                 queue.push(std::move(item));
                             };
-                            carver.scanRangeSingle(*clones[w], wStart, wEnd, sink, isRunning,
-                                                   0, 0, &sharedBgcBudget);
-                            if (stopped()) return; // range not finished
+                            carver.scanRangeSingle(*clones[w], wStart, wScanEnd, sink, isRunning,
+                                                   emitFirst, emitLast, &sharedBgcBudget);
+                            if (stopped()) return; // band not finished
                             CarveItem finished;
                             finished.note = true;
                             finished.order = order;
@@ -2135,9 +2521,9 @@ void runCarveScanRanges(DiskReader& reader,
                         uint64_t resumeCarveSector,
                         bool allowParallelCarve,
                         CarveResumeCallback onResumeCursor) {
-    g_scanPhase.store("carve", std::memory_order_relaxed);
+    storePhaseName("carve");
     if (ranges.empty()) {
-        g_scanPhase.store("carve_skipped", std::memory_order_relaxed);
+        storePhaseName("carve_skipped");
         return;
     }
     runCarveScanRangesImpl(reader, onFileFound, onProgress, isRunning, badSectorOut,
@@ -2175,28 +2561,19 @@ void runDeepScan(DiskReader& reader,
         onProgress(overall.tick(std::min(totalSectors, current)), totalSectors);
     };
 
-    // 1B: observe carve-emitted video records for the post-carve
-    // reconstruction pass. Bounded: only moov-less candidates are kept.
-    std::vector<FileRecord> videoCandidates;
-    std::vector<FileRecord> videoReferences;
+    // 1B: observe video records (moov-less candidates + all intact siblings
+    // including proxies) for post-carve video reconstruction.
+    VideoObservationCollector videoCollector;
     auto userOnFileFound = onFileFound;
     decltype(onFileFound) observingCallback = [&](const FileRecord& fr) {
-        if (videoCandidates.size() < 2048 && isVideoCarveCandidate(fr)) {
-            videoCandidates.push_back(fr);
-        } else if (videoReferences.size() < 64 && fr.sizeBytes >= 256 * 1024 &&
-                   (fr.extension == "mp4" || fr.extension == "mov")) {
-            // Intact-looking sibling (filesystem record or confident carve):
-            // its moov may key the reconstruction of moov-less neighbours.
-            videoReferences.push_back(fr);
-        }
+        videoCollector.observe(fr);
         userOnFileFound(fr);
     };
 
     if (!target.metadataComplete) {
         auto quickProgress = [&](uint64_t current, uint64_t total) {
             uint64_t denom = total > 0 ? total : 1;
-            g_phaseCurrent.store(current, std::memory_order_relaxed);
-            g_phaseTotal.store(denom, std::memory_order_relaxed);
+            storePhaseProgress(current, denom);
             emit(mulDivU64(current, metaBudget, denom));
         };
         runQuickScan(reader, observingCallback, quickProgress, isRunning, badSectorOut, true, bounds);
@@ -2207,8 +2584,7 @@ void runDeepScan(DiskReader& reader,
 
     auto carveProgress = [&](uint64_t current, uint64_t total) {
         uint64_t denom = total > 0 ? total : 1;
-        g_phaseCurrent.store(current, std::memory_order_relaxed);
-        g_phaseTotal.store(denom, std::memory_order_relaxed);
+        storePhaseProgress(current, denom);
         uint64_t slice = carveBudget > 0 ? mulDivU64(current, carveBudget, denom) : current;
         emit(carveProgressBase + slice);
     };
@@ -2219,7 +2595,8 @@ void runDeepScan(DiskReader& reader,
                      unallocCarve, target.carveResumeSector,
                      unallocCarve ? &carveRanges : nullptr, target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
-    runVideoReconstructionPass(reader, videoCandidates, videoReferences, userOnFileFound, isRunning,
+    runVideoReconstructionPass(reader, videoCollector.candidates, videoCollector.mergedRefs(),
+                               userOnFileFound, isRunning,
                                unallocCarve ? &carveRanges : nullptr);
     if (unallocCarve) {
         emit(totalSectors);
@@ -2244,26 +2621,32 @@ void runFullCarveScan(DiskReader& reader,
     // target.parallelCarve governs the carve phase here too.
     std::vector<SectorRange> fullCarveRanges = prepareCarveRanges(reader, bounds, false);
     const uint64_t fullCarveTotal = totalSectorCount(fullCarveRanges);
-    const uint64_t carveBudget = fullCarveTotal > 0 ? std::min(fullCarveTotal, totalSectors) : totalSectors / 2;
+    const uint64_t carveBudget = fullCarveTotal > 0 ? std::min<uint64_t>(fullCarveTotal, totalSectors) : totalSectors / 2;
     const uint64_t metaShare =
         totalSectors > carveBudget ? totalSectors - carveBudget : totalSectors / 2;
     const uint64_t metaBudget = target.metadataComplete ? 0 : metaShare;
     const uint64_t carveProgressBase = target.metadataComplete ? metaShare : metaBudget;
 
     MonotonicMeter overall;
-    if (target.resumeAtSector > 0) overall.tick(std::min(totalSectors, target.resumeAtSector));
+    if (target.resumeAtSector > 0) overall.tick(std::min<uint64_t>(totalSectors, target.resumeAtSector));
     auto emit = [&](uint64_t current) {
-        onProgress(overall.tick(std::min(totalSectors, current)), totalSectors);
+        onProgress(overall.tick(std::min<uint64_t>(totalSectors, current)), totalSectors);
+    };
+
+    VideoObservationCollector videoCollector;
+    auto userOnFileFound = onFileFound;
+    decltype(onFileFound) observingCallback = [&](const FileRecord& fr) {
+        videoCollector.observe(fr);
+        userOnFileFound(fr);
     };
 
     if (!target.metadataComplete) {
         auto quickProgress = [&](uint64_t current, uint64_t total) {
             uint64_t denom = total > 0 ? total : 1;
-            g_phaseCurrent.store(current, std::memory_order_relaxed);
-            g_phaseTotal.store(denom, std::memory_order_relaxed);
+            storePhaseProgress(current, denom);
             emit(mulDivU64(current, metaBudget, denom));
         };
-        runQuickScan(reader, onFileFound, quickProgress, isRunning, badSectorOut, true, bounds);
+        runQuickScan(reader, observingCallback, quickProgress, isRunning, badSectorOut, true, bounds);
         if (isRunning && !(*isRunning)) return;
         if (onCheckpoint) onCheckpoint(true, 0);
         emit(metaBudget);
@@ -2271,17 +2654,18 @@ void runFullCarveScan(DiskReader& reader,
 
     auto carveProgress = [&](uint64_t current, uint64_t total) {
         uint64_t denom = total > 0 ? total : 1;
-        g_phaseCurrent.store(current, std::memory_order_relaxed);
-        g_phaseTotal.store(denom, std::memory_order_relaxed);
+        storePhaseProgress(current, denom);
         uint64_t slice = carveBudget > 0 ? mulDivU64(current, carveBudget, denom) : current;
         emit(carveProgressBase + slice);
     };
     const CarveResumeCallback carveResume = [&](uint64_t resumeSector) {
         if (onCheckpoint) onCheckpoint(true, resumeSector);
     };
-    runCarveScanImpl(reader, onFileFound, carveProgress, isRunning, badSectorOut, bounds,
+    runCarveScanImpl(reader, observingCallback, carveProgress, isRunning, badSectorOut, bounds,
                      false, target.carveResumeSector, &fullCarveRanges, target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
+    runVideoReconstructionPass(reader, videoCollector.candidates, videoCollector.mergedRefs(),
+                               userOnFileFound, isRunning, &fullCarveRanges);
     if (fullCarveTotal > 0) {
         emit(totalSectors);
     } else {
@@ -2300,24 +2684,35 @@ void runCarveOnlyScan(DiskReader& reader,
     if (sectorSize == 0) sectorSize = 512;
     uint64_t totalSectors = bounds.active() ? bounds.sizeInSectors : reader.getDiskSize() / sectorSize;
 
-    g_scanPhase.store("carve_only", std::memory_order_relaxed);
+    storePhaseName("carve_only");
     MonotonicMeter overall;
-    if (target.resumeAtSector > 0) overall.tick(std::min(totalSectors, target.resumeAtSector));
+    if (target.resumeAtSector > 0) overall.tick(std::min<uint64_t>(totalSectors, target.resumeAtSector));
 
     auto carveProgress = [&](uint64_t current, uint64_t total) {
         uint64_t denom = total > 0 ? total : 1;
-        const uint64_t capped = std::min(current, denom);
+        storePhaseProgress(current, denom);
+        const uint64_t capped = std::min<uint64_t>(current, denom);
         onProgress(overall.tick(mulDivU64(capped, totalSectors, denom)), totalSectors);
     };
     const CarveResumeCallback carveResume = [&](uint64_t resumeSector) {
         if (onCheckpoint) onCheckpoint(true, resumeSector);
     };
+
+    VideoObservationCollector videoCollector;
+    auto userOnFileFound = onFileFound;
+    decltype(onFileFound) observingCallback = [&](const FileRecord& fr) {
+        videoCollector.observe(fr);
+        userOnFileFound(fr);
+    };
+
     // A2: explicit range list so target.parallelCarve applies here as well.
     std::vector<SectorRange> carveOnlyRanges = prepareCarveRanges(reader, bounds, false);
-    runCarveScanRanges(reader, onFileFound, carveProgress, isRunning, badSectorOut,
-                       std::move(carveOnlyRanges), target.carveResumeSector,
+    runCarveScanRanges(reader, observingCallback, carveProgress, isRunning, badSectorOut,
+                       carveOnlyRanges, target.carveResumeSector,
                        target.parallelCarve, carveResume);
     if (isRunning && !(*isRunning)) return; // stopped mid-carve: keep the real position
+    runVideoReconstructionPass(reader, videoCollector.candidates, videoCollector.mergedRefs(),
+                               userOnFileFound, isRunning, &carveOnlyRanges);
     onProgress(overall.tick(totalSectors), totalSectors);
 }
 
@@ -2376,15 +2771,18 @@ void ScanCoordinator::scanWorker(std::string drivePath, std::string scanType,
                                 ScanCheckpointCallback onCheckpoint) {
     int status = 3;
     try {
-        // Phase-local progress is process-global; an errored or cancelled
-        // previous scan must not leak "carve @ 736k/1M" into this scan's
-        // first progress event. Reset before any phase runs.
+        // Isolate all phase/progress updates for this scan inside this
+        // coordinator's own ScanPhaseState via TLS so concurrent sessions can
+        // never overwrite each other. Also clear legacy process globals at
+        // scan start so single-scan legacy callers/tests see a clean reset.
+        phaseState_.reset();
         g_scanPhase.store("metadata", std::memory_order_relaxed);
         g_phaseCurrent.store(0, std::memory_order_relaxed);
         g_phaseTotal.store(0, std::memory_order_relaxed);
         g_carveInitFailed.store(false, std::memory_order_relaxed);
         g_unallocatedUsedFallback.store(false, std::memory_order_relaxed);
         g_unallocatedMapUnread.store(false, std::memory_order_relaxed);
+        ScopedScanPhaseState phaseScope(&phaseState_);
         DiskReader reader;
         bool opened = false;
         if (drivePath == "raid") {
@@ -2429,7 +2827,7 @@ void ScanCoordinator::scanWorker(std::string drivePath, std::string scanType,
                 status = 3;
             }
 
-            if (g_carveInitFailed.load(std::memory_order_relaxed)) status = 3;
+            if (phaseState_.carveInitFailed.load(std::memory_order_relaxed)) status = 3;
 
             if (status == 1) {
                 syncBadSectors(reader, badSectorOut);

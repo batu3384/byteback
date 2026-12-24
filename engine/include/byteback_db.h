@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 
 struct sqlite3;
@@ -143,6 +144,18 @@ struct CaseInfo {
     int64_t updatedAt = 0;
 };
 
+struct DedupHydrationRow {
+    uint64_t startSector = 0;
+    uint64_t endSector = 0;
+    uint64_t startByteOffset = 0;
+    uint64_t sizeBytes = 0;
+    int confidence = 0;
+    std::string source;
+    std::string path;
+    std::string name;
+    std::string contentHash;
+};
+
 struct FileListFilter {
     int status = -1;          // -1 all, 0 deleted, 1 allocated
     std::string category;     // empty = all (Image, Document, ...)
@@ -191,6 +204,10 @@ public:
      *  afterId zips positionally onto the caller's buffered records. */
     std::vector<int64_t> getFileIdsAfter(int64_t scanId, int64_t afterId);
     int64_t getMaxFileId(int64_t scanId);
+    // O(1)-RAM keyset streaming for bb_scan_resume DedupIndex hydration.
+    // Never uses OFFSET and never reads runs_json or resident_blob.
+    bool streamDedupHydration(int64_t scanId,
+                              const std::function<void(const DedupHydrationRow&)>& onRow);
     std::vector<FileRecord> getFiles(int64_t scanId, int offset, int limit,
                                      const FileListFilter& filter = {});
     int64_t getFileCount(int64_t scanId, const FileListFilter& filter = {});

@@ -293,51 +293,113 @@ std::string buildFtsMatch(const std::string& query) {
 }
 
 bool ensureFtsIndex(sqlite3* db) {
-    const char* ftsSql = R"(
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-            scan_id UNINDEXED,
-            name,
-            path,
-            extension
-        );
-    )";
-    if (sqlite3_exec(db, ftsSql, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    bool existed = false;
+    bool isExternalContent = false;
+    {
+        sqlite3_stmt* chk = nullptr;
+        if (sqlite3_prepare_v2(
+                db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='files_fts';",
+                -1, &chk, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(chk) == SQLITE_ROW) {
+                existed = true;
+                std::string sql = safe_column_text(chk, 0);
+                for (char& c : sql) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                if (sql.find("content='files'") != std::string::npos ||
+                    sql.find("content=\"files\"") != std::string::npos ||
+                    sql.find("content=files") != std::string::npos) {
+                    isExternalContent = true;
+                }
+            }
+            sqlite3_finalize(chk);
+        }
+    }
 
-    // files_fts stores its own content, so rows leave it with a plain DELETE.
-    // The FTS5 'delete' command is only for external-content tables: used
-    // here it made every DELETE/UPDATE on files fail with "SQL logic error".
-    // Drop first — databases created earlier still carry the old trigger body.
-    const char* triggers = R"(
-        CREATE TRIGGER IF NOT EXISTS files_fts_ai AFTER INSERT ON files BEGIN
-          INSERT INTO files_fts(rowid, scan_id, name, path, extension)
-          VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
-        END;
-        DROP TRIGGER IF EXISTS files_fts_ad;
-        CREATE TRIGGER files_fts_ad AFTER DELETE ON files BEGIN
-          DELETE FROM files_fts WHERE rowid = old.id;
-        END;
-    )";
-    sqlite3_exec(db, triggers, nullptr, nullptr, nullptr);
+    if (!existed) {
+        // Fresh DB: use an external-content FTS5 table backed by `files` so
+        // name/path/extension strings are not duplicated in SQLite storage.
+        const char* ftsSql = R"(
+            CREATE VIRTUAL TABLE files_fts USING fts5(
+                scan_id UNINDEXED,
+                name,
+                path,
+                extension,
+                content='files',
+                content_rowid='id'
+            );
+        )";
+        if (sqlite3_exec(db, ftsSql, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        isExternalContent = true;
+    }
 
-    // content_hash / runs_json updates are not FTS-relevant. A blanket AFTER
-    // UPDATE rebuilt files_fts and FTS5 returned "SQL logic error".
-    sqlite3_exec(db, "DROP TRIGGER IF EXISTS files_fts_au;", nullptr, nullptr, nullptr);
-    const char* au = R"(
-        CREATE TRIGGER files_fts_au AFTER UPDATE OF name, path, extension ON files BEGIN
-          DELETE FROM files_fts WHERE rowid = old.id;
-          INSERT INTO files_fts(rowid, scan_id, name, path, extension)
-          VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
-        END;
-    )";
-    sqlite3_exec(db, au, nullptr, nullptr, nullptr);
-
-    const char* backfill = R"(
-        INSERT INTO files_fts(rowid, scan_id, name, path, extension)
-        SELECT f.id, f.scan_id, f.name, COALESCE(f.path,''), COALESCE(f.extension,'')
-        FROM files f
-        WHERE f.id NOT IN (SELECT rowid FROM files_fts);
-    )";
-    sqlite3_exec(db, backfill, nullptr, nullptr, nullptr);
+    // Recreate triggers matching the table mode: external-content FTS5 uses
+    // the FTS5 'delete' command, while legacy standalone files_fts tables MUST
+    // keep plain DELETE so UPDATE/DELETE never hits "SQL logic error".
+    // Update triggers fire only on FTS-indexed columns (name, path, extension)
+    // so content_hash / runs_json / confidence updates skip FTS entirely.
+    if (isExternalContent) {
+        const char* triggers = R"(
+            DROP TRIGGER IF EXISTS files_fts_ai;
+            CREATE TRIGGER files_fts_ai AFTER INSERT ON files BEGIN
+              INSERT INTO files_fts(rowid, scan_id, name, path, extension)
+              VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
+            END;
+            DROP TRIGGER IF EXISTS files_fts_ad;
+            CREATE TRIGGER files_fts_ad AFTER DELETE ON files BEGIN
+              INSERT INTO files_fts(files_fts, rowid, scan_id, name, path, extension)
+              VALUES ('delete', old.id, old.scan_id, old.name, COALESCE(old.path,''), COALESCE(old.extension,''));
+            END;
+            DROP TRIGGER IF EXISTS files_fts_au;
+            CREATE TRIGGER files_fts_au AFTER UPDATE OF name, path, extension ON files BEGIN
+              INSERT INTO files_fts(files_fts, rowid, scan_id, name, path, extension)
+              VALUES ('delete', old.id, old.scan_id, old.name, COALESCE(old.path,''), COALESCE(old.extension,''));
+              INSERT INTO files_fts(rowid, scan_id, name, path, extension)
+              VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
+            END;
+        )";
+        if (sqlite3_exec(db, triggers, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        if (!existed) {
+            // If `files` already had rows before files_fts was created, rebuild
+            // the inverted index once (O(1) no-op on a fresh empty DB).
+            sqlite3_stmt* hasRows = nullptr;
+            bool needRebuild = false;
+            if (sqlite3_prepare_v2(db, "SELECT 1 FROM files LIMIT 1;", -1, &hasRows, nullptr) == SQLITE_OK) {
+                needRebuild = (sqlite3_step(hasRows) == SQLITE_ROW);
+                sqlite3_finalize(hasRows);
+            }
+            if (needRebuild) {
+                sqlite3_exec(db, "INSERT INTO files_fts(files_fts) VALUES('rebuild');",
+                             nullptr, nullptr, nullptr);
+            }
+        }
+    } else {
+        const char* triggers = R"(
+            DROP TRIGGER IF EXISTS files_fts_ai;
+            CREATE TRIGGER files_fts_ai AFTER INSERT ON files BEGIN
+              INSERT INTO files_fts(rowid, scan_id, name, path, extension)
+              VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
+            END;
+            DROP TRIGGER IF EXISTS files_fts_ad;
+            CREATE TRIGGER files_fts_ad AFTER DELETE ON files BEGIN
+              DELETE FROM files_fts WHERE rowid = old.id;
+            END;
+            DROP TRIGGER IF EXISTS files_fts_au;
+            CREATE TRIGGER files_fts_au AFTER UPDATE OF name, path, extension ON files BEGIN
+              DELETE FROM files_fts WHERE rowid = old.id;
+              INSERT INTO files_fts(rowid, scan_id, name, path, extension)
+              VALUES (new.id, new.scan_id, new.name, COALESCE(new.path,''), COALESCE(new.extension,''));
+            END;
+        )";
+        if (sqlite3_exec(db, triggers, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        const char* backfill = R"(
+            INSERT INTO files_fts(rowid, scan_id, name, path, extension)
+            SELECT f.id, f.scan_id, f.name, COALESCE(f.path,''), COALESCE(f.extension,'')
+            FROM files f
+            WHERE f.id NOT IN (SELECT rowid FROM files_fts);
+        )";
+        sqlite3_exec(db, backfill, nullptr, nullptr, nullptr);
+    }
     return true;
 }
 
@@ -452,6 +514,12 @@ bool MetadataStore::open(const std::string& dbPath) {
         sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_parent_dir ON files(scan_id, parent_dir COLLATE NOCASE);", nullptr, nullptr, &err);
         if (err) sqlite3_free(err);
         sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_ext ON files(scan_id, extension COLLATE NOCASE);", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_name ON files(scan_id, name COLLATE NOCASE, id);", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_path ON files(scan_id, path COLLATE NOCASE, id);", nullptr, nullptr, &err);
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "CREATE INDEX IF NOT EXISTS idx_files_scan_date ON files(scan_id, modified_at DESC, created_at DESC, id);", nullptr, nullptr, &err);
         if (err) sqlite3_free(err);
         // Backfill precomputed parent_dir only if legacy empty rows exist (O(1) no-op on fresh DBs).
         {
@@ -576,6 +644,9 @@ bool MetadataStore::createTables() {
         CREATE INDEX IF NOT EXISTS idx_files_scan_ext ON files(scan_id, extension COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_files_scan_parent_dir ON files(scan_id, parent_dir COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_files_scan_hash_size ON files(scan_id, content_hash, size_bytes);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_name ON files(scan_id, name COLLATE NOCASE, id);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_path ON files(scan_id, path COLLATE NOCASE, id);
+        CREATE INDEX IF NOT EXISTS idx_files_scan_date ON files(scan_id, modified_at DESC, created_at DESC, id);
 
         CREATE TABLE IF NOT EXISTS case_info (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -692,6 +763,60 @@ int64_t MetadataStore::getMaxFileId(int64_t scanId) {
     }
     sqlite3_finalize(stmt);
     return maxId;
+}
+
+bool MetadataStore::streamDedupHydration(
+    int64_t scanId, const std::function<void(const DedupHydrationRow&)>& onRow) {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    if (!db_ || !onRow) return false;
+    if (scanId <= 0) return true;
+
+    static constexpr int kBatchSize = 4096;
+    static const char kSql[] =
+        "SELECT id, start_sector, end_sector, start_byte_offset, size_bytes, "
+        "       confidence, source, path, name, content_hash "
+        "FROM files "
+        "WHERE scan_id = ? AND id > ? "
+        "ORDER BY id ASC "
+        "LIMIT 4096;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    int64_t lastId = 0;
+    DedupHydrationRow row;
+    for (;;) {
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        sqlite3_bind_int64(stmt, 1, scanId);
+        sqlite3_bind_int64(stmt, 2, lastId);
+
+        int rowsInBatch = 0;
+        int rc = SQLITE_DONE;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const int64_t id = sqlite3_column_int64(stmt, 0);
+            if (id > lastId) lastId = id;
+            row.startSector = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
+            row.endSector = static_cast<uint64_t>(sqlite3_column_int64(stmt, 2));
+            row.startByteOffset = static_cast<uint64_t>(sqlite3_column_int64(stmt, 3));
+            row.sizeBytes = static_cast<uint64_t>(sqlite3_column_int64(stmt, 4));
+            row.confidence = sqlite3_column_int(stmt, 5);
+            row.source = safe_column_text(stmt, 6);
+            row.path = safe_column_text(stmt, 7);
+            row.name = safe_column_text(stmt, 8);
+            row.contentHash = safe_column_text(stmt, 9);
+            onRow(row);
+            ++rowsInBatch;
+        }
+        if (rc != SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            return false;
+        }
+        if (rowsInBatch < kBatchSize) break;
+    }
+    sqlite3_finalize(stmt);
+    return true;
 }
 
 int64_t MetadataStore::createScan(int driveIndex, const std::string& scanType, uint64_t totalSectors) {

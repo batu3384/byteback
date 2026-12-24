@@ -1498,3 +1498,246 @@ TEST_F(MetadataStoreTest, OverlappedDeletedConfidenceRescaled) {
         }
     }
 }
+
+TEST_F(MetadataStoreTest, ExternalContentFtsInsertMatchUpdateDeleteAndSortIndexes) {
+    const int64_t scanId = store_.createScan(0, "deep", 1000);
+    ASSERT_GT(scanId, 0);
+
+    FileRecord a;
+    a.name = "original_invoice.pdf";
+    a.path = "/finance/original_invoice.pdf";
+    a.extension = "pdf";
+    a.source = "ntfs_mft";
+    a.status = 0;
+    const int64_t idA = store_.insertFile(scanId, a);
+    ASSERT_GT(idA, 0);
+
+    FileRecord b;
+    b.name = "keep_me.txt";
+    b.path = "/docs/keep_me.txt";
+    b.extension = "txt";
+    b.source = "ntfs_mft";
+    b.status = 1;
+    const int64_t idB = store_.insertFile(scanId, b);
+    ASSERT_GT(idB, 0);
+
+    ASSERT_EQ(store_.searchFiles(scanId, "original_invoice", 0, 10, false).size(), 1u);
+    store_.close();
+
+    // Verify external-content FTS5 definition, new sort indexes, and direct
+    // SQL UPDATE (name + content_hash) and DELETE without "SQL logic error".
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(path_.c_str(), &db), SQLITE_OK);
+
+    {
+        sqlite3_stmt* st = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+            db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='files_fts';",
+            -1, &st, nullptr), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+        const char* rawSql = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        ASSERT_NE(rawSql, nullptr);
+        const std::string ftsSql(rawSql);
+        EXPECT_NE(ftsSql.find("content='files'"), std::string::npos) << ftsSql;
+        EXPECT_NE(ftsSql.find("content_rowid='id'"), std::string::npos) << ftsSql;
+        sqlite3_finalize(st);
+    }
+
+    for (const char* idxName : {"idx_files_scan_name", "idx_files_scan_path", "idx_files_scan_date"}) {
+        sqlite3_stmt* st = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+            db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?;",
+            -1, &st, nullptr), SQLITE_OK);
+        sqlite3_bind_text(st, 1, idxName, -1, SQLITE_STATIC);
+        EXPECT_EQ(sqlite3_step(st), SQLITE_ROW) << "missing index: " << idxName;
+        sqlite3_finalize(st);
+    }
+
+    char* err = nullptr;
+    // Update non-FTS column (content_hash).
+    const std::string updHash =
+        "UPDATE files SET content_hash='0123456789abcdef0123456789abcdef' WHERE id=" + std::to_string(idA) + ";";
+    ASSERT_EQ(sqlite3_exec(db, updHash.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "unknown");
+    if (err) { sqlite3_free(err); err = nullptr; }
+
+    // Update FTS-indexed columns (name + path).
+    const std::string updName =
+        "UPDATE files SET name='renamed_receipt.pdf', path='/finance/renamed_receipt.pdf' WHERE id=" +
+        std::to_string(idA) + ";";
+    ASSERT_EQ(sqlite3_exec(db, updName.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "unknown");
+    if (err) { sqlite3_free(err); err = nullptr; }
+
+    // Delete row B directly (fires external-content 'delete' trigger).
+    const std::string delB = "DELETE FROM files WHERE id=" + std::to_string(idB) + ";";
+    ASSERT_EQ(sqlite3_exec(db, delB.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "unknown");
+    if (err) { sqlite3_free(err); err = nullptr; }
+    sqlite3_close(db);
+
+    ASSERT_TRUE(store_.open(path_));
+    EXPECT_TRUE(store_.searchFiles(scanId, "original_invoice", 0, 10, false).empty());
+    EXPECT_TRUE(store_.searchFiles(scanId, "keep_me", 0, 10, false).empty());
+    const auto hits = store_.searchFiles(scanId, "renamed_receipt", 0, 10, false);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].id, idA);
+    EXPECT_EQ(hits[0].contentHash, "0123456789abcdef0123456789abcdef");
+
+    EXPECT_TRUE(store_.clearScanRecords(scanId));
+    EXPECT_EQ(store_.getFileCount(scanId), 0);
+    EXPECT_TRUE(store_.searchFiles(scanId, "renamed_receipt", 0, 10, false).empty());
+}
+
+TEST_F(MetadataStoreTest, LegacyStandaloneFtsSurvivesReopenUpdateAndDelete) {
+    const int64_t scanId = store_.createScan(0, "deep", 100);
+    ASSERT_GT(scanId, 0);
+    store_.close();
+
+    // Replace files_fts with a legacy standalone FTS5 table (no content='files').
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(path_.c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+        "DROP TRIGGER IF EXISTS files_fts_ai;"
+        "DROP TRIGGER IF EXISTS files_fts_ad;"
+        "DROP TRIGGER IF EXISTS files_fts_au;"
+        "DROP TABLE IF EXISTS files_fts;"
+        "CREATE VIRTUAL TABLE files_fts USING fts5(scan_id UNINDEXED, name, path, extension);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+
+    ASSERT_TRUE(store_.open(path_));
+    FileRecord r;
+    r.name = "legacy_doc.txt";
+    r.path = "/legacy/legacy_doc.txt";
+    r.extension = "txt";
+    r.source = "ntfs_mft";
+    const int64_t id = store_.insertFile(scanId, r);
+    ASSERT_GT(id, 0);
+    EXPECT_EQ(store_.searchFiles(scanId, "legacy_doc", 0, 10, false).size(), 1u);
+    EXPECT_TRUE(store_.trySetContentHash(id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    store_.close();
+
+    ASSERT_EQ(sqlite3_open(path_.c_str(), &db), SQLITE_OK);
+    char* err = nullptr;
+    const std::string upd = "UPDATE files SET name='legacy_renamed.txt' WHERE id=" + std::to_string(id) + ";";
+    ASSERT_EQ(sqlite3_exec(db, upd.c_str(), nullptr, nullptr, &err), SQLITE_OK)
+        << (err ? err : "unknown");
+    if (err) { sqlite3_free(err); err = nullptr; }
+    sqlite3_close(db);
+
+    ASSERT_TRUE(store_.open(path_));
+    EXPECT_EQ(store_.searchFiles(scanId, "legacy_renamed", 0, 10, false).size(), 1u);
+    EXPECT_TRUE(store_.clearScanRecords(scanId));
+    EXPECT_EQ(store_.getFileCount(scanId), 0);
+}
+
+TEST_F(MetadataStoreTest, StreamDedupHydrationKeysetOver5000Rows) {
+    const int64_t scanA = store_.createScan(0, "deep", 500000);
+    const int64_t scanB = store_.createScan(1, "deep", 500000);
+    ASSERT_GT(scanA, 0);
+    ASSERT_GT(scanB, 0);
+
+    constexpr size_t kRows = 5500u; // crosses the 4096-row keyset page boundary
+    std::vector<FileRecord> batch;
+    batch.reserve(1000u);
+    for (size_t i = 0; i < kRows; ++i) {
+        FileRecord r;
+        r.name = "item_" + std::to_string(i) + ".bin";
+        r.path = "/vol/" + r.name;
+        r.extension = "bin";
+        r.startSector = 1000ull + static_cast<uint64_t>(i) * 16ull;
+        r.endSector = r.startSector + 7ull;
+        r.startByteOffset = (i % 4u) * 128ull;
+        r.sizeBytes = 4096ull + static_cast<uint64_t>(i);
+        r.confidence = static_cast<int>(50 + (i % 50u));
+        r.source = (i % 5u == 0u) ? "carver" : "ntfs_mft";
+        r.contentHash = (i % 5u == 0u) ? "d41d8cd98f00b204e9800998ecf8427e" : "";
+        r.runs = {{r.startSector, 8ull}};
+        r.residentData = {1, 2, 3, 4};
+        batch.push_back(std::move(r));
+        if (batch.size() == 1000u) {
+            ASSERT_TRUE(store_.insertFilesBatch(scanA, batch));
+            batch.clear();
+        }
+    }
+    if (!batch.empty()) ASSERT_TRUE(store_.insertFilesBatch(scanA, batch));
+
+    // Seed another scan's rows that must NOT leak into scanA's stream.
+    FileRecord other;
+    other.name = "other_scan.bin";
+    other.source = "ntfs_mft";
+    other.startSector = 999999;
+    other.endSector = 999999;
+    ASSERT_GT(store_.insertFile(scanB, other), 0);
+
+    size_t streamed = 0;
+    uint64_t prevStart = 0;
+    const bool ok = store_.streamDedupHydration(scanA, [&](const DedupHydrationRow& row) {
+        if (streamed == 0u || streamed == 4095u || streamed == 4096u || streamed == kRows - 1u) {
+            EXPECT_EQ(row.startSector, 1000ull + static_cast<uint64_t>(streamed) * 16ull);
+            EXPECT_EQ(row.endSector, row.startSector + 7ull);
+            EXPECT_EQ(row.startByteOffset, (streamed % 4u) * 128ull);
+            EXPECT_EQ(row.sizeBytes, 4096ull + static_cast<uint64_t>(streamed));
+            EXPECT_EQ(row.confidence, static_cast<int>(50 + (streamed % 50u)));
+            EXPECT_EQ(row.name, "item_" + std::to_string(streamed) + ".bin");
+            EXPECT_EQ(row.path, "/vol/" + row.name);
+            EXPECT_EQ(row.source, (streamed % 5u == 0u) ? "carver" : "ntfs_mft");
+            EXPECT_EQ(row.contentHash, (streamed % 5u == 0u) ? "d41d8cd98f00b204e9800998ecf8427e" : "");
+        }
+        EXPECT_GT(row.startSector, prevStart);
+        prevStart = row.startSector;
+        ++streamed;
+    });
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(streamed, kRows);
+}
+
+TEST_F(MetadataStoreTest, ReplaceContentChunksAndHashEmptyContentTransactional) {
+    const int64_t scanId = store_.createScan(0, "deep", 1000);
+    ASSERT_GT(scanId, 0);
+
+    // 1. replaceContentChunks + appendContentChunks over 250 chunks in one tx.
+    FileRecord doc;
+    doc.name = "big_log.txt";
+    doc.path = "/logs/big_log.txt";
+    doc.sizeBytes = 5;
+    doc.source = "ntfs_mft";
+    doc.residentData = {'a', 'l', 'p', 'h', 'a'};
+    const int64_t fileId = store_.insertFile(scanId, doc);
+    ASSERT_GT(fileId, 0);
+
+    std::vector<std::string> chunks;
+    chunks.reserve(200u);
+    for (int i = 0; i < 200; ++i) {
+        chunks.push_back("chunk_payload_" + std::to_string(i) + " needle_alpha");
+    }
+    ASSERT_TRUE(store_.replaceContentChunks(fileId, chunks));
+    ASSERT_TRUE(store_.appendContentChunks(fileId, {"trailing_chunk needle_beta"}));
+
+    EXPECT_EQ(store_.searchContentFts(scanId, "needle_alpha", 0, 10).size(), 1u);
+    EXPECT_EQ(store_.searchContentFts(scanId, "needle_beta", 0, 10).size(), 1u);
+    EXPECT_EQ(store_.getContentIndexCount(scanId), 1);
+
+    // Replacing removes all prior chunks atomically and inserts only the new one.
+    ASSERT_TRUE(store_.replaceContentChunks(fileId, {"replacement_only needle_gamma"}));
+    EXPECT_TRUE(store_.searchContentFts(scanId, "needle_alpha", 0, 10).empty());
+    EXPECT_TRUE(store_.searchContentFts(scanId, "needle_beta", 0, 10).empty());
+    EXPECT_EQ(store_.searchContentFts(scanId, "needle_gamma", 0, 10).size(), 1u);
+
+    // 2. hashEmptyContent batched across >512 rows (crosses kFlushBatch boundary).
+    std::vector<FileRecord> resBatch;
+    resBatch.reserve(600u);
+    for (int i = 0; i < 600; ++i) {
+        FileRecord r;
+        r.name = "res_" + std::to_string(i) + ".txt";
+        r.path = "/res/" + r.name;
+        r.sizeBytes = 6;
+        r.source = "ntfs_mft";
+        r.residentData = {'h', 'e', 'l', 'l', 'o', static_cast<uint8_t>('0' + (i % 10))};
+        resBatch.push_back(std::move(r));
+    }
+    ASSERT_TRUE(store_.insertFilesBatch(scanId, resBatch));
+    EXPECT_EQ(store_.hashEmptyContent(scanId, nullptr), 601);
+    EXPECT_EQ(store_.hashEmptyContent(scanId, nullptr), 0);
+}

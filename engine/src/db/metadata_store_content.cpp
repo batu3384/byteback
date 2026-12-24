@@ -4,8 +4,10 @@
 #include "../../third_party/sqlite3.h"
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace byteback {
@@ -45,6 +47,71 @@ bool ensureContentFtsIndex(sqlite3* db) {
     return sqlite3_exec(db, chunk, nullptr, nullptr, nullptr) == SQLITE_OK;
 }
 
+// RAII transaction wrapper: starts BEGIN IMMEDIATE when outside a transaction,
+// or a named SAVEPOINT when already nested inside an active transaction, so
+// callers avoid per-row fsync storms without failing under nested calls.
+class ScopedWriteTx {
+public:
+    ScopedWriteTx(sqlite3* db, const char* savepointName)
+        : db_(db), savepointName_(savepointName) {
+        if (!db_) return;
+        if (sqlite3_get_autocommit(db_) != 0) {
+            active_ = (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) == SQLITE_OK);
+            useSavepoint_ = false;
+        } else {
+            const std::string sql = std::string("SAVEPOINT ") + savepointName_ + ";";
+            active_ = (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+            useSavepoint_ = true;
+        }
+    }
+
+    bool ok() const { return active_; }
+
+    bool commit() {
+        if (!active_ || finished_) return active_;
+        int rc = SQLITE_OK;
+        if (useSavepoint_) {
+            const std::string sql = std::string("RELEASE SAVEPOINT ") + savepointName_ + ";";
+            rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr);
+        } else {
+            rc = sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+        }
+        if (rc == SQLITE_OK) {
+            finished_ = true;
+            return true;
+        }
+        rollback();
+        return false;
+    }
+
+    void rollback() {
+        if (!active_ || finished_) return;
+        if (useSavepoint_) {
+            const std::string rb = std::string("ROLLBACK TO SAVEPOINT ") + savepointName_ + ";";
+            const std::string rel = std::string("RELEASE SAVEPOINT ") + savepointName_ + ";";
+            sqlite3_exec(db_, rb.c_str(), nullptr, nullptr, nullptr);
+            sqlite3_exec(db_, rel.c_str(), nullptr, nullptr, nullptr);
+        } else {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+        finished_ = true;
+    }
+
+    ~ScopedWriteTx() {
+        if (active_ && !finished_) rollback();
+    }
+
+    ScopedWriteTx(const ScopedWriteTx&) = delete;
+    ScopedWriteTx& operator=(const ScopedWriteTx&) = delete;
+
+private:
+    sqlite3* db_ = nullptr;
+    const char* savepointName_ = nullptr;
+    bool active_ = false;
+    bool useSavepoint_ = false;
+    bool finished_ = false;
+};
+
 void deleteChunks(sqlite3* db, int64_t fileId) {
     sqlite3_stmt* sel = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT rowid FROM content_chunk_fts WHERE file_id = ?", -1, &sel, nullptr) != SQLITE_OK) {
@@ -54,15 +121,18 @@ void deleteChunks(sqlite3* db, int64_t fileId) {
     std::vector<int64_t> ids;
     while (sqlite3_step(sel) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(sel, 0));
     sqlite3_finalize(sel);
+    if (ids.empty()) return;
+
+    sqlite3_stmt* del = nullptr;
+    if (sqlite3_prepare_v2(db, "DELETE FROM content_chunk_fts WHERE rowid = ?", -1, &del, nullptr) != SQLITE_OK) {
+        return;
+    }
     for (int64_t id : ids) {
-        sqlite3_stmt* del = nullptr;
-        if (sqlite3_prepare_v2(db, "DELETE FROM content_chunk_fts WHERE rowid = ?", -1, &del, nullptr) != SQLITE_OK) {
-            continue;
-        }
+        sqlite3_reset(del);
         sqlite3_bind_int64(del, 1, id);
         sqlite3_step(del);
-        sqlite3_finalize(del);
     }
+    sqlite3_finalize(del);
 }
 
 std::string hashContentPrefix(const uint8_t* data, size_t len, uint64_t actualSize) {
@@ -119,29 +189,46 @@ bool hashFromRuns(DiskReader* reader, const FileRecord& fr, std::string& out) {
 bool MetadataStore::replaceContentChunks(int64_t fileId, const std::vector<std::string>& chunks) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     if (!db_ || fileId <= 0) return false;
-    ensureContentFtsIndex(db_);
+    if (!ensureContentFtsIndex(db_)) return false;
+    ScopedWriteTx tx(db_, "bb_replace_chunks");
+    if (!tx.ok()) return false;
     deleteChunks(db_, fileId);
-    if (chunks.empty()) return true;
-    return appendContentChunks(fileId, chunks);
+    if (!chunks.empty() && !appendContentChunks(fileId, chunks)) {
+        tx.rollback();
+        return false;
+    }
+    return tx.commit();
 }
 
 bool MetadataStore::appendContentChunks(int64_t fileId, const std::vector<std::string>& chunks) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     if (!db_ || fileId <= 0) return false;
-    ensureContentFtsIndex(db_);
+    if (!ensureContentFtsIndex(db_)) return false;
     if (chunks.empty()) return true;
+    ScopedWriteTx tx(db_, "bb_append_chunks");
+    if (!tx.ok()) return false;
     const char* ins = "INSERT INTO content_chunk_fts(body, file_id) VALUES(?, ?)";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, ins, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    if (sqlite3_prepare_v2(db_, ins, -1, &stmt, nullptr) != SQLITE_OK) {
+        tx.rollback();
+        return false;
+    }
     bool ok = true;
     for (const auto& body : chunks) {
         sqlite3_reset(stmt);
         sqlite3_bind_text(stmt, 1, body.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(stmt, 2, fileId);
-        if (sqlite3_step(stmt) != SQLITE_DONE) ok = false;
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            ok = false;
+            break;
+        }
     }
     sqlite3_finalize(stmt);
-    return ok;
+    if (!ok) {
+        tx.rollback();
+        return false;
+    }
+    return tx.commit();
 }
 
 bool MetadataStore::upsertContentSample(int64_t scanId, int64_t fileId, const std::string& text) {
@@ -269,8 +356,52 @@ int MetadataStore::hashEmptyContent(int64_t scanId, DiskReader* reader) {
     std::vector<int64_t> ids;
     while (sqlite3_step(stmt) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(stmt, 0));
     sqlite3_finalize(stmt);
+    if (ids.empty()) return 0;
 
+    static constexpr size_t kFlushBatch = 512u;
+    std::vector<std::pair<int64_t, std::string>> pending;
+    pending.reserve(std::min<size_t>(ids.size(), kFlushBatch));
     int hashed = 0;
+
+    auto flushPending = [&]() {
+        if (pending.empty()) return;
+        ScopedWriteTx tx(db_, "bb_hash_empty");
+        if (!tx.ok()) {
+            pending.clear();
+            return;
+        }
+        const char* updSql =
+            "UPDATE files SET content_hash = ? WHERE id = ? AND (content_hash IS NULL OR content_hash = '')";
+        sqlite3_stmt* upd = nullptr;
+        if (sqlite3_prepare_v2(db_, updSql, -1, &upd, nullptr) != SQLITE_OK) {
+            tx.rollback();
+            pending.clear();
+            return;
+        }
+        int batchHashed = 0;
+        bool ok = true;
+        for (const auto& item : pending) {
+            sqlite3_reset(upd);
+            sqlite3_clear_bindings(upd);
+            sqlite3_bind_text(upd, 1, item.second.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(upd, 2, item.first);
+            const int before = sqlite3_total_changes(db_);
+            const int rc = sqlite3_step(upd);
+            if (rc != SQLITE_DONE) {
+                ok = false;
+                break;
+            }
+            if (sqlite3_total_changes(db_) > before) ++batchHashed;
+        }
+        sqlite3_finalize(upd);
+        if (ok && tx.commit()) {
+            hashed += batchHashed;
+        } else {
+            tx.rollback();
+        }
+        pending.clear();
+    };
+
     for (int64_t id : ids) {
         FileRecord fr = getFileById(id, scanId);
         if (fr.id <= 0) continue;
@@ -280,8 +411,12 @@ int MetadataStore::hashEmptyContent(int64_t scanId, DiskReader* reader) {
         } else if (reader) {
             hashFromRuns(reader, fr, h);
         }
-        if (!h.empty() && trySetContentHash(id, h)) ++hashed;
+        if (!h.empty()) {
+            pending.emplace_back(id, std::move(h));
+            if (pending.size() >= kFlushBatch) flushPending();
+        }
     }
+    flushPending();
     return hashed;
 }
 

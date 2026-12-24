@@ -11,6 +11,7 @@
 #include "byteback_io.h"
 #include "byteback_fs.h"
 #include "byteback_carver.h"
+#include "scan_progress.h"
 #include "fs/unallocated_map.h" // SectorRange (runCarveScanRanges, A2)
 
 namespace byteback {
@@ -172,9 +173,13 @@ public:
     void requestStop();
     void stopScan();
 
+    const ScanPhaseState& phaseState() const { return phaseState_; }
+    ScanPhaseState& phaseState() { return phaseState_; }
+
 private:
     std::thread scanThread;
     std::atomic<bool> isRunning;
+    ScanPhaseState phaseState_;
 
     void scanWorker(std::string drivePath, std::string scanType,
                     FileSystemParser::FileRecordCallback onFileFound,

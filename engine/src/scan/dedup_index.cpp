@@ -1,20 +1,129 @@
 #include "scan/dedup_index.h"
 #include <algorithm>
-#include <unordered_map>
 
 namespace byteback {
 
+void DedupIndex::IntervalTree::clear() {
+    nodes_.clear();
+    root_ = kNull;
+}
+
+uint8_t DedupIndex::IntervalTree::nodeHeight(uint32_t idx) const {
+    return idx == kNull ? 0u : nodes_[idx].height;
+}
+
+int DedupIndex::IntervalTree::balanceFactor(uint32_t idx) const {
+    if (idx == kNull) return 0;
+    return static_cast<int>(nodeHeight(nodes_[idx].left)) -
+           static_cast<int>(nodeHeight(nodes_[idx].right));
+}
+
+void DedupIndex::IntervalTree::update(uint32_t idx) {
+    Node& n = nodes_[idx];
+    const uint8_t lh = nodeHeight(n.left);
+    const uint8_t rh = nodeHeight(n.right);
+    n.height = static_cast<uint8_t>(1u + (lh > rh ? lh : rh));
+    uint64_t maxEnd = n.endSector;
+    if (n.left != kNull && nodes_[n.left].subtreeMaxEnd > maxEnd) {
+        maxEnd = nodes_[n.left].subtreeMaxEnd;
+    }
+    if (n.right != kNull && nodes_[n.right].subtreeMaxEnd > maxEnd) {
+        maxEnd = nodes_[n.right].subtreeMaxEnd;
+    }
+    n.subtreeMaxEnd = maxEnd;
+}
+
+uint32_t DedupIndex::IntervalTree::rotateRight(uint32_t y) {
+    const uint32_t x = nodes_[y].left;
+    const uint32_t t2 = nodes_[x].right;
+    nodes_[x].right = y;
+    nodes_[y].left = t2;
+    update(y);
+    update(x);
+    return x;
+}
+
+uint32_t DedupIndex::IntervalTree::rotateLeft(uint32_t x) {
+    const uint32_t y = nodes_[x].right;
+    const uint32_t t2 = nodes_[y].left;
+    nodes_[y].left = x;
+    nodes_[x].right = t2;
+    update(x);
+    update(y);
+    return y;
+}
+
+uint32_t DedupIndex::IntervalTree::rebalance(uint32_t idx) {
+    update(idx);
+    const int bf = balanceFactor(idx);
+    if (bf > 1) {
+        if (balanceFactor(nodes_[idx].left) < 0) {
+            nodes_[idx].left = rotateLeft(nodes_[idx].left);
+        }
+        return rotateRight(idx);
+    }
+    if (bf < -1) {
+        if (balanceFactor(nodes_[idx].right) > 0) {
+            nodes_[idx].right = rotateRight(nodes_[idx].right);
+        }
+        return rotateLeft(idx);
+    }
+    return idx;
+}
+
+uint32_t DedupIndex::IntervalTree::insertAt(uint32_t root, uint32_t newIdx) {
+    if (root == kNull) return newIdx;
+    const uint64_t newStart = nodes_[newIdx].startSector;
+    const uint64_t newEnd = nodes_[newIdx].endSector;
+
+    // Max AVL height for 2^32 nodes is <= 46; 128 gives ample margin.
+    uint32_t path[128];
+    uint8_t dir[128]; // 0 = left, 1 = right
+    uint32_t depth = 0;
+
+    uint32_t cur = root;
+    while (cur != kNull) {
+        path[depth] = cur;
+        const Node& cn = nodes_[cur];
+        const bool goLeft = (newStart < cn.startSector) ||
+                            (newStart == cn.startSector && newEnd < cn.endSector);
+        dir[depth] = goLeft ? 0u : 1u;
+        ++depth;
+        cur = goLeft ? cn.left : cn.right;
+    }
+
+    uint32_t child = newIdx;
+    for (uint32_t i = depth; i > 0u; --i) {
+        const uint32_t p = path[i - 1u];
+        if (dir[i - 1u] == 0u) nodes_[p].left = child;
+        else nodes_[p].right = child;
+        child = rebalance(p);
+    }
+    return child;
+}
+
+void DedupIndex::IntervalTree::insert(uint64_t startSector, uint64_t endSector,
+                                      std::string dupTarget) {
+    if (endSector < startSector) endSector = startSector;
+    if (nodes_.size() >= static_cast<size_t>(kNull)) return;
+    const uint32_t idx = static_cast<uint32_t>(nodes_.size());
+    Node n;
+    n.startSector = startSector;
+    n.endSector = endSector;
+    n.subtreeMaxEnd = endSector;
+    n.left = kNull;
+    n.right = kNull;
+    n.height = 1u;
+    n.dupTarget = std::move(dupTarget);
+    nodes_.push_back(std::move(n));
+    root_ = insertAt(root_, idx);
+}
+
 void DedupIndex::clear() {
-    entries_.clear();
-    carveEntries_.clear();
-    metaPending_.clear();
-    carvePending_.clear();
-    metaPrefixMaxEnd_.clear();
-    carvePrefixMaxEnd_.clear();
+    metaTree_.clear();
+    carveTree_.clear();
     storedCarves_.clear();
     contentHashes_.clear();
-    sorted_ = true;
-    carveSorted_ = true;
 }
 
 bool DedupIndex::isMetadataSource(const std::string& source) {
@@ -45,7 +154,7 @@ bool DedupIndex::isCarveFamilySource(const std::string& source) {
 
 bool DedupIndex::isStoredCarve(const FileRecord& fr) const {
     if (!isCarveFamilySource(fr.source)) return false;
-    return storedCarves_.count({fr.startSector, fr.startByteOffset, fr.sizeBytes}) != 0;
+    return storedCarves_.count(StoredCarveKey{fr.startSector, fr.startByteOffset, fr.sizeBytes}) != 0;
 }
 
 bool DedupIndex::sectorsOverlap(uint64_t aStart, uint64_t aEnd, uint64_t bStart, uint64_t bEnd) {
@@ -56,188 +165,100 @@ bool DedupIndex::sectorsOverlap(uint64_t aStart, uint64_t aEnd, uint64_t bStart,
 
 uint64_t DedupIndex::overlapSectorCount(uint64_t aStart, uint64_t aEnd, uint64_t bStart, uint64_t bEnd) {
     if (!sectorsOverlap(aStart, aEnd, bStart, bEnd)) return 0;
-    uint64_t start = std::max(aStart, bStart);
-    uint64_t end = std::min(aEnd, bEnd);
-    return end >= start ? (end - start + 1) : 0;
+    const uint64_t start = std::max<uint64_t>(aStart, bStart);
+    const uint64_t end = std::min<uint64_t>(aEnd, bEnd);
+    if (end < start) return 0ull;
+    const uint64_t diff = end - start;
+    return diff < UINT64_MAX ? (diff + 1ull) : UINT64_MAX;
 }
 
-// AR2-perf: O(1) append. Sorting happens only when the pending tail is merged
-// (threshold) or when a query explicitly requires the merged view.
+bool DedupIndex::hasSubstantialOverlap(uint64_t aStart, uint64_t aEnd, uint64_t bStart, uint64_t bEnd) {
+    if (aEnd < aStart) aEnd = aStart;
+    if (bEnd < bStart) bEnd = bStart;
+    if (aStart > bEnd || bStart > aEnd) return false;
+    const uint64_t overlap = overlapSectorCount(aStart, aEnd, bStart, bEnd);
+    const uint64_t diffA = aEnd - aStart;
+    const uint64_t diffB = bEnd - bStart;
+    const uint64_t spanA = diffA < UINT64_MAX ? (diffA + 1ull) : UINT64_MAX;
+    const uint64_t spanB = diffB < UINT64_MAX ? (diffB + 1ull) : UINT64_MAX;
+    const uint64_t minSpan = std::max<uint64_t>(1ull, std::min<uint64_t>(spanA, spanB));
+    const uint64_t halfUp = (minSpan >> 1u) + (minSpan & 1ull);
+    return overlap >= halfUp;
+}
+
 void DedupIndex::observe(const FileRecord& fr) {
     if (!isMetadataSource(fr.source)) return;
     if (fr.startSector == 0 && fr.endSector == 0 && fr.sizeBytes == 0) return;
-    Entry e;
-    e.startSector = fr.startSector;
-    e.endSector = fr.endSector > 0 ? fr.endSector : fr.startSector;
-    e.sizeBytes = fr.sizeBytes;
-    e.confidence = fr.confidence;
-    e.path = fr.path;
-    e.name = fr.name;
-    metaPending_.push_back(std::move(e));
-    if (metaPending_.size() >= kMergeThreshold) mergeMetaPending();
+    const uint64_t effEnd = fr.endSector > fr.startSector ? fr.endSector : fr.startSector;
+    metaTree_.insert(fr.startSector, effEnd, fr.path.empty() ? fr.name : fr.path);
+}
+
+void DedupIndex::observeHydrationRow(uint64_t startSector, uint64_t endSector,
+                                     uint64_t startByteOffset, uint64_t sizeBytes,
+                                     int confidence, const std::string& source,
+                                     const std::string& path, const std::string& name,
+                                     const std::string& contentHash) {
+    (void)confidence;
+    if (isCarveFamilySource(source)) {
+        storedCarves_.insert(StoredCarveKey{startSector, startByteOffset, sizeBytes});
+    }
+    if (isCarveSource(source)) {
+        const uint64_t effEnd = endSector > startSector ? endSector : startSector;
+        carveTree_.insert(startSector, effEnd);
+        // Rehydrate exact-content dedup too: without the persisted hashes a
+        // re-carved identical payload at disjoint sectors is stored twice.
+        if (!contentHash.empty()) {
+            contentHashes_.insert(ContentHashKey{contentHash, sizeBytes});
+        }
+    } else {
+        if (!isMetadataSource(source)) return;
+        if (startSector == 0 && endSector == 0 && sizeBytes == 0) return;
+        const uint64_t effEnd = endSector > startSector ? endSector : startSector;
+        metaTree_.insert(startSector, effEnd, path.empty() ? name : path);
+    }
 }
 
 void DedupIndex::loadFromRecords(const std::vector<FileRecord>& records) {
     for (const auto& fr : records) {
-        if (isCarveFamilySource(fr.source)) storedCarves_.insert({fr.startSector, fr.startByteOffset, fr.sizeBytes});
-        if (isCarveSource(fr.source)) {
-            Entry e;
-            e.startSector = fr.startSector;
-            e.endSector = fr.endSector > 0 ? fr.endSector : fr.startSector;
-            e.sizeBytes = fr.sizeBytes;
-            e.confidence = fr.confidence;
-            e.path = fr.path;
-            e.name = fr.name;
-            carvePending_.push_back(std::move(e));
-            carveSorted_ = false;
-            // Rehydrate exact-content dedup too: without the persisted hashes a
-            // re-carved identical payload at disjoint sectors is stored twice.
-            if (!fr.contentHash.empty()) contentHashes_.emplace(fr.contentHash, fr.sizeBytes);
-        } else {
-            observe(fr);
-        }
+        observeHydrationRow(fr.startSector, fr.endSector, fr.startByteOffset,
+                            fr.sizeBytes, fr.confidence, fr.source,
+                            fr.path, fr.name, fr.contentHash);
     }
-    mergeMetaPending();
-    mergeCarvePending();
-}
-
-// Merge the (sorted) pending tail into the sorted base and rebuild the
-// prefix-max-end array.
-void DedupIndex::mergeSorted(std::vector<Entry>& base, std::vector<uint64_t>& prefixMaxEnd,
-                             std::vector<Entry> pending) {
-    if (pending.empty()) return;
-    std::sort(pending.begin(), pending.end(),
-              [](const Entry& a, const Entry& b) { return a.startSector < b.startSector; });
-    if (base.empty()) {
-        base = std::move(pending);
-    } else {
-        // Both sorted: append pending then inplace_merge keeps O(n) moves.
-        const size_t mid = base.size();
-        base.insert(base.end(), pending.begin(), pending.end());
-        std::inplace_merge(base.begin(), base.begin() + static_cast<long>(mid), base.end(),
-                           [](const Entry& a, const Entry& b) { return a.startSector < b.startSector; });
-    }
-    prefixMaxEnd.resize(base.size());
-    uint64_t runningMax = 0;
-    for (size_t i = 0; i < base.size(); ++i) {
-        runningMax = std::max(runningMax, base[i].endSector);
-        prefixMaxEnd[i] = runningMax;
-    }
-}
-
-void DedupIndex::mergeMetaPending() {
-    if (metaPending_.empty()) { sorted_ = true; return; }
-    mergeSorted(entries_, metaPrefixMaxEnd_, std::move(metaPending_));
-    metaPending_.clear();
-    sorted_ = true;
-}
-
-void DedupIndex::mergeCarvePending() {
-    if (carvePending_.empty()) { carveSorted_ = true; return; }
-    mergeSorted(carveEntries_, carvePrefixMaxEnd_, std::move(carvePending_));
-    carvePending_.clear();
-    carveSorted_ = true;
 }
 
 void DedupIndex::ensureSorted() {
-    if (!sorted_) mergeMetaPending();
+    // No-op: the augmented AVL interval trees stay balanced on every insert.
 }
 
-void DedupIndex::ensureCarveSorted() {
-    if (!carveSorted_) mergeCarvePending();
-}
+bool DedupIndex::overlapsExistingCarve(const FileRecord& fr) const {
+    const uint64_t carveEnd = fr.endSector > fr.startSector ? fr.endSector : fr.startSector;
+    const uint64_t carveDiff = carveEnd - fr.startSector;
+    const uint64_t carveSpan = carveDiff < UINT64_MAX ? (carveDiff + 1ull) : UINT64_MAX;
 
-// First entry satisfying overlap*2 >= min(span) against [frStart, frEnd], or
-// nullptr. Checks BOTH the merged base (binary-searched window) and the
-// unmerged pending tail (linear) so a query never misses a recent record.
-// AR2-perf: on real disks the [j0..hi] window can hold hundreds of thousands
-// of entries per carve candidate. The scan runs BACKWARD from hi (nearest the
-// carve end — the likeliest real duplicate) capped at kMaxWindowScan entries,
-// plus a small forward probe from j0 to keep long-span straddlers covered.
-// ponytail: a proper interval tree would remove the cap entirely; duplicates
-// beyond it are recoverable via the 'Tekrarlar' toggle, never lost.
-namespace {
-constexpr int kMaxWindowScan = 65536;
-constexpr int kEdgeProbe = 1024;
-}
-
-const DedupIndex::Entry* DedupIndex::findOverlap(const std::vector<Entry>& entries,
-                                                 const std::vector<uint64_t>& prefixMaxEnd,
-                                                 uint64_t frStart, uint64_t frEnd, uint64_t frSpan,
-                                                 const std::vector<Entry>& pending) {
-    // Pending tail first: linear, small by construction. Must run even when
-    // the merged base is empty — an observe() record lives here until the
-    // threshold merge runs.
-    for (const auto& e : pending) {
-        if (e.endSector < frStart) continue;
-        if (!sectorsOverlap(e.startSector, e.endSector, frStart, frEnd)) continue;
-        const uint64_t overlap = overlapSectorCount(e.startSector, e.endSector, frStart, frEnd);
-        const uint64_t priorSpan = e.endSector >= e.startSector ? (e.endSector - e.startSector + 1) : 1;
-        const uint64_t minSpan = std::max<uint64_t>(1, std::min(frSpan, priorSpan));
-        if (overlap * 2 >= minSpan) return &e;
-    }
-
-    if (entries.empty() || prefixMaxEnd.size() != entries.size()) return nullptr;
-
-    // Candidates all live in [0, hi]: startSector <= frEnd.
-    auto hiIt = std::upper_bound(entries.begin(), entries.end(), frEnd,
-                                 [](uint64_t v, const Entry& e) { return v < e.startSector; });
-    const int hi = static_cast<int>(hiIt - entries.begin()) - 1;
-    if (hi < 0) return nullptr;
-    if (prefixMaxEnd[hi] < frStart) return nullptr; // nothing reaches back to the query
-
-    auto j0It = std::lower_bound(prefixMaxEnd.begin(), prefixMaxEnd.begin() + hi + 1, frStart);
-    const int j0 = static_cast<int>(j0It - prefixMaxEnd.begin());
-    const int windowStart = std::max(j0, std::max(0, hi - kMaxWindowScan));
-
-    const int edgeEnd = std::min(hi, j0 + kEdgeProbe - 1);
-    for (int idx = j0; idx <= edgeEnd; ++idx) {
-        const Entry& e = entries[idx];
-        if (e.endSector < frStart) continue;
-        if (!sectorsOverlap(e.startSector, e.endSector, frStart, frEnd)) continue;
-        const uint64_t overlap = overlapSectorCount(e.startSector, e.endSector, frStart, frEnd);
-        const uint64_t priorSpan = e.endSector >= e.startSector ? (e.endSector - e.startSector + 1) : 1;
-        const uint64_t minSpan = std::max<uint64_t>(1, std::min(frSpan, priorSpan));
-        if (overlap * 2 >= minSpan) return &e;
-    }
-
-    for (int64_t idx = hi; idx >= windowStart; --idx) {
-        const Entry& e = entries[static_cast<size_t>(idx)];
-        if (e.endSector < frStart) continue;
-        if (!sectorsOverlap(e.startSector, e.endSector, frStart, frEnd)) continue;
-        const uint64_t overlap = overlapSectorCount(e.startSector, e.endSector, frStart, frEnd);
-        const uint64_t priorSpan = e.endSector >= e.startSector ? (e.endSector - e.startSector + 1) : 1;
-        const uint64_t minSpan = std::max<uint64_t>(1, std::min(frSpan, priorSpan));
-        if (overlap * 2 >= minSpan) return &e;
-    }
-    return nullptr;
-}
-
-bool DedupIndex::overlapsExistingCarve(const FileRecord& fr) {
-    ensureCarveSorted();
-    const uint64_t carveEnd = fr.endSector > 0 ? fr.endSector : fr.startSector;
-    const uint64_t carveSpan = carveEnd >= fr.startSector ? (carveEnd - fr.startSector + 1) : 1;
-    const Entry* hit = findOverlap(carveEntries_, carvePrefixMaxEnd_, fr.startSector, carveEnd,
-                                   carveSpan, carvePending_);
-    if (!hit) return false;
-    // Do not let a small embedded thumbnail (e.g. EXIF/RAW/PDF/MP4 preview JPEG
-    // resolved earlier at FF D9) suppress the much larger parent container that
-    // wholly encloses it.
-    const uint64_t priorSpan = hit->endSector >= hit->startSector ? (hit->endSector - hit->startSector + 1) : 1;
-    if (fr.startSector <= hit->startSector && carveEnd >= hit->endSector && carveSpan > priorSpan * 2) {
-        return false;
-    }
-    return true;
+    // Inspect all overlapping carve intervals via the interval tree: a small
+    // embedded thumbnail wholly enclosed by this larger container must NOT
+    // suppress it, while any other substantially overlapping carve DOES.
+    const IntervalTree::Node* hit = carveTree_.findFirstOverlap(
+        fr.startSector, carveEnd,
+        [&](const IntervalTree::Node& prior) -> bool {
+            if (!hasSubstantialOverlap(prior.startSector, prior.endSector,
+                                       fr.startSector, carveEnd)) {
+                return false;
+            }
+            const uint64_t priorDiff = prior.endSector - prior.startSector;
+            const uint64_t priorSpan = priorDiff < UINT64_MAX ? (priorDiff + 1ull) : UINT64_MAX;
+            const bool enclosedThumbnail =
+                fr.startSector <= prior.startSector &&
+                carveEnd >= prior.endSector &&
+                priorSpan <= UINT64_MAX / 2ull &&
+                carveSpan > priorSpan * 2ull;
+            return !enclosedThumbnail;
+        });
+    return hit != nullptr;
 }
 
 bool DedupIndex::markDuplicate(FileRecord& fr) {
     if (!isCarveSource(fr.source)) return false;
-
-    // Merge only at threshold — the linear pending check keeps queries correct
-    // between merges, so a 500K-record scan does ~500 cheap merges instead of
-    // 500K full sorts.
-    if (carvePending_.size() >= kMergeThreshold) mergeCarvePending();
-    if (metaPending_.size() >= kMergeThreshold) mergeMetaPending();
 
     // P0-6: exact-content dedup beats sector-overlap heuristics — identical
     // payloads at different sectors are duplicates regardless of layout.
@@ -245,45 +266,41 @@ bool DedupIndex::markDuplicate(FileRecord& fr) {
     // bytes, so a prefix collision between two different-sized files (shared
     // EXIF headers, zero-padded DB pages) must not demote a distinct file.
     if (!fr.contentHash.empty()) {
-        auto it = contentHashes_.find(fr.contentHash);
-        if (it != contentHashes_.end() && it->second == fr.sizeBytes) {
+        if (contentHashes_.find(ContentHashKey{fr.contentHash, fr.sizeBytes}) != contentHashes_.end()) {
             fr.source = "carver_duplicate";
             fr.path = "/dup_of/content";
-            fr.confidence = std::min(fr.confidence, 30);
+            fr.confidence = std::min<int>(fr.confidence, 30);
             return true;
         }
     }
     if (overlapsExistingCarve(fr)) {
         fr.source = "carver_duplicate";
         fr.path = "/dup_of/carve";
-        fr.confidence = std::min(fr.confidence, 30);
+        fr.confidence = std::min<int>(fr.confidence, 30);
         return true;
     }
 
-    const uint64_t carveEnd = fr.endSector > 0 ? fr.endSector : fr.startSector;
-    const uint64_t carveSpan = carveEnd >= fr.startSector ? (carveEnd - fr.startSector + 1) : 1;
-    const Entry* meta = findOverlap(entries_, metaPrefixMaxEnd_, fr.startSector, carveEnd, carveSpan,
-                                    metaPending_);
+    const uint64_t carveEnd = fr.endSector > fr.startSector ? fr.endSector : fr.startSector;
+    const IntervalTree::Node* meta = metaTree_.findFirstOverlap(
+        fr.startSector, carveEnd,
+        [&](const IntervalTree::Node& prior) -> bool {
+            return hasSubstantialOverlap(prior.startSector, prior.endSector,
+                                         fr.startSector, carveEnd);
+        });
     if (meta) {
         // Metadata wins on substantial sector overlap. Carve confidence can be
         // inflated (header-only / weak validators) and must not keep a second
         // "file" that is the same payload as an MFT/FAT hit.
         fr.source = "carver_duplicate";
-        fr.path = "/dup_of" + (meta->path.empty() ? meta->name : meta->path);
-        fr.confidence = std::min(fr.confidence, 35);
+        fr.path = "/dup_of" + meta->dupTarget;
+        fr.confidence = std::min<int>(fr.confidence, 35);
         return true;
     }
 
-    Entry tracked;
-    tracked.startSector = fr.startSector;
-    tracked.endSector = fr.endSector > 0 ? fr.endSector : fr.startSector;
-    tracked.sizeBytes = fr.sizeBytes;
-    tracked.confidence = fr.confidence;
-    tracked.path = fr.path;
-    tracked.name = fr.name;
-    carvePending_.push_back(std::move(tracked));
-    if (!fr.contentHash.empty()) contentHashes_.emplace(fr.contentHash, fr.sizeBytes);
-    if (carvePending_.size() >= kMergeThreshold) mergeCarvePending();
+    carveTree_.insert(fr.startSector, carveEnd);
+    if (!fr.contentHash.empty()) {
+        contentHashes_.insert(ContentHashKey{fr.contentHash, fr.sizeBytes});
+    }
     return false;
 }
 

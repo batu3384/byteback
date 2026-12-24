@@ -59,11 +59,19 @@ TEST(DiscoverySources, BlocksKnownDiscoveryAndDuplicate) {
     EXPECT_FALSE(isDiscoverySourceName("apfs_snapshot"));
     EXPECT_TRUE(isDiscoverySourceName("apfs_filevault_locked"));
     EXPECT_TRUE(isDiscoverySourceName("apfs_snapshot_entry"));
+    EXPECT_TRUE(isDiscoverySourceName("vmfs_dir_unread"));
+    EXPECT_TRUE(isDiscoverySourceName("vmfs_fd_unread"));
+    EXPECT_TRUE(isDiscoverySourceName("vmfs_bitmap_unread"));
+    EXPECT_TRUE(isDiscoverySourceName("vmfs_vol_name"));
     EXPECT_FALSE(isDiscoverySourceName("hfs_catalog_unused"));
     EXPECT_FALSE(isDiscoverySourceName("hfs_journal"));
     EXPECT_FALSE(isDiscoverySourceName("ntfs_mft"));
     EXPECT_FALSE(isDiscoverySourceName("carver"));
     EXPECT_FALSE(isDiscoverySourceName("ntfs_i30_carve"));
+    EXPECT_FALSE(isDiscoverySourceName("ufs1"));
+    EXPECT_FALSE(isDiscoverySourceName("ufs2"));
+    EXPECT_FALSE(isDiscoverySourceName("ufs_deleted"));
+    EXPECT_FALSE(isDiscoverySourceName("f2fs"));
 }
 
 TEST(DiscoverySources, SqlListCoversCoreSources) {
@@ -113,6 +121,10 @@ TEST(DiscoverySources, SqlListCoversCoreSources) {
     EXPECT_NE(sql.find("refs_page_unread"), std::string::npos);
     EXPECT_NE(sql.find("apfs_filevault_locked"), std::string::npos);
     EXPECT_NE(sql.find("apfs_snapshot_entry"), std::string::npos);
+    EXPECT_NE(sql.find("vmfs_dir_unread"), std::string::npos);
+    EXPECT_NE(sql.find("vmfs_fd_unread"), std::string::npos);
+    EXPECT_NE(sql.find("vmfs_bitmap_unread"), std::string::npos);
+    EXPECT_NE(sql.find("vmfs_vol_name"), std::string::npos);
     EXPECT_EQ(sql.find("'apfs_file'"), std::string::npos);
     EXPECT_EQ(sql.find("apfs_snapshot'"), std::string::npos);
     EXPECT_EQ(sql.find("'hfs_catalog'"), std::string::npos);

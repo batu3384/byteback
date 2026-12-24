@@ -19,8 +19,9 @@ struct AndroidDeviceInfo {
 // and optional ADB (`adb devices -l` if installed, never blocks > 2s).
 std::vector<AndroidDeviceInfo> discoverAndroidDevices();
 
-// Open a pulled/local Android backup folder ("android:<folderDir>") as a
-// scannable & recoverable VirtualVolume.
+// Open an Android logical source as a scannable & recoverable VirtualVolume:
+// - "<folderDir>" (via "android:<folderDir>"): local pulled folder
+// - "mtp:<deviceId>" or "android-mtp:<deviceId>": read-only Windows WPD MTP device
 std::shared_ptr<VirtualVolume> assembleAndroidSourceVolume(
     const std::string& uriBody, std::string& errOut);
 

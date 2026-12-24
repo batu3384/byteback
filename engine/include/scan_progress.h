@@ -54,7 +54,44 @@ inline uint64_t mapWorkToBudget(uint64_t done, uint64_t estimatedTotal, uint64_t
     return mulDivU64(done, budget - 1, estimatedTotal);
 }
 
-// Process-wide: carve workers must not read a thread_local leftover "metadata".
+// Per-session scan phase state owned by each ScanCoordinator instance so
+// concurrent/overlapping scan sessions never overwrite each other's phase,
+// progress counters, or carve-init failure flag.
+struct ScanPhaseState {
+    std::atomic<const char*> scanPhase{"metadata"};
+    std::atomic<uint64_t> phaseCurrent{0};
+    std::atomic<uint64_t> phaseTotal{0};
+    std::atomic<bool> carveInitFailed{false};
+
+    void reset() {
+        scanPhase.store("metadata", std::memory_order_relaxed);
+        phaseCurrent.store(0, std::memory_order_relaxed);
+        phaseTotal.store(0, std::memory_order_relaxed);
+        carveInitFailed.store(false, std::memory_order_relaxed);
+    }
+};
+
+// Thread-local active ScanPhaseState bound by ScanCoordinator::scanWorker (and
+// propagated to its parallel carve workers). Null when free scan functions are
+// invoked directly, in which case updates mirror to legacy process globals.
+ScanPhaseState* activeScanPhaseState();
+void setActiveScanPhaseState(ScanPhaseState* state);
+
+struct ScopedScanPhaseState {
+    ScanPhaseState* prev = nullptr;
+
+    explicit ScopedScanPhaseState(ScanPhaseState* next)
+        : prev(activeScanPhaseState()) {
+        setActiveScanPhaseState(next);
+    }
+    ~ScopedScanPhaseState() { setActiveScanPhaseState(prev); }
+
+    ScopedScanPhaseState(const ScopedScanPhaseState&) = delete;
+    ScopedScanPhaseState& operator=(const ScopedScanPhaseState&) = delete;
+};
+
+// Legacy process-wide globals kept for direct free-function callers/tests.
+// ScanCoordinator sessions isolate all phase updates in their own ScanPhaseState.
 extern std::atomic<const char*> g_scanPhase;
 
 // Set when carve cannot load signatures; scanWorker maps it to status 3.
