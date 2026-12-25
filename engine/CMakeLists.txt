@@ -228,6 +228,7 @@ set(CORE_SOURCES
   src/recovery/media_repair.cpp
   src/recovery/preview_reader.cpp
   src/smart/smart_data.cpp
+  src/smart/trim_probe.cpp
   src/api/api_drives.cpp
   src/api/api_expert.cpp
   src/api/api_scan.cpp
@@ -414,6 +415,7 @@ if(BYTEBACK_BUILD_TESTS)
     tests/test_recovery_golden.cpp
     tests/bench_scan.cpp
     tests/test_ata_health.cpp
+    tests/test_trim_probe.cpp
     tests/test_crypto_fve.cpp
     tests/test_luks.cpp
     tests/test_veracrypt.cpp
@@ -438,8 +440,6 @@ if(BYTEBACK_BUILD_TESTS)
   if(WIN32)
     target_sources(byteback_tests PRIVATE
       tests/test_volume_mapper.cpp
-      tests/test_shredder.cpp
-      src/security/data_shredder.cpp
     )
     target_link_libraries(byteback_tests PRIVATE setupapi winhttp)
   endif()
@@ -452,7 +452,7 @@ if(BYTEBACK_BUILD_FUZZERS)
   if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR WIN32)
     message(FATAL_ERROR "BYTEBACK_BUILD_FUZZERS requires Clang on POSIX")
   endif()
-  foreach(fuzzer_target fuzz_fs_parsers fuzz_preview_containers)
+  foreach(fuzzer_target fuzz_fs_parsers fuzz_preview_containers fuzz_crypto_and_forensics)
     add_executable(${fuzzer_target} fuzz/${fuzzer_target}.cpp)
     target_link_libraries(${fuzzer_target} PRIVATE byteback-core)
     target_compile_options(${fuzzer_target} PRIVATE

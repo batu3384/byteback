@@ -8,6 +8,7 @@
 #include "imager/ewf_reader.h"
 #include "byteback_io.h"
 #include "byteback_smart.h"
+#include "forensic/audit_logger.h"
 #include "forensic/hex_templates.h"
 #include "forensic/nsrl_lookup.h"
 #include "forensic/sqlite_forensics.h"
@@ -27,9 +28,12 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -42,6 +46,9 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#include <winreg.h>
+#else
+#include <sys/stat.h>
 #endif
 
 using byteback::api::setError;
@@ -92,14 +99,20 @@ bool openSource(const char* caller, const char* sourceId, byteback::DiskReader& 
     return true;
 }
 
-void emitPartitions(const std::vector<byteback::PartitionInfo>& parts, bb_partition_cb cb, void* user) {
+void emitPartitions(const std::vector<byteback::PartitionInfo>& parts, uint32_t sectorSize,
+                    bb_partition_cb cb, void* user) {
+    // Public ABI contract (byteback_api.h): start_sector and size_sectors are
+    // always in 512-byte sectors so bb_list_partitions, bb_find_lost_partitions,
+    // bb_detect_encryption_at, and bb_scan_create_ex agree on both 512B and 4Kn drives.
+    const uint64_t scale =
+        (sectorSize >= 512u && (sectorSize % 512u) == 0u) ? (sectorSize / 512u) : 1u;
     int index = 0;
     for (const byteback::PartitionInfo& p : parts) {
         bb_partition_info info{};
         info.index = index++;
         copyText(info.type, sizeof(info.type), p.type);
-        info.start_sector = p.startSector;
-        info.size_sectors = p.sizeInSectors;
+        info.start_sector = (p.startSector <= UINT64_MAX / scale) ? (p.startSector * scale) : UINT64_MAX;
+        info.size_sectors = (p.sizeInSectors <= UINT64_MAX / scale) ? (p.sizeInSectors * scale) : UINT64_MAX;
         copyText(info.label, sizeof(info.label), p.label);
         info.is_active = p.isActive ? 1 : 0;
         cb(&info, user);
@@ -120,7 +133,7 @@ int bb_list_partitions(const char* source_id, bb_partition_cb cb, void* user) {
     if (!openSource("bb_list_partitions", source_id, reader)) return -1;
     byteback::PartitionScanner scanner(&reader);
     const std::vector<byteback::PartitionInfo> parts = scanner.parseTables();
-    emitPartitions(parts, cb, user);
+    emitPartitions(parts, reader.getSectorSize(), cb, user);
     return static_cast<int>(parts.size());
 }
 
@@ -143,7 +156,7 @@ int bb_find_lost_partitions(const char* source_id, uint32_t step_sectors, bb_con
         setError("bb_find_lost_partitions: stopped");
         return -2;
     }
-    emitPartitions(parts, cb, user);
+    emitPartitions(parts, reader.getSectorSize(), cb, user);
     return static_cast<int>(parts.size());
 }
 
@@ -696,7 +709,7 @@ int bb_drive_health(const char* source_id, bb_drive_health_info* out) {
 }
 
 namespace {
-std::mutex g_nsrlMutex;
+std::shared_mutex g_nsrlMutex;
 forensic::NsrlLookup g_nsrlLookup;
 } // namespace
 
@@ -772,7 +785,7 @@ int bb_set_efs_pfx(const char* pfx_path, const char* password) {
 
 int bb_set_nsrl_db(const char* nsrl_path, uint64_t* count_out) {
     if (count_out) *count_out = 0;
-    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    std::unique_lock<std::shared_mutex> lk(g_nsrlMutex);
     if (!nsrl_path || nsrl_path[0] == '\0') {
         g_nsrlLookup.clear();
         return 0;
@@ -790,21 +803,25 @@ int bb_nsrl_check_md5(const char* md5_hex) {
         setError("bb_nsrl_check_md5: empty md5");
         return -1;
     }
-    std::lock_guard<std::mutex> lk(g_nsrlMutex);
-    return g_nsrlLookup.contains(md5_hex) ? 1 : 0;
+    std::shared_lock<std::shared_mutex> lk(g_nsrlMutex);
+    return g_nsrlLookup.contains(md5_hex, std::strlen(md5_hex)) ? 1 : 0;
 }
 
 namespace byteback::api {
 
 bool hasNsrlLoaded() {
-    std::lock_guard<std::mutex> lk(g_nsrlMutex);
+    std::shared_lock<std::shared_mutex> lk(g_nsrlMutex);
     return g_nsrlLookup.size() > 0;
 }
 
+bool isNsrlKnownMd5(const char* md5Hex, size_t len) {
+    if (!md5Hex || len != 32u) return false;
+    std::shared_lock<std::shared_mutex> lk(g_nsrlMutex);
+    return g_nsrlLookup.contains(md5Hex, len);
+}
+
 bool isNsrlKnownMd5(const std::string& md5Hex) {
-    if (md5Hex.size() != 32) return false;
-    std::lock_guard<std::mutex> lk(g_nsrlMutex);
-    return g_nsrlLookup.contains(md5Hex);
+    return isNsrlKnownMd5(md5Hex.data(), md5Hex.size());
 }
 
 } // namespace byteback::api
@@ -910,23 +927,222 @@ enum class SysDiskVerdict { NotSystem, IsSystem, Indeterminate };
 
 SysDiskVerdict checkWindowsSystemDisk(int targetIdx) {
 #ifdef _WIN32
+    auto volumeHandleTargetsDisk = [](HANDLE vh, int diskIdx, bool& resolved) -> bool {
+        resolved = false;
+        std::vector<uint8_t> extBuf(sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT), 0);
+        DWORD br = 0;
+        for (;;) {
+            auto* vde = reinterpret_cast<VOLUME_DISK_EXTENTS*>(extBuf.data());
+            if (DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
+                                vde, static_cast<DWORD>(extBuf.size()), &br, nullptr) &&
+                vde->NumberOfDiskExtents > 0) {
+                resolved = true;
+                for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
+                    if (static_cast<int>(vde->Extents[i].DiskNumber) == diskIdx) return true;
+                }
+                return false;
+            }
+            if (GetLastError() != ERROR_MORE_DATA ||
+                extBuf.size() > sizeof(VOLUME_DISK_EXTENTS) + 256 * sizeof(DISK_EXTENT)) {
+                break;
+            }
+            extBuf.resize(extBuf.size() + 16 * sizeof(DISK_EXTENT), 0);
+        }
+        STORAGE_DEVICE_NUMBER sdn{};
+        if (DeviceIoControl(vh, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                            &sdn, sizeof(sdn), &br, nullptr)) {
+            resolved = true;
+            return static_cast<int>(sdn.DeviceNumber) == diskIdx;
+        }
+        return false;
+    };
+
+    auto devicePathTargetsDisk = [&](const std::wstring& devPath, int diskIdx, bool& resolved) -> bool {
+        resolved = false;
+        HANDLE vh = CreateFileW(devPath.c_str(), 0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+        if (vh == INVALID_HANDLE_VALUE) return false;
+        const bool hit = volumeHandleTargetsDisk(vh, diskIdx, resolved);
+        CloseHandle(vh);
+        return hit;
+    };
+
+    auto dirPathTargetsDisk = [&](const wchar_t* dirPath, int diskIdx, bool& resolved) -> bool {
+        resolved = false;
+        if (!dirPath || dirPath[0] == L'\0') return false;
+        wchar_t mountRoot[4096]{};
+        if (GetVolumePathNameW(dirPath, mountRoot, 4096)) {
+            wchar_t guidName[512]{};
+            if (GetVolumeNameForVolumeMountPointW(mountRoot, guidName, 512)) {
+                std::wstring dev(guidName);
+                if (!dev.empty() && dev.back() == L'\\') dev.pop_back();
+                if (devicePathTargetsDisk(dev, diskIdx, resolved) && resolved) return true;
+                if (resolved) return false;
+            }
+        }
+        if (dirPath[1] == L':') {
+            wchar_t volPath[8] = L"\\\\.\\A:";
+            volPath[4] = dirPath[0];
+            return devicePathTargetsDisk(volPath, diskIdx, resolved);
+        }
+        return false;
+    };
+
+    // 1) Primary Windows system directory (C:\Windows\System32) — MUST resolve, else fail closed.
     wchar_t sysDir[32768]{};
-    const UINT n = GetSystemDirectoryW(sysDir, 32768);
-    if (n < 2 || sysDir[1] != L':') return SysDiskVerdict::Indeterminate;
-    wchar_t volPath[8] = L"\\\\.\\A:";
-    volPath[4] = sysDir[0];
-    HANDLE vh = CreateFileW(volPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_EXISTING, 0, nullptr);
-    if (vh == INVALID_HANDLE_VALUE) return SysDiskVerdict::Indeterminate;
-    STORAGE_DEVICE_NUMBER sdn{};
-    DWORD br = 0;
-    const BOOL ok = DeviceIoControl(vh, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
-                                    &sdn, sizeof(sdn), &br, nullptr);
-    CloseHandle(vh);
-    if (!ok) return SysDiskVerdict::Indeterminate;
-    return (static_cast<int>(sdn.DeviceNumber) == targetIdx)
-        ? SysDiskVerdict::IsSystem
-        : SysDiskVerdict::NotSystem;
+    const UINT sysLen = GetSystemDirectoryW(sysDir, 32768);
+    if (sysLen < 2) return SysDiskVerdict::Indeterminate;
+    bool sysResolved = false;
+    if (dirPathTargetsDisk(sysDir, targetIdx, sysResolved)) return SysDiskVerdict::IsSystem;
+    if (!sysResolved) return SysDiskVerdict::Indeterminate;
+
+    // 2) Shared Windows directory (GetSystemWindowsDirectoryW) — protects multi-volume setups.
+    wchar_t winDir[32768]{};
+    if (GetSystemWindowsDirectoryW(winDir, 32768) >= 2) {
+        bool winResolved = false;
+        if (dirPathTargetsDisk(winDir, targetIdx, winResolved)) return SysDiskVerdict::IsSystem;
+    }
+
+    // 3) Active Boot / EFI System Partition via HKLM\SYSTEM\Setup\SystemPartition
+    //    (e.g. "\Device\HarddiskVolume1" on Disk 0 when C:\Windows lives on Disk 1).
+    {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            wchar_t sysPart[1024]{};
+            DWORD cb = sizeof(sysPart) - sizeof(wchar_t);
+            DWORD type = 0;
+            if (RegQueryValueExW(hKey, L"SystemPartition", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(sysPart), &cb) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && sysPart[0] != L'\0') {
+                std::wstring ntDev = L"\\\\?\\GLOBALROOT";
+                if (sysPart[0] != L'\\') ntDev += L'\\';
+                ntDev += sysPart;
+                bool bootResolved = false;
+                if (devicePathTargetsDisk(ntDev, targetIdx, bootResolved)) {
+                    RegCloseKey(hKey);
+                    return SysDiskVerdict::IsSystem;
+                }
+            }
+            RegCloseKey(hKey);
+        }
+    }
+
+    // 4) Symbolic link \\.\BootPartition (when present).
+    {
+        bool bootPartResolved = false;
+        if (devicePathTargetsDisk(L"\\\\.\\BootPartition", targetIdx, bootPartResolved)) {
+            return SysDiskVerdict::IsSystem;
+        }
+    }
+
+    // 5) Active pagefile volumes from Memory Management\ExistingPageFiles.
+    {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
+                          0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            DWORD type = 0;
+            DWORD cb = 0;
+            if (RegQueryValueExW(hKey, L"ExistingPageFiles", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+                type == REG_MULTI_SZ && cb > 0 && cb <= 65536) {
+                std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
+                if (RegQueryValueExW(hKey, L"ExistingPageFiles", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(buf.data()), &cb) == ERROR_SUCCESS) {
+                    const wchar_t* p = buf.data();
+                    while (*p != L'\0') {
+                        std::wstring entry(p);
+                        p += entry.size() + 1;
+                        // Entries are typically "\??\D:\pagefile.sys" or "D:\pagefile.sys".
+                        const size_t colon = entry.find(L':');
+                        if (colon >= 1 && colon < entry.size()) {
+                            const wchar_t driveLetter = entry[colon - 1];
+                            if ((driveLetter >= L'A' && driveLetter <= L'Z') ||
+                                (driveLetter >= L'a' && driveLetter <= L'z')) {
+                                wchar_t pfVol[8] = L"\\\\.\\A:";
+                                pfVol[4] = driveLetter;
+                                bool pfResolved = false;
+                                if (devicePathTargetsDisk(pfVol, targetIdx, pfResolved)) {
+                                    RegCloseKey(hKey);
+                                    return SysDiskVerdict::IsSystem;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RegCloseKey(hKey);
+        }
+    }
+
+    // 6) Inspect target disk partition layout via IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
+    //    refuse to overwrite any disk hosting a GPT EFI System Partition
+    //    (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) or an active MBR boot partition on fixed media.
+    {
+        wchar_t physPath[64]{};
+        std::swprintf(physPath, 64, L"\\\\.\\PhysicalDrive%d", targetIdx);
+        HANDLE dh = CreateFileW(physPath, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+        if (dh == INVALID_HANDLE_VALUE) {
+            dh = CreateFileW(physPath, 0,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+        }
+        if (dh != INVALID_HANDLE_VALUE) {
+            bool isFixedMedia = false;
+            {
+                DISK_GEOMETRY_EX geom{};
+                DWORD gbr = 0;
+                if (DeviceIoControl(dh, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0,
+                                    &geom, sizeof(geom), &gbr, nullptr)) {
+                    isFixedMedia = (geom.Geometry.MediaType == FixedMedia);
+                }
+            }
+            std::vector<uint8_t> layoutBuf(sizeof(DRIVE_LAYOUT_INFORMATION_EX) + 128 * sizeof(PARTITION_INFORMATION_EX), 0);
+            DWORD lbr = 0;
+            bool gotLayout = false;
+            for (;;) {
+                if (DeviceIoControl(dh, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr, 0,
+                                    layoutBuf.data(), static_cast<DWORD>(layoutBuf.size()), &lbr, nullptr)) {
+                    gotLayout = true;
+                    break;
+                }
+                const DWORD err = GetLastError();
+                if ((err != ERROR_INSUFFICIENT_BUFFER && err != ERROR_MORE_DATA) ||
+                    layoutBuf.size() > 1024u * 1024u) {
+                    break;
+                }
+                layoutBuf.resize(layoutBuf.size() * 2u, 0);
+            }
+            CloseHandle(dh);
+            if (gotLayout && lbr >= sizeof(DRIVE_LAYOUT_INFORMATION_EX)) {
+                const auto* layout = reinterpret_cast<const DRIVE_LAYOUT_INFORMATION_EX*>(layoutBuf.data());
+                // UEFI Spec Table 5-7: EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+                static constexpr GUID kEfiSystemGuid = {
+                    0xc12a7328u, 0xf81fu, 0x11d2u,
+                    { 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b }
+                };
+                for (DWORD i = 0; i < layout->PartitionCount; ++i) {
+                    const PARTITION_INFORMATION_EX& pe = layout->PartitionEntry[i];
+                    if (pe.PartitionLength.QuadPart <= 0) continue;
+                    if (layout->PartitionStyle == PARTITION_STYLE_GPT &&
+                        pe.PartitionStyle == PARTITION_STYLE_GPT) {
+                        if (std::memcmp(&pe.Gpt.PartitionType, &kEfiSystemGuid, sizeof(GUID)) == 0) {
+                            return SysDiskVerdict::IsSystem;
+                        }
+                    } else if (layout->PartitionStyle == PARTITION_STYLE_MBR &&
+                               pe.PartitionStyle == PARTITION_STYLE_MBR && isFixedMedia) {
+                        if (pe.Mbr.BootIndicator && pe.Mbr.RecognizedPartition) {
+                            return SysDiskVerdict::IsSystem;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return SysDiskVerdict::NotSystem;
 #else
     (void)targetIdx;
     return SysDiskVerdict::Indeterminate;
@@ -978,8 +1194,27 @@ struct RepairPartSpec {
     std::string label;
 };
 
-bool parseRepairPlanCandidates(const std::string& json, std::vector<RepairPartSpec>& out) {
+bool parseRepairPlanCandidates(const std::string& json, std::vector<RepairPartSpec>& out,
+                               uint32_t* planSectorSizeOut = nullptr) {
     out.clear();
+    if (planSectorSizeOut) {
+        *planSectorSizeOut = 0u;
+        const size_t ssKey = json.find("\"sectorSize\"");
+        if (ssKey != std::string::npos) {
+            size_t p = json.find(':', ssKey + 12u);
+            if (p != std::string::npos) {
+                ++p;
+                while (p < json.size() && (json[p] == ' ' || json[p] == '\t')) ++p;
+                uint32_t val = 0;
+                const char* start = json.c_str() + p;
+                const char* end = json.c_str() + json.size();
+                auto [ptr, ec] = std::from_chars(start, end, val);
+                if (ec == std::errc{} && (val == 512u || val == 4096u)) {
+                    *planSectorSizeOut = val;
+                }
+            }
+        }
+    }
     const size_t arrKey = json.find("\"candidates\"");
     if (arrKey == std::string::npos) return false;
     const size_t arrStart = json.find('[', arrKey);
@@ -1065,7 +1300,9 @@ bool writeRawSectorsAtOffset(const std::string& sourceId, bool isPhysicalDrive, 
         return true;
     }
 #ifdef _WIN32
-    // Lock/dismount volumes on target physical disk before writing raw sectors.
+    // Lock/dismount every mounted volume on the target physical disk BEFORE
+    // writing raw sectors. Fails closed if any volume on physIdx cannot be
+    // opened, locked, or dismounted.
     std::vector<HANDLE> locked;
     auto unlockAll = [&]() {
         for (HANDLE h : locked) {
@@ -1081,30 +1318,74 @@ bool writeRawSectorsAtOffset(const std::string& sourceId, bool isPhysicalDrive, 
         do {
             size_t n = wcslen(volName);
             if (n > 0 && volName[n - 1] == L'\\') volName[n - 1] = L'\0';
+            HANDLE qh = CreateFileW(volName, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+            if (qh == INVALID_HANDLE_VALUE) continue;
+            bool onTarget = false;
+            std::vector<uint8_t> extBuf(sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT), 0);
+            DWORD br = 0;
+            for (;;) {
+                auto* vde = reinterpret_cast<VOLUME_DISK_EXTENTS*>(extBuf.data());
+                if (DeviceIoControl(qh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
+                                    vde, static_cast<DWORD>(extBuf.size()), &br, nullptr)) {
+                    for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
+                        if (static_cast<int>(vde->Extents[i].DiskNumber) == physIdx) {
+                            onTarget = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (GetLastError() != ERROR_MORE_DATA ||
+                    extBuf.size() > sizeof(VOLUME_DISK_EXTENTS) + 256 * sizeof(DISK_EXTENT)) {
+                    break;
+                }
+                extBuf.resize(extBuf.size() + 16 * sizeof(DISK_EXTENT), 0);
+            }
+            CloseHandle(qh);
+            if (!onTarget) continue;
+
             HANDLE vh = CreateFileW(volName, GENERIC_READ | GENERIC_WRITE,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                     OPEN_EXISTING, 0, nullptr);
-            if (vh == INVALID_HANDLE_VALUE) continue;
-            uint8_t extBuf[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]{};
-            DWORD br = 0;
-            bool onTarget = false;
-            if (DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
-                                extBuf, sizeof(extBuf), &br, nullptr)) {
-                const auto* vde = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(extBuf);
-                for (DWORD i = 0; i < vde->NumberOfDiskExtents; ++i) {
-                    if (static_cast<int>(vde->Extents[i].DiskNumber) == physIdx) {
-                        onTarget = true;
-                        break;
-                    }
-                }
+            if (vh == INVALID_HANDLE_VALUE) {
+                FindVolumeClose(findH);
+                unlockAll();
+                errOut = "cannot open mounted volume on target physical drive for locking (close open handles or run as administrator)";
+                return false;
             }
-            if (onTarget) {
+            bool lockOk = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
                 DWORD dummy = 0;
-                DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
-                DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
-                locked.push_back(vh);
-            } else {
+                if (DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                    lockOk = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            if (!lockOk) {
                 CloseHandle(vh);
+                FindVolumeClose(findH);
+                unlockAll();
+                errOut = "cannot lock mounted volume on target physical drive (volume is busy; close programs using the disk)";
+                return false;
+            }
+            locked.push_back(vh);
+            bool dismountOk = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                DWORD dummy = 0;
+                if (DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                    dismountOk = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            if (!dismountOk) {
+                FindVolumeClose(findH);
+                unlockAll();
+                errOut = "cannot dismount mounted volume on target physical drive";
+                return false;
             }
         } while (FindNextVolumeW(findH, volName, MAX_PATH));
         FindVolumeClose(findH);
@@ -1199,8 +1480,217 @@ bool resolveWritableRepairTarget(const char* fnName, const char* source_id,
         setError(std::string(fnName) + ": container image format is read-only; repair requires a raw image or physical drive");
         return false;
     }
+#ifndef _WIN32
+    {
+        // stat() resolves all symlinks: reject /tmp/disk.raw -> /dev/sda (block/char devices)
+        // and any non-regular file target on POSIX.
+        struct stat st{};
+        if (::stat(target.imagePath.c_str(), &st) != 0) {
+            setError(std::string(fnName) + ": cannot inspect target image file");
+            return false;
+        }
+        if (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) {
+            setError(std::string(fnName) + ": refusing raw write to POSIX block or character device");
+            return false;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            setError(std::string(fnName) + ": target must be a regular raw image file");
+            return false;
+        }
+    }
+#endif
     imagePath = target.imagePath;
     return true;
+}
+
+bool validateUndoBackupPath(const char* fnName, bool isPhysical, int physIdx,
+                            const std::string& imagePath, const char* undo_backup_path,
+                            std::string& canonicalUndoOut) {
+    canonicalUndoOut.clear();
+    namespace fs = std::filesystem;
+    const fs::path undoP = byteback::utf8Path(undo_backup_path);
+    const fs::path fname = undoP.filename();
+    if (!undoP.has_filename() || fname.empty() || fname == "." || fname == "..") {
+        setError(std::string(fnName) + ": undo_backup_path must name a file");
+        return false;
+    }
+    const std::string undoFolder = byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(undoP.parent_path()));
+    if (undoFolder.empty()) {
+        setError(std::string(fnName) + ": undo backup directory does not exist");
+        return false;
+    }
+    const std::string canonicalUndo = byteback::pathToUtf8(byteback::utf8Path(undoFolder) / fname);
+    if (const char* v = byteback::api::destPolicyViolation(canonicalUndo)) {
+        setError(std::string(fnName) + ": undo path rejected: " + v);
+        return false;
+    }
+    if (const char* v = byteback::api::destPolicyViolation(undoFolder)) {
+        setError(std::string(fnName) + ": undo path rejected: " + v);
+        return false;
+    }
+    if (isPhysical &&
+        byteback::api::destEvidenceVerdict(canonicalUndo, physIdx) != byteback::api::DestEvidenceVerdict::clean) {
+        setError(std::string(fnName) + ": undo backup must reside on a different disk");
+        return false;
+    }
+
+    const fs::path undoFs = byteback::utf8Path(canonicalUndo);
+    // Guard 1: undo_backup_path must NEVER alias source_id (prevents truncating evidence image to 0 bytes).
+    if (!isPhysical && !imagePath.empty()) {
+        const fs::path srcFs = byteback::utf8Path(imagePath);
+        std::error_code eqEc;
+        bool sameFile = false;
+        if (fs::exists(undoFs, eqEc) && !eqEc && fs::exists(srcFs, eqEc) && !eqEc) {
+            eqEc.clear();
+            sameFile = fs::equivalent(undoFs, srcFs, eqEc) && !eqEc;
+        }
+        if (!sameFile) {
+            auto normCompare = [](std::string s) {
+#ifdef _WIN32
+                if (s.size() >= 4 && s.compare(0, 4, "\\\\?\\") == 0) s = s.substr(4);
+                for (char& c : s) {
+                    if (c == '/') c = '\\';
+                    c = byteback::api::asciiLower(c);
+                }
+#endif
+                return s;
+            };
+            std::error_code c1Ec, c2Ec;
+            const std::string cUndo = normCompare(byteback::pathToUtf8(fs::weakly_canonical(undoFs, c1Ec)));
+            const std::string cSrc = normCompare(byteback::pathToUtf8(fs::weakly_canonical(srcFs, c2Ec)));
+            if (!c1Ec && !c2Ec && !cUndo.empty() && cUndo == cSrc) {
+                sameFile = true;
+            }
+        }
+        if (sameFile) {
+            setError(std::string(fnName) + ": undo_backup_path cannot be the same file as source_id");
+            return false;
+        }
+    }
+
+    // Guard 2: refuse to overwrite an existing undo backup (or dangling symlink)
+    // so a second patch can never clobber the original sector backup.
+    {
+        std::error_code stEc;
+        const fs::file_status st = fs::symlink_status(undoFs, stEc);
+        std::error_code exEc;
+        if (fs::exists(st) || st.type() == fs::file_type::symlink || (fs::exists(undoFs, exEc) && !exEc)) {
+            setError(std::string(fnName) + ": undo_backup_path already exists; refusing to overwrite existing backup");
+            return false;
+        }
+    }
+
+    canonicalUndoOut = canonicalUndo;
+    return true;
+}
+
+void recordWriteAuditBestEffort(const std::string& undoBackupPath, const std::string& eventMsg) {
+    try {
+        forensic::AuditLogger logger;
+        logger.Initialize(undoBackupPath + ".audit.log");
+        logger.LogEvent(eventMsg);
+        logger.FlushPending();
+        logger.Shutdown();
+    } catch (...) {
+        // Best-effort forensic audit append must never abort a committed write.
+    }
+}
+
+void selectGptTypeGuid(const std::string& fsName, uint8_t outGuid[16]) {
+    std::string lo;
+    lo.reserve(fsName.size());
+    for (char c : fsName) lo.push_back(byteback::api::asciiLower(c));
+
+    // UEFI Spec Table 5-7: EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
+    static constexpr uint8_t kEfiSystemGuid[16] = {
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+    };
+    // Apple APFS Container (7C3457EF-0000-11AA-AA11-00306543ECAC)
+    static constexpr uint8_t kApfsGuid[16] = {
+        0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11,
+        0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+    };
+    // Apple HFS+ (48465300-0000-11AA-AA11-00306543ECAC)
+    static constexpr uint8_t kHfsPlusGuid[16] = {
+        0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11,
+        0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+    };
+    // Linux Filesystem Data (0FC63DAF-8483-4772-8E79-3D69D8477DE4)
+    static constexpr uint8_t kLinuxFsGuid[16] = {
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+        0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+    };
+    // Microsoft Basic Data (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7)
+    static constexpr uint8_t kMsBasicDataGuid[16] = {
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
+        0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
+    };
+
+    if (lo.find("efi") != std::string::npos || lo == "esp") {
+        std::memcpy(outGuid, kEfiSystemGuid, 16);
+    } else if (lo.find("apfs") != std::string::npos) {
+        std::memcpy(outGuid, kApfsGuid, 16);
+    } else if (lo.find("hfs") != std::string::npos) {
+        std::memcpy(outGuid, kHfsPlusGuid, 16);
+    } else if (lo.find("ext") != std::string::npos || lo.find("xfs") != std::string::npos ||
+               lo.find("btrfs") != std::string::npos || lo.find("f2fs") != std::string::npos ||
+               lo.find("zfs") != std::string::npos || lo.find("linux") != std::string::npos) {
+        std::memcpy(outGuid, kLinuxFsGuid, 16);
+    } else {
+        std::memcpy(outGuid, kMsBasicDataGuid, 16);
+    }
+}
+
+void writeGptPartitionNameUtf16Le(uint8_t* dst72, const std::string& utf8) {
+    std::memset(dst72, 0, 72);
+    size_t i = 0;
+    size_t units = 0;
+    constexpr size_t kMaxUnits = 35u; // leaves trailing UTF-16 NUL terminator inside 36-unit field
+    while (i < utf8.size() && units < kMaxUnits) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0xFFFDu;
+        size_t adv = 1u;
+        if (b0 < 0x80u) {
+            cp = b0;
+            adv = 1u;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < utf8.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1u]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+                if (v >= 0x80u) { cp = v; adv = 2u; }
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < utf8.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1u]);
+            const unsigned char b2 = static_cast<unsigned char>(utf8[i + 2u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+                if (v >= 0x800u && (v < 0xD800u || v > 0xDFFFu)) { cp = v; adv = 3u; }
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < utf8.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1u]);
+            const unsigned char b2 = static_cast<unsigned char>(utf8[i + 2u]);
+            const unsigned char b3 = static_cast<unsigned char>(utf8[i + 3u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                const uint32_t v = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                                   ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+                if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; adv = 4u; }
+            }
+        }
+        i += adv;
+        if (cp <= 0xFFFFu) {
+            putLe16(dst72 + units * 2u, static_cast<uint16_t>(cp));
+            ++units;
+        } else {
+            if (units + 2u > kMaxUnits) break;
+            const uint32_t adj = cp - 0x10000u;
+            const uint16_t hi = static_cast<uint16_t>(0xD800u + (adj >> 10));
+            const uint16_t lo = static_cast<uint16_t>(0xDC00u + (adj & 0x3FFu));
+            putLe16(dst72 + units * 2u, hi);
+            putLe16(dst72 + (units + 1u) * 2u, lo);
+            units += 2u;
+        }
+    }
 }
 
 } // namespace
@@ -1220,50 +1710,62 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
         return -1;
     }
 
-    namespace fs = std::filesystem;
-    const fs::path undoP = byteback::utf8Path(undo_backup_path);
-    if (!undoP.has_filename()) {
-        setError("bb_apply_partition_table_repair: undo_backup_path must name a file");
-        return -1;
-    }
-    const std::string undoFolder = byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(undoP.parent_path()));
-    if (undoFolder.empty()) {
-        setError("bb_apply_partition_table_repair: undo backup directory does not exist");
-        return -1;
-    }
-    const std::string canonicalUndo = byteback::pathToUtf8(byteback::utf8Path(undoFolder) / undoP.filename());
-    if (const char* v = byteback::api::destPolicyViolation(canonicalUndo)) {
-        setError(std::string("bb_apply_partition_table_repair: undo path rejected: ") + v);
-        return -1;
-    }
-    if (isPhysical && byteback::api::destEvidenceVerdict(canonicalUndo, physIdx) != byteback::api::DestEvidenceVerdict::clean) {
-        setError("bb_apply_partition_table_repair: undo backup must reside on a different disk");
+    std::string canonicalUndo;
+    if (!validateUndoBackupPath("bb_apply_partition_table_repair", isPhysical, physIdx,
+                                imagePath, undo_backup_path, canonicalUndo)) {
         return -1;
     }
 
     std::vector<RepairPartSpec> candidates;
-    if (!parseRepairPlanCandidates(plan_json, candidates) || candidates.empty()) {
+    uint32_t planSectorSize = 0u;
+    if (!parseRepairPlanCandidates(plan_json, candidates, &planSectorSize) || candidates.empty()) {
         setError("bb_apply_partition_table_repair: plan_json contains no valid repair candidates");
         return -1;
     }
 
     byteback::DiskReader reader;
     if (!openSource("bb_apply_partition_table_repair", source_id, reader)) return -1;
-    const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
+    const uint32_t readerSs = reader.getSectorSize() ? reader.getSectorSize() : 512u;
     const uint64_t diskBytes = reader.getDiskSize();
+    uint32_t ss = readerSs;
+    // Raw 4Kn disk images attach with default 512B sectorSize; honor explicit 4Kn
+    // plan sectorSize or an existing 4Kn GPT signature at offset 4096 when not at 512.
+    if (!isPhysical && ss == 512u && (diskBytes % 4096u) == 0u && diskBytes >= 12u * 4096u) {
+        if (planSectorSize == 4096u) {
+            ss = 4096u;
+        } else if (planSectorSize == 0u) {
+            uint8_t sig512[8]{}, sig4k[8]{};
+            const auto r512 = reader.readBytes(512u, 8u, sig512);
+            const auto r4k = reader.readBytes(4096u, 8u, sig4k);
+            if (r512.success && r4k.success &&
+                std::memcmp(sig512, "EFI PART", 8) != 0 &&
+                std::memcmp(sig4k, "EFI PART", 8) == 0) {
+                ss = 4096u;
+            }
+        }
+    }
+
     const uint64_t totalSectors = diskBytes / ss;
-    if (totalSectors < 68) {
+    const uint64_t entrySectors = (128u * 128u + ss - 1u) / ss; // 32 for 512B, 4 for 4Kn
+    const uint64_t primarySectors = 2u + entrySectors;          // 34 for 512B, 6 for 4Kn
+    const uint64_t firstUsableLba = 2u + entrySectors;          // 34 for 512B, 6 for 4Kn
+    if (totalSectors < 4u + 2u * entrySectors) {
         setError("bb_apply_partition_table_repair: target disk too small for partition table");
         return -1;
     }
+    const uint64_t lastUsableLba = totalSectors - 2u - entrySectors;     // total-34 (512B), total-6 (4Kn)
+    const uint64_t backupEntriesLba = totalSectors - 1u - entrySectors;  // total-33 (512B), total-5 (4Kn)
+    const uint64_t backupHdrLba = totalSectors - 1u;
 
     // Merge existing live partitions + selected repair candidates, preventing duplicates or overlaps.
     std::vector<RepairPartSpec> merged;
-    byteback::PartitionScanner ps(&reader);
-    for (const auto& lp : ps.parseTables()) {
-        if (lp.startSector > 0 && lp.sizeInSectors > 0 &&
-            lp.startSector <= totalSectors && lp.sizeInSectors <= totalSectors - lp.startSector) {
-            merged.push_back({lp.startSector, lp.sizeInSectors, lp.type, lp.label});
+    if (readerSs == ss) {
+        byteback::PartitionScanner ps(&reader);
+        for (const auto& lp : ps.parseTables()) {
+            if (lp.startSector > 0 && lp.sizeInSectors > 0 &&
+                lp.startSector <= totalSectors && lp.sizeInSectors <= totalSectors - lp.startSector) {
+                merged.push_back({lp.startSector, lp.sizeInSectors, lp.type, lp.label});
+            }
         }
     }
     for (const auto& cand : candidates) {
@@ -1288,24 +1790,65 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
         return a.startSector < b.startSector;
     });
 
-    // Read original first 34 sectors (MBR + Primary GPT Header + 128 GPT entries) for undo backup.
-    const size_t backupSectors = 34;
-    const size_t backupBytes = backupSectors * static_cast<size_t>(ss);
-    std::vector<uint8_t> origSectors(backupBytes, 0);
-    const auto rr = reader.readBytes(0, static_cast<uint32_t>(backupBytes), origSectors.data());
-    if (!rr.success || rr.bytesRead < ss) {
+    // Read ONLY the actual MBR + Primary GPT sectors (34 sectors on 512B, 6 sectors on 4Kn).
+    const size_t primaryBytes = static_cast<size_t>(primarySectors) * static_cast<size_t>(ss);
+    std::vector<uint8_t> origSectors(primaryBytes, 0);
+    const auto rr = reader.readBytes(0, static_cast<uint32_t>(primaryBytes), origSectors.data());
+    if (!rr.success || rr.bytesRead < primaryBytes) {
         setError("bb_apply_partition_table_repair: failed reading original partition table sectors");
         return -1;
+    }
+
+    // Decide GPT vs MBR: use GPT for 4Kn disks, disks already carrying "EFI PART" at LBA 1,
+    // >4 partitions, or any partition requiring 64-bit LBA (> 2 TiB at 512B).
+    bool useGpt = (ss == 4096u) ||
+                  (std::memcmp(origSectors.data() + ss, "EFI PART", 8) == 0) ||
+                  (merged.size() > 4u);
+    for (const auto& p : merged) {
+        if (p.startSector > 0xFFFFFFFFull || p.sizeSectors > 0xFFFFFFFFull ||
+            p.startSector + p.sizeSectors > 0xFFFFFFFFull) {
+            useGpt = true;
+            break;
+        }
+    }
+    if (useGpt && merged.size() > 128u) {
+        setError("bb_apply_partition_table_repair: more than 128 partitions cannot fit in standard GPT");
+        return -1;
+    }
+    if (useGpt) {
+        for (const auto& p : merged) {
+            const uint64_t endLba = p.startSector + p.sizeSectors - 1u;
+            if (p.startSector < firstUsableLba || endLba > lastUsableLba) {
+                setError("bb_apply_partition_table_repair: partition range overlaps primary or backup GPT metadata area");
+                return -1;
+            }
+        }
+    }
+
+    // When writing GPT, also read original Backup GPT tail sectors (entries + header)
+    // so BBPTUNDO v2 can restore BOTH head and tail bit-for-bit.
+    const uint64_t tailByteOffset = backupEntriesLba * static_cast<uint64_t>(ss);
+    const size_t tailBytes = static_cast<size_t>(entrySectors + 1u) * static_cast<size_t>(ss);
+    std::vector<uint8_t> origTail;
+    if (useGpt) {
+        origTail.resize(tailBytes, 0);
+        const auto rt = reader.readBytes(tailByteOffset, static_cast<uint32_t>(tailBytes), origTail.data());
+        if (!rt.success || rt.bytesRead < tailBytes) {
+            setError("bb_apply_partition_table_repair: failed reading original backup GPT sectors");
+            return -1;
+        }
     }
     reader.closeDrive();
 
     // Write verified "BBPTUNDO" undo backup BEFORE mutating target.
+    // Version 1 (MBR): 32B header + primary sectors.
+    // Version 2 (GPT): 32B header + primary sectors + 16B tail descriptor + backup GPT tail sectors.
     {
         uint8_t hdr[32]{};
         std::memcpy(hdr, "BBPTUNDO", 8);
-        putLe32(hdr + 8, 1u);
+        putLe32(hdr + 8, useGpt ? 2u : 1u);
         putLe32(hdr + 12, ss);
-        putLe32(hdr + 16, static_cast<uint32_t>(backupBytes));
+        putLe32(hdr + 16, static_cast<uint32_t>(primaryBytes));
         putLe32(hdr + 20, ieeeCrc32(origSectors.data(), origSectors.size()));
         putLe64(hdr + 24, diskBytes);
         std::ofstream uf(byteback::utf8Path(canonicalUndo), std::ios::binary | std::ios::out | std::ios::trunc);
@@ -1315,6 +1858,14 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
         }
         uf.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
         uf.write(reinterpret_cast<const char*>(origSectors.data()), static_cast<std::streamsize>(origSectors.size()));
+        if (useGpt) {
+            uint8_t tailHdr[16]{};
+            putLe64(tailHdr + 0, tailByteOffset);
+            putLe32(tailHdr + 8, static_cast<uint32_t>(origTail.size()));
+            putLe32(tailHdr + 12, ieeeCrc32(origTail.data(), origTail.size()));
+            uf.write(reinterpret_cast<const char*>(tailHdr), sizeof(tailHdr));
+            uf.write(reinterpret_cast<const char*>(origTail.data()), static_cast<std::streamsize>(origTail.size()));
+        }
         uf.flush();
         if (!uf.good()) {
             setError("bb_apply_partition_table_repair: failed writing undo backup file");
@@ -1322,21 +1873,8 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
         }
     }
 
-    // Decide GPT vs MBR: use GPT if disk already had GPT ("EFI PART" at LBA 1), >4 partitions, or >=2 TiB LBA.
-    bool useGpt = (std::memcmp(origSectors.data() + ss, "EFI PART", 8) == 0) || (merged.size() > 4);
-    for (const auto& p : merged) {
-        if (p.startSector > 0xFFFFFFFFull || p.sizeSectors > 0xFFFFFFFFull ||
-            p.startSector + p.sizeSectors > 0xFFFFFFFFull) {
-            useGpt = true;
-            break;
-        }
-    }
-    if (useGpt && merged.size() > 128) {
-        setError("bb_apply_partition_table_repair: more than 128 partitions cannot fit in standard GPT");
-        return -1;
-    }
-
     std::vector<uint8_t> newSectors = origSectors;
+    std::vector<uint8_t> backupTail;
     if (!useGpt) {
         // Preserve boot code [0..445], write up to 4 MBR entries at 446..509, signature 0x55 0xAA.
         std::memset(newSectors.data() + 446, 0, 64);
@@ -1360,46 +1898,34 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
         pmbr[4] = 0xEEu;
         pmbr[5] = 0xFFu; pmbr[6] = 0xFFu; pmbr[7] = 0xFFu;
         putLe32(pmbr + 8, 1u);
-        putLe32(pmbr + 12, static_cast<uint32_t>(std::min<uint64_t>(totalSectors - 1, 0xFFFFFFFFull)));
+        putLe32(pmbr + 12, static_cast<uint32_t>(std::min<uint64_t>(totalSectors - 1u, 0xFFFFFFFFull)));
         newSectors[510] = 0x55u;
         newSectors[511] = 0xAAu;
 
-        // 128 GPT entries starting at LBA 2 (16,384 bytes)
-        const size_t entriesOff = 2 * static_cast<size_t>(ss);
+        // 128 GPT entries starting at LBA 2 (16,384 bytes = entrySectors * ss)
+        const size_t entriesOff = 2u * static_cast<size_t>(ss);
         const size_t entriesBytes = 128u * 128u;
-        if (entriesOff + entriesBytes > newSectors.size()) newSectors.resize(entriesOff + entriesBytes, 0);
-        std::memset(newSectors.data() + entriesOff, 0, entriesBytes);
-
-        // Microsoft Basic Data GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (mixed-endian on disk)
-        static constexpr uint8_t kMsBasicDataGuid[16] = {
-            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
-            0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
-        };
-        // Linux Filesystem Data GUID: 0FC63DAF-8483-4772-8E79-3D69D8477DE4
-        static constexpr uint8_t kLinuxFsGuid[16] = {
-            0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
-            0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
-        };
+        const size_t entriesAreaBytes = static_cast<size_t>(entrySectors) * static_cast<size_t>(ss);
+        if (entriesOff + entriesAreaBytes > newSectors.size()) {
+            newSectors.resize(entriesOff + entriesAreaBytes, 0);
+        }
+        std::memset(newSectors.data() + entriesOff, 0, entriesAreaBytes);
 
         for (size_t i = 0; i < merged.size(); ++i) {
             uint8_t* ent = newSectors.data() + entriesOff + i * 128u;
-            const bool isLinux = (mbrTypeForFs(merged[i].fs) == 0x83u);
-            std::memcpy(ent, isLinux ? kLinuxFsGuid : kMsBasicDataGuid, 16);
+            selectGptTypeGuid(merged[i].fs, ent);
             // Deterministic unique partition GUID derived from start/size/index
             putLe64(ent + 16, merged[i].startSector ^ 0x4242505452455031ull);
-            putLe64(ent + 24, merged[i].sizeSectors ^ (static_cast<uint64_t>(i + 1) * 0x9E3779B97F4A7C15ull));
+            putLe64(ent + 24, merged[i].sizeSectors ^ (static_cast<uint64_t>(i + 1u) * 0x9E3779B97F4A7C15ull));
             putLe64(ent + 32, merged[i].startSector);
-            putLe64(ent + 40, merged[i].startSector + merged[i].sizeSectors - 1);
+            putLe64(ent + 40, merged[i].startSector + merged[i].sizeSectors - 1u);
             putLe64(ent + 48, 0ull);
             const std::string name = merged[i].label.empty() ? merged[i].fs : merged[i].label;
-            const size_t nChars = std::min<size_t>(name.size(), 35);
-            for (size_t c = 0; c < nChars; ++c) {
-                putLe16(ent + 56 + c * 2, static_cast<uint8_t>(name[c]));
-            }
+            writeGptPartitionNameUtf16Le(ent + 56, name);
         }
 
-        // Primary GPT header at LBA 1
-        uint8_t* hdr = newSectors.data() + ss;
+        const uint32_t entriesCrc = ieeeCrc32(newSectors.data() + entriesOff, entriesBytes);
+
         uint8_t savedDiskGuid[16]{};
         const bool hadGpt = (std::memcmp(origSectors.data() + ss, "EFI PART", 8) == 0);
         if (hadGpt) {
@@ -1408,30 +1934,74 @@ int bb_apply_partition_table_repair(const char* source_id, const char* plan_json
             putLe64(savedDiskGuid, diskBytes ^ 0x425954454241434Bull);
             putLe64(savedDiskGuid + 8, totalSectors ^ 0x5041525452455031ull);
         }
+
+        // Primary GPT header at LBA 1
+        uint8_t* hdr = newSectors.data() + ss;
         std::memset(hdr, 0, ss);
         std::memcpy(hdr, "EFI PART", 8);
-        putLe32(hdr + 8, 0x00010000u);  // Revision 1.0
-        putLe32(hdr + 12, 92u);         // HeaderSize
-        putLe32(hdr + 16, 0u);          // HeaderCRC32 placeholder
-        putLe64(hdr + 24, 1ull);        // MyLBA
-        putLe64(hdr + 32, totalSectors - 1); // AlternateLBA
-        putLe64(hdr + 40, 34ull);       // FirstUsableLBA
-        putLe64(hdr + 48, totalSectors - 34); // LastUsableLBA
+        putLe32(hdr + 8, 0x00010000u);       // Revision 1.0
+        putLe32(hdr + 12, 92u);              // HeaderSize
+        putLe32(hdr + 16, 0u);               // HeaderCRC32 placeholder
+        putLe64(hdr + 24, 1ull);             // MyLBA
+        putLe64(hdr + 32, backupHdrLba);     // AlternateLBA
+        putLe64(hdr + 40, firstUsableLba);   // FirstUsableLBA
+        putLe64(hdr + 48, lastUsableLba);    // LastUsableLBA
         std::memcpy(hdr + 56, savedDiskGuid, 16);
-        putLe64(hdr + 72, 2ull);        // PartitionEntryLBA
-        putLe32(hdr + 80, 128u);        // NumberOfPartitionEntries
-        putLe32(hdr + 84, 128u);        // SizeOfPartitionEntry
-        putLe32(hdr + 88, ieeeCrc32(newSectors.data() + entriesOff, entriesBytes));
-        putLe32(hdr + 16, ieeeCrc32(hdr, 92));
+        putLe64(hdr + 72, 2ull);             // PartitionEntryLBA
+        putLe32(hdr + 80, 128u);             // NumberOfPartitionEntries
+        putLe32(hdr + 84, 128u);             // SizeOfPartitionEntry
+        putLe32(hdr + 88, entriesCrc);
+        putLe32(hdr + 16, ieeeCrc32(hdr, 92u));
+
+        // Backup/Secondary GPT: Backup Entry Array at [totalSectors - 1 - entrySectors .. totalSectors - 2]
+        // followed by Backup GPT Header at LBA [totalSectors - 1].
+        backupTail.assign(tailBytes, 0);
+        std::memcpy(backupTail.data(), newSectors.data() + entriesOff, entriesAreaBytes);
+        uint8_t* bHdr = backupTail.data() + entriesAreaBytes;
+        std::memset(bHdr, 0, ss);
+        std::memcpy(bHdr, "EFI PART", 8);
+        putLe32(bHdr + 8, 0x00010000u);      // Revision 1.0
+        putLe32(bHdr + 12, 92u);             // HeaderSize
+        putLe32(bHdr + 16, 0u);              // HeaderCRC32 placeholder
+        putLe64(bHdr + 24, backupHdrLba);    // MyLBA = totalSectors - 1
+        putLe64(bHdr + 32, 1ull);            // AlternateLBA = 1
+        putLe64(bHdr + 40, firstUsableLba);  // FirstUsableLBA
+        putLe64(bHdr + 48, lastUsableLba);   // LastUsableLBA
+        std::memcpy(bHdr + 56, savedDiskGuid, 16);
+        putLe64(bHdr + 72, backupEntriesLba);// PartitionEntryLBA = totalSectors - 1 - entrySectors
+        putLe32(bHdr + 80, 128u);            // NumberOfPartitionEntries
+        putLe32(bHdr + 84, 128u);            // SizeOfPartitionEntry
+        putLe32(bHdr + 88, entriesCrc);
+        putLe32(bHdr + 16, ieeeCrc32(bHdr, 92u));
     }
 
-    const size_t writeLen = useGpt ? newSectors.size() : static_cast<size_t>(ss);
+    const size_t writeLen = useGpt ? primaryBytes : static_cast<size_t>(ss);
     std::string writeErr;
     if (!writeRawSectorsAtZero(source_id, isPhysical, physIdx, imagePath,
                                newSectors.data(), writeLen, writeErr)) {
         setError("bb_apply_partition_table_repair: " + writeErr);
         return -1;
     }
+    if (useGpt) {
+        if (!writeRawSectorsAtOffset(source_id, isPhysical, physIdx, imagePath,
+                                     tailByteOffset, backupTail.data(), backupTail.size(), writeErr)) {
+            setError("bb_apply_partition_table_repair: primary GPT written, failed writing backup GPT (" +
+                     writeErr + "); restore using undo backup");
+            return -1;
+        }
+    }
+
+    recordWriteAuditBestEffort(
+        canonicalUndo,
+        "PARTITION_TABLE_REPAIR | target=" + std::string(source_id) +
+        " | scheme=" + (useGpt ? "GPT" : "MBR") +
+        " | sectorSize=" + std::to_string(ss) +
+        " | offset=0 | length=" + std::to_string(writeLen) +
+        (useGpt ? (" | backupOffset=" + std::to_string(tailByteOffset) +
+                   " | backupLength=" + std::to_string(backupTail.size()))
+                : std::string()) +
+        " | partitions=" + std::to_string(merged.size()) +
+        " | undo=" + canonicalUndo);
     return 0;
 }
 
@@ -1464,8 +2034,8 @@ int bb_restore_partition_table_undo(const char* source_id, const char* undo_back
     const uint32_t payloadBytes = getLe32(hdr + 16);
     const uint32_t expectedCrc = getLe32(hdr + 20);
     const uint64_t expectedDiskBytes = getLe64(hdr + 24);
-    if (ver != 1u || (ss != 512u && ss != 4096u) || payloadBytes < ss || payloadBytes > 256u * 1024u ||
-        (payloadBytes % ss) != 0) {
+    if ((ver != 1u && ver != 2u) || (ss != 512u && ss != 4096u) ||
+        payloadBytes < ss || payloadBytes > 256u * 1024u || (payloadBytes % ss) != 0) {
         setError("bb_restore_partition_table_undo: corrupt undo metadata");
         return -1;
     }
@@ -1478,6 +2048,36 @@ int bb_restore_partition_table_undo(const char* source_id, const char* undo_back
     if (ieeeCrc32(payload.data(), payload.size()) != expectedCrc) {
         setError("bb_restore_partition_table_undo: undo backup CRC-32 mismatch");
         return -1;
+    }
+
+    uint64_t tailOffset = 0;
+    std::vector<uint8_t> tailPayload;
+    if (ver == 2u) {
+        uint8_t tailHdr[16]{};
+        uf.read(reinterpret_cast<char*>(tailHdr), sizeof(tailHdr));
+        if (uf.gcount() != sizeof(tailHdr)) {
+            setError("bb_restore_partition_table_undo: truncated backup GPT undo descriptor");
+            return -1;
+        }
+        tailOffset = getLe64(tailHdr + 0);
+        const uint32_t tailBytes = getLe32(tailHdr + 8);
+        const uint32_t expectedTailCrc = getLe32(tailHdr + 12);
+        if (tailBytes < ss || tailBytes > 256u * 1024u || (tailBytes % ss) != 0 ||
+            (tailOffset % ss) != 0 || tailOffset > expectedDiskBytes ||
+            tailBytes > expectedDiskBytes - tailOffset) {
+            setError("bb_restore_partition_table_undo: corrupt backup GPT undo metadata");
+            return -1;
+        }
+        tailPayload.resize(tailBytes);
+        uf.read(reinterpret_cast<char*>(tailPayload.data()), static_cast<std::streamsize>(tailBytes));
+        if (static_cast<uint32_t>(uf.gcount()) != tailBytes) {
+            setError("bb_restore_partition_table_undo: truncated backup GPT undo payload");
+            return -1;
+        }
+        if (ieeeCrc32(tailPayload.data(), tailPayload.size()) != expectedTailCrc) {
+            setError("bb_restore_partition_table_undo: backup GPT undo CRC-32 mismatch");
+            return -1;
+        }
     }
 
     byteback::DiskReader probe;
@@ -1494,69 +2094,70 @@ int bb_restore_partition_table_undo(const char* source_id, const char* undo_back
         setError("bb_restore_partition_table_undo: " + writeErr);
         return -1;
     }
+    if (ver == 2u && !tailPayload.empty()) {
+        if (!writeRawSectorsAtOffset(source_id, isPhysical, physIdx, imagePath,
+                                     tailOffset, tailPayload.data(), tailPayload.size(), writeErr)) {
+            setError("bb_restore_partition_table_undo: " + writeErr);
+            return -1;
+        }
+    }
+    recordWriteAuditBestEffort(
+        undo_backup_path,
+        "PARTITION_TABLE_UNDO_RESTORE | target=" + std::string(source_id) +
+        " | offset=0 | length=" + std::to_string(payload.size()) +
+        (ver == 2u ? (" | backupOffset=" + std::to_string(tailOffset) +
+                      " | backupLength=" + std::to_string(tailPayload.size()))
+                   : std::string()) +
+        " | undo=" + std::string(undo_backup_path));
     return 0;
 }
 
-int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
-                          const uint8_t* bytes, uint32_t length,
-                          const char* undo_backup_path) {
+namespace {
+
+int applySectorPatchImpl(const char* fnName, const char* auditOp, const std::string& auditExtra,
+                         const char* source_id, uint64_t byte_offset,
+                         const uint8_t* bytes, uint32_t length,
+                         const char* undo_backup_path) {
     if (!source_id || source_id[0] == '\0' || !bytes || length == 0 || length > 65536u ||
         !undo_backup_path || undo_backup_path[0] == '\0') {
-        setError("bb_apply_sector_patch: invalid argument (length must be 1..65536)");
+        setError(std::string(fnName) + ": invalid argument (length must be 1..65536)");
         return -1;
     }
     bool isPhysical = false;
     int physIdx = -1;
     std::string imagePath;
-    if (!resolveWritableRepairTarget("bb_apply_sector_patch", source_id,
-                                     isPhysical, physIdx, imagePath)) {
+    if (!resolveWritableRepairTarget(fnName, source_id, isPhysical, physIdx, imagePath)) {
         return -1;
     }
 
-    namespace fs = std::filesystem;
-    const fs::path undoP = byteback::utf8Path(undo_backup_path);
-    if (!undoP.has_filename()) {
-        setError("bb_apply_sector_patch: undo_backup_path must name a file");
-        return -1;
-    }
-    const std::string undoFolder = byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(undoP.parent_path()));
-    if (undoFolder.empty()) {
-        setError("bb_apply_sector_patch: undo backup directory does not exist");
-        return -1;
-    }
-    const std::string canonicalUndo = byteback::pathToUtf8(byteback::utf8Path(undoFolder) / undoP.filename());
-    if (const char* v = byteback::api::destPolicyViolation(canonicalUndo)) {
-        setError(std::string("bb_apply_sector_patch: undo path rejected: ") + v);
-        return -1;
-    }
-    if (isPhysical && byteback::api::destEvidenceVerdict(canonicalUndo, physIdx) != byteback::api::DestEvidenceVerdict::clean) {
-        setError("bb_apply_sector_patch: undo backup must reside on a different disk");
+    std::string canonicalUndo;
+    if (!validateUndoBackupPath(fnName, isPhysical, physIdx, imagePath, undo_backup_path, canonicalUndo)) {
         return -1;
     }
 
     byteback::DiskReader reader;
-    if (!openSource("bb_apply_sector_patch", source_id, reader)) return -1;
+    if (!openSource(fnName, source_id, reader)) return -1;
     const uint32_t ss = reader.getSectorSize() ? reader.getSectorSize() : 512u;
     const uint64_t diskBytes = reader.getDiskSize();
     if (byte_offset >= diskBytes || static_cast<uint64_t>(length) > diskBytes - byte_offset) {
-        setError("bb_apply_sector_patch: patch range exceeds target size");
+        setError(std::string(fnName) + ": patch range exceeds target size");
         return -1;
     }
 
     const uint64_t alignedStart = (byte_offset / ss) * ss;
     const size_t inSectorOff = static_cast<size_t>(byte_offset - alignedStart);
     const uint64_t patchEnd = byte_offset + static_cast<uint64_t>(length);
-    const uint64_t alignedEnd = ((patchEnd + ss - 1) / ss) * ss;
+    const uint64_t alignedEnd = ((patchEnd + ss - 1u) / ss) * ss;
     const size_t alignedLen = static_cast<size_t>(std::min<uint64_t>(alignedEnd, diskBytes) - alignedStart);
     if (isPhysical && (alignedEnd > diskBytes || (alignedLen % ss) != 0)) {
-        setError("bb_apply_sector_patch: patch exceeds sector-aligned physical drive boundary");
+        setError(std::string(fnName) + ": patch exceeds sector-aligned physical drive boundary");
         return -1;
     }
 
     std::vector<uint8_t> origAligned(alignedLen, 0);
     const auto rr = reader.readBytes(alignedStart, static_cast<uint32_t>(alignedLen), origAligned.data());
     if (!rr.success || rr.bytesRead < inSectorOff + length) {
-        setError("bb_apply_sector_patch: failed reading original target bytes");
+        setError(std::string(fnName) + ": failed reading original target bytes");
         return -1;
     }
     reader.closeDrive();
@@ -1573,14 +2174,14 @@ int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
         putLe64(hdr + 32, diskBytes);
         std::ofstream uf(byteback::utf8Path(canonicalUndo), std::ios::binary | std::ios::out | std::ios::trunc);
         if (!uf.is_open()) {
-            setError("bb_apply_sector_patch: cannot create undo backup file");
+            setError(std::string(fnName) + ": cannot create undo backup file");
             return -1;
         }
         uf.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
         uf.write(reinterpret_cast<const char*>(origAligned.data() + inSectorOff), static_cast<std::streamsize>(length));
         uf.flush();
         if (!uf.good()) {
-            setError("bb_apply_sector_patch: failed writing undo backup file");
+            setError(std::string(fnName) + ": failed writing undo backup file");
             return -1;
         }
     }
@@ -1594,10 +2195,27 @@ int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
     const size_t writeLen = isPhysical ? patched.size() : static_cast<size_t>(length);
     if (!writeRawSectorsAtOffset(source_id, isPhysical, physIdx, imagePath,
                                  writeOff, writePtr, writeLen, writeErr)) {
-        setError("bb_apply_sector_patch: " + writeErr);
+        setError(std::string(fnName) + ": " + writeErr);
         return -1;
     }
+
+    recordWriteAuditBestEffort(
+        canonicalUndo,
+        std::string(auditOp) + " | target=" + std::string(source_id) +
+        (auditExtra.empty() ? std::string() : (" | " + auditExtra)) +
+        " | offset=" + std::to_string(byte_offset) +
+        " | length=" + std::to_string(length) +
+        " | undo=" + canonicalUndo);
     return 0;
+}
+
+} // namespace
+
+int bb_apply_sector_patch(const char* source_id, uint64_t byte_offset,
+                          const uint8_t* bytes, uint32_t length,
+                          const char* undo_backup_path) {
+    return applySectorPatchImpl("bb_apply_sector_patch", "SECTOR_PATCH", {},
+                                source_id, byte_offset, bytes, length, undo_backup_path);
 }
 
 int bb_restore_sector_patch_undo(const char* source_id, const char* undo_backup_path) {
@@ -1685,6 +2303,12 @@ int bb_restore_sector_patch_undo(const char* source_id, const char* undo_backup_
         setError("bb_restore_sector_patch_undo: " + writeErr);
         return -1;
     }
+    recordWriteAuditBestEffort(
+        undo_backup_path,
+        "SECTOR_PATCH_UNDO_RESTORE | target=" + std::string(source_id) +
+        " | offset=" + std::to_string(byteOffset) +
+        " | length=" + std::to_string(length) +
+        " | undo=" + std::string(undo_backup_path));
     return 0;
 }
 
@@ -1731,7 +2355,17 @@ bb_image_job* bb_clone_disk_raw(const char* source_id, const char* target_drive_
         setError("bb_clone_disk_raw: cannot open target physical drive (admin rights required)");
         return nullptr;
     }
-    if (dstProbe.getDiskSize() < srcReader->getDiskSize()) {
+    const uint32_t srcSs = srcReader->getSectorSize() ? srcReader->getSectorSize() : 512u;
+    const uint32_t dstSs = dstProbe.getSectorSize() ? dstProbe.getSectorSize() : 512u;
+    const uint32_t writeAlign = std::max<uint32_t>(srcSs, dstSs);
+    const uint64_t srcBytes = srcReader->getDiskSize();
+    const uint64_t neededBytes =
+        (srcBytes == 0)
+            ? 0ull
+            : ((srcBytes > UINT64_MAX - writeAlign)
+                   ? UINT64_MAX
+                   : (((srcBytes + writeAlign - 1ull) / writeAlign) * writeAlign));
+    if (dstProbe.getDiskSize() < neededBytes) {
         setError("bb_clone_disk_raw: target drive is smaller than source drive");
         return nullptr;
     }
@@ -1810,30 +2444,32 @@ std::string sha256FilePartialOrFull(const std::filesystem::path& p, uint64_t fsi
 } // namespace
 
 int bb_extract_mobile_artifacts(const char* db_path, char* json_out, size_t json_cap) {
-    if (!db_path || db_path[0] == '\0' || !json_out || json_cap < 16) {
+    if (!db_path || db_path[0] == '\0' || !json_out || json_cap == 0) {
         setError("bb_extract_mobile_artifacts: invalid arguments");
         return -1;
     }
+    json_out[0] = '\0';
     byteback::forensic::MobileArtifactSummary summary;
     std::string err;
     if (!byteback::forensic::extractMobileArtifacts(db_path, summary, err)) {
         setError("bb_extract_mobile_artifacts: " + err);
         return -1;
     }
-    if (summary.json.size() + 1u > json_cap) {
-        std::memcpy(json_out, summary.json.data(), json_cap - 1u);
-        json_out[json_cap - 1u] = '\0';
-        return 0;
+    if (summary.json.size() >= json_cap) {
+        setError("bb_extract_mobile_artifacts: output buffer too small (need " +
+                 std::to_string(summary.json.size() + 1u) + " bytes)");
+        return -2;
     }
     std::memcpy(json_out, summary.json.data(), summary.json.size() + 1u);
     return 0;
 }
 
 int bb_find_duplicates(const char* folder_path, char* json_out, size_t json_cap) {
-    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap < 16) {
+    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap == 0) {
         setError("bb_find_duplicates: invalid arguments");
         return -1;
     }
+    json_out[0] = '\0';
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path root = byteback::utf8Path(folder_path);
@@ -1911,20 +2547,22 @@ int bb_find_duplicates(const char* folder_path, char* json_out, size_t json_cap)
         out += "]}";
     }
     out += "]}";
-    if (out.size() + 1u > json_cap) {
-        std::memcpy(json_out, out.data(), json_cap - 1u);
-        json_out[json_cap - 1u] = '\0';
-        return 0;
+    if (out.size() >= json_cap) {
+        json_out[0] = '\0';
+        setError("bb_find_duplicates: output buffer too small (need " +
+                 std::to_string(out.size() + 1u) + " bytes)");
+        return -2;
     }
     std::memcpy(json_out, out.data(), out.size() + 1u);
     return 0;
 }
 
 int bb_analyze_folder_space(const char* folder_path, char* json_out, size_t json_cap) {
-    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap < 16) {
+    if (!folder_path || folder_path[0] == '\0' || !json_out || json_cap == 0) {
         setError("bb_analyze_folder_space: invalid arguments");
         return -1;
     }
+    json_out[0] = '\0';
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path root = byteback::utf8Path(folder_path);
@@ -1991,10 +2629,11 @@ int bb_analyze_folder_space(const char* folder_path, char* json_out, size_t json
                "\",\"bytes\":" + std::to_string(sortedExts[i].second) + "}";
     }
     out += "]}";
-    if (out.size() + 1u > json_cap) {
-        std::memcpy(json_out, out.data(), json_cap - 1u);
-        json_out[json_cap - 1u] = '\0';
-        return 0;
+    if (out.size() >= json_cap) {
+        json_out[0] = '\0';
+        setError("bb_analyze_folder_space: output buffer too small (need " +
+                 std::to_string(out.size() + 1u) + " bytes)");
+        return -2;
     }
     std::memcpy(json_out, out.data(), out.size() + 1u);
     return 0;
@@ -2003,10 +2642,27 @@ int bb_analyze_folder_space(const char* folder_path, char* json_out, size_t json
 int bb_patch_hex_template_field(const char* source_id, uint64_t struct_offset,
                                 const char* template_name, const char* field_name,
                                 const char* new_value, const char* undo_backup_path) {
-    if (!source_id || !template_name || !field_name || !new_value || !undo_backup_path) {
-        setError("bb_patch_hex_template_field: null argument");
+    if (!source_id || source_id[0] == '\0' || !template_name || template_name[0] == '\0' ||
+        !field_name || field_name[0] == '\0' || !new_value ||
+        !undo_backup_path || undo_backup_path[0] == '\0') {
+        setError("bb_patch_hex_template_field: null or empty argument");
         return -1;
     }
+    // Validate writable target & undo path upfront (before any early return on no-op),
+    // rejecting source_id aliasing, existing undo clobbering, and POSIX device symlinks.
+    bool isPhysical = false;
+    int physIdx = -1;
+    std::string imagePath;
+    if (!resolveWritableRepairTarget("bb_patch_hex_template_field", source_id,
+                                     isPhysical, physIdx, imagePath)) {
+        return -1;
+    }
+    std::string canonicalUndo;
+    if (!validateUndoBackupPath("bb_patch_hex_template_field", isPhysical, physIdx,
+                                imagePath, undo_backup_path, canonicalUndo)) {
+        return -1;
+    }
+
     // Read 4096 bytes (covers all 23 filesystem/boot/superblock templates including 1376-byte UFS).
     std::vector<uint8_t> buf(4096u, 0);
     uint32_t got = 0;
@@ -2034,11 +2690,13 @@ int bb_patch_hex_template_field(const char* source_id, uint64_t struct_offset,
         }
     }
     if (firstDiff >= lastDiff) {
-        // Value unchanged: write a 1-byte no-op undo backup or return cleanly.
         return 0;
     }
-    return bb_apply_sector_patch(source_id, struct_offset + firstDiff,
-                                 buf.data() + firstDiff,
-                                 static_cast<uint32_t>(lastDiff - firstDiff),
-                                 undo_backup_path);
+    return applySectorPatchImpl(
+        "bb_patch_hex_template_field", "HEX_TEMPLATE_PATCH",
+        "template=" + std::string(template_name) + " | field=" + std::string(field_name),
+        source_id, struct_offset + firstDiff,
+        buf.data() + firstDiff,
+        static_cast<uint32_t>(lastDiff - firstDiff),
+        undo_backup_path);
 }

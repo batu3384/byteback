@@ -12,6 +12,7 @@
 #include "fs/raid_detect.h"
 #include "fs/virtual_raid.h"
 #include "scan_coordinator.h"
+#include "scan_progress.h"
 #include "scan/dedup_index.h"
 #include "forensic/audit_logger.h"
 #include "fs/volume_identity.h"
@@ -248,6 +249,7 @@ bool verifySessionPhysicalMedia(const bb_scan_session& session, int driveIndex,
 
 // Process-wide NSRL lookup helpers exported from api_expert.cpp.
 bool hasNsrlLoaded();
+bool isNsrlKnownMd5(const char* md5Hex, size_t len);
 bool isNsrlKnownMd5(const std::string& md5Hex);
 
 } // namespace byteback::api

@@ -686,6 +686,39 @@ typedef struct {
  */
 int bb_drive_health(const char* source_id, bb_drive_health_info* out);
 
+typedef enum {
+  BB_TRIM_VERDICT_UNKNOWN        = 0,
+  BB_TRIM_VERDICT_NOT_TRIMMED    = 1,
+  BB_TRIM_VERDICT_PARTIAL_TRIM   = 2,
+  BB_TRIM_VERDICT_TRIMMED_ZEROED = 3
+} bb_trim_verdict;
+
+typedef struct {
+  int             valid;               // 1 if probe ran on source
+  int             is_ssd;              // 1 SSD, 0 HDD, -1 unknown
+  int             trim_supported;      // 1 supported/enabled, 0 no, -1 unknown
+  int             drat;                // 1 deterministic read after trim, 0 no, -1 unknown
+  int             dzat;                // 1 deterministic zeroes after trim (RZAT/NVMe DLFEAT=1), 0 no, -1 unknown
+  int             nvme_dlfeat;         // raw NVMe DLFEAT bits 2:0 (0..7), -1 if not NVMe/unavailable
+  bb_trim_verdict verdict;             // combined hardware + empirical unallocated-space verdict
+  uint32_t        sampled_blocks;      // number of 4 KiB unallocated blocks sampled
+  uint32_t        zero_blocks;         // blocks containing all 0x00
+  uint32_t        ff_blocks;           // blocks containing all 0xFF
+  uint32_t        nonzero_data_blocks; // blocks with surviving non-zero/non-FF data
+  uint32_t        elapsed_ms;          // actual probe time in ms (capped <= 500 ms)
+  double          zero_ratio;          // [0.0..1.0] fraction of sampled blocks that are deterministic zero/0xFF
+  double          mean_entropy;        // mean Shannon entropy [0.0..8.0] of surviving non-zero blocks
+  char            summary[256];        // plain-language diagnostic summary (no expert jargon!)
+} bb_trim_probe_info;
+
+/*
+ * Fast (<= 500 ms) hardware SSD TRIM/DRAT/DZAT & stratified free-space
+ * entropy pre-flight probe. Works on both physical drives and disk images.
+ * Returns 0 when the probe ran (read out->valid and out->verdict), or -1 on
+ * invalid argument or unreadable source (with bb_last_error set).
+ */
+int bb_probe_trim_status(const char* source_id, bb_trim_probe_info* out);
+
 /*
  * RAID layout detection over 2 to 16 members (drive ids or image paths, all
  * the same size). Read only; reports the layout, it does not assemble a

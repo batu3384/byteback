@@ -80,17 +80,41 @@ thread_local std::string g_error;
 void setError(const std::string& msg) { g_error = msg; }
 const char* errorSlot() { return g_error.c_str(); }
 
+// Parse a non-negative physical drive index from either a "PhysicalDriveN"
+// spelling (case-insensitive, e.g. "\\.\PhysicalDrive0" / "\\?\PhysicalDrive2")
+// or a bare non-negative decimal string ("0", "1", ... produced by resolveSource).
+// Returns -1 for image paths, "raid", negative numbers, or strings with trailing junk.
+int parsePhysicalDriveIndexFromPath(const std::string& drivePath) {
+    if (drivePath.empty()) return -1;
+    std::string lower;
+    lower.reserve(drivePath.size());
+    for (char c : drivePath) lower.push_back(asciiLower(c));
+    const auto pos = lower.rfind("physicaldrive");
+    const char* start = nullptr;
+    const char* end = drivePath.c_str() + drivePath.size();
+    if (pos != std::string::npos) {
+        start = drivePath.c_str() + pos + 13;
+    } else {
+        start = drivePath.c_str();
+    }
+    if (start >= end || *start < '0' || *start > '9') return -1;
+    int val = -1;
+    auto res = std::from_chars(start, end, val);
+    if (res.ec == std::errc() && res.ptr == end && val >= 0) {
+        return val;
+    }
+    return -1;
+}
+
 } // namespace byteback::api
 
 namespace {
 
 // Single-active-scan enforcement, mirroring the bridge's heavyOps
-// serialization: scan phase/progress state in scan_coordinator.cpp is
-// process-global (g_scanPhase, g_phaseCurrent, ...), so concurrent scans
-// would interleave it. A session holds the slot only while its scan thread
-// is alive — a checkpoint-stopped (paused) scan releases it exactly like the
-// bridge releases the heavy op when a stopped scan tears down, and resume
-// re-acquires it.
+// serialization. Scan phase/progress state is isolated per coordinator via
+// ScanCoordinator::phaseState(), and a session holds this facade slot only
+// while its scan thread is alive — a checkpoint-stopped (paused) scan
+// releases it and bb_scan_resume re-acquires it.
 std::atomic<bool> g_facadeScanActive{false};
 
 bool tryAcquireScanSlot() {
@@ -562,7 +586,9 @@ int runReadOnlyQuery(bb_scan_session* s, const char* fnName, uint32_t* generatio
                     return;
                 }
                 const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
-                const bool hit = txt && byteback::api::isNsrlKnownMd5(txt);
+                const int len = sqlite3_value_bytes(argv[0]);
+                const bool hit = txt && len == 32 &&
+                                 byteback::api::isNsrlKnownMd5(txt, static_cast<size_t>(len));
                 sqlite3_result_int(ctx, hit ? 1 : 0);
             },
             nullptr, nullptr);
@@ -815,6 +841,7 @@ void releaseScanSlot(bb_scan_session* s) {
 void scanFinished(bb_scan_session* s, int status) {
     if (!flushFiles(s) || !flushTimeline(s)) status = 3;
     if (s->dbFlushFailed.load(std::memory_order_relaxed)) status = 3;
+    if (s->coordinator.phaseState().carveInitFailed.load(std::memory_order_relaxed)) status = 3;
     if (status != 3 && s->checkpointPending.exchange(false)) {
         s->store.updateScanCheckpoint(s->scanId, s->checkpointMeta.load(), s->checkpointCarve.load());
     }
@@ -945,8 +972,11 @@ bool unlockSession(bb_scan_session* s) {
         return false;
     }
     const uint32_t ss = reader->getSectorSize() ? reader->getSectorSize() : 512u;
+    // Public facade partition offsets/sizes (bb_scan_options_ex) are in 512-byte sectors.
     const uint64_t volumeOffsetBytes =
-        s->partitionStartSector > 0 ? static_cast<uint64_t>(s->partitionStartSector) * ss : 0;
+        (s->partitionStartSector > 0 && static_cast<uint64_t>(s->partitionStartSector) <= UINT64_MAX / 512ull)
+            ? static_cast<uint64_t>(s->partitionStartSector) * 512ull
+            : 0ull;
     auto scrubSecret = [&]() {
         if (!s->unlockSecret.empty()) {
             volatile char* p = &s->unlockSecret[0];
@@ -956,11 +986,18 @@ bool unlockSession(bb_scan_session* s) {
     };
     auto configurePayloadScan = [&](uint64_t payloadOffsetBytes, uint64_t payloadSizeBytes) {
         s->unlockPayloadSector = static_cast<int64_t>(payloadOffsetBytes / ss);
-        uint64_t endBytes =
-            (s->partitionStartSector >= 0 && s->partitionSizeSectors > 0)
-                ? std::min<uint64_t>(reader->getDiskSize(),
-                                     volumeOffsetBytes + s->partitionSizeSectors * ss)
-                : reader->getDiskSize();
+        const uint64_t partSizeBytes =
+            (s->partitionSizeSectors <= UINT64_MAX / 512ull)
+                ? s->partitionSizeSectors * 512ull
+                : UINT64_MAX;
+        uint64_t endBytes = reader->getDiskSize();
+        if (s->partitionStartSector >= 0 && s->partitionSizeSectors > 0) {
+            const uint64_t partEnd =
+                (volumeOffsetBytes <= UINT64_MAX - partSizeBytes)
+                    ? (volumeOffsetBytes + partSizeBytes)
+                    : UINT64_MAX;
+            endBytes = std::min<uint64_t>(reader->getDiskSize(), partEnd);
+        }
         if (payloadSizeBytes != 0 && payloadOffsetBytes <= UINT64_MAX - payloadSizeBytes) {
             endBytes = std::min<uint64_t>(endBytes, payloadOffsetBytes + payloadSizeBytes);
         }
@@ -1071,26 +1108,44 @@ bool unlockSession(bb_scan_session* s) {
     return true;
 }
 
-void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target) {
+void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTarget target,
+              int resolvedDriveIndex = -1) {
     // A LUKS container is scanned as the partition its payload forms, so the
     // filesystem walk starts at the payload and reads through the unlocked key.
     if (s->unlockPayloadSector >= 0) {
         target.partitionStartSector = s->unlockPayloadSector;
         target.partitionSizeSectors = s->unlockSizeSectors;
     } else if (s->partitionStartSector >= 0) {
-        target.partitionStartSector = s->partitionStartSector;
-        target.partitionSizeSectors = s->partitionSizeSectors;
+        // Facade partition_start_sector/size_sectors are in 512-byte sectors;
+        // convert to the source's native sector size for ScanTarget (exact no-op on 512B).
+        const uint64_t scale =
+            (s->sectorSize >= 512u && (s->sectorSize % 512u) == 0u) ? (s->sectorSize / 512u) : 1u;
+        target.partitionStartSector =
+            static_cast<int64_t>(static_cast<uint64_t>(s->partitionStartSector) / scale);
+        target.partitionSizeSectors =
+            (s->partitionSizeSectors > 0)
+                ? ((s->partitionSizeSectors + scale - 1u) / scale)
+                : 0ull;
     }
 
-    // Parse physical drive index from drivePath ("\\\\.\\PhysicalDriveN") when present.
+    // Resolve physical drive index from resolvedDriveIndex, drivePath ("0", "1", or
+    // "\\.\PhysicalDriveN"), or (on resume after RuntimeImageVolume wrapped s->raid)
+    // from s->sourceId when targeting a physical drive.
     int physDriveIdx = -1;
-    {
-        const auto pos = drivePath.rfind("PhysicalDrive");
-        if (pos != std::string::npos) {
-            const char* digits = drivePath.c_str() + pos + 13;
-            int val = -1;
-            auto res = std::from_chars(digits, drivePath.c_str() + drivePath.size(), val);
-            if (res.ec == std::errc() && val >= 0) physDriveIdx = val;
+    if (target.imagePath.empty() && target.volumePath.empty()) {
+        if (resolvedDriveIndex >= 0) {
+            physDriveIdx = resolvedDriveIndex;
+        } else {
+            physDriveIdx = byteback::api::parsePhysicalDriveIndexFromPath(drivePath);
+            if (physDriveIdx < 0 && !byteback::api::isRaidSourceId(s->sourceId)) {
+                byteback::ScanTarget origTarget;
+                std::string origDrivePath;
+                int origIdx = -1;
+                if (byteback::api::resolveSource(s->sourceId, origDrivePath, origTarget, origIdx) &&
+                    origTarget.imagePath.empty() && origIdx >= 0) {
+                    physDriveIdx = origIdx;
+                }
+            }
         }
     }
 
@@ -1115,9 +1170,10 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
         }
     }
 
-    // Optional thermal auto-pause guard for physical drives during long scans.
+    // Optional thermal auto-pause guard for physical drives during long scans
+    // (optical CD-ROM indices >= 1000 do not expose SMART temperature).
     std::shared_ptr<byteback::ThermalGuard> thermalGuard;
-    if (s->thermalMaxTempC > 0 && physDriveIdx >= 0) {
+    if (s->thermalMaxTempC > 0 && physDriveIdx >= 0 && physDriveIdx < 1000) {
         thermalGuard = std::make_shared<byteback::ThermalGuard>(s->thermalMaxTempC);
         thermalGuard->setDriveIndex(physDriveIdx);
     }
@@ -1145,7 +1201,10 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
     byteback::ScanCheckpointCallback onCheckpoint =
         [s](bool meta, uint64_t carve) { scanCheckpoint(s, meta, carve); };
     s->scanBadSectorsScratch.clear();
-    s->coordinator.startScan(drivePath, s->deep ? "deep" : "quick",
+    // ScanCoordinator only mounts the VirtualVolume backend (including
+    // RuntimeImageVolume) when drivePath == "raid".
+    const std::string effectiveDrivePath = s->raid ? std::string("raid") : drivePath;
+    s->coordinator.startScan(effectiveDrivePath, s->deep ? "deep" : "quick",
                              onFileFound, onProgress, &s->scanBadSectorsScratch, s->raid, onFinished,
                              s->fvek.get(), std::move(target), onCheckpoint);
 }
@@ -1210,6 +1269,7 @@ constexpr const char kLayeredPrefix[] = "layered:";
 constexpr const char kRawVssPrefix[] = "rawvss:";
 constexpr const char kIosBackupPrefix[] = "iosbackup:";
 constexpr const char kAndroidPrefix[] = "android:";
+constexpr const char kAndroidMtpPrefix[] = "android-mtp:";
 constexpr const char kAndroidAbPrefix[] = "androidab:";
 constexpr const char kEcryptFsPrefix[] = "ecryptfs:";
 constexpr const char kFusionPrefix[] = "fusion:";
@@ -1279,6 +1339,7 @@ bool isRaidSourceId(const std::string& sourceId) {
            startsWithNoCase(sourceId, kRawVssPrefix) ||
            startsWithNoCase(sourceId, kIosBackupPrefix) ||
            startsWithNoCase(sourceId, kAndroidPrefix) ||
+           startsWithNoCase(sourceId, kAndroidMtpPrefix) ||
            startsWithNoCase(sourceId, kAndroidAbPrefix) ||
            startsWithNoCase(sourceId, kEcryptFsPrefix) ||
            startsWithNoCase(sourceId, kFusionPrefix) ||
@@ -1511,6 +1572,10 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
     if (startsWithNoCase(sourceId, kAndroidPrefix)) {
         const std::string body = sourceId.substr(sizeof(kAndroidPrefix) - 1);
         return byteback::assembleAndroidSourceVolume(body, err);
+    }
+    if (startsWithNoCase(sourceId, kAndroidMtpPrefix)) {
+        const std::string rest = sourceId.substr(sizeof(kAndroidMtpPrefix) - 1);
+        return byteback::assembleAndroidSourceVolume("mtp:" + rest, err);
     }
     if (startsWithNoCase(sourceId, kAndroidAbPrefix)) {
         std::string body = sourceId.substr(sizeof(kAndroidAbPrefix) - 1);
@@ -1873,11 +1938,23 @@ std::shared_ptr<byteback::VirtualVolume> assembleRaidSet(const std::string& sour
 }
 
 // The scan path's source: a RAID set resolves to the "raid" drive path with no drive index.
+// When s.raid is a RuntimeImageVolume wrapping a physical drive (not a virtual raid:/lvm:/... set),
+// preserve the underlying physical drive index so resume/recovery still enforce media verification
+// and the evidence-disk overwrite guard.
 bool resolveScanSource(const bb_scan_session& s, std::string& drivePath, byteback::ScanTarget& target,
                        int& driveIndex) {
     if (s.raid) {
         drivePath = "raid";
         driveIndex = -1;
+        if (!isRaidSourceId(s.sourceId)) {
+            byteback::ScanTarget origTarget;
+            std::string origDrivePath;
+            int origIdx = -1;
+            if (resolveSource(s.sourceId, origDrivePath, origTarget, origIdx) &&
+                origTarget.imagePath.empty() && origIdx >= 0) {
+                driveIndex = origIdx;
+            }
+        }
         return true;
     }
     return resolveSource(s.sourceId, drivePath, target, driveIndex);
@@ -2313,7 +2390,7 @@ int bb_scan_start(bb_scan_session* s, bb_progress_cb prog, bb_result_cb res,
     {
         s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
         try {
-            startLeg(s, drivePath, std::move(target));
+            startLeg(s, drivePath, std::move(target), driveIndex);
             legStarted = true;
         } catch (const std::exception& e) {
             legSpawnError = e.what();
@@ -2509,20 +2586,18 @@ int bb_scan_resume(bb_scan_session* s) {
         // the browsable results (bridge semantics, copied).
         s->clearRecordsOnFirstFile.store(true);
     } else {
-        // Hydrate dedup from the stored rows so the resumed carve drops the
-        // files it already stored behind the checkpoint. Rows observed in
-        // this session are a subset of the db rows, so re-observing through
-        // loadFromRecords is additive noise, not corruption.
-        std::vector<byteback::FileRecord> all;
-        constexpr int kHydratePage = 1000;
-        for (int off = 0;; off += kHydratePage) {
-            auto batch = s->store.getFiles(s->scanId, off, kHydratePage);
-            if (batch.empty()) break;
-            all.insert(all.end(), batch.begin(), batch.end());
-            if (static_cast<int>(batch.size()) < kHydratePage) break;
-        }
+        // Hydrate dedup from the stored rows via O(1)-RAM keyset streaming so
+        // the resumed carve drops files already stored behind the checkpoint
+        // without materializing all FileRecords or touching runs_json/blobs.
         s->dedup.clear();
-        s->dedup.loadFromRecords(all);
+        if (!s->store.streamDedupHydration(s->scanId, [&](const byteback::DedupHydrationRow& row) {
+                s->dedup.observeHydrationRow(row.startSector, row.endSector, row.startByteOffset,
+                                             row.sizeBytes, row.confidence, row.source,
+                                             row.path, row.name, row.contentHash);
+            })) {
+            setError("bb_scan_resume: cannot hydrate dedup index from scan database");
+            return -1;
+        }
     }
 
     // Test-only interleaving gate (bb_scan_session::testResumeCommitGate):
@@ -2559,7 +2634,7 @@ int bb_scan_resume(bb_scan_session* s) {
     // reset window closed, so the new leg can never run uncancelled.
     s->state.store(bb_scan_session::StateRunning, std::memory_order_release);
     try {
-        startLeg(s, drivePath, std::move(target));
+        startLeg(s, drivePath, std::move(target), driveIndex);
     } catch (...) {
         // No scan worker spawned: the session goes back to Paused so the
         // resume can be retried, and the row goes back to paused(4) with it
@@ -2626,7 +2701,9 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
                     return;
                 }
                 const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
-                const bool hit = txt && byteback::api::isNsrlKnownMd5(txt);
+                const int len = sqlite3_value_bytes(argv[0]);
+                const bool hit = txt && len == 32 &&
+                                 byteback::api::isNsrlKnownMd5(txt, static_cast<size_t>(len));
                 sqlite3_result_int(ctx, hit ? 1 : 0);
             },
             nullptr, nullptr);
@@ -2672,7 +2749,7 @@ int bb_query_files_ex(bb_scan_session* s, const bb_file_filter* filter,
         }
         sql += " ORDER BY ";
         sql += whitelistedOrderSql(filter ? filter->order_by : nullptr);
-        sql += " LIMIT ? OFFSET ?;";
+        sql += (offset == 0u) ? " LIMIT ?;" : " LIMIT ? OFFSET ?;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             setError(std::string("bb_query_files_ex: ") + sqlite3_errmsg(db));
@@ -2683,7 +2760,9 @@ int bb_query_files_ex(bb_scan_session* s, const bb_file_filter* filter,
         sqlite3_bind_int64(stmt, bind++, scanId);
         bindExFilter(stmt, bind, filter);
         sqlite3_bind_int64(stmt, bind++, limit);
-        sqlite3_bind_int64(stmt, bind++, offset);
+        if (offset != 0u) {
+            sqlite3_bind_int64(stmt, bind++, offset);
+        }
         uint32_t n = 0;
         int rc = SQLITE_DONE;
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && n < limit) {
@@ -2772,7 +2851,148 @@ int bb_scan_set_runtime_image(bb_scan_session* session, const char* image_path) 
         return -1;
     }
     std::lock_guard<std::mutex> lock(session->lifecycleMu);
-    session->runtimeImagePath = image_path ? image_path : "";
+    if (session->state.load(std::memory_order_acquire) != bb_scan_session::StateCreated) {
+        setError("bb_scan_set_runtime_image: scan already started");
+        return -1;
+    }
+    if (!image_path || image_path[0] == '\0') {
+        session->runtimeImagePath.clear();
+        return 0;
+    }
+
+    const std::string raw(image_path);
+    const bool allSpace = std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    });
+    if (allSpace) {
+        setError("bb_scan_set_runtime_image: destination path is empty");
+        return -1;
+    }
+
+    auto hasPrefixNoCase = [](const std::string& s, const char* pfx) {
+        for (size_t i = 0; pfx[i] != '\0'; ++i) {
+            if (i >= s.size()) return false;
+            if (byteback::api::asciiLower(s[i]) != byteback::api::asciiLower(pfx[i])) return false;
+        }
+        return true;
+    };
+
+    // Reject UNC / network shares and raw NT device paths up front before touching the network.
+    if (hasPrefixNoCase(raw, "\\\\?\\UNC\\") || hasPrefixNoCase(raw, "//?/UNC/") ||
+        hasPrefixNoCase(raw, "\\\\.\\") || hasPrefixNoCase(raw, "//./")) {
+        setError("bb_scan_set_runtime_image: network shares and device paths are not valid destinations");
+        return -1;
+    }
+    if (raw.size() >= 2 && raw[0] == '\\' && raw[1] == '\\') {
+        const bool isExtLocalDrive =
+            raw.size() >= 7 && raw[2] == '?' && raw[3] == '\\' &&
+            ((raw[4] >= 'A' && raw[4] <= 'Z') || (raw[4] >= 'a' && raw[4] <= 'z')) &&
+            raw[5] == ':' && (raw[6] == '\\' || raw[6] == '/');
+        if (!isExtLocalDrive) {
+            setError("bb_scan_set_runtime_image: UNC network shares are not valid destinations");
+            return -1;
+        }
+    }
+#ifdef _WIN32
+    if (raw.size() >= 2 && raw[0] == '/' && raw[1] == '/') {
+        const bool isExtLocalDrive =
+            raw.size() >= 7 && raw[2] == '?' && raw[3] == '/' &&
+            ((raw[4] >= 'A' && raw[4] <= 'Z') || (raw[4] >= 'a' && raw[4] <= 'z')) &&
+            raw[5] == ':' && (raw[6] == '/' || raw[6] == '\\');
+        if (!isExtLocalDrive) {
+            setError("bb_scan_set_runtime_image: UNC network shares are not valid destinations");
+            return -1;
+        }
+    }
+#endif
+
+    namespace fs = std::filesystem;
+    const fs::path dest = byteback::utf8Path(raw);
+    const fs::path fname = dest.filename();
+    if (!dest.has_filename() || fname.empty() || fname == "." || fname == "..") {
+        setError("bb_scan_set_runtime_image: destination must name a file");
+        return -1;
+    }
+    const fs::path parent = dest.parent_path();
+    if (parent.empty()) {
+        setError("bb_scan_set_runtime_image: destination must include an existing parent folder");
+        return -1;
+    }
+    std::error_code dirEc;
+    if (fs::is_directory(dest, dirEc) && !dirEc) {
+        setError("bb_scan_set_runtime_image: destination path is an existing directory");
+        return -1;
+    }
+    const std::string folder = byteback::api::canonicalizeExistingDir(byteback::pathToUtf8(parent));
+    if (folder.empty()) {
+        setError("bb_scan_set_runtime_image: destination folder does not exist");
+        return -1;
+    }
+    const std::string canonicalDest = byteback::pathToUtf8(byteback::utf8Path(folder) / fname);
+    if (const char* violation = byteback::api::destPolicyViolation(canonicalDest)) {
+        setError(std::string("bb_scan_set_runtime_image: destination rejected: ") + violation);
+        return -1;
+    }
+    if (const char* violation = byteback::api::destPolicyViolation(folder)) {
+        setError(std::string("bb_scan_set_runtime_image: destination rejected: ") + violation);
+        return -1;
+    }
+
+    byteback::ScanTarget target;
+    std::string drivePath;
+    int driveIndex = -1;
+    if (!byteback::api::resolveScanSource(*session, drivePath, target, driveIndex)) {
+        setError("bb_scan_set_runtime_image: invalid session source id: " + session->sourceId);
+        return -1;
+    }
+    // Never allow runtime cache image to overwrite the evidence image file itself.
+    if (!target.imagePath.empty()) {
+        const fs::path srcP = byteback::utf8Path(target.imagePath);
+        const fs::path dstP = byteback::utf8Path(canonicalDest);
+        std::error_code eqEc;
+        bool sameFile = false;
+        if (fs::exists(dstP, eqEc) && !eqEc && fs::exists(srcP, eqEc) && !eqEc) {
+            eqEc.clear();
+            sameFile = fs::equivalent(dstP, srcP, eqEc) && !eqEc;
+        }
+        if (!sameFile) {
+            std::error_code c1Ec, c2Ec;
+            auto normPath = [](std::string s) {
+#ifdef _WIN32
+                if (s.size() >= 4 && s.compare(0, 4, "\\\\?\\") == 0) s = s.substr(4);
+                for (char& c : s) {
+                    if (c == '/') c = '\\';
+                    c = byteback::api::asciiLower(c);
+                }
+#endif
+                return s;
+            };
+            const std::string cSrc = normPath(byteback::pathToUtf8(fs::weakly_canonical(srcP, c1Ec)));
+            const std::string cDst = normPath(byteback::pathToUtf8(fs::weakly_canonical(dstP, c2Ec)));
+            if (!c1Ec && !c2Ec && !cSrc.empty() && cSrc == cDst) sameFile = true;
+        }
+        if (sameFile) {
+            setError("bb_scan_set_runtime_image: destination cannot be the same file as the source image");
+            return -1;
+        }
+    }
+
+    // Evidence-disk guard: fails closed for physical-drive scans; evidence-image scans
+    // (driveIndex < 0) are exempt, matching bb_image_start / bb_recover_files.
+    switch (byteback::api::destEvidenceVerdict(canonicalDest, driveIndex)) {
+    case byteback::api::DestEvidenceVerdict::evidence:
+        setError("bb_scan_set_runtime_image: destination is on the scanned source disk; "
+                 "writing cache data there would overwrite evidence");
+        return -1;
+    case byteback::api::DestEvidenceVerdict::unclassifiable:
+        setError("bb_scan_set_runtime_image: cannot verify the destination volume's physical disk; "
+                 "refusing to enable runtime imaging");
+        return -1;
+    case byteback::api::DestEvidenceVerdict::clean:
+        break;
+    }
+
+    session->runtimeImagePath = canonicalDest;
     return 0;
 }
 

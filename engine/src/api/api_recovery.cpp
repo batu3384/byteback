@@ -256,9 +256,68 @@ const char* destPolicyViolation(const std::string& canonicalDest) {
     }
     return nullptr;
 #else
-    // POSIX: no autorun-persistence locations equivalent to the Windows
-    // startup folders — evidence-overlap protection is destDiskNumbers' job.
-    (void)canonicalDest;
+    // POSIX destination policy: block protected OS/kernel/virtual-fs roots
+    // and user/system persistence directories (autostart, LaunchAgents/Daemons, SSH).
+    if (canonicalDest.empty()) return nullptr;
+    std::string norm;
+    norm.reserve(canonicalDest.size());
+    for (char c : canonicalDest) {
+        if (c == '/' && !norm.empty() && norm.back() == '/') continue;
+        norm.push_back(c);
+    }
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    if (norm.empty() || norm[0] != '/') {
+        // Non-POSIX absolute paths (e.g. Windows "\\?\C:\Windows" in cross-platform tests)
+        // are not POSIX system directories.
+        return nullptr;
+    }
+
+    std::string lower;
+    lower.reserve(norm.size());
+    for (char c : norm) lower.push_back(asciiLower(c));
+
+    auto isUnderPosixRoot = [](const std::string& path, const char* root) {
+        const size_t n = std::strlen(root);
+        if (path.size() < n) return false;
+        if (path.compare(0, n, root) != 0) return false;
+        return path.size() == n || path[n] == '/';
+    };
+
+    static constexpr const char* kProtectedExactRoots[] = {
+        "/etc", "/private/etc", "/usr", "/bin", "/sbin",
+        "/boot", "/lib", "/lib64", "/sys", "/proc", "/dev"
+    };
+    for (const char* root : kProtectedExactRoots) {
+        if (isUnderPosixRoot(norm, root)) {
+            return "inside a protected system directory";
+        }
+    }
+
+    static constexpr const char* kProtectedCiRoots[] = {
+        "/system", "/library", "/applications"
+    };
+    for (const char* root : kProtectedCiRoots) {
+        if (isUnderPosixRoot(lower, root)) {
+            return "inside a protected system directory";
+        }
+    }
+
+    auto hasBoundedSegment = [](const std::string& haystack, const char* needle) {
+        const size_t n = std::strlen(needle);
+        size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+            const size_t end = pos + n;
+            if (end == haystack.size() || haystack[end] == '/') return true;
+            pos += 1;
+        }
+        return false;
+    };
+    if (hasBoundedSegment(norm, "/.config/autostart") ||
+        hasBoundedSegment(norm, "/.ssh") ||
+        hasBoundedSegment(lower, "/library/launchagents") ||
+        hasBoundedSegment(lower, "/library/launchdaemons")) {
+        return "inside a persistence or credential directory";
+    }
     return nullptr;
 #endif
 }
@@ -839,7 +898,10 @@ int bb_recover_files_ex(bb_scan_session* s, const uint64_t* file_ids, uint32_t c
         return -1;
     }
 
-    job.driveIndex = driveIndex;
+    // When s->raid wraps a physical drive via RuntimeImageVolume, bindReaderForRecord
+    // selects the cached VirtualVolume only when driveIndex == -1 (evidence-disk and
+    // physical-media guards already ran above against the real driveIndex).
+    job.driveIndex = s->raid ? -1 : driveIndex;
     job.volumePath = target.imagePath;
     job.fvek = s->fvek;
     job.raid = s->raid;
@@ -910,7 +972,7 @@ bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
     }
     rec = records[0];
     if (rec.residentData.empty() &&
-        !byteback::bindReaderForRecord(reader, rec, driveIndex, s->raid, err, target.imagePath)) {
+        !byteback::bindReaderForRecord(reader, rec, s->raid ? -1 : driveIndex, s->raid, err, target.imagePath)) {
         setError(std::string(caller) + ": " + err);
         return false;
     }

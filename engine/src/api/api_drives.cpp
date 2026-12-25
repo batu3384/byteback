@@ -5,7 +5,9 @@
 // access is Windows-only in this engine generation.
 #include "byteback_api.h"
 #include "api_common.h"
+#include "api_session.h"
 #include "byteback_io.h"
+#include "smart/trim_probe.h"
 #include "fs/ios_backup.h"
 #include "fs/android_source.h"
 #include "io/network_source.h"
@@ -13,6 +15,7 @@
 #include "io/volume_mapper_posix.h"
 #endif
 
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -223,4 +226,72 @@ int bb_list_mobile_sources(bb_drive_cb cb, void* user) {
         return -1;
     }
     return count;
+}
+
+int bb_probe_trim_status(const char* source_id, bb_trim_probe_info* out) {
+    if (!source_id || source_id[0] == '\0' || !out) {
+        byteback::api::setError("bb_probe_trim_status: null or empty argument");
+        return -1;
+    }
+    std::memset(out, 0, sizeof(*out));
+    out->is_ssd = -1;
+    out->trim_supported = -1;
+    out->drat = -1;
+    out->dzat = -1;
+    out->nvme_dlfeat = -1;
+    out->verdict = BB_TRIM_VERDICT_UNKNOWN;
+
+    byteback::DiskReader reader;
+    byteback::HardwareTrimFlags hw{};
+
+    if (byteback::api::isRaidSourceId(source_id)) {
+        std::string err;
+        const auto raid = byteback::api::assembleRaidSet(source_id, err);
+        if (!raid) {
+            byteback::api::setError("bb_probe_trim_status: " + err);
+            return -1;
+        }
+        reader.setRaidBackend(raid);
+    } else {
+        byteback::ScanTarget target;
+        std::string drivePath;
+        int driveIndex = -1;
+        if (!byteback::api::resolveSource(source_id, drivePath, target, driveIndex)) {
+            byteback::api::setError(std::string("bb_probe_trim_status: invalid source id: ") + source_id);
+            return -1;
+        }
+        if (!target.imagePath.empty()) {
+            std::string err;
+            if (!reader.attachEvidenceImage(target.imagePath, &err)) {
+                byteback::api::setError("bb_probe_trim_status: " +
+                                        (err.empty() ? std::string("cannot open image") : err));
+                return -1;
+            }
+        } else {
+            hw = byteback::queryHardwareTrimFlags(driveIndex);
+            if (!reader.openDrive(driveIndex)) {
+                const bool hasHwSignal = (hw.isSsd >= 0 || hw.trimSupported >= 0 ||
+                                          hw.drat >= 0 || hw.dzat >= 0 || hw.nvmeDlfeat >= 0);
+                if (hasHwSignal) {
+                    out->valid = 1;
+                    out->is_ssd = hw.isSsd;
+                    out->trim_supported = hw.trimSupported;
+                    out->drat = hw.drat;
+                    out->dzat = hw.dzat;
+                    out->nvme_dlfeat = hw.nvmeDlfeat;
+                    out->verdict = BB_TRIM_VERDICT_UNKNOWN;
+                    byteback::api::copyTruncated(
+                        out->summary, sizeof(out->summary),
+                        "Hardware check completed, but direct read permission is needed to inspect free space.");
+                    return 0;
+                }
+                byteback::api::setError("bb_probe_trim_status: cannot open drive");
+                return -1;
+            }
+            reader.setReadTimeoutMs(250u);
+        }
+    }
+
+    *out = byteback::probeDiskTrimStatus(reader, hw);
+    return 0;
 }

@@ -3407,3 +3407,190 @@ TEST(ApiScanPhaseF, IndexedFoldersFtsSearchSelectedBytesDedupAndSimd) {
     byteback::simd::xorBuffers(a.data(), b.data(), a.size());
     for (uint8_t byte : a) EXPECT_EQ(byte, 0xFFu);
 }
+
+TEST(ApiScan, PerSessionPhaseStateIsolationAndAndroidMtpRouting) {
+    // 1. Two concurrent ScanCoordinator sessions keep strictly isolated
+    //    ScanPhaseState instances: neither overwrites the other's phase,
+    //    progress counters, or carveInitFailed flag.
+    ApiScanTemp tmpA("wave5_phase_iso_a");
+    ApiScanTemp tmpB("wave5_phase_iso_b");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    const size_t pngOff = (2048 + 3000) * size_t{512};
+    ASSERT_LT(pngOff + png.size(), disk.size());
+    std::memcpy(disk.data() + pngOff, png.data(), png.size());
+    tmpA.imagePath = writeImage(disk, "wave5_phase_iso_a");
+    tmpB.imagePath = writeImage(disk, "wave5_phase_iso_b");
+
+    byteback::ScanCoordinator coordA;
+    byteback::ScanCoordinator coordB;
+    std::atomic<bool> aEntered{false};
+    std::atomic<bool> aRelease{false};
+    std::atomic<int> aDone{-1};
+    std::atomic<int> bDone{-1};
+
+    byteback::ScanTarget tA;
+    tA.imagePath = tmpA.imagePath;
+    coordA.startScan(
+        "image", "quick", [](const byteback::FileRecord&) {},
+        [&](uint64_t, uint64_t) {
+            if (!aEntered.exchange(true, std::memory_order_acq_rel)) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!aRelease.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        },
+        nullptr, nullptr, [&](int st) { aDone.store(st, std::memory_order_release); },
+        nullptr, tA);
+    ASSERT_TRUE(waitFor(aEntered, 10000));
+
+    // While coordA is paused inside "metadata", run coordB in "carve_only" mode
+    // to completion. coordB transitions its own phaseState to "carve" and advances
+    // its counters; coordA's phaseState MUST remain untouched ("metadata", no error).
+    byteback::ScanTarget tB;
+    tB.imagePath = tmpB.imagePath;
+    coordB.startScan(
+        "image", "carve_only", [](const byteback::FileRecord&) {},
+        [](uint64_t, uint64_t) {},
+        nullptr, nullptr, [&](int st) { bDone.store(st, std::memory_order_release); },
+        nullptr, tB);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (bDone.load(std::memory_order_acquire) < 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    ASSERT_EQ(bDone.load(), 1);
+    EXPECT_STREQ(coordA.phaseState().scanPhase.load(std::memory_order_relaxed), "metadata");
+    EXPECT_STREQ(coordB.phaseState().scanPhase.load(std::memory_order_relaxed), "carve");
+    EXPECT_GT(coordB.phaseState().phaseTotal.load(std::memory_order_relaxed), 0u);
+
+    // Mutating coordB's carveInitFailed must not leak into coordA.
+    coordB.phaseState().carveInitFailed.store(true, std::memory_order_relaxed);
+    EXPECT_FALSE(coordA.phaseState().carveInitFailed.load(std::memory_order_relaxed));
+
+    aRelease.store(true, std::memory_order_release);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (aDone.load(std::memory_order_acquire) < 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    coordA.stopScan();
+    coordB.stopScan();
+    EXPECT_EQ(aDone.load(), 1);
+
+    // 2. android-mtp:<id> routes through isRaidSourceId -> assembleAndroidSourceVolume("mtp:...").
+    EXPECT_TRUE(byteback::api::isRaidSourceId("android-mtp:test-wpd-device-001"));
+    bb_scan_options mtpOpts{};
+    mtpOpts.source_id = "android-mtp:test-wpd-device-001";
+    mtpOpts.db_path = tmpA.dbPath.c_str();
+    bb_scan_session* mtpSession = bb_scan_create(&mtpOpts);
+    EXPECT_EQ(mtpSession, nullptr);
+    const std::string err = bb_last_error() ? bb_last_error() : "";
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(err.find("not a RAID"), std::string::npos) << err;
+}
+
+TEST(ApiScan, ResumeStreamingHydrationOver5000Rows) {
+    ApiScanTemp tmp("wave5_resume_stream_hydrate");
+    auto fatVol = byteback::testfix::buildFat16Volume();
+    auto disk = byteback::testfix::buildMbrDiskWithFatPartition(fatVol, 2048);
+    const auto png = byteback::testfix::buildMinimalValidPng();
+    const size_t pngOff = (2048 + 3000) * size_t{512};
+    ASSERT_LT(pngOff + png.size(), disk.size());
+    std::memcpy(disk.data() + pngOff, png.data(), png.size());
+    tmp.imagePath = writeImage(disk, "wave5_resume_stream_hydrate");
+
+    // Seed a paused deep-scan DB with metadata_complete = 1 and 5,000 stored rows
+    // (> 4096 keyset page size) so bb_scan_resume exercises multi-page keyset
+    // streaming hydration into DedupIndex without OFFSET or runs_json reads.
+    constexpr size_t kSeededRows = 5000u;
+    {
+        byteback::MetadataStore st;
+        ASSERT_TRUE(st.open(tmp.dbPath));
+        const int64_t scanId = st.createScan(byteback::kScanImageDriveIndex, "deep", disk.size() / 512);
+        ASSERT_GT(scanId, 0);
+        ASSERT_TRUE(st.updateScanProgress(scanId, 100));
+        ASSERT_TRUE(st.updateScanCheckpoint(scanId, true, 0));
+        ASSERT_TRUE(st.completeScan(scanId, 4)); // paused
+
+        std::vector<byteback::FileRecord> batch;
+        batch.reserve(1000u);
+        for (size_t i = 0; i < kSeededRows; ++i) {
+            byteback::FileRecord r;
+            r.name = "seed_" + std::to_string(i) + ".bin";
+            r.path = "/seeded/" + r.name;
+            r.extension = "bin";
+            r.startSector = 100000ull + static_cast<uint64_t>(i) * 4ull;
+            r.endSector = r.startSector + 1ull;
+            r.sizeBytes = 1024;
+            r.status = 0;
+            r.confidence = 85;
+            r.category = "Other";
+            r.source = (i == 4500u) ? "carver" : "ntfs_mft";
+            if (i == 4500u) {
+                r.startByteOffset = 64u;
+                r.contentHash = "0123456789abcdef0123456789abcdef";
+            }
+            batch.push_back(std::move(r));
+            if (batch.size() == 1000u) {
+                ASSERT_TRUE(st.insertFilesBatch(scanId, batch));
+                batch.clear();
+            }
+        }
+        if (!batch.empty()) ASSERT_TRUE(st.insertFilesBatch(scanId, batch));
+        st.close();
+    }
+
+    ScanProbe probe;
+    int resumable = -1;
+    bb_scan_session* session = bb_scan_open(tmp.imagePath.c_str(), tmp.dbPath.c_str(),
+                                            probeProgress, probeResults, probeEvents, &probe,
+                                            &resumable);
+    ASSERT_NE(session, nullptr) << bb_last_error();
+    ASSERT_EQ(resumable, 1);
+
+    ASSERT_EQ(bb_scan_resume(session), 0) << bb_last_error();
+    EXPECT_TRUE(waitFor(probe.completed, 30000)) << "resumed deep scan after streaming hydration never completed";
+
+    // Wait for terminal event before inspecting dedup/DB state.
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (probe.terminalEvent.load(std::memory_order_acquire) == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    EXPECT_EQ(probe.terminalEvent.load(), static_cast<int>(BB_SCAN_EVENT_COMPLETED));
+    EXPECT_TRUE(probe.sawPng.load()) << "carve phase after streaming hydration did not find embedded PNG";
+
+    // Prove page-2 rows (>4096) were hydrated into DedupIndex via keyset streaming.
+    byteback::FileRecord page2Carve;
+    page2Carve.source = "carver";
+    page2Carve.startSector = 100000ull + 4500ull * 4ull;
+    page2Carve.endSector = page2Carve.startSector + 1ull;
+    page2Carve.startByteOffset = 64u;
+    page2Carve.sizeBytes = 1024;
+    EXPECT_TRUE(session->dedup.isStoredCarve(page2Carve));
+
+    byteback::FileRecord page2MetaOverlap;
+    page2MetaOverlap.source = "carver";
+    page2MetaOverlap.startSector = 100000ull + 4999ull * 4ull;
+    page2MetaOverlap.endSector = page2MetaOverlap.startSector + 1ull;
+    page2MetaOverlap.sizeBytes = 1024;
+    EXPECT_TRUE(session->dedup.markDuplicate(page2MetaOverlap));
+    EXPECT_EQ(page2MetaOverlap.path, "/dup_of/seeded/seed_4999.bin");
+
+    uint64_t total = 0;
+    uint32_t gen = 0;
+    ASSERT_EQ(bb_count_files_ex(session, nullptr, &total, &gen), 0) << bb_last_error();
+    EXPECT_GT(total, static_cast<uint64_t>(kSeededRows));
+
+    bb_scan_destroy(session);
+}
