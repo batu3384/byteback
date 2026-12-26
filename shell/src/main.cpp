@@ -17,7 +17,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
+#include <mutex>
+#include <string>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,6 +28,7 @@
 #endif
 #include <windows.h>
 #include <winsvc.h>
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 #include "app_version.h"
@@ -662,13 +666,161 @@ constexpr wchar_t kVaultServiceDisplay[] = L"Byteback Recovery Vault & Health Mo
 
 SERVICE_STATUS_HANDLE g_svcStatusHandle = nullptr;
 SERVICE_STATUS g_svcStatus{};
+std::mutex g_svcAppMu;
 QCoreApplication* g_svcApp = nullptr;
+
+std::wstring lowerInvariantWin(const std::wstring& s)
+{
+    if (s.empty()) return {};
+    const DWORD flags = LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING;
+    const int needed = LCMapStringEx(LOCALE_NAME_INVARIANT, flags,
+                                     s.data(), static_cast<int>(s.size()),
+                                     nullptr, 0, nullptr, nullptr, 0);
+    if (needed <= 0) return s;
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    const int written = LCMapStringEx(LOCALE_NAME_INVARIANT, flags,
+                                      s.data(), static_cast<int>(s.size()),
+                                      out.data(), needed, nullptr, nullptr, 0);
+    if (written <= 0) return s;
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
+std::wstring queryTrustedProgramFilesDir(const wchar_t* regValueName, const wchar_t* envFallbackName)
+{
+    wchar_t buf[32768]{};
+    DWORD cb = sizeof(buf);
+    const LONG rc = RegGetValueW(HKEY_LOCAL_MACHINE,
+                                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                                 regValueName,
+                                 RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                                 nullptr, buf, &cb);
+    if (rc == ERROR_SUCCESS && buf[0] != L'\0') {
+        std::wstring dir(buf);
+        while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+        return dir;
+    }
+    const DWORD n = GetEnvironmentVariableW(envFallbackName, buf, static_cast<DWORD>(std::size(buf)));
+    if (n > 0 && n < std::size(buf)) {
+        std::wstring dir(buf, n);
+        while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+        return dir;
+    }
+    return {};
+}
+
+bool isTrustedProgramFilesExecutable(const std::wstring& rawExePath,
+                                     std::wstring& canonicalOut,
+                                     std::string& reasonOut)
+{
+    if (rawExePath.empty()) {
+        reasonOut = "executable path is empty";
+        return false;
+    }
+    wchar_t fullBuf[32768]{};
+    const DWORD fullLen = GetFullPathNameW(rawExePath.c_str(), static_cast<DWORD>(std::size(fullBuf)), fullBuf, nullptr);
+    if (fullLen == 0 || fullLen >= std::size(fullBuf)) {
+        reasonOut = "cannot resolve full executable path";
+        return false;
+    }
+    std::wstring fullPath(fullBuf, fullLen);
+    if (fullPath.rfind(L"\\\\?\\", 0) == 0) {
+        fullPath.erase(0, 4);
+    }
+    if (fullPath.size() < 4 ||
+        !((fullPath[0] >= L'A' && fullPath[0] <= L'Z') || (fullPath[0] >= L'a' && fullPath[0] <= L'z')) ||
+        fullPath[1] != L':' || fullPath[2] != L'\\') {
+        reasonOut = "executable must be on a local drive";
+        return false;
+    }
+
+    const DWORD leafAttrs = GetFileAttributesW(fullPath.c_str());
+    if (leafAttrs == INVALID_FILE_ATTRIBUTES) {
+        reasonOut = "byteback-vault-agent.exe does not exist";
+        return false;
+    }
+    if ((leafAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        reasonOut = "target path is a directory";
+        return false;
+    }
+    if ((leafAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        reasonOut = "executable is a reparse point";
+        return false;
+    }
+
+    size_t pos = 3;
+    while (pos < fullPath.size()) {
+        const size_t nextSlash = fullPath.find(L'\\', pos);
+        const std::wstring prefix = (nextSlash == std::wstring::npos) ? fullPath : fullPath.substr(0, nextSlash);
+        const DWORD attrs = GetFileAttributesW(prefix.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            reasonOut = "path component inaccessible";
+            return false;
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            reasonOut = "reparse point detected along executable path";
+            return false;
+        }
+        if (nextSlash == std::wstring::npos) break;
+        pos = nextSlash + 1;
+    }
+
+    HANDLE hFile = CreateFileW(fullPath.c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        reasonOut = "cannot open executable to verify final path";
+        return false;
+    }
+    wchar_t finalBuf[32768]{};
+    const DWORD finalLen = GetFinalPathNameByHandleW(hFile, finalBuf,
+                                                     static_cast<DWORD>(std::size(finalBuf)),
+                                                     FILE_NAME_NORMALIZED);
+    CloseHandle(hFile);
+    if (finalLen == 0 || finalLen >= std::size(finalBuf)) {
+        reasonOut = "cannot query final normalized path";
+        return false;
+    }
+    std::wstring finalPath(finalBuf, finalLen);
+    if (finalPath.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        reasonOut = "executable cannot reside on a network share";
+        return false;
+    }
+    if (finalPath.rfind(L"\\\\?\\", 0) == 0) {
+        finalPath.erase(0, 4);
+    }
+
+    const std::wstring fullLower = lowerInvariantWin(fullPath);
+    const std::wstring finalLower = lowerInvariantWin(finalPath);
+    if (fullLower != finalLower) {
+        reasonOut = "executable path redirects through a symlink, junction, or virtual drive";
+        return false;
+    }
+
+    const std::wstring pf64 = queryTrustedProgramFilesDir(L"ProgramFilesDir", L"ProgramFiles");
+    const std::wstring pf86 = queryTrustedProgramFilesDir(L"ProgramFilesDir (x86)", L"ProgramFiles(x86)");
+    auto isUnderDir = [&](const std::wstring& rootDir) -> bool {
+        if (rootDir.empty()) return false;
+        const std::wstring rootLower = lowerInvariantWin(rootDir);
+        return fullLower.size() > rootLower.size() + 1 &&
+               fullLower.compare(0, rootLower.size(), rootLower) == 0 &&
+               fullLower[rootLower.size()] == L'\\';
+    };
+    if (!isUnderDir(pf64) && !isUnderDir(pf86)) {
+        reasonOut = "executable must reside under Program Files or Program Files (x86)";
+        return false;
+    }
+
+    canonicalOut = finalPath;
+    return true;
+}
 
 void WINAPI vaultServiceCtrlHandler(DWORD ctrlCode)
 {
     if (ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) {
         g_svcStatus.dwCurrentState = SERVICE_STOP_PENDING;
         SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
+        std::lock_guard<std::mutex> lk(g_svcAppMu);
         if (g_svcApp) {
             QMetaObject::invokeMethod(g_svcApp, &QCoreApplication::quit, Qt::QueuedConnection);
         }
@@ -693,11 +845,17 @@ void WINAPI vaultServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/)
     QCoreApplication::setOrganizationName(QStringLiteral("Byteback"));
     QCoreApplication::setApplicationName(QStringLiteral("Byteback"));
     QCoreApplication::setApplicationVersion(QStringLiteral(BYTEBACK_APP_VERSION));
-    g_svcApp = &svcApp;
+    {
+        std::lock_guard<std::mutex> lk(g_svcAppMu);
+        g_svcApp = &svcApp;
+    }
 
-    byteback::shell::HealthVaultService vaultSvc(nullptr, QString(), true);
+    byteback::shell::HealthVaultService vaultSvc(nullptr, QString(), /*daemonMode=*/true, /*serviceMode=*/true);
     svcApp.exec();
-    g_svcApp = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_svcAppMu);
+        g_svcApp = nullptr;
+    }
 
     g_svcStatus.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
@@ -705,12 +863,28 @@ void WINAPI vaultServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/)
 
 int installWindowsVaultService()
 {
-    wchar_t exePath[MAX_PATH]{};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+    wchar_t exeBuf[32768]{};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
+    if (exeLen == 0 || exeLen >= std::size(exeBuf)) {
         std::fprintf(stderr, "SERVICE_INSTALL_FAIL cannot resolve executable path\n");
         return 1;
     }
-    const std::wstring binCmd = std::wstring(L"\"") + exePath + L"\" --vault-service";
+    std::wstring agentPath(exeBuf, exeLen);
+    const size_t slash = agentPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        std::fprintf(stderr, "SERVICE_INSTALL_FAIL cannot resolve application directory\n");
+        return 1;
+    }
+    agentPath = agentPath.substr(0, slash + 1) + L"byteback-vault-agent.exe";
+
+    std::wstring trustedAgentExe;
+    std::string rejectReason;
+    if (!isTrustedProgramFilesExecutable(agentPath, trustedAgentExe, rejectReason)) {
+        std::fprintf(stderr, "SERVICE_INSTALL_FAIL %s\n", rejectReason.c_str());
+        return 1;
+    }
+
+    const std::wstring binCmd = L"\"" + trustedAgentExe + L"\" --vault-service";
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         std::fprintf(stderr, "SERVICE_INSTALL_FAIL OpenSCManager failed (admin rights required, err=%lu)\n",
@@ -765,7 +939,13 @@ int uninstallWindowsVaultService()
         return 1;
     }
     SERVICE_STATUS st{};
-    ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+        const ULONGLONG deadline = GetTickCount64() + 5000ULL;
+        while (st.dwCurrentState != SERVICE_STOPPED && GetTickCount64() < deadline) {
+            Sleep(100);
+            if (!QueryServiceStatus(svc, &st)) break;
+        }
+    }
     const BOOL delOk = DeleteService(svc);
     const DWORD err = GetLastError();
     CloseServiceHandle(svc);
@@ -844,7 +1024,8 @@ int main(int argc, char* argv[])
             std::fprintf(stderr, "Usage: byteback-shell --add-vault-folder <directory>\n");
             return 1;
         }
-        const QString folder = arguments.at(addVaultIdx + 1);
+        const QString folder = byteback::shell::HealthVaultService::normalizeCliFolderArgument(
+            arguments.at(addVaultIdx + 1));
         byteback::shell::HealthVaultService hv;
         hv.setVaultEnabled(true);
         if (!hv.addVaultFolder(folder)) {
@@ -852,13 +1033,19 @@ int main(int argc, char* argv[])
                          folder.toUtf8().constData());
             return 1;
         }
-        QEventLoop waitLoop;
-        QTimer waitTimer;
-        waitTimer.setSingleShot(true);
-        QObject::connect(&waitTimer, &QTimer::timeout, &waitLoop, &QEventLoop::quit);
-        QObject::connect(&hv, &byteback::shell::HealthVaultService::vaultChanged, &waitLoop, &QEventLoop::quit);
-        waitTimer.start(15000);
-        waitLoop.exec();
+        if (!hv.isSnapshotInFlight()) {
+            hv.snapshotVaultNow();
+        }
+        if (hv.isSnapshotInFlight()) {
+            QEventLoop waitLoop;
+            QTimer waitTimer;
+            waitTimer.setSingleShot(true);
+            QObject::connect(&waitTimer, &QTimer::timeout, &waitLoop, &QEventLoop::quit);
+            QObject::connect(&hv, &byteback::shell::HealthVaultService::snapshotFinished,
+                             &waitLoop, &QEventLoop::quit);
+            waitTimer.start(15000);
+            waitLoop.exec();
+        }
         std::printf("VAULT_ADDED=%s\n", folder.toUtf8().constData());
         return 0;
     }

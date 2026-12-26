@@ -6,10 +6,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 struct bb_scan_session;
 
 namespace byteback::shell {
+
+// Sanitizes a single path segment for Win32 / WinFsp exposure: replaces invalid
+// characters and control codes, strips trailing spaces/dots, rejects "." and
+// "..", prefixes reserved DOS device names, and truncates cleanly to <= 255
+// UTF-16 code units.
+QString sanitizeWin32PathComponent(const QString& rawComponent);
+
+// Full Unicode case folding for Win32 case-insensitive name lookups.
+std::wstring caseFoldWin32Name(const std::wstring& s);
 
 // Read-only virtual drive bridge backed by WinFsp (winfsp-x64.dll loaded
 // dynamically at runtime — zero compile-time dependency). Mounts a completed
@@ -41,6 +51,7 @@ public:
     bool isMounted() const;
     QString mountPoint() const;
     int indexedFileCount() const;
+    bool isIndexTruncated() const;
 
 private:
     struct Impl;

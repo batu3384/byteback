@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-set(BYTEBACK_VERSION "2.0.0" CACHE STRING "Byteback product version (MAJOR.MINOR.PATCH)")
+set(BYTEBACK_VERSION "2.1.0" CACHE STRING "Byteback product version (MAJOR.MINOR.PATCH)")
 if(NOT BYTEBACK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
   message(FATAL_ERROR "BYTEBACK_VERSION must be MAJOR.MINOR.PATCH")
 endif()
@@ -116,13 +116,29 @@ qt_add_resources(byteback-shell "brand"
 )
 
 set(signature_dir "${CMAKE_CURRENT_SOURCE_DIR}/../resources")
-add_custom_target(shell-signatures
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/resources"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${signature_dir}/signatures-extended.json" "${signature_dir}/signatures-supplement.json" "${signature_dir}/signatures-pro.json"
-    "$<TARGET_FILE_DIR:byteback-shell>/resources"
-  VERBATIM
+set(shell_signature_files
+  "${signature_dir}/signatures-extended.json"
+  "${signature_dir}/signatures-supplement.json"
+  "${signature_dir}/signatures-pro.json"
 )
+if(APPLE)
+  add_custom_target(shell-signatures
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/resources"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${shell_signature_files}
+      "$<TARGET_FILE_DIR:byteback-shell>/resources"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/../Resources/resources"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${shell_signature_files}
+      "$<TARGET_FILE_DIR:byteback-shell>/../Resources/resources"
+    VERBATIM
+  )
+else()
+  add_custom_target(shell-signatures
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:byteback-shell>/resources"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${shell_signature_files}
+      "$<TARGET_FILE_DIR:byteback-shell>/resources"
+    VERBATIM
+  )
+endif()
 add_dependencies(byteback-shell shell-signatures)
 
 qt_add_qml_module(byteback-shell
@@ -161,6 +177,14 @@ qt_add_qml_module(byteback-shell
     src/results_model.cpp
     src/scan_controller.h
     src/scan_controller.cpp
+    src/session_store.h
+    src/session_store.cpp
+    src/report_exporter.h
+    src/report_exporter.cpp
+    src/hex_inspector.h
+    src/hex_inspector.cpp
+    src/media_audio_player.h
+    src/media_audio_player.cpp
     src/thumbnail_decoder.h
     src/thumbnail_decoder.cpp
     src/preview_provider.h
@@ -199,7 +223,41 @@ target_link_libraries(byteback-shell PRIVATE
 )
 if(WIN32)
   # WinRT (Windows.Data.Pdf) only exists on Windows; the POSIX pdf_preview is a stub.
-  target_link_libraries(byteback-shell PRIVATE dwmapi WindowsApp winmm windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid)
+  target_link_libraries(byteback-shell PRIVATE dwmapi WindowsApp winmm windowscodecs ole32 shell32 advapi32 user32 mfplat mfreadwrite mfuuid)
+  if(MSVC)
+    # Delay-load Media Foundation DLLs so byteback-shell still boots cleanly inside
+    # minimal WinPE rescue environments that lack mfplat.dll / mfreadwrite.dll.
+    target_link_libraries(byteback-shell PRIVATE delayimp)
+    target_link_options(byteback-shell PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
+  endif()
+endif()
+
+# Standalone lightweight Qt6Core-only background Recovery Vault & SMART agent.
+# Ships asInvoker (no UAC elevation block at Windows logon) and zero GUI/MF/WinRT
+# dependencies (safe for Session 0 Windows Service & minimal WinPE).
+add_executable(byteback-vault-agent
+  src/vault_agent_main.cpp
+  src/health_vault_service.h
+  src/health_vault_service.cpp
+)
+target_include_directories(byteback-vault-agent PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
+)
+target_link_libraries(byteback-vault-agent PRIVATE
+  byteback-core
+  Qt6::Core
+  Qt6::Concurrent
+)
+if(WIN32)
+  target_link_libraries(byteback-vault-agent PRIVATE shell32 advapi32 user32)
+endif()
+if(UNIX AND NOT APPLE)
+  set_target_properties(byteback-vault-agent PROPERTIES
+    INSTALL_RPATH "$ORIGIN/lib"
+    BUILD_WITH_INSTALL_RPATH TRUE
+  )
 endif()
 
 add_executable(shell-scan-fixture-writer
@@ -208,6 +266,7 @@ add_executable(shell-scan-fixture-writer
 target_include_directories(shell-scan-fixture-writer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../engine/include
   ${CMAKE_CURRENT_SOURCE_DIR}/../engine/tests
+  ${CMAKE_CURRENT_SOURCE_DIR}/../engine/third_party/zlib
 )
 
 add_executable(shell-scan-controller-lifecycle
@@ -220,6 +279,11 @@ add_executable(shell-scan-controller-lifecycle
   src/unlock_policy.cpp
   src/expert_tools.cpp
   src/scan_controller.cpp
+  src/session_store.cpp
+  src/report_exporter.cpp
+  src/hex_inspector.cpp
+  src/media_audio_player.h
+  src/media_audio_player.cpp
   src/pdf_preview.cpp
   src/file_reader.cpp
   src/virtual_mount_win.cpp
@@ -237,7 +301,7 @@ target_link_libraries(shell-scan-controller-lifecycle PRIVATE
   Qt6::Gui
 )
 if(WIN32)
-  target_link_libraries(shell-scan-controller-lifecycle PRIVATE WindowsApp winmm ole32 shell32 mfplat mfreadwrite mfuuid)
+  target_link_libraries(shell-scan-controller-lifecycle PRIVATE WindowsApp winmm ole32 shell32 advapi32 user32 mfplat mfreadwrite mfuuid)
 endif()
 
 enable_testing()
@@ -258,6 +322,20 @@ add_test(NAME shell_diagnostics_export
 )
 add_test(NAME shell_local_path
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-scan-controller-lifecycle> local-path unused
+)
+add_test(NAME shell_scan_hex_interpreter_and_csv
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-scan-controller-lifecycle> hex-interpreter-and-csv unused
+)
+set_tests_properties(shell_scan_hex_interpreter_and_csv PROPERTIES
+  TIMEOUT 15
+  PASS_REGULAR_EXPRESSION "HEX_INTERPRETER_AND_CSV_OK"
+)
+add_test(NAME shell_vault_agent_version
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-vault-agent> --version
+)
+set_tests_properties(shell_vault_agent_version PROPERTIES
+  TIMEOUT 15
+  PASS_REGULAR_EXPRESSION "byteback-vault-agent"
 )
 add_test(NAME shell_smoke
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:byteback-shell> --smoke
@@ -488,7 +566,7 @@ set_tests_properties(shell_ssd_gate PROPERTIES
 add_executable(shell-i18n tests/i18n.cpp)
 target_link_libraries(shell-i18n PRIVATE Qt6::Core)
 add_test(NAME shell_i18n
-  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-i18n> "${BYTEBACK_TR_QM}"
+  COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-i18n> "${BYTEBACK_TR_QM}" "${CMAKE_CURRENT_SOURCE_DIR}/translations/byteback_tr.ts"
 )
 set_tests_properties(shell_i18n PROPERTIES TIMEOUT 30)
 
@@ -506,10 +584,9 @@ target_link_libraries(shell-health-vault PRIVATE
   byteback-core
   Qt6::Concurrent
   Qt6::Core
-  Qt6::Gui
 )
 if(WIN32)
-  target_link_libraries(shell-health-vault PRIVATE shell32 ole32)
+  target_link_libraries(shell-health-vault PRIVATE shell32 advapi32 user32 ole32)
 endif()
 add_test(NAME shell_health_vault
   COMMAND ${CMAKE_COMMAND} -E env ${shell_smoke_env} $<TARGET_FILE:shell-health-vault>

@@ -2,6 +2,7 @@
 
 #include "byteback_api.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QHash>
 #include <QStringList>
@@ -148,17 +149,8 @@ struct VfsNode {
     uint64_t createdTime = 132539328000000000ULL;
     uint64_t modifiedTime = 132539328000000000ULL;
     std::wstring name;
-    std::map<std::wstring, size_t> children; // lowercased name -> node index
+    std::map<std::wstring, size_t> children; // case-folded name -> node index
 };
-
-std::wstring toLowerWide(const std::wstring& s)
-{
-    std::wstring out = s;
-    for (wchar_t& ch : out) {
-        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-    return out;
-}
 
 uint64_t unixToFileTime(int64_t unixSec)
 {
@@ -204,7 +196,7 @@ struct MountRuntime {
             const wchar_t* start = p;
             while (*p != L'\0' && *p != L'\\' && *p != L'/') ++p;
             std::wstring seg(start, static_cast<size_t>(p - start));
-            const auto it = nodes[cur].children.find(toLowerWide(seg));
+            const auto it = nodes[cur].children.find(byteback::shell::caseFoldWin32Name(seg));
             if (it == nodes[cur].children.end()) return static_cast<size_t>(-1);
             cur = it->second;
             while (*p == L'\\' || *p == L'/') ++p;
@@ -323,7 +315,7 @@ NTSTATUS NTAPI cbReadDirectory(FspFileSystem* fs, PVOID fileContext, PWSTR, PWST
     if (idx >= rt->nodes.size() || !rt->nodes[idx].isDir) return kStatusNotADirectory;
 
     const VfsNode& dir = rt->nodes[idx];
-    const std::wstring markerLower = marker ? toLowerWide(marker) : std::wstring();
+    const std::wstring markerLower = marker ? byteback::shell::caseFoldWin32Name(marker) : std::wstring();
 
     std::vector<uint8_t> entryBuf(sizeof(FspFsctlDirInfo) + 512 * sizeof(wchar_t), 0);
     auto* di = reinterpret_cast<FspFsctlDirInfo*>(entryBuf.data());
@@ -379,6 +371,111 @@ NTSTATUS NTAPI cbReadOnlyRefuseCreate(FspFileSystem*, PWSTR, UINT32, UINT32, UIN
 
 namespace byteback::shell {
 
+namespace {
+
+bool isReservedWin32DeviceName(const QString& candidate)
+{
+    const qsizetype firstDot = candidate.indexOf(QLatin1Char('.'));
+    QString stem = (firstDot >= 0) ? candidate.left(firstDot) : candidate;
+    while (stem.endsWith(QLatin1Char(' '))) {
+        stem.chop(1);
+    }
+    const QString upper = stem.toUpper();
+    if (upper == QStringLiteral("CON") || upper == QStringLiteral("PRN") ||
+        upper == QStringLiteral("AUX") || upper == QStringLiteral("NUL")) {
+        return true;
+    }
+    if (upper.size() == 4 &&
+        (upper.startsWith(QStringLiteral("COM")) || upper.startsWith(QStringLiteral("LPT"))) &&
+        upper[3] >= QLatin1Char('1') && upper[3] <= QLatin1Char('9')) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+QString sanitizeWin32PathComponent(const QString& rawComponent)
+{
+    if (rawComponent.isEmpty() ||
+        rawComponent == QStringLiteral(".") ||
+        rawComponent == QStringLiteral("..")) {
+        return QStringLiteral("_");
+    }
+
+    QString out;
+    out.reserve(rawComponent.size() + 1);
+    for (const QChar ch : rawComponent) {
+        const ushort u = ch.unicode();
+        if (u < 0x20u || ch == QLatin1Char(':') || ch == QLatin1Char('*') ||
+            ch == QLatin1Char('?') || ch == QLatin1Char('"') || ch == QLatin1Char('<') ||
+            ch == QLatin1Char('>') || ch == QLatin1Char('|') || ch == QLatin1Char('/') ||
+            ch == QLatin1Char('\\')) {
+            out.append(QLatin1Char('_'));
+        } else {
+            out.append(ch);
+        }
+    }
+
+    while (!out.isEmpty() && (out.endsWith(QLatin1Char(' ')) || out.endsWith(QLatin1Char('.')))) {
+        out.chop(1);
+    }
+    if (out.isEmpty() || out == QStringLiteral(".") || out == QStringLiteral("..")) {
+        return QStringLiteral("_");
+    }
+
+    if (isReservedWin32DeviceName(out)) {
+        out.prepend(QLatin1Char('_'));
+    }
+
+    constexpr qsizetype kMaxWin32ComponentUnits = 255;
+    if (out.size() > kMaxWin32ComponentUnits) {
+        out.truncate(kMaxWin32ComponentUnits);
+        if (!out.isEmpty() && out.at(out.size() - 1).isHighSurrogate()) {
+            out.chop(1);
+        }
+        while (!out.isEmpty() && (out.endsWith(QLatin1Char(' ')) || out.endsWith(QLatin1Char('.')))) {
+            out.chop(1);
+        }
+        if (out.isEmpty() || out == QStringLiteral(".") || out == QStringLiteral("..")) {
+            return QStringLiteral("_");
+        }
+        if (isReservedWin32DeviceName(out)) {
+            if (out.size() >= kMaxWin32ComponentUnits) {
+                out.chop(1);
+            }
+            out.prepend(QLatin1Char('_'));
+        }
+    }
+    return out;
+}
+
+std::wstring caseFoldWin32Name(const std::wstring& s)
+{
+    if (s.empty()) return {};
+#ifdef _WIN32
+    const DWORD flags = LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING;
+    const int needed = LCMapStringEx(
+        LOCALE_NAME_INVARIANT, flags,
+        s.data(), static_cast<int>(s.size()),
+        nullptr, 0, nullptr, nullptr, 0);
+    if (needed > 0) {
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        const int written = LCMapStringEx(
+            LOCALE_NAME_INVARIANT, flags,
+            s.data(), static_cast<int>(s.size()),
+            out.data(), needed, nullptr, nullptr, 0);
+        if (written > 0) {
+            out.resize(static_cast<size_t>(written));
+            return out;
+        }
+    }
+    return QString::fromStdWString(s).toCaseFolded().toStdWString();
+#else
+    return QString::fromStdWString(s).toCaseFolded().toStdWString();
+#endif
+}
+
 struct VirtualDriveMount::Impl {
 #ifdef _WIN32
     HMODULE dll = nullptr;
@@ -390,6 +487,7 @@ struct VirtualDriveMount::Impl {
 #endif
     QString mountPoint;
     int fileCount = 0;
+    bool indexTruncated = false;
 };
 
 VirtualDriveMount::VirtualDriveMount() : impl_(std::make_unique<Impl>()) {}
@@ -425,19 +523,19 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
 {
     unmount();
     if (!session) {
-        errorOut = QStringLiteral("No active scan session to mount.");
+        errorOut = QCoreApplication::translate("VirtualDriveMount", "No active scan session to mount.");
         return false;
     }
 #ifndef _WIN32
     Q_UNUSED(driveLetter);
-    errorOut = QStringLiteral("Virtual drive mounting is only supported on Windows.");
+    errorOut = QCoreApplication::translate("VirtualDriveMount", "Virtual drive mounting is only supported on Windows.");
     return false;
 #else
     QString clean = driveLetter.trimmed().toUpper();
     if (clean.isEmpty() || clean == QStringLiteral("AUTO")) {
         const QStringList freeLetters = availableDriveLetters();
         if (freeLetters.isEmpty()) {
-            errorOut = QStringLiteral("No free drive letters available between D: and Z:.");
+            errorOut = QCoreApplication::translate("VirtualDriveMount", "No free drive letters available between D: and Z:.");
             return false;
         }
         clean = freeLetters.first();
@@ -448,13 +546,15 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     }
     if (clean.size() != 2 || clean[1] != QLatin1Char(':') ||
         clean[0] < QLatin1Char('D') || clean[0] > QLatin1Char('Z')) {
-        errorOut = QStringLiteral("Choose a free drive letter between D: and Z:.");
+        errorOut = QCoreApplication::translate("VirtualDriveMount", "Choose a free drive letter between D: and Z:.");
         return false;
     }
 
     HMODULE dll = loadWinFspDll();
     if (!dll) {
-        errorOut = QStringLiteral("WinFsp runtime (winfsp-x64.dll) is not installed. Install WinFsp from https://winfsp.dev to mount scan results as a virtual drive.");
+        errorOut = QCoreApplication::translate(
+            "VirtualDriveMount",
+            "WinFsp runtime (winfsp-x64.dll) is not installed. Install WinFsp from https://winfsp.dev to mount scan results as a virtual drive.");
         return false;
     }
 
@@ -466,7 +566,7 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     auto addDirFn = reinterpret_cast<FspAddDirInfoFn>(GetProcAddress(dll, "FspFileSystemAddDirInfo"));
     if (!createFn || !deleteFn || !mountFn || !startFn || !stopFn || !addDirFn) {
         FreeLibrary(dll);
-        errorOut = QStringLiteral("Installed WinFsp DLL is missing required exports.");
+        errorOut = QCoreApplication::translate("VirtualDriveMount", "Installed WinFsp DLL is missing required exports.");
         return false;
     }
 
@@ -479,14 +579,15 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     root.name = L"";
     rt->nodes.push_back(std::move(root));
 
-    // Index up to 50,000 scanned files with real timestamps via bb_query_files_ex.
+    // Index up to 250,000 scanned files with real timestamps via bb_query_files_ex.
     constexpr uint32_t kPage = 500;
-    constexpr int kMaxIndexed = 50000;
+    constexpr int kMaxIndexed = 250000;
     std::vector<bb_file_entry_ex> entries(kPage);
     bb_file_filter flt{};
     flt.status = BB_STATUS_ALL;
     uint32_t offset = 0;
     int indexed = 0;
+    bool truncated = false;
     while (indexed < kMaxIndexed) {
         uint32_t got = 0;
         uint32_t gen = 0;
@@ -494,7 +595,11 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
             break;
         }
         offset += got;
-        for (uint32_t i = 0; i < got && indexed < kMaxIndexed; ++i) {
+        for (uint32_t i = 0; i < got; ++i) {
+            if (indexed >= kMaxIndexed) {
+                truncated = true;
+                break;
+            }
             const auto& ex = entries[i];
             const auto& e = ex.base;
             QString relPath = QString::fromUtf8(e.path).replace(QLatin1Char('\\'), QLatin1Char('/'));
@@ -505,14 +610,24 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
 
             size_t cur = 0;
             for (int s = 0; s + 1 < segs.size(); ++s) {
-                std::wstring wSeg = segs[s].toStdWString();
-                std::wstring key = toLowerWide(wSeg);
+                QString cleanSeg = sanitizeWin32PathComponent(segs[s]);
+                std::wstring wSeg = cleanSeg.toStdWString();
+                std::wstring key = caseFoldWin32Name(wSeg);
                 auto it = rt->nodes[cur].children.find(key);
                 if (it != rt->nodes[cur].children.end() && !rt->nodes[it->second].isDir) {
                     // File/directory name collision: disambiguate the directory segment.
-                    wSeg += L"_dir";
-                    key = toLowerWide(wSeg);
+                    const QString baseSeg = cleanSeg;
+                    cleanSeg = sanitizeWin32PathComponent(baseSeg.left(251) + QStringLiteral("_dir"));
+                    wSeg = cleanSeg.toStdWString();
+                    key = caseFoldWin32Name(wSeg);
                     it = rt->nodes[cur].children.find(key);
+                    for (int suffix = 2; it != rt->nodes[cur].children.end() && !rt->nodes[it->second].isDir; ++suffix) {
+                        const QString tag = QStringLiteral("_dir%1").arg(suffix);
+                        cleanSeg = sanitizeWin32PathComponent(baseSeg.left(std::max<qsizetype>(1, 255 - tag.size())) + tag);
+                        wSeg = cleanSeg.toStdWString();
+                        key = caseFoldWin32Name(wSeg);
+                        it = rt->nodes[cur].children.find(key);
+                    }
                 }
                 if (it == rt->nodes[cur].children.end()) {
                     VfsNode dirNode;
@@ -527,11 +642,15 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
                     cur = it->second;
                 }
             }
-            std::wstring leaf = segs.last().toStdWString();
-            std::wstring leafKey = toLowerWide(leaf);
+            QString cleanLeaf = sanitizeWin32PathComponent(segs.last());
+            std::wstring leaf = cleanLeaf.toStdWString();
+            std::wstring leafKey = caseFoldWin32Name(leaf);
             if (rt->nodes[cur].children.count(leafKey)) {
-                leaf = std::to_wstring(e.file_id) + L"_" + leaf;
-                leafKey = toLowerWide(leaf);
+                const QString prefix = QString::number(e.file_id) + QLatin1Char('_');
+                cleanLeaf = sanitizeWin32PathComponent(
+                    prefix + cleanLeaf.left(std::max<qsizetype>(1, 255 - prefix.size())));
+                leaf = cleanLeaf.toStdWString();
+                leafKey = caseFoldWin32Name(leaf);
             }
             VfsNode fileNode;
             fileNode.isDir = false;
@@ -549,7 +668,15 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
             rt->totalBytes += e.size_bytes;
             ++indexed;
         }
-        if (got < kPage) break;
+        if (truncated || got < kPage) break;
+    }
+    if (!truncated && indexed >= kMaxIndexed) {
+        uint32_t probeGot = 0;
+        uint32_t probeGen = 0;
+        bb_file_entry_ex probe{};
+        if (bb_query_files_ex(session, &flt, offset, 1, &probe, &probeGot, &probeGen) == 0 && probeGot > 0) {
+            truncated = true;
+        }
     }
 
     FspFsctlVolumeParams params{};
@@ -580,7 +707,9 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     NTSTATUS st = createFn(devName, &params, &impl_->iface, &fs);
     if (st != kStatusSuccess || !fs) {
         FreeLibrary(dll);
-        errorOut = QStringLiteral("WinFsp failed to create virtual filesystem (status 0x%1).")
+        errorOut = QCoreApplication::translate(
+                       "VirtualDriveMount",
+                       "WinFsp failed to create virtual filesystem (status 0x%1).")
                        .arg(static_cast<uint32_t>(st), 8, 16, QLatin1Char('0'));
         return false;
     }
@@ -591,7 +720,9 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     if (st != kStatusSuccess) {
         deleteFn(fs);
         FreeLibrary(dll);
-        errorOut = QStringLiteral("Could not mount at %1 — drive letter may already be in use.")
+        errorOut = QCoreApplication::translate(
+                       "VirtualDriveMount",
+                       "Could not mount at %1 - drive letter may already be in use.")
                        .arg(clean);
         return false;
     }
@@ -600,7 +731,9 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     if (st != kStatusSuccess) {
         deleteFn(fs);
         FreeLibrary(dll);
-        errorOut = QStringLiteral("Could not start WinFsp virtual drive dispatcher.");
+        errorOut = QCoreApplication::translate(
+            "VirtualDriveMount",
+            "Could not start WinFsp virtual drive dispatcher.");
         return false;
     }
 
@@ -611,6 +744,7 @@ bool VirtualDriveMount::mount(bb_scan_session* session, const QString& driveLett
     impl_->rt = std::move(rt);
     impl_->mountPoint = clean;
     impl_->fileCount = indexed;
+    impl_->indexTruncated = truncated;
     return true;
 #endif
 }
@@ -633,6 +767,7 @@ void VirtualDriveMount::unmount()
 #endif
     impl_->mountPoint.clear();
     impl_->fileCount = 0;
+    impl_->indexTruncated = false;
 }
 
 bool VirtualDriveMount::isMounted() const
@@ -648,6 +783,11 @@ QString VirtualDriveMount::mountPoint() const
 int VirtualDriveMount::indexedFileCount() const
 {
     return impl_->fileCount;
+}
+
+bool VirtualDriveMount::isIndexTruncated() const
+{
+    return impl_->indexTruncated;
 }
 
 } // namespace byteback::shell

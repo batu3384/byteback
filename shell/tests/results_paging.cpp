@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "results_model.h"
@@ -445,6 +447,500 @@ void folderMultiSelectTracksTotalBytes()
     check(model.selectedTotalBytes() == 0, "clearSelection resets the byte total", 0);
 }
 
+QVariantMap findTreeNode(const QVariantList& nodes, const QString& path)
+{
+    for (const QVariant& v : nodes) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("path")).toString() == path) {
+            return m;
+        }
+    }
+    return {};
+}
+
+void folderHierarchyDepthAggregationAndToggleExpanded()
+{
+    std::vector<bb_folder_entry> rawFolders(6);
+    auto setFolder = [](bb_folder_entry& f, const char* path, uint64_t cnt, uint64_t bytes) {
+        f = {};
+        std::snprintf(f.path, sizeof(f.path), "%s", path);
+        f.file_count = cnt;
+        f.total_bytes = bytes;
+    };
+    setFolder(rawFolders[0], "/Users/Alice/Documents", 3, 300);
+    setFolder(rawFolders[1], "/Users/Alice/Photos", 2, 500);
+    setFolder(rawFolders[2], "\\Users\\Bob", 1, 100);
+    setFolder(rawFolders[3], "/recovered_raw", 4, 400);
+    setFolder(rawFolders[4], "/Orphans", 1, 50);
+    setFolder(rawFolders[5], "/", 2, 80);
+
+    ResultsModel model;
+    int foldersSignalCount = 0;
+    QObject::connect(&model, &ResultsModel::foldersChanged, &model, [&] {
+        ++foldersSignalCount;
+    });
+
+    model.setExtendedReaders(
+        [](const bb_file_filter*, uint32_t, uint32_t, bb_file_entry_ex*, uint32_t* count, uint32_t* gen) {
+            *count = 0;
+            *gen = 0;
+            return 0;
+        },
+        [](const bb_file_filter*, uint64_t* total, uint32_t* gen) {
+            *total = 0;
+            *gen = 0;
+            return 0;
+        },
+        [](bb_category_counts* out, uint32_t* gen) {
+            *out = {};
+            *gen = 0;
+            return 0;
+        },
+        [](const bb_file_filter*, uint64_t*, uint32_t, uint32_t* count, uint32_t* gen) {
+            *count = 0;
+            *gen = 0;
+            return 0;
+        },
+        [&](bb_folder_entry* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(maxCount, rawFolders.size()));
+            for (uint32_t i = 0; i < n; ++i) out[i] = rawFolders[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        });
+
+    model.reload();
+    check(model.folders().size() == 6, "legacy folders list preserves raw entries",
+          static_cast<long long>(model.folders().size()));
+    check(foldersSignalCount >= 1, "foldersChanged emitted on reload", foldersSignalCount);
+
+    // Expand all nodes to verify full hierarchy depth and recursive aggregation.
+    model.setAllFoldersExpanded(true);
+    const QVariantList allNodes = model.folderTreeNodes();
+    const QVariantMap users = findTreeNode(allNodes, QStringLiteral("/Users"));
+    const QVariantMap alice = findTreeNode(allNodes, QStringLiteral("/Users/Alice"));
+    const QVariantMap docs = findTreeNode(allNodes, QStringLiteral("/Users/Alice/Documents"));
+    const QVariantMap photos = findTreeNode(allNodes, QStringLiteral("/Users/Alice/Photos"));
+    const QVariantMap bob = findTreeNode(allNodes, QStringLiteral("/Users/Bob"));
+    const QVariantMap raw = findTreeNode(allNodes, QStringLiteral("/recovered_raw"));
+    const QVariantMap orphans = findTreeNode(allNodes, QStringLiteral("/Orphans"));
+    const QVariantMap root = findTreeNode(allNodes, QStringLiteral("/"));
+
+    check(!users.isEmpty() && users.value(QStringLiteral("depth")).toInt() == 0,
+          "/Users is at depth 0", users.value(QStringLiteral("depth")).toInt());
+    check(users.value(QStringLiteral("fileCount")).toULongLong() == 6 &&
+              users.value(QStringLiteral("directCount")).toULongLong() == 0 &&
+              users.value(QStringLiteral("hasChildren")).toBool() &&
+              users.value(QStringLiteral("expanded")).toBool() &&
+              !users.value(QStringLiteral("isVirtualRoot")).toBool(),
+          "/Users aggregates 3+2+1=6 files with 0 direct",
+          static_cast<long long>(users.value(QStringLiteral("fileCount")).toULongLong()));
+
+    check(!alice.isEmpty() && alice.value(QStringLiteral("depth")).toInt() == 1 &&
+              alice.value(QStringLiteral("fileCount")).toULongLong() == 5 &&
+              alice.value(QStringLiteral("directCount")).toULongLong() == 0 &&
+              alice.value(QStringLiteral("hasChildren")).toBool(),
+          "/Users/Alice is depth 1 with aggregated 5 files",
+          static_cast<long long>(alice.value(QStringLiteral("fileCount")).toULongLong()));
+
+    check(!docs.isEmpty() && docs.value(QStringLiteral("depth")).toInt() == 2 &&
+              docs.value(QStringLiteral("fileCount")).toULongLong() == 3 &&
+              docs.value(QStringLiteral("directCount")).toULongLong() == 3 &&
+              !docs.value(QStringLiteral("hasChildren")).toBool(),
+          "/Users/Alice/Documents is depth 2 leaf with 3 direct files",
+          docs.value(QStringLiteral("depth")).toInt());
+
+    check(!photos.isEmpty() && photos.value(QStringLiteral("depth")).toInt() == 2 &&
+              photos.value(QStringLiteral("fileCount")).toULongLong() == 2,
+          "/Users/Alice/Photos is depth 2 leaf with 2 files",
+          static_cast<long long>(photos.value(QStringLiteral("fileCount")).toULongLong()));
+
+    check(!bob.isEmpty() && bob.value(QStringLiteral("depth")).toInt() == 1 &&
+              bob.value(QStringLiteral("fileCount")).toULongLong() == 1,
+          "backslash path \\Users\\Bob normalized under /Users at depth 1",
+          bob.value(QStringLiteral("depth")).toInt());
+
+    check(!raw.isEmpty() && raw.value(QStringLiteral("depth")).toInt() == 0 &&
+              raw.value(QStringLiteral("isVirtualRoot")).toBool() &&
+              raw.value(QStringLiteral("fileCount")).toULongLong() == 4,
+          "/recovered_raw represented at depth 0 as virtual root",
+          raw.value(QStringLiteral("depth")).toInt());
+
+    check(!orphans.isEmpty() && orphans.value(QStringLiteral("depth")).toInt() == 0 &&
+              orphans.value(QStringLiteral("isVirtualRoot")).toBool(),
+          "/Orphans represented at depth 0 as virtual root", 0);
+
+    check(!root.isEmpty() && root.value(QStringLiteral("depth")).toInt() == 0 &&
+              root.value(QStringLiteral("fileCount")).toULongLong() == 2 &&
+              !root.value(QStringLiteral("isVirtualRoot")).toBool(),
+          "root / stays cleanly at depth 0 with 2 files",
+          static_cast<long long>(root.value(QStringLiteral("fileCount")).toULongLong()));
+
+    // Collapse /Users/Alice -> depth-2 children hide while /Users/Bob stays visible.
+    const int beforeToggleSignals = foldersSignalCount;
+    model.toggleFolderExpanded(QStringLiteral("/Users/Alice"));
+    check(foldersSignalCount > beforeToggleSignals, "toggleFolderExpanded emits foldersChanged", 0);
+    const QVariantList afterCollapseAlice = model.folderTreeNodes();
+    check(findTreeNode(afterCollapseAlice, QStringLiteral("/Users/Alice/Documents")).isEmpty() &&
+              findTreeNode(afterCollapseAlice, QStringLiteral("/Users/Alice/Photos")).isEmpty(),
+          "collapsing /Users/Alice hides depth-2 children", 0);
+    check(!findTreeNode(afterCollapseAlice, QStringLiteral("/Users/Alice")).isEmpty() &&
+              !findTreeNode(afterCollapseAlice, QStringLiteral("/Users/Alice")).value(QStringLiteral("expanded")).toBool() &&
+              !findTreeNode(afterCollapseAlice, QStringLiteral("/Users/Bob")).isEmpty(),
+          "/Users/Alice stays visible as collapsed and sibling /Users/Bob remains visible", 0);
+
+    // Collapse /Users -> /Users/Alice and /Users/Bob hide too.
+    model.toggleFolderExpanded(QStringLiteral("/Users"));
+    const QVariantList afterCollapseUsers = model.folderTreeNodes();
+    check(findTreeNode(afterCollapseUsers, QStringLiteral("/Users/Alice")).isEmpty() &&
+              findTreeNode(afterCollapseUsers, QStringLiteral("/Users/Bob")).isEmpty(),
+          "collapsing /Users hides entire subtree", 0);
+    check(afterCollapseUsers.size() == 4, "only 4 depth-0 roots remain visible",
+          static_cast<long long>(afterCollapseUsers.size()));
+
+    // Re-expand /Users -> depth-1 children reappear, /Users/Alice stays collapsed.
+    model.toggleFolderExpanded(QStringLiteral("/Users"));
+    const QVariantList afterReexpandUsers = model.folderTreeNodes();
+    check(!findTreeNode(afterReexpandUsers, QStringLiteral("/Users/Alice")).isEmpty() &&
+              findTreeNode(afterReexpandUsers, QStringLiteral("/Users/Alice/Documents")).isEmpty(),
+          "re-expanding /Users restores depth-1 while preserving /Users/Alice collapsed state", 0);
+
+    // Re-expand /Users/Alice -> depth-2 children reappear.
+    model.toggleFolderExpanded(QStringLiteral("/Users/Alice"));
+    const QVariantList afterReexpandAlice = model.folderTreeNodes();
+    check(!findTreeNode(afterReexpandAlice, QStringLiteral("/Users/Alice/Documents")).isEmpty() &&
+              !findTreeNode(afterReexpandAlice, QStringLiteral("/Users/Alice/Photos")).isEmpty(),
+          "re-expanding /Users/Alice shows depth-2 children again", 0);
+
+    // Toggling a leaf or unknown folder is a safe no-op.
+    const int beforeNoop = foldersSignalCount;
+    model.toggleFolderExpanded(QStringLiteral("/Users/Alice/Documents"));
+    model.toggleFolderExpanded(QStringLiteral("/DoesNotExist"));
+    check(foldersSignalCount == beforeNoop, "toggling leaf or unknown folder is a no-op", 0);
+
+    model.setAllFoldersExpanded(false);
+    check(model.folderTreeNodes().size() == 4, "setAllFoldersExpanded(false) leaves only depth-0 roots",
+          static_cast<long long>(model.folderTreeNodes().size()));
+}
+
+void folderTriStateSelectionAndClearSelection()
+{
+    std::vector<bb_file_entry_ex> store(3);
+    auto fillFile = [](bb_file_entry_ex& e, uint64_t id, const char* name, const char* path) {
+        e = {};
+        e.base.file_id = id;
+        std::snprintf(e.base.name, sizeof(e.base.name), "%s", name);
+        std::snprintf(e.base.path, sizeof(e.base.path), "%s", path);
+        e.base.size_bytes = 128;
+    };
+    fillFile(store[0], 10, "a.pdf", "/Users/Alice/Docs/a.pdf");
+    fillFile(store[1], 20, "b.pdf", "/Users/Alice/Docs/b.pdf");
+    fillFile(store[2], 30, "c.jpg", "/Users/Alice/Pics/c.jpg");
+
+    std::vector<bb_folder_entry> rawFolders(2);
+    rawFolders[0] = {};
+    std::snprintf(rawFolders[0].path, sizeof(rawFolders[0].path), "/Users/Alice/Docs");
+    rawFolders[0].file_count = 2;
+    rawFolders[0].total_bytes = 256;
+    rawFolders[1] = {};
+    std::snprintf(rawFolders[1].path, sizeof(rawFolders[1].path), "/Users/Alice/Pics");
+    rawFolders[1].file_count = 1;
+    rawFolders[1].total_bytes = 128;
+
+    auto matches = [&](const bb_file_filter* f) {
+        std::vector<bb_file_entry_ex> out;
+        for (const auto& e : store) {
+            if (f && f->folder_prefix && f->folder_prefix[0] != '\0') {
+                const std::string pfx = f->folder_prefix;
+                if (std::string(e.base.path).compare(0, pfx.size(), pfx) != 0) continue;
+            }
+            out.push_back(e);
+        }
+        return out;
+    };
+
+    ResultsModel model;
+    int foldersSignals = 0;
+    QObject::connect(&model, &ResultsModel::foldersChanged, &model, [&] { ++foldersSignals; });
+
+    model.setExtendedReaders(
+        [&](const bb_file_filter* f, uint32_t offset, uint32_t limit, bb_file_entry_ex* out,
+            uint32_t* count, uint32_t* gen) {
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (size_t i = offset; i < rows.size() && n < limit; ++i) out[n++] = rows[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* total, uint32_t* gen) {
+            *total = matches(f).size();
+            *gen = 0;
+            return 0;
+        },
+        [](bb_category_counts* out, uint32_t* gen) {
+            *out = {};
+            out->total = 3;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (const auto& r : rows) {
+                if (n >= maxCount) break;
+                out[n++] = r.base.file_id;
+            }
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](bb_folder_entry* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(maxCount, rawFolders.size()));
+            for (uint32_t i = 0; i < n; ++i) out[i] = rawFolders[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        });
+
+    model.reload();
+    model.setAllFoldersExpanded(true);
+
+    // None selected -> checkState 0 everywhere.
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice/Pics")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users")) == 0,
+          "initial folderCheckState is 0 for all folders",
+          model.folderCheckState(QStringLiteral("/Users")));
+    check(model.folderCheckState(QStringLiteral("/Unknown")) == 0,
+          "unknown folder returns checkState 0", 0);
+
+    // Select 1 of 2 files in /Users/Alice/Docs -> partial (1) on Docs, Alice, Users; 0 on Pics.
+    const int sigBeforePartial = foldersSignals;
+    model.toggleSelected(0);
+    check(foldersSignals > sigBeforePartial, "selection change affecting checkState emits foldersChanged", 0);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 1,
+          "one of two files selected yields partial state 1",
+          model.folderCheckState(QStringLiteral("/Users/Alice/Docs")));
+    check(model.folderCheckState(QStringLiteral("/Users/Alice")) == 1 &&
+              model.folderCheckState(QStringLiteral("/Users")) == 1,
+          "ancestors reflect partial state 1",
+          model.folderCheckState(QStringLiteral("/Users")));
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Pics")) == 0,
+          "unselected sibling folder remains 0",
+          model.folderCheckState(QStringLiteral("/Users/Alice/Pics")));
+    check(findTreeNode(model.folderTreeNodes(), QStringLiteral("/Users/Alice/Docs"))
+                  .value(QStringLiteral("checkState")).toInt() == 1,
+          "folderTreeNodes exposes checkState 1 for partial folder", 0);
+
+    // Select 2nd file in /Users/Alice/Docs -> Docs becomes 2, ancestors remain 1.
+    model.toggleSelected(1);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 2,
+          "all files in Docs selected yields checkState 2",
+          model.folderCheckState(QStringLiteral("/Users/Alice/Docs")));
+    check(model.folderCheckState(QStringLiteral("/Users/Alice")) == 1 &&
+              model.folderCheckState(QStringLiteral("/Users")) == 1,
+          "parent stays partial while Pics is unselected",
+          model.folderCheckState(QStringLiteral("/Users/Alice")));
+
+    // Select file in /Users/Alice/Pics -> entire subtree becomes 2.
+    model.toggleSelected(2);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Pics")) == 2 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice")) == 2 &&
+              model.folderCheckState(QStringLiteral("/Users")) == 2,
+          "all files in subtree selected yields checkState 2 up to root",
+          model.folderCheckState(QStringLiteral("/Users")));
+
+    // Clear selection -> all folders reset to 0 and emit foldersChanged.
+    const int sigBeforeClear = foldersSignals;
+    model.clearSelection();
+    check(foldersSignals > sigBeforeClear, "clearSelection emits foldersChanged when resetting states", 0);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice/Pics")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users")) == 0,
+          "clearSelection resets every folderCheckState to 0",
+          model.folderCheckState(QStringLiteral("/Users")));
+
+    // selectFolder updates tri-state cleanly as well.
+    model.selectFolder(QStringLiteral("/Users/Alice/Docs"), true);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 2 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice")) == 1,
+          "selectFolder sets leaf to 2 and ancestor to 1",
+          model.folderCheckState(QStringLiteral("/Users/Alice")));
+    model.selectFolder(QStringLiteral("/Users/Alice/Docs"), false);
+    check(model.folderCheckState(QStringLiteral("/Users/Alice/Docs")) == 0 &&
+              model.folderCheckState(QStringLiteral("/Users/Alice")) == 0,
+          "deselecting folder resets leaf and ancestor to 0", 0);
+}
+
+void filterAwareSelectFolderPassesActiveFilters()
+{
+    std::vector<bb_file_entry_ex> store(4);
+    auto fillFile = [](bb_file_entry_ex& e, uint64_t id, const char* name, const char* path,
+                       const char* cat, const char* ext, int status, uint64_t size) {
+        e = {};
+        e.base.file_id = id;
+        std::snprintf(e.base.name, sizeof(e.base.name), "%s", name);
+        std::snprintf(e.base.path, sizeof(e.base.path), "%s", path);
+        std::snprintf(e.category, sizeof(e.category), "%s", cat);
+        std::snprintf(e.extension, sizeof(e.extension), "%s", ext);
+        e.status = status;
+        e.base.size_bytes = size;
+    };
+    fillFile(store[0], 1, "a.jpg", "/Work/a.jpg", "Image", "jpg", 0, 500);
+    fillFile(store[1], 2, "b.png", "/Work/b.png", "Image", "png", 1, 1500);
+    fillFile(store[2], 3, "c.pdf", "/Work/c.pdf", "Document", "pdf", 0, 2500);
+    fillFile(store[3], 4, "d.jpg", "/Work/d.jpg", "Image", "jpg", 0, 3500);
+
+    struct CapturedFilter {
+        bool called = false;
+        int status = -999;
+        int includeDuplicates = -1;
+        std::string category;
+        std::string query;
+        std::string folderPrefix;
+        std::string extensions;
+        uint64_t sizeMin = 0;
+        uint64_t sizeMax = 0;
+        int64_t dateFrom = 0;
+        int64_t dateTo = 0;
+    } captured;
+
+    int folderReaderCalls = 0;
+    int categoryReaderCalls = 0;
+
+    auto matches = [&](const bb_file_filter* f) {
+        std::vector<bb_file_entry_ex> out;
+        for (const auto& e : store) {
+            if (f && f->folder_prefix && f->folder_prefix[0] != '\0') {
+                const std::string pfx = f->folder_prefix;
+                if (std::string(e.base.path).compare(0, pfx.size(), pfx) != 0) continue;
+            }
+            if (f && f->category && f->category[0] != '\0' && std::strcmp(e.category, f->category) != 0)
+                continue;
+            if (f && f->status != BB_STATUS_ALL && e.status != f->status)
+                continue;
+            if (f && f->extensions && f->extensions[0] != '\0' && std::strcmp(e.extension, f->extensions) != 0)
+                continue;
+            if (f && f->size_min > 0 && e.base.size_bytes < f->size_min)
+                continue;
+            if (f && f->size_max > 0 && e.base.size_bytes > f->size_max)
+                continue;
+            if (f && f->query && f->query[0] != '\0' &&
+                std::string(e.base.name).find(f->query) == std::string::npos)
+                continue;
+            out.push_back(e);
+        }
+        return out;
+    };
+
+    ResultsModel model;
+    model.setExtendedReaders(
+        [&](const bb_file_filter* f, uint32_t offset, uint32_t limit, bb_file_entry_ex* out,
+            uint32_t* count, uint32_t* gen) {
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (size_t i = offset; i < rows.size() && n < limit; ++i) out[n++] = rows[i];
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* total, uint32_t* gen) {
+            *total = matches(f).size();
+            *gen = 0;
+            return 0;
+        },
+        [&](bb_category_counts* out, uint32_t* gen) {
+            ++categoryReaderCalls;
+            *out = {};
+            out->total = 4;
+            out->image = 3;
+            out->document = 1;
+            *gen = 0;
+            return 0;
+        },
+        [&](const bb_file_filter* f, uint64_t* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            captured.called = true;
+            captured.status = f ? f->status : -999;
+            captured.includeDuplicates = f ? f->include_duplicates : -1;
+            captured.category = (f && f->category) ? f->category : "";
+            captured.query = (f && f->query) ? f->query : "";
+            captured.folderPrefix = (f && f->folder_prefix) ? f->folder_prefix : "";
+            captured.extensions = (f && f->extensions) ? f->extensions : "";
+            captured.sizeMin = f ? f->size_min : 0;
+            captured.sizeMax = f ? f->size_max : 0;
+            captured.dateFrom = f ? f->date_from : 0;
+            captured.dateTo = f ? f->date_to : 0;
+
+            const auto rows = matches(f);
+            uint32_t n = 0;
+            for (const auto& r : rows) {
+                if (n >= maxCount) break;
+                out[n++] = r.base.file_id;
+            }
+            *count = n;
+            *gen = 0;
+            return 0;
+        },
+        [&](bb_folder_entry* out, uint32_t maxCount, uint32_t* count, uint32_t* gen) {
+            ++folderReaderCalls;
+            if (maxCount == 0) {
+                *count = 0;
+                *gen = 0;
+                return 0;
+            }
+            out[0] = {};
+            std::snprintf(out[0].path, sizeof(out[0].path), "/Work");
+            out[0].file_count = 4;
+            out[0].total_bytes = 8000;
+            *count = 1;
+            *gen = 0;
+            return 0;
+        });
+
+    model.noteStreamed(4);
+    model.reload();
+    check(!model.liveRefreshBusy(), "liveRefreshBusy is false at rest", 0);
+
+    // Throttled refreshLive skips redundant folder + category refreshes when unchanged.
+    const int folderCallsAfterReload = folderReaderCalls;
+    const int catCallsAfterReload = categoryReaderCalls;
+    model.refreshLive();
+    check(!model.liveRefreshBusy(), "liveRefreshBusy returns false after refreshLive", 0);
+    check(folderReaderCalls == folderCallsAfterReload && categoryReaderCalls == catCallsAfterReload,
+          "refreshLive skips redundant folder/category queries when nothing changed",
+          folderReaderCalls - folderCallsAfterReload);
+
+    // Set active filters before calling selectFolder.
+    model.setCategoryFilter(QStringLiteral("Image"));
+    model.setStatusFilter(BB_STATUS_DELETED);
+    model.setExtensionFilter(QStringLiteral("jpg"));
+    model.setSearchQuery(QStringLiteral("d"));
+    model.setSizeMin(1000);
+    model.setSizeMax(5000);
+    model.setDateFrom(100);
+    model.setDateTo(9999);
+    model.setIncludeDuplicates(true);
+
+    model.selectFolder(QStringLiteral("/Work"), true);
+    check(captured.called, "selectFolder queried idReader", 0);
+    check(captured.folderPrefix == "/Work", "selectFolder passed folder_prefix", 0);
+    check(captured.category == "Image", "selectFolder passed active category filter", 0);
+    check(captured.status == BB_STATUS_DELETED, "selectFolder passed active status filter", captured.status);
+    check(captured.extensions == "jpg", "selectFolder passed active extension filter", 0);
+    check(captured.query == "d", "selectFolder passed active search query", 0);
+    check(captured.sizeMin == 1000 && captured.sizeMax == 5000, "selectFolder passed size range", 0);
+    check(captured.dateFrom == 100 && captured.dateTo == 9999, "selectFolder passed date range", 0);
+    check(captured.includeDuplicates == 1, "selectFolder passed includeDuplicates", captured.includeDuplicates);
+    check(model.selectedCount() == 1 && model.selectedIds().value(0) == 4,
+          "selectFolder selected only the 1 file matching active filters", model.selectedCount());
+    check(model.folderCheckState(QStringLiteral("/Work")) == 1,
+          "filtered partial selection marks /Work as partially checked (1)",
+          model.folderCheckState(QStringLiteral("/Work")));
+}
+
 } // namespace
 
 int main()
@@ -452,6 +948,9 @@ int main()
     selectionSurvivesPagesAndDiesWithItsGeneration();
     extendedFiltersCategoryCountsAndBulkSelection();
     folderMultiSelectTracksTotalBytes();
+    folderHierarchyDepthAggregationAndToggleExpanded();
+    folderTriStateSelectionAndClearSelection();
+    filterAwareSelectFolderPassesActiveFilters();
     pageNavigationHoldsOnePage();
     reentrantNavigationFromModelResetIsRefused();
     generationMismatchRestartsFromFirstPage();

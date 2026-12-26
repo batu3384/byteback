@@ -3,6 +3,7 @@
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QVariantMap>
 #include <QVector>
@@ -40,7 +41,9 @@ class ResultsModel : public QAbstractListModel
     Q_PROPERTY(QString folderPrefix READ folderPrefix WRITE setFolderPrefix NOTIFY filterChanged)
     Q_PROPERTY(QString extensionFilter READ extensionFilter WRITE setExtensionFilter NOTIFY filterChanged)
     Q_PROPERTY(QVariantList folders READ folders NOTIFY foldersChanged)
+    Q_PROPERTY(QVariantList folderTreeNodes READ folderTreeNodes NOTIFY foldersChanged)
     Q_PROPERTY(QVariantMap categoryCounts READ categoryCounts NOTIFY categoryCountsChanged)
+    Q_PROPERTY(bool liveRefreshBusy READ liveRefreshBusy NOTIFY liveRefreshBusyChanged)
 
 public:
     // One page of rows is held at a time. The scan database keeps every row;
@@ -133,6 +136,9 @@ public:
     Q_INVOKABLE void setPageSelected(bool selected);
     Q_INVOKABLE void selectAllMatching();
     Q_INVOKABLE void selectFolder(const QString& folderPrefix, bool selected);
+    Q_INVOKABLE void toggleFolderExpanded(const QString& folderPath);
+    Q_INVOKABLE void setAllFoldersExpanded(bool expanded);
+    Q_INVOKABLE int folderCheckState(const QString& folderPath) const;
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void resetFilters();
     QVariantList selectedRows() const;
@@ -166,7 +172,9 @@ public:
     QString folderPrefix() const;
     void setFolderPrefix(const QString& p);
     QVariantList folders() const;
+    QVariantList folderTreeNodes() const;
     QVariantMap categoryCounts() const;
+    bool liveRefreshBusy() const;
     bool loadFailed() const;
     int pageIndex() const;
     bool hasNext() const;
@@ -183,13 +191,44 @@ signals:
     void filterChanged();
     void categoryCountsChanged();
     void foldersChanged();
+    void liveRefreshBusyChanged();
 
 private:
     enum class Load { Loaded, Restarted, Failed };
+    struct ActiveFilterStorage {
+        QByteArray category;
+        QByteArray query;
+        QByteArray orderBy;
+        QByteArray folderPrefix;
+        QByteArray extensions;
+        bb_file_filter filter{};
+    };
+    struct FolderNode {
+        QString path;
+        QString lowerPath;
+        QString name;
+        int parentIndex = -1;
+        int depth = 0;
+        uint64_t directCount = 0;
+        uint64_t totalCount = 0;
+        uint64_t directBytes = 0;
+        uint64_t totalBytes = 0;
+        bool isVirtualRoot = false;
+        int checkState = 0; // 0 = unchecked, 1 = partial, 2 = checked
+        QVector<int> children;
+    };
+
+    void populateFilter(ActiveFilterStorage& af, const QString* folderPrefixOverride = nullptr) const;
     Load loadPage(uint64_t afterFileId);
     Load loadExtendedPage(int targetPage);
     void refreshCategoryCounts();
     void refreshFolders();
+    void rebuildFolderTree(const std::vector<bb_folder_entry>& entries, uint32_t count);
+    void rebuildVisibleFolderTree();
+    bool updateFolderCheckStates(bool emitIfChanged);
+    void trackSelectedFolder(uint64_t fileId, const QString& normalizedFolder);
+    void untrackSelectedFolder(uint64_t fileId);
+    void clearTrackedFolders();
     void applyFilterChange();
 
     QVector<Row> rows_;
@@ -197,6 +236,8 @@ private:
     mutable qulonglong selectedBytesCache_ = 0;
     mutable bool selectedBytesCacheValid_ = false;
     QHash<uint64_t, QString> selected_; // file id -> name, across pages
+    QHash<uint64_t, QString> selectedFolderById_; // file id -> lowercase normalized parent folder
+    QHash<QString, int> selectedCountByFolder_;   // lowercase normalized folder -> selected count
     // after_file_id of each page on the current walk; the last one is on screen.
     QVector<uint64_t> cursors_ = {0};
     int exPageIndex_ = 0;
@@ -220,6 +261,12 @@ private:
     bool includeDuplicates_ = false;
     QString folderPrefix_;
     QVariantList folders_;
+    QVector<FolderNode> folderNodes_;
+    QVector<int> rootFolderIndices_;
+    QHash<QString, int> folderIndexByLower_;
+    QSet<QString> expandedFolders_;
+    QVariantList folderTreeNodes_;
+    bool folderTreeExpansionInitialized_ = false;
     int filteredCount_ = 0;
     QVariantMap categoryCounts_;
     uint32_t generation_ = 0;
@@ -227,6 +274,13 @@ private:
     bool loadFailed_ = false;
     bool hasNext_ = false;
     bool loading_ = false;
+    bool liveRefreshBusy_ = false;
+    bool metaLoaded_ = false;
+    uint32_t metaGeneration_ = 0;
+    int lastMetaTotalCount_ = -1;
+    int lastMetaFilteredCount_ = -1;
+    bool filterDirtySinceLive_ = false;
+    bool lastExtendedLoadChanged_ = false;
 };
 
 #endif // BYTEBACK_RESULTS_MODEL_H

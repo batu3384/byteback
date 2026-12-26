@@ -1,12 +1,19 @@
 #include <QAbstractItemModel>
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QFile>
+#include <QStringList>
 #include <QTimer>
 
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 
+#include "hex_inspector.h"
+#include "preview_gate.h"
+#include "report_exporter.h"
 #include "scan_controller.h"
 
 #include <QTemporaryDir>
@@ -493,6 +500,236 @@ int runSessionsRoundTrip(const QString& imagePath)
     return 0;
 }
 
+int runHexInterpreterAndCsv()
+{
+    int failures = 0;
+    const auto check = [&failures](bool ok, const char* name, const QString& detail = QString()) {
+        if (!ok) {
+            std::fprintf(stderr, "HEX_CSV_FAIL %s detail=%s\n", name, qPrintable(detail));
+            ++failures;
+        }
+    };
+
+    auto findRow = [](const QVariantList& rows, const QString& label) -> QString {
+        for (const QVariant& item : rows) {
+            const QVariantMap m = item.toMap();
+            if (m.value(QStringLiteral("label")).toString() == label) {
+                return m.value(QStringLiteral("value")).toString();
+            }
+        }
+        return QString();
+    };
+
+    // 1. Live Data Interpreter: boundary & negative offset checks.
+    check(byteback::shell::decodeDataInterpreter(QByteArray(), 0).isEmpty(), "empty-buffer");
+    check(byteback::shell::decodeDataInterpreter(QByteArray(4, '\x01'), -1).isEmpty(), "negative-offset");
+    check(byteback::shell::decodeDataInterpreter(QByteArray(4, '\x01'), 4).isEmpty(), "oob-offset");
+
+    // 2. Live Data Interpreter: LE/BE integer decoding on asymmetric 8-byte pattern.
+    {
+        const unsigned char raw[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+        const QByteArray buf(reinterpret_cast<const char*>(raw), 8);
+        const QVariantList rows = byteback::shell::decodeDataInterpreter(buf, 0);
+        check(rows.size() == 14, "row-count", QString::number(rows.size()));
+        check(findRow(rows, QStringLiteral("Int8 / UInt8")) == QStringLiteral("1 / 1 (0x01)"),
+              "int8", findRow(rows, QStringLiteral("Int8 / UInt8")));
+        check(findRow(rows, QStringLiteral("Int16 LE / BE")) == QStringLiteral("513 / 258"),
+              "int16", findRow(rows, QStringLiteral("Int16 LE / BE")));
+        check(findRow(rows, QStringLiteral("UInt16 LE / BE")) == QStringLiteral("513 / 258"),
+              "uint16", findRow(rows, QStringLiteral("UInt16 LE / BE")));
+        check(findRow(rows, QStringLiteral("Int32 LE / BE")) == QStringLiteral("67305985 / 16909060"),
+              "int32", findRow(rows, QStringLiteral("Int32 LE / BE")));
+        check(findRow(rows, QStringLiteral("UInt32 LE / BE")) == QStringLiteral("67305985 / 16909060"),
+              "uint32", findRow(rows, QStringLiteral("UInt32 LE / BE")));
+        check(findRow(rows, QStringLiteral("Int64 LE / BE")) ==
+                  QStringLiteral("578437695752307201 / 72623859790382856"),
+              "int64", findRow(rows, QStringLiteral("Int64 LE / BE")));
+        check(findRow(rows, QStringLiteral("UInt64 LE / BE")) ==
+                  QStringLiteral("578437695752307201 / 72623859790382856"),
+              "uint64", findRow(rows, QStringLiteral("UInt64 LE / BE")));
+    }
+
+    // 3. Signed negative values + short tail boundary (2 bytes remaining).
+    {
+        const unsigned char raw[3] = {0xAA, 0xFF, 0xFE};
+        const QByteArray buf(reinterpret_cast<const char*>(raw), 3);
+        const QVariantList rows = byteback::shell::decodeDataInterpreter(buf, 1);
+        check(findRow(rows, QStringLiteral("Int8 / UInt8")) == QStringLiteral("-1 / 255 (0xFF)"),
+              "signed-int8", findRow(rows, QStringLiteral("Int8 / UInt8")));
+        check(findRow(rows, QStringLiteral("Int16 LE / BE")) == QStringLiteral("-257 / -2"),
+              "signed-int16", findRow(rows, QStringLiteral("Int16 LE / BE")));
+        check(findRow(rows, QStringLiteral("UInt16 LE / BE")) == QStringLiteral("65279 / 65534"),
+              "unsigned-uint16", findRow(rows, QStringLiteral("UInt16 LE / BE")));
+        check(findRow(rows, QStringLiteral("Int32 LE / BE")) == QStringLiteral("—"),
+              "short-int32", findRow(rows, QStringLiteral("Int32 LE / BE")));
+        check(findRow(rows, QStringLiteral("Windows FILETIME UTC")) == QStringLiteral("—"),
+              "short-filetime", findRow(rows, QStringLiteral("Windows FILETIME UTC")));
+    }
+
+    // 4. Float32 LE (1.5f) & Float64 LE (-3.25).
+    {
+        const unsigned char f32raw[4] = {0x00, 0x00, 0xC0, 0x3F};
+        const QVariantList r32 = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(f32raw), 4), 0);
+        check(findRow(r32, QStringLiteral("Float32 LE")) == QStringLiteral("1.5"),
+              "float32", findRow(r32, QStringLiteral("Float32 LE")));
+
+        const unsigned char f64raw[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0xC0};
+        const QVariantList r64 = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(f64raw), 8), 0);
+        check(findRow(r64, QStringLiteral("Float64 LE")) == QStringLiteral("-3.25"),
+              "float64", findRow(r64, QStringLiteral("Float64 LE")));
+    }
+
+    // 5. Timestamps: Unix32 UTC, Windows FILETIME UTC, DOS Date/Time.
+    {
+        // 2024-01-01 00:00:00 UTC = 1704067200 = 0x65920080 (LE: 80 00 92 65)
+        const unsigned char u32ts[4] = {0x80, 0x00, 0x92, 0x65};
+        const QVariantList ru = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(u32ts), 4), 0);
+        check(findRow(ru, QStringLiteral("Unix32 UTC")) == QStringLiteral("2024-01-01 00:00:00 UTC"),
+              "unix32", findRow(ru, QStringLiteral("Unix32 UTC")));
+
+        // 2024-01-01 00:00:00 UTC FILETIME = 133485408000000000ULL
+        const uint64_t ft = 133485408000000000ULL;
+        unsigned char ftBytes[8]{};
+        for (int i = 0; i < 8; ++i) {
+            ftBytes[i] = static_cast<unsigned char>((ft >> (i * 8)) & 0xFFu);
+        }
+        const QVariantList rft = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(ftBytes), 8), 0);
+        check(findRow(rft, QStringLiteral("Windows FILETIME UTC")) == QStringLiteral("2024-01-01 00:00:00 UTC"),
+              "filetime", findRow(rft, QStringLiteral("Windows FILETIME UTC")));
+
+        // DOS Date/Time: 2024-03-15 14:30:20 -> time=0x73CA, date=0x586F
+        const unsigned char dosBytes[4] = {0xCA, 0x73, 0x6F, 0x58};
+        const QVariantList rdos = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(dosBytes), 4), 0);
+        check(findRow(rdos, QStringLiteral("DOS Date/Time")) == QStringLiteral("2024-03-15 14:30:20"),
+              "dos-datetime", findRow(rdos, QStringLiteral("DOS Date/Time")));
+    }
+
+    // 6. UTF-8 and UTF-16LE decoding.
+    {
+        const QByteArray u8("Hi\0rest", 7);
+        const QVariantList r8 = byteback::shell::decodeDataInterpreter(u8, 0);
+        check(findRow(r8, QStringLiteral("UTF-8")) == QStringLiteral("Hi"),
+              "utf8", findRow(r8, QStringLiteral("UTF-8")));
+
+        const unsigned char u16[6] = {0x41, 0x00, 0x42, 0x00, 0x00, 0x00};
+        const QVariantList r16 = byteback::shell::decodeDataInterpreter(
+            QByteArray(reinterpret_cast<const char*>(u16), 6), 0);
+        check(findRow(r16, QStringLiteral("UTF-16LE")) == QStringLiteral("AB"),
+              "utf16le", findRow(r16, QStringLiteral("UTF-16LE")));
+    }
+
+    // 7. PreviewGate::SessionReadLease cancellation & token semantics.
+    {
+        byteback::shell::PreviewGate gate;
+        {
+            const auto emptyLease = gate.acquire();
+            check(!emptyLease.valid() && emptyLease.session() == nullptr, "lease-unbound");
+        }
+        auto* dummy = reinterpret_cast<bb_scan_session*>(static_cast<uintptr_t>(0x1234));
+        gate.bind(dummy);
+        {
+            const auto liveLease = gate.acquire();
+            check(liveLease.valid(), "lease-bound-valid");
+            check(liveLease.session() == dummy, "lease-bound-session");
+            check(liveLease.token() == 1, "lease-bound-token", QString::number(liveLease.token()));
+            check(!liveLease.isCancelled(), "lease-not-cancelled");
+            gate.cancelled.store(true, std::memory_order_release);
+            check(liveLease.isCancelled(), "lease-cancelled-mid-hold");
+            check(!liveLease.valid(), "lease-invalid-after-cancel");
+        }
+        gate.unbind();
+        {
+            const auto afterUnbind = gate.acquire();
+            check(!afterUnbind.valid() && afterUnbind.session() == nullptr, "lease-after-unbind");
+            check(afterUnbind.token() == 2, "lease-unbind-token", QString::number(afterUnbind.token()));
+        }
+    }
+
+    // 8. exportJsonTableToCsv: mobile, duplicates, space + RFC 4180 + formula injection neutralization.
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temp-dir");
+    if (tmp.isValid()) {
+        ScanController controller;
+        controller.setSourceSelection(QStringLiteral(""), QStringLiteral(""));
+
+        // Mobile (live + deleted + formula triggers =, +, -, @ + comma/quote escaping)
+        const QString mobileJson = QStringLiteral(
+            R"({"kind":"ios_sms","live":[{"type":"sms","contact":"+15551234","text":"=CMD|' /C calc'!A0, \"hi\"","timestamp":1704067200}],"deleted":[{"source":"freeblock","contact":"@admin","fields":["-2+3","secret"]}]})");
+        const QString mobileCsv = tmp.filePath(QStringLiteral("mobile.csv"));
+        const QString mobileErr = controller.exportJsonTableCsv(mobileJson, QStringLiteral("mobile"), mobileCsv);
+        check(mobileErr.isEmpty(), "mobile-export", mobileErr);
+        QFile mf(mobileCsv);
+        check(mf.open(QIODevice::ReadOnly | QIODevice::Text), "mobile-open");
+        const QString mobileBody = QString::fromUtf8(mf.readAll());
+        check(mobileBody.startsWith(QStringLiteral("status,source,contact,text,timestamp\n")), "mobile-header", mobileBody);
+        check(mobileBody.contains(QStringLiteral("'+15551234")), "mobile-plus-escaped", mobileBody);
+        check(mobileBody.contains(QStringLiteral("\"'=CMD|' /C calc'!A0, \"\"hi\"\"\"")), "mobile-eq-rfc4180", mobileBody);
+        check(mobileBody.contains(QStringLiteral("'@admin")), "mobile-at-escaped", mobileBody);
+        check(mobileBody.contains(QStringLiteral("'-2+3 | secret")), "mobile-minus-escaped", mobileBody);
+
+        // Duplicates
+        const QString dupJson = QStringLiteral(
+            R"({"totalGroups":1,"groups":[{"sha256":"deadbeef","size":4096,"files":["=evil.xlsx","C:/safe/a,b.txt"]}]})");
+        const QString dupCsv = tmp.filePath(QStringLiteral("dups.csv"));
+        QString dupErr;
+        check(byteback::shell::exportJsonTableToCsv(dupJson, QStringLiteral("duplicates"), dupCsv, dupErr),
+              "dup-export", dupErr);
+        QFile df(dupCsv);
+        check(df.open(QIODevice::ReadOnly | QIODevice::Text), "dup-open");
+        const QString dupBody = QString::fromUtf8(df.readAll());
+        check(dupBody.startsWith(QStringLiteral("group,hash,size,path\n")), "dup-header", dupBody);
+        check(dupBody.contains(QStringLiteral("1,deadbeef,4096,'=evil.xlsx\n")), "dup-formula", dupBody);
+        check(dupBody.contains(QStringLiteral("1,deadbeef,4096,\"C:/safe/a,b.txt\"\n")), "dup-comma", dupBody);
+
+        // Space
+        const QString spaceJson = QStringLiteral(
+            R"({"totalBytes":1000,"folders":[{"name":"=Videos","bytes":500,"files":12},{"name":"Docs","bytes":500,"files":8}]})");
+        const QString spaceCsv = tmp.filePath(QStringLiteral("space.csv"));
+        QString spaceErr;
+        check(byteback::shell::exportJsonTableToCsv(spaceJson, QStringLiteral("space"), spaceCsv, spaceErr),
+              "space-export", spaceErr);
+        QFile sf(spaceCsv);
+        check(sf.open(QIODevice::ReadOnly | QIODevice::Text), "space-open");
+        const QString spaceBody = QString::fromUtf8(sf.readAll());
+        check(spaceBody.startsWith(QStringLiteral("path,bytes,files,percent\n")), "space-header", spaceBody);
+        check(spaceBody.contains(QStringLiteral("'=Videos,500,12,50.00\n")), "space-row", spaceBody);
+
+        // Negative / adversarial cases
+        QString negErr;
+        check(!byteback::shell::exportJsonTableToCsv(QStringLiteral("{bad json"), QStringLiteral("mobile"),
+                                                     tmp.filePath(QStringLiteral("bad.csv")), negErr) && !negErr.isEmpty(),
+              "invalid-json-rejected");
+        check(!byteback::shell::exportJsonTableToCsv(mobileJson, QStringLiteral("unknown"),
+                                                     tmp.filePath(QStringLiteral("bad2.csv")), negErr) && !negErr.isEmpty(),
+              "unknown-kind-rejected");
+        check(!byteback::shell::exportJsonTableToCsv(mobileJson, QStringLiteral("mobile"),
+                                                     tmp.filePath(QStringLiteral("bad.csv:ads")), negErr) && !negErr.isEmpty(),
+              "ads-filename-rejected");
+        check(!byteback::shell::exportJsonTableToCsv(mobileJson, QStringLiteral("mobile"),
+                                                     tmp.filePath(QStringLiteral("no_such_dir/out.csv")), negErr) && !negErr.isEmpty(),
+              "missing-dir-rejected");
+
+        // setSourceSelection & inspectHexByte while Idle
+        controller.setSourceSelection(QStringLiteral("C:/evidence/disk.img"), QStringLiteral("Evidence Disk"));
+        check(controller.sourceId() == QStringLiteral("C:/evidence/disk.img"), "source-selection-id");
+        check(controller.sourceLabel() == QStringLiteral("Evidence Disk"), "source-selection-label");
+        controller.inspectHexByte(16);
+        check(controller.hexCursorOffset() == 0 && controller.hexInterpreterRows().isEmpty(),
+              "inspect-empty-page");
+    }
+
+    if (failures != 0) {
+        return 1;
+    }
+    std::printf("HEX_INTERPRETER_AND_CSV_OK\n");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -547,6 +784,9 @@ int main(int argc, char* argv[])
     }
     if (mode == "sessions") {
         return runSessionsRoundTrip(imagePath);
+    }
+    if (mode == "hex-interpreter-and-csv") {
+        return runHexInterpreterAndCsv();
     }
     std::fprintf(stderr, "unknown mode: %s\n", mode.c_str());
     return 2;

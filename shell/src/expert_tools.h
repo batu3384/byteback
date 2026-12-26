@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 struct bb_image_job;
 struct ImageContext;
@@ -78,7 +79,10 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString imageError READ imageError NOTIFY imageChanged)
     Q_PROPERTY(bool imageIsEwf READ imageIsEwf NOTIFY imageChanged)
     // Report of the last RAID check: valid, level, levelIndex, members, stripeBytes,
-    // dataOffsetSectors, algorithm, confidence, filesystemConfirmed, memberOrder.
+    // dataOffsetSectors, algorithm, confidence, filesystemConfirmed,
+    // memberOrder (1-based display indices 1..N),
+    // zeroOrder (0-based comma-separated string "0,1,..."),
+    // memberOrderZeroBased (0-based QVariantList 0..N-1 for previewRaidCandidate).
     Q_PROPERTY(QVariantMap raidReport READ raidReport NOTIFY raidChanged)
     Q_PROPERTY(bool raidSearching READ raidSearching NOTIFY raidChanged)
     Q_PROPERTY(QString raidError READ raidError NOTIFY raidChanged)
@@ -95,8 +99,10 @@ class ExpertTools : public QObject
     Q_PROPERTY(QString nsrlPath READ nsrlPath NOTIFY nsrlChanged)
     Q_PROPERTY(qulonglong nsrlCount READ nsrlCount NOTIFY nsrlChanged)
     Q_PROPERTY(QString nsrlError READ nsrlError NOTIFY nsrlChanged)
+    Q_PROPERTY(bool nsrlLoading READ nsrlLoading NOTIFY nsrlChanged)
     Q_PROPERTY(bool efsLoaded READ efsLoaded NOTIFY efsChanged)
     Q_PROPERTY(QString efsStatus READ efsStatus NOTIFY efsChanged)
+    Q_PROPERTY(bool efsLoading READ efsLoading NOTIFY efsChanged)
     Q_PROPERTY(QVariantList vssSnapshots READ vssSnapshots NOTIFY vssChanged)
     Q_PROPERTY(bool vssLoading READ vssLoading NOTIFY vssChanged)
     Q_PROPERTY(QString vssError READ vssError NOTIFY vssChanged)
@@ -157,8 +163,10 @@ public:
     QString nsrlPath() const;
     qulonglong nsrlCount() const;
     QString nsrlError() const;
+    bool nsrlLoading() const;
     bool efsLoaded() const;
     QString efsStatus() const;
+    bool efsLoading() const;
     QVariantList vssSnapshots() const;
     bool vssLoading() const;
     QString vssError() const;
@@ -186,6 +194,8 @@ public:
     // Reads the layout of a RAID set from its member sources (2 to 16). Detection only.
     Q_INVOKABLE void detectRaid(const QStringList& sources);
     // Live preview of a candidate RAID configuration (assembles in memory off GUI thread).
+    // `order` must be empty (defaults to 0..N-1) or a 0-based permutation of 0..N-1
+    // matching the engine `raid:` URI syntax. 1-based permutations are rejected explicitly.
     Q_INVOKABLE void previewRaidCandidate(const QStringList& sources, int level,
                                           qulonglong stripeBytes, qulonglong offsetSectors,
                                           int algorithm, const QVariantList& order,
@@ -274,8 +284,12 @@ signals:
 private:
     static int lostContinue(uint64_t current, uint64_t total, void* user);
     static void imageProgress(uint64_t current, uint64_t total, void* user);
+    static QString localizeImagePhase(const QString& rawPhase);
+    void retireFuture(const QFuture<void>& future);
     void reportLostProgress(int generation, int percent);
     void finishImage(int generation);
+
+    std::atomic<bool> shuttingDown_{false};
 
     QVariantList lostPartitions_;
     bool lostSearching_ = false;
@@ -327,8 +341,18 @@ private:
     QString nsrlPath_;
     qulonglong nsrlCount_ = 0;
     QString nsrlError_;
+    bool nsrlLoading_ = false;
+    int nsrlGeneration_ = 0;
+    int nsrlActiveJobs_ = 0;
+    bool nsrlClearPending_ = false;
+    QFuture<void> nsrlFuture_;
     bool efsLoaded_ = false;
     QString efsStatus_;
+    bool efsLoading_ = false;
+    int efsGeneration_ = 0;
+    int efsActiveJobs_ = 0;
+    bool efsClearPending_ = false;
+    QFuture<void> efsFuture_;
     QVariantList vssSnapshots_;
     bool vssLoading_ = false;
     QString vssError_;
@@ -356,6 +380,9 @@ private:
     QFuture<MediaRepairOutcome> hexPatchFuture_;
     QString winPeStatus_;
     QString vaultServiceStatus_;
+    bool serviceBusy_ = false;
+    int serviceGeneration_ = 0;
+    QFuture<void> serviceFuture_;
     bool utilityBusy_ = false;
     QString mobileArtifactsJson_;
     QString duplicatesJson_;
@@ -363,6 +390,7 @@ private:
     QString utilityError_;
     int utilityGeneration_ = 0;
     QFuture<PartRepairOutcome> utilityFuture_;
+    std::vector<QFuture<void>> retiredFutures_;
 };
 
 #endif // BYTEBACK_EXPERT_TOOLS_H

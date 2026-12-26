@@ -1,15 +1,20 @@
 #ifndef BYTEBACK_SCAN_CONTROLLER_H
 #define BYTEBACK_SCAN_CONTROLLER_H
 
+#include <QByteArray>
 #include <QFuture>
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
+#include <QVariantList>
+#include <QVariantMap>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,8 +23,11 @@
 
 #include "byteback_api.h"
 #include "expert_tools.h"
+#include "hex_inspector.h"
+#include "media_audio_player.h"
 #include "recovery_model.h"
 #include "results_model.h"
+#include "session_store.h"
 #include "virtual_mount_win.h"
 
 class QTemporaryDir;
@@ -30,6 +38,26 @@ struct PreviewGate;
 
 struct ContentOutcome {
     QVariantList matches;
+    QString error;
+};
+
+struct AsyncSessionHolder {
+    std::mutex mutex;
+    bb_scan_session* session = nullptr;
+    bool adopted = false;
+};
+
+struct AsyncStartOutcome {
+    bool ok = false;
+    int encryptionKind = 0;
+    QString error;
+};
+
+struct AsyncOpenOutcome {
+    bool ok = false;
+    int resumable = 0;
+    double progress = 0.0;
+    int encryptionKind = 0;
     QString error;
 };
 
@@ -67,6 +95,7 @@ class ScanController : public QObject
     Q_PROPERTY(QString contentError READ contentError NOTIFY contentChanged)
     Q_PROPERTY(QVariantList recentSessions READ recentSessions NOTIFY recentSessionsChanged)
     Q_PROPERTY(QVariantMap interruptedSession READ interruptedSession NOTIFY recentSessionsChanged)
+    Q_PROPERTY(bool sessionOpening READ sessionOpening NOTIFY sessionOpeningChanged)
     Q_PROPERTY(QString language READ language NOTIFY languageChanged)
     Q_PROPERTY(bool isElevated READ isElevated CONSTANT)
     Q_PROPERTY(bool signaturesLoaded READ signaturesLoaded CONSTANT)
@@ -80,6 +109,8 @@ class ScanController : public QObject
     Q_PROPERTY(int contentProgress READ contentProgress NOTIFY contentChanged)
     Q_PROPERTY(int probedEncryption READ probedEncryption NOTIFY encryptionProbeChanged)
     Q_PROPERTY(bool encryptionProbing READ encryptionProbing NOTIFY encryptionProbeChanged)
+    Q_PROPERTY(bool trimProbing READ trimProbing NOTIFY trimProbeChanged)
+    Q_PROPERTY(QVariantMap trimInfo READ trimInfo NOTIFY trimProbeChanged)
     Q_PROPERTY(bool expertBusy READ expertBusy NOTIFY expertBusyChanged)
     Q_PROPERTY(QString expertStatusText READ expertStatusText NOTIFY expertBusyChanged)
     Q_PROPERTY(bool expertStatusError READ expertStatusError NOTIFY expertBusyChanged)
@@ -90,6 +121,8 @@ class ScanController : public QObject
     Q_PROPERTY(double hexEntropy READ hexEntropy NOTIFY hexChanged)
     Q_PROPERTY(QVariantList hexSearchHits READ hexSearchHits NOTIFY hexChanged)
     Q_PROPERTY(QString hexError READ hexError NOTIFY hexChanged)
+    Q_PROPERTY(QVariantList hexInterpreterRows READ hexInterpreterRows NOTIFY hexChanged)
+    Q_PROPERTY(int hexCursorOffset READ hexCursorOffset NOTIFY hexChanged)
     Q_PROPERTY(QString hexTemplateJson READ hexTemplateJson NOTIFY hexTemplateChanged)
     Q_PROPERTY(bool hexTemplateLoading READ hexTemplateLoading NOTIFY hexTemplateChanged)
     Q_PROPERTY(QString textPreview READ textPreview NOTIFY textPreviewChanged)
@@ -103,6 +136,9 @@ class ScanController : public QObject
     Q_PROPERTY(QVariantList scanBadSectorLbas READ scanBadSectorLbas NOTIFY forensicTelemetryChanged)
     Q_PROPERTY(bool audioPlaying READ audioPlaying NOTIFY audioPreviewChanged)
     Q_PROPERTY(QString audioError READ audioError NOTIFY audioPreviewChanged)
+    Q_PROPERTY(qint64 audioPositionMs READ audioPositionMs NOTIFY audioPreviewChanged)
+    Q_PROPERTY(qint64 audioDurationMs READ audioDurationMs NOTIFY audioPreviewChanged)
+    Q_PROPERTY(double audioProgress READ audioProgress NOTIFY audioPreviewChanged)
     Q_PROPERTY(bool virtualMountActive READ virtualMountActive NOTIFY virtualMountChanged)
     Q_PROPERTY(bool virtualMountAvailable READ virtualMountAvailable CONSTANT)
     Q_PROPERTY(bool virtualMountBusy READ virtualMountBusy NOTIFY virtualMountChanged)
@@ -145,6 +181,9 @@ public:
     int contentProgress() const;
     int probedEncryption() const;
     bool encryptionProbing() const;
+    bool trimProbing() const;
+    QVariantMap trimInfo() const;
+    bool sessionOpening() const;
     bool expertBusy() const;
     QString expertStatusText() const;
     bool expertStatusError() const;
@@ -155,6 +194,8 @@ public:
     double hexEntropy() const;
     QVariantList hexSearchHits() const;
     QString hexError() const;
+    QVariantList hexInterpreterRows() const;
+    int hexCursorOffset() const;
     QString textPreview() const;
     QString hexTemplateJson() const;
     bool hexTemplateLoading() const;
@@ -166,8 +207,11 @@ public:
     QVariantList timelineEvents() const;
     qulonglong scanBadSectorCount() const;
     QVariantList scanBadSectorLbas() const;
-    bool audioPlaying() const { return audioPlaying_; }
-    QString audioError() const { return audioError_; }
+    bool audioPlaying() const { return audioPlayer_.isPlaying(); }
+    QString audioError() const { return audioPlayer_.error(); }
+    qint64 audioPositionMs() const { return audioPlayer_.positionMs(); }
+    qint64 audioDurationMs() const { return audioPlayer_.durationMs(); }
+    double audioProgress() const { return audioPlayer_.progress(); }
     bool virtualMountActive() const { return virtualMount_.isMounted(); }
     bool virtualMountAvailable() const { return byteback::shell::VirtualDriveMount::isRuntimeAvailable(); }
     bool virtualMountBusy() const { return virtualMountBusy_; }
@@ -212,6 +256,10 @@ public:
     QVariantMap health() const;
     bool driveInfoLoading() const;
 
+    // Sets the selected source drive/image while Idle so Expert Drive Details,
+    // Hex Inspector, TRIM probe, and Imaging work before any scan starts.
+    Q_INVOKABLE void setSourceSelection(const QString& sourceId, const QString& label = QString());
+
     // Recovers every selected file into destination. Only one batch runs at a time.
     Q_INVOKABLE void startRecovery(const QString& destination, bool preserveStructure = false,
                                    int conflictPolicy = 0, bool repairMedia = false);
@@ -222,13 +270,15 @@ public:
     Q_INVOKABLE QStringList imageNameFilters() const;
     Q_INVOKABLE bool saveDiagnostics(const QUrl& destination) const;
 
-    // Expert view: raw bytes of one result, the activity log check, and a CSV
-    // export of every result. Each returns plain text for the view, or "" on failure.
+    // Expert view: raw bytes, live data interpreter, activity log check, CSV/HTML reports.
     Q_INVOKABLE QString hexDump(qulonglong fileId);
     Q_INVOKABLE QVariantMap hexPage(qulonglong fileId, qulonglong offset, int pageSize = 512);
     Q_INVOKABLE void loadHexPageAsync(qulonglong fileId, qulonglong offset, int pageSize = 512,
-                                      bool rawSource = false);
-    Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true);
+                                      bool rawSource = false,
+                                      const QString& sourceOverride = QString());
+    Q_INVOKABLE void inspectHexByte(int offsetInPage);
+    Q_INVOKABLE void searchSourceHexAsync(const QString& query, bool isHex = true,
+                                          const QString& sourceOverride = QString());
     Q_INVOKABLE void decodeHexTemplateAsync(const QString& templateName, qint64 offset = -1);
     Q_INVOKABLE void updateDestSpace(const QString& folder);
     Q_INVOKABLE QString readTextPreview(qulonglong fileId);
@@ -239,6 +289,10 @@ public:
     Q_INVOKABLE void verifyActivityLogAsync();
     Q_INVOKABLE QString exportResultsCsv(const QString& folder);
     Q_INVOKABLE void exportResultsCsvAsync(const QString& folder);
+    // Exports "mobile", "duplicates", or "space" JSON reports to CSV with RFC 4180
+    // escaping and formula-injection neutralization. Returns "" on success or error text.
+    Q_INVOKABLE QString exportJsonTableCsv(const QString& json, const QString& kind,
+                                           const QString& destFilePath);
     Q_INVOKABLE QString writeReport(const QString& folder,
                                     const QString& caseNumber = QString(),
                                     const QString& investigator = QString(),
@@ -254,6 +308,9 @@ public:
     Q_INVOKABLE int detectEncryptionAt(const QString& driveId, qulonglong offsetSectors);
     Q_INVOKABLE void detectEncryptionAsync(const QString& driveId, qulonglong offsetSectors = 0);
 
+    // 0.5-second hardware SSD TRIM/DRAT/DZAT & free-space entropy pre-flight probe.
+    Q_INVOKABLE void probeTrimStatusAsync(const QString& driveId);
+
     // Reads the partition table and SMART health of the scanned drive off the GUI thread.
     Q_INVOKABLE void loadDriveInfo();
     Q_INVOKABLE void loadDriveInfoFor(const QString& sourceId);
@@ -262,6 +319,8 @@ public:
     Q_INVOKABLE void refreshSessions();
     Q_INVOKABLE bool openSession(const QString& sessionId, bool resumeScan = false,
                                  const QString& secret = QString());
+    Q_INVOKABLE void openSessionAsync(const QString& sessionId, bool resumeScan = false,
+                                      const QString& secret = QString());
     Q_INVOKABLE bool resumeOpenedSession();
     Q_INVOKABLE bool deleteSession(const QString& sessionId);
     QVariantList recentSessions() const;
@@ -302,8 +361,11 @@ signals:
     void driveInfoChanged();
     void contentChanged();
     void recentSessionsChanged();
+    void sessionOpeningChanged();
+    void sessionOpenFinished(bool ok, bool resumed, const QString& error);
     void languageChanged();
     void encryptionProbeChanged();
+    void trimProbeChanged();
     void expertBusyChanged();
     void hexChanged();
     void hexTemplateChanged();
@@ -356,9 +418,10 @@ private slots:
     void reportContentProgress(int generation, int percent);
 
 private:
-
+    std::shared_ptr<byteback::shell::PreviewGate> activeGate() const;
     void postFacadeMessage(FacadeMessage message);
     void destroySession();
+    void destroyOrphanSession(std::shared_ptr<AsyncSessionHolder>& holder);
     void setState(State state);
     void setProgress(double progress);
     void setFilesFound(int filesFound);
@@ -370,9 +433,22 @@ private:
     void waitBackgroundFutures();
     void pauseScanClock();
     void resumeScanClock();
+    bool finalizeOpenedSession(bb_scan_session* openedSession,
+                               const QString& sessionId,
+                               const QString& dirPath,
+                               const QString& sourceId,
+                               const QJsonObject& metaObj,
+                               int openedEncryptionKind,
+                               int resumable,
+                               double dbProgress,
+                               bool resumeScan);
 
     static std::shared_ptr<byteback::shell::PreviewGate> previewGate_;
     static bool signaturesLoaded_;
+
+    std::shared_ptr<byteback::shell::PreviewGate> localGate_;
+    std::shared_ptr<byteback::shell::PreviewGate> boundGate_;
+    std::shared_ptr<std::atomic<bool>> bgCancel_;
 
     ResultsModel resultsModel_;
     RecoveryModel recoveryResults_;
@@ -390,6 +466,7 @@ private:
         QString outcome;
         bool recovered = false;
         int outcomeKind = RecoveryModel::Failed;
+        QString resolvedName;
     };
     QTimer recoveryFlushTimer_;
     std::mutex recoveryMutex_;
@@ -417,6 +494,10 @@ private:
     QString probedEncDriveId_;
     qulonglong probedEncOffset_ = 0;
     bool probedEncValid_ = false;
+    bool trimProbing_ = false;
+    QVariantMap trimInfo_;
+    int trimProbeGeneration_ = 0;
+    QVector<QFuture<QVariantMap>> pendingTrimFutures_;
     bool expertBusy_ = false;
     QString expertStatusText_;
     bool expertStatusError_ = false;
@@ -424,6 +505,9 @@ private:
     QFuture<QString> expertFuture_;
     bool hexLoading_ = false;
     QString hexDumpText_;
+    QByteArray hexRawBytes_;
+    QVariantList hexInterpreterRows_;
+    int hexCursorOffset_ = 0;
     qulonglong hexOffset_ = 0;
     int hexBytesRead_ = 0;
     double hexEntropy_ = 0.0;
@@ -435,10 +519,13 @@ private:
     qulonglong hexFileId_ = 0;
     int hexPageSize_ = 512;
     bool hexRawSource_ = false;
+    QString hexSourceOverride_;
     int hexGeneration_ = 0;
-    QVector<QFuture<QVariantMap>> pendingHexFutures_;
+    QVector<QFuture<byteback::shell::HexPageResult>> pendingHexPageFutures_;
+    QVector<QFuture<byteback::shell::HexSearchResult>> pendingHexSearchFutures_;
     QVector<QFuture<QString>> pendingHexTemplateFutures_;
     QVector<QFuture<int>> pendingEncFutures_;
+    QVector<QFuture<qulonglong>> pendingDestSpaceFutures_;
     QFuture<QString> textPreviewFuture_;
     QString textPreview_;
     bool textPreviewLoading_ = false;
@@ -471,6 +558,16 @@ private:
     qint64 currentSessionCreatedAt_ = 0;
     QVariantList recentSessions_;
     QVariantMap interruptedSession_;
+    bool startingAsync_ = false;
+    bool pendingCancelDuringStart_ = false;
+    int startScanGeneration_ = 0;
+    std::shared_ptr<AsyncSessionHolder> activeStartHolder_;
+    QFuture<AsyncStartOutcome> startScanFuture_;
+    QVector<FacadeMessage> deferredFacadeMessages_;
+    bool sessionOpening_ = false;
+    int openSessionGeneration_ = 0;
+    std::shared_ptr<AsyncSessionHolder> activeOpenHolder_;
+    QFuture<AsyncOpenOutcome> openSessionFuture_;
     State state_ = Idle;
     bool terminalEventSeen_ = false;
     bool scanDbOnEvidence_ = false;
@@ -483,11 +580,7 @@ private:
     int activeSignatureCount_ = 0;
     int uniqueSignatureFormats_ = 0;
     void refreshSignatureStats();
-    bool audioPlaying_ = false;
-    QString audioError_;
-    int audioGeneration_ = 0;
-    std::shared_ptr<std::atomic<bool>> audioStop_;
-    QFuture<QString> audioFuture_;
+    byteback::shell::MediaAudioPlayer audioPlayer_;
     byteback::shell::VirtualDriveMount virtualMount_;
     QString virtualMountStatus_;
     bool virtualMountBusy_ = false;
@@ -498,21 +591,5 @@ private:
     QString runtimeImagePath_;
     QString errorMessage_;
 };
-
-namespace byteback::shell {
-
-// Test-visible pure part of scan-db placement. rootPath is a volume root;
-// diskNumbers is the physical-extent classification for that volume. Only
-// classified roots disjoint from the scanned physical disk are returned.
-struct ScanDbVolumeCandidate {
-    QString rootPath;
-    std::optional<std::vector<int>> diskNumbers;
-};
-
-bool diskNumberSetsOverlap(const std::vector<int>& a, const std::vector<int>& b);
-QVector<QString> nonEvidenceRoots(int scannedDriveIndex,
-                                  const QVector<ScanDbVolumeCandidate>& candidates);
-
-} // namespace byteback::shell
 
 #endif // BYTEBACK_SCAN_CONTROLLER_H
