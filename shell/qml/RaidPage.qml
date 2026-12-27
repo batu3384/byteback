@@ -1,12 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
+import "Format.js" as Format
 import "Theme.js" as Theme
 
 // Multi-disk volume builder (RAID arrays, LVM2, Windows LDM).
 Item {
     id: page
     required property var scan
+    property var drives: null
     readonly property string navSection: "raid"
 
     readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
@@ -18,8 +20,11 @@ Item {
     property int volumeMode: 0
     property var members: []
     property bool layoutChecked: false
+    property int driveSyncTick: 0
+    property bool showManualDriveEntry: false
     readonly property var report: layoutChecked ? page.tools.raidReport : ({})
     readonly property var stripePresets: [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+    readonly property int maxMemberSlots: page.volumeMode === 4 ? 32 : 64
     readonly property bool hasRealMember: {
         for (var i = 0; i < page.members.length; ++i) {
             if (page.members[i] !== "missing") return true
@@ -27,14 +32,132 @@ Item {
         return false
     }
 
+    readonly property var detectedDrives: {
+        var _tick = page.driveSyncTick
+        var out = []
+        for (var i = 0; i < driveMirror.count; ++i) {
+            var it = driveMirror.itemAt(i)
+            if (!it || !it.dId || it.dId.length === 0) continue
+            var vols = it.dMountedVolumes.length > 0 ? (" [" + it.dMountedVolumes + "]") : ""
+            var sz = it.dSizeBytes > 0 ? (" · " + Format.formatSize(it.dSizeBytes)) : ""
+            var baseName = it.dLabel.length > 0 ? it.dLabel : it.dId
+            out.push({
+                driveId: it.dId,
+                label: baseName,
+                sizeBytes: it.dSizeBytes,
+                isSystem: it.dIsSystem,
+                mountedVolumes: it.dMountedVolumes,
+                displayText: baseName + vols + sz + " (" + it.dId + ")"
+            })
+        }
+        return out
+    }
+
+    readonly property var availableDriveOptions: {
+        var out = []
+        for (var i = 0; i < page.detectedDrives.length; ++i) {
+            var d = page.detectedDrives[i]
+            var low = d.driveId.toLowerCase()
+            if (low.indexOf("iosbackup:") === 0 || low.indexOf("android-") === 0) continue
+            out.push(d)
+        }
+        return out
+    }
+
+    readonly property bool useDrivePickerCombo: page.drives !== null && page.availableDriveOptions.length > 0 && !page.showManualDriveEntry
+
+    function memberDisplayLabel(entry) {
+        if (entry === "missing") return qsTr("Missing disk slot (rebuilt from parity)")
+        var low = (entry || "").toLowerCase()
+        for (var i = 0; i < page.detectedDrives.length; ++i) {
+            if (page.detectedDrives[i].driveId.toLowerCase() === low) {
+                return page.detectedDrives[i].displayText
+            }
+        }
+        return entry
+    }
+
+    function onMembersUpdated(newMembers) {
+        page.members = newMembers
+        page.layoutChecked = false
+        orderField.text = page.defaultOrderString(newMembers.length)
+        if (newMembers.length >= 2) {
+            page.syncManualFromControls()
+        } else {
+            manualLayout.text = ""
+            verifiedLayout.checked = false
+        }
+        if (page.tools && page.tools.resetRaidPreview) page.tools.resetRaidPreview()
+    }
+
+    function addMember(entry) {
+        var trimmed = (entry || "").trim()
+        if (trimmed.length === 0 || page.members.length >= page.maxMemberSlots) return
+        var next = page.members.slice()
+        next.push(trimmed)
+        page.onMembersUpdated(next)
+    }
+
+    function moveMember(index, delta) {
+        var target = index + delta
+        if (index < 0 || index >= page.members.length || target < 0 || target >= page.members.length) return
+        var next = page.members.slice()
+        var tmp = next[index]
+        next[index] = next[target]
+        next[target] = tmp
+        page.onMembersUpdated(next)
+    }
+
+    function removeMember(index) {
+        if (index < 0 || index >= page.members.length) return
+        var next = page.members.slice()
+        next.splice(index, 1)
+        page.onMembersUpdated(next)
+    }
+
+    function clearMembers() {
+        page.onMembersUpdated([])
+    }
+
     function openScanType(uri, label) {
+        if (page.scan && page.scan.setSourceSelection) {
+            page.scan.setSourceSelection(uri, label)
+        }
         page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
             scan: page.scan,
+            drives: page.drives,
             driveId: uri,
             driveLabel: label,
             isSsd: 0,
             encryption: 0
         })
+    }
+
+    // Non-visual mirror of DrivesModel rows for the physical drive picker.
+    Item {
+        visible: false
+        Repeater {
+            id: driveMirror
+            model: page.drives ? page.drives : 0
+            onItemAdded: page.driveSyncTick += 1
+            onItemRemoved: page.driveSyncTick += 1
+            delegate: Item {
+                readonly property string dId: (typeof model !== "undefined" && model && model.driveId !== undefined)
+                    ? String(model.driveId)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.driveId !== undefined) ? String(modelData.driveId) : "")
+                readonly property string dLabel: (typeof model !== "undefined" && model && model.label !== undefined)
+                    ? String(model.label)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.label !== undefined) ? String(modelData.label) : "")
+                readonly property real dSizeBytes: (typeof model !== "undefined" && model && model.sizeBytes !== undefined)
+                    ? Number(model.sizeBytes)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.sizeBytes !== undefined) ? Number(modelData.sizeBytes) : 0)
+                readonly property bool dIsSystem: (typeof model !== "undefined" && model && model.isSystem === true)
+                    || (typeof modelData !== "undefined" && modelData && modelData.isSystem === true)
+                readonly property string dMountedVolumes: (typeof model !== "undefined" && model && model.mountedVolumes !== undefined)
+                    ? String(model.mountedVolumes)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.mountedVolumes !== undefined) ? String(modelData.mountedVolumes) : "")
+            }
+        }
     }
 
     function defaultOrderString(count) {
@@ -319,43 +442,88 @@ Item {
                             variant: "secondary"
                             iconName: "plus"
                             text: qsTr("Add missing disk slot")
-                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < (page.volumeMode === 4 ? 32 : 64)
+                            enabled: !page.tools.raidSearching && page.members.length >= 1 && page.members.length < page.maxMemberSlots
+                            onClicked: page.addMember("missing")
+                        }
+
+                        AppCombo {
+                            id: drivePickerCombo
+                            visible: page.useDrivePickerCombo
+                            tokens: page.tokens
+                            width: Math.min(parent.width, 340)
+                            enabled: !page.tools.raidSearching
+                            model: page.availableDriveOptions
+                            textRole: "displayText"
+                            Accessible.name: qsTr("Detected physical drives")
+                        }
+
+                        AppButton {
+                            visible: page.useDrivePickerCombo
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "drive"
+                            text: qsTr("Add selected drive")
+                            enabled: !page.tools.raidSearching &&
+                                     drivePickerCombo.currentIndex >= 0 &&
+                                     drivePickerCombo.currentIndex < page.availableDriveOptions.length &&
+                                     page.members.length < page.maxMemberSlots
                             onClicked: {
-                                var next = page.members.slice()
-                                next.push("missing")
-                                page.members = next
-                                page.layoutChecked = false
-                                orderField.text = page.defaultOrderString(next.length)
-                                page.syncManualFromControls()
-                                if (page.tools && page.tools.resetRaidPreview) page.tools.resetRaidPreview()
+                                var opt = page.availableDriveOptions[drivePickerCombo.currentIndex]
+                                if (opt && opt.driveId) page.addMember(opt.driveId)
                             }
+                        }
+
+                        AppButton {
+                            visible: page.useDrivePickerCombo
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: qsTr("Manual path")
+                            enabled: !page.tools.raidSearching
+                            onClicked: page.showManualDriveEntry = true
                         }
 
                         AppField {
                             id: physDriveField
+                            visible: !page.useDrivePickerCombo
                             tokens: page.tokens
-                            width: 190
+                            width: 210
                             enabled: !page.tools.raidSearching
                             placeholderText: qsTr("Drive (e.g. PhysicalDrive2)")
                             Accessible.name: qsTr("Physical drive path to add")
                         }
 
                         AppButton {
+                            visible: !page.useDrivePickerCombo
                             tokens: page.tokens
                             variant: "secondary"
                             iconName: "drive"
                             text: qsTr("Add physical drive")
-                            enabled: !page.tools.raidSearching && physDriveField.text.trim().length > 0 && page.members.length < (page.volumeMode === 4 ? 32 : 64)
+                            enabled: !page.tools.raidSearching && physDriveField.text.trim().length > 0 && page.members.length < page.maxMemberSlots
                             onClicked: {
-                                var next = page.members.slice()
-                                next.push(physDriveField.text.trim())
-                                page.members = next
+                                page.addMember(physDriveField.text.trim())
                                 physDriveField.text = ""
-                                page.layoutChecked = false
-                                orderField.text = page.defaultOrderString(next.length)
-                                page.syncManualFromControls()
-                                if (page.tools && page.tools.resetRaidPreview) page.tools.resetRaidPreview()
                             }
+                        }
+
+                        AppButton {
+                            visible: !page.useDrivePickerCombo && page.drives !== null && page.availableDriveOptions.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: qsTr("Use drive list")
+                            enabled: !page.tools.raidSearching
+                            onClicked: page.showManualDriveEntry = false
+                        }
+
+                        AppButton {
+                            visible: page.drives !== null && page.drives.refresh !== undefined
+                            tokens: page.tokens
+                            variant: "ghost"
+                            iconName: "refresh"
+                            text: qsTr("Refresh")
+                            enabled: !page.tools.raidSearching && page.drives && page.drives.enumerationComplete
+                            onClicked: if (page.drives && page.drives.refresh) page.drives.refresh()
                         }
 
                         AppButton {
@@ -408,13 +576,135 @@ Item {
 
                     Text {
                         width: parent.width
-                        wrapMode: Text.WrapAnywhere
+                        visible: page.members.length === 0
+                        wrapMode: Text.WordWrap
                         font.pixelSize: Theme.fontSize.body
-                        color: page.members.length > 0 ? page.tokens.text : page.tokens.textMuted
+                        color: page.tokens.textMuted
                         textFormat: Text.PlainText
-                        text: page.members.length > 0
-                              ? qsTr("%1 member(s): %2").arg(page.members.length).arg(page.members.join(", "))
-                              : qsTr("No member images chosen")
+                        text: qsTr("No member images or drives added yet.")
+                    }
+
+                    // Interactive 0-Based Member Slots List (#0, #1, #2...)
+                    Column {
+                        width: parent.width
+                        visible: page.members.length > 0
+                        spacing: 6
+
+                        Item {
+                            width: parent.width
+                            height: Math.max(memberHeaderLabel.implicitHeight, clearMembersBtn.implicitHeight)
+
+                            Text {
+                                id: memberHeaderLabel
+                                anchors.left: parent.left
+                                anchors.right: clearMembersBtn.left
+                                anchors.rightMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.caption
+                                font.weight: Font.DemiBold
+                                color: page.tokens.textSecondary
+                                textFormat: Text.PlainText
+                                text: page.members.length === 1
+                                      ? qsTr("Member slots (1) — slot #0")
+                                      : qsTr("Member slots (%1) — 0-based indices #0..#%2").arg(page.members.length).arg(page.members.length - 1)
+                            }
+
+                            AppButton {
+                                id: clearMembersBtn
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                tokens: page.tokens
+                                compact: true
+                                variant: "ghost"
+                                text: qsTr("Clear all")
+                                enabled: !page.tools.raidSearching
+                                onClicked: page.clearMembers()
+                            }
+                        }
+
+                        Repeater {
+                            model: page.members
+
+                            delegate: Rectangle {
+                                required property string modelData
+                                required property int index
+                                readonly property bool isMissingSlot: modelData === "missing"
+                                width: parent.width
+                                height: 42
+                                radius: Theme.radius.control
+                                color: page.tokens.surfaceElevated
+                                border.width: 1
+                                border.color: isMissingSlot ? page.tokens.warningBorder : page.tokens.borderSubtle
+
+                                Item {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+
+                                    StatusBadge {
+                                        id: slotIdxBadge
+                                        anchors.left: parent.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "#" + index
+                                        bgColor: isMissingSlot ? page.tokens.warningSurface : page.tokens.accentSoft
+                                        fgColor: isMissingSlot ? page.tokens.warning : page.tokens.accent
+                                        borderColor: isMissingSlot ? page.tokens.warningBorder : page.tokens.accentBorder
+                                    }
+
+                                    Text {
+                                        anchors.left: slotIdxBadge.right
+                                        anchors.leftMargin: 10
+                                        anchors.right: slotActionBtns.left
+                                        anchors.rightMargin: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideMiddle
+                                        font.pixelSize: Theme.fontSize.body
+                                        font.weight: isMissingSlot ? Font.Medium : Font.Normal
+                                        color: isMissingSlot ? page.tokens.warning : page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: page.memberDisplayLabel(modelData)
+                                    }
+
+                                    Row {
+                                        id: slotActionBtns
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 4
+
+                                        AppButton {
+                                            tokens: page.tokens
+                                            compact: true
+                                            variant: "ghost"
+                                            text: "↑"
+                                            enabled: !page.tools.raidSearching && index > 0
+                                            Accessible.name: qsTr("Move member #%1 up").arg(index)
+                                            onClicked: page.moveMember(index, -1)
+                                        }
+
+                                        AppButton {
+                                            tokens: page.tokens
+                                            compact: true
+                                            variant: "ghost"
+                                            text: "↓"
+                                            enabled: !page.tools.raidSearching && index < page.members.length - 1
+                                            Accessible.name: qsTr("Move member #%1 down").arg(index)
+                                            onClicked: page.moveMember(index, 1)
+                                        }
+
+                                        AppButton {
+                                            tokens: page.tokens
+                                            compact: true
+                                            variant: "danger"
+                                            text: "✕"
+                                            enabled: !page.tools.raidSearching
+                                            Accessible.name: qsTr("Remove member #%1").arg(index)
+                                            onClicked: page.removeMember(index)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Text {
@@ -492,9 +782,21 @@ Item {
                         width: parent.width
                         wrapMode: Text.WordWrap
                         font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textMuted
+                        color: page.tokens.textSecondary
                         textFormat: Text.PlainText
-                        text: qsTr("Member order in the set: %1").arg((page.report.memberOrder || []).join(", "))
+                        text: {
+                            var zeroStr = (page.report.zeroOrder !== undefined && String(page.report.zeroOrder).length > 0)
+                                ? String(page.report.zeroOrder)
+                                : (page.report.memberOrderZeroBased || []).join(",")
+                            var oneStr = (page.report.memberOrder || []).join(", ")
+                            if (zeroStr.length > 0 && oneStr.length > 0) {
+                                return qsTr("Member order (0-based): %1  •  1-based slots: %2").arg(zeroStr).arg(oneStr)
+                            }
+                            if (zeroStr.length > 0) {
+                                return qsTr("Member order (0-based): %1").arg(zeroStr)
+                            }
+                            return qsTr("Member order in the set: %1").arg(oneStr)
+                        }
                     }
 
                     Flow {

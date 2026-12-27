@@ -43,12 +43,16 @@ Item {
         if (!local || local.length === 0) return
         var parts = local.replace(/\\/g, "/").split("/")
         var name = parts[parts.length - 1] || local
+        if (page.scan && page.scan.setSourceSelection) {
+            page.scan.setSourceSelection(local, name)
+        }
         page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
             driveId: local,
             driveLabel: name,
             isSsd: 0,
             encryption: 0,
-            scan: page.scan
+            scan: page.scan,
+            drives: page.drives
         })
     }
 
@@ -499,12 +503,16 @@ Item {
                                 Accessible.name: label
 
                                 function chooseDrive() {
+                                    if (page.scan && page.scan.setSourceSelection) {
+                                        page.scan.setSourceSelection(driveId, label)
+                                    }
                                     page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
                                         driveId: driveId,
                                         driveLabel: label,
                                         isSsd: isSsd,
                                         encryption: 0,
-                                        scan: page.scan
+                                        scan: page.scan,
+                                        drives: page.drives
                                     })
                                 }
 
@@ -1068,12 +1076,16 @@ Item {
         scan: page.scan
         tokens: page.tokens
         onDriveSelected: function(driveId, label, isSsd) {
+            if (page.scan && page.scan.setSourceSelection) {
+                page.scan.setSourceSelection(driveId, label)
+            }
             page.StackView.view.push(Qt.resolvedUrl("ScanTypePage.qml"), {
                 driveId: driveId,
                 driveLabel: label,
                 isSsd: isSsd,
                 encryption: 0,
-                scan: page.scan
+                scan: page.scan,
+                drives: page.drives
             })
         }
     }

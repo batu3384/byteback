@@ -16,9 +16,6 @@ Item {
     property bool listViewMode: false
     property bool folderSidebarOpen: true
     property bool previewPaneOpen: true
-    // Folders bulk-checked for recovery selection. Keys are folder paths; the
-    // flag only mirrors checkbox actions, not per-file manual deselection.
-    property var checkedFolders: ({})
     property bool filtersDrawerOpen: false
     property int currentRowIndex: -1
     property int lastSelectedAnchor: -1
@@ -28,7 +25,13 @@ Item {
     readonly property var selectedRow: page.currentRowIndex >= 0 ? page.scan.resultsModel.rowAt(page.currentRowIndex) : ({})
     readonly property var counts: page.scan.resultsModel.categoryCounts
     readonly property bool scanActive: page.scan.state === ScanController.Scanning || page.scan.state === ScanController.Paused
-    readonly property bool hasFolders: page.scan.resultsModel.folders.length > 0
+    readonly property bool hasFolders: (page.scan.resultsModel.folderTreeNodes && page.scan.resultsModel.folderTreeNodes.length > 0) ||
+                                       page.scan.resultsModel.folders.length > 0
+    readonly property bool showVirtualMountControls: Boolean(
+        page.isExpertMode && page.scan &&
+        page.scan.virtualMountAvailable === true &&
+        page.scan.mountVirtualDrive !== undefined
+    )
     readonly property bool folderOverlayMode: page.width < 940
     readonly property bool showFolderSidebar: page.folderSidebarOpen && page.hasFolders
     readonly property bool showInlineFolderSidebar: page.showFolderSidebar && !page.folderOverlayMode
@@ -48,8 +51,27 @@ Item {
 
     function selectRow(idx) {
         page.currentRowIndex = idx
+        grid.currentIndex = idx
+        listView.currentIndex = idx
         var r = idx >= 0 ? page.scan.resultsModel.rowAt(idx) : ({})
         page.currentFileId = (r && r.fileId !== undefined) ? r.fileId : 0
+    }
+
+    function moveSelection(delta) {
+        var total = page.listViewMode ? listView.count : grid.count
+        if (total <= 0) return
+        var next = page.currentRowIndex < 0
+                 ? 0
+                 : Math.max(0, Math.min(total - 1, page.currentRowIndex + delta))
+        page.selectRow(next)
+        page.lastSelectedAnchor = next
+        if (page.listViewMode) {
+            listView.positionViewAtIndex(next, ListView.Contain)
+            listView.forceActiveFocus()
+        } else {
+            grid.positionViewAtIndex(next, GridView.Contain)
+            grid.forceActiveFocus()
+        }
     }
 
     function chanceLabel(tier, lang) {
@@ -93,6 +115,18 @@ Item {
                e === "heic" || e === "heif" || e === "avif" ||
                e === "cr2" || e === "nef" || e === "arw" || e === "dng" ||
                e === "orf" || e === "rw2" || e === "raf" || e === "cr3"
+    }
+
+    function isPdfRow(ext) {
+        return (ext || "").toLowerCase() === "pdf"
+    }
+
+    function isVideoRow(cat, ext) {
+        if (cat === "Video") return true
+        var e = (ext || "").toLowerCase()
+        return e === "mp4" || e === "mov" || e === "m4v" || e === "avi" ||
+               e === "wmv" || e === "mkv" || e === "mts" || e === "m2ts" ||
+               e === "3gp" || e === "webm"
     }
 
     function statusComboIndex() {
@@ -186,11 +220,6 @@ Item {
             page.selectRow(-1)
             page.lastSelectedAnchor = -1
         }
-        function onSelectionChanged() {
-            if (page.scan.resultsModel.selectedCount === 0 && Object.keys(page.checkedFolders).length > 0) {
-                page.checkedFolders = ({})
-            }
-        }
         function onFilterChanged() {
             if (!searchDebounce.running && searchBox.text !== page.scan.resultsModel.searchQuery) {
                 searchBox.text = page.scan.resultsModel.searchQuery
@@ -263,7 +292,7 @@ Item {
                     variant: "secondary"
                     iconName: "code"
                     text: qsTr("Expert view")
-                    enabled: page.currentRowIndex >= 0
+                    enabled: page.currentRowIndex >= 0 || (page.scan && (page.scan.sourceId || "").length > 0)
                     onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertPage.qml"), {
                         scan: page.scan,
                         row: page.selectedRow
@@ -342,7 +371,7 @@ Item {
 
             AppCombo {
                 id: mountLetterCombo
-                visible: page.scan && page.scan.mountVirtualDrive !== undefined && !page.scan.virtualMountActive
+                visible: page.showVirtualMountControls && !page.scan.virtualMountActive
                 tokens: page.tokens
                 compact: true
                 width: 72
@@ -352,7 +381,7 @@ Item {
             }
 
             AppButton {
-                visible: page.scan && page.scan.mountVirtualDrive !== undefined
+                visible: page.showVirtualMountControls
                 tokens: page.tokens
                 variant: (page.scan && page.scan.virtualMountActive) ? "primary" : "secondary"
                 iconName: "drive"
@@ -368,7 +397,7 @@ Item {
             }
 
             Text {
-                visible: page.scan && page.scan.virtualMountStatus && page.scan.virtualMountStatus.length > 0
+                visible: page.showVirtualMountControls && page.scan.virtualMountStatus && page.scan.virtualMountStatus.length > 0
                 height: 36
                 verticalAlignment: Text.AlignVCenter
                 width: Math.min(320, parent.width)
@@ -756,7 +785,7 @@ Item {
         anchors.leftMargin: Theme.space.lg
         anchors.topMargin: 12
         anchors.bottomMargin: 12
-        width: visible ? (page.folderOverlayMode ? Math.min(240, parent.width - 48) : Math.min(220, Math.max(180, parent.width * 0.2))) : 0
+        width: visible ? (page.folderOverlayMode ? Math.min(268, parent.width - 48) : Math.min(260, Math.max(220, parent.width * 0.22))) : 0
         radius: Theme.radius.panel
         color: page.tokens.surface
         border.width: 1
@@ -768,15 +797,83 @@ Item {
             anchors.margins: 10
             spacing: 6
 
-            Text {
+            Item {
                 width: parent.width
-                leftPadding: 6
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 0.7
-                color: page.tokens.textMuted
-                textFormat: Text.PlainText
-                text: qsTr("FOLDERS")
+                height: 22
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 6
+                    anchors.right: treeActionsRow.left
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
+                    font.pixelSize: 10
+                    font.bold: true
+                    font.letterSpacing: 0.7
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("FOLDERS")
+                }
+
+                Row {
+                    id: treeActionsRow
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+
+                    Rectangle {
+                        width: expandAllLabel.implicitWidth + 8
+                        height: 20
+                        radius: 4
+                        color: expandAllHover.containsMouse ? page.tokens.surfaceHover : "transparent"
+
+                        Text {
+                            id: expandAllLabel
+                            anchors.centerIn: parent
+                            font.pixelSize: 10
+                            color: expandAllHover.containsMouse ? page.tokens.text : page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Expand")
+                        }
+
+                        MouseArea {
+                            id: expandAllHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Expand all folders")
+                            onClicked: page.scan.resultsModel.setAllFoldersExpanded(true)
+                        }
+                    }
+
+                    Rectangle {
+                        width: collapseAllLabel.implicitWidth + 8
+                        height: 20
+                        radius: 4
+                        color: collapseAllHover.containsMouse ? page.tokens.surfaceHover : "transparent"
+
+                        Text {
+                            id: collapseAllLabel
+                            anchors.centerIn: parent
+                            font.pixelSize: 10
+                            color: collapseAllHover.containsMouse ? page.tokens.text : page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Collapse")
+                        }
+
+                        MouseArea {
+                            id: collapseAllHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Collapse all folders")
+                            onClicked: page.scan.resultsModel.setAllFoldersExpanded(false)
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -831,20 +928,23 @@ Item {
             ListView {
                 id: folderList
                 width: parent.width
-                height: Math.max(40, parent.height - 58)
+                height: Math.max(40, parent.height - 64)
                 clip: true
                 spacing: 2
-                model: page.scan.resultsModel.folders
+                model: page.scan.resultsModel.folderTreeNodes
                 ScrollBar.vertical: ScrollBar {}
 
                 delegate: Rectangle {
                     required property var modelData
                     readonly property bool activeFolder: page.scan.resultsModel.folderPrefix === modelData.path
-                    readonly property bool folderChecked: page.checkedFolders[modelData.path] === true
+                    readonly property int indentPx: Math.min(modelData.depth || 0, 6) * 14
+                    readonly property int folderCheckState: modelData.checkState !== undefined ? modelData.checkState : 0
+                    readonly property bool isVirtualRoot: modelData.isVirtualRoot === true
+                    readonly property bool rowHovered: folderHover.containsMouse || discloseHover.containsMouse || checkHover.containsMouse
                     width: folderList.width
                     height: 28
                     radius: Theme.radius.control
-                    color: activeFolder ? page.tokens.surfaceActive : (folderHover.containsMouse ? page.tokens.surfaceHover : "transparent")
+                    color: activeFolder ? page.tokens.surfaceActive : (rowHovered ? page.tokens.surfaceHover : "transparent")
 
                     Rectangle {
                         visible: activeFolder
@@ -857,24 +957,61 @@ Item {
                         color: page.tokens.accent
                     }
 
+                    MouseArea {
+                        id: folderHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: page.scan.resultsModel.folderPrefix = activeFolder ? "" : modelData.path
+                    }
+
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: 9
+                        anchors.leftMargin: 6 + indentPx
                         anchors.rightMargin: 8
-                        spacing: 7
+                        spacing: 5
+
+                        Item {
+                            width: 16
+                            height: parent.height
+
+                            Text {
+                                anchors.centerIn: parent
+                                visible: modelData.hasChildren === true
+                                text: modelData.expanded ? "▾" : "▸"
+                                font.pixelSize: 11
+                                color: discloseHover.containsMouse ? page.tokens.text : page.tokens.textMuted
+                                textFormat: Text.PlainText
+                            }
+
+                            MouseArea {
+                                id: discloseHover
+                                anchors.fill: parent
+                                visible: modelData.hasChildren === true
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Expand or collapse folder")
+                                onClicked: page.scan.resultsModel.toggleFolderExpanded(modelData.path)
+                            }
+                        }
 
                         Rectangle {
                             width: 14
                             height: 14
                             anchors.verticalCenter: parent.verticalCenter
                             radius: 3
-                            color: folderChecked ? page.tokens.accent : "transparent"
+                            color: folderCheckState === 2 ? page.tokens.accent
+                                 : folderCheckState === 1 ? page.tokens.accentSoft
+                                 : "transparent"
                             border.width: 1.5
-                            border.color: folderChecked ? page.tokens.accent : page.tokens.textMuted
+                            border.color: (folderCheckState === 2 || folderCheckState === 1)
+                                          ? page.tokens.accent
+                                          : page.tokens.textMuted
 
                             Text {
                                 anchors.centerIn: parent
-                                visible: folderChecked
+                                visible: folderCheckState === 2
                                 text: "✓"
                                 font.pixelSize: 10
                                 font.bold: true
@@ -882,47 +1019,49 @@ Item {
                                 textFormat: Text.PlainText
                             }
 
+                            Text {
+                                anchors.centerIn: parent
+                                visible: folderCheckState === 1
+                                text: "–"
+                                font.pixelSize: 10
+                                font.bold: true
+                                color: page.tokens.accent
+                                textFormat: Text.PlainText
+                            }
+
                             MouseArea {
+                                id: checkHover
                                 anchors.fill: parent
+                                anchors.margins: -3
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 Accessible.name: qsTr("Select all files in this folder")
                                 onClicked: {
-                                    const next = !folderChecked;
-                                    page.scan.resultsModel.selectFolder(modelData.path, next);
-                                    const map = {};
-                                    for (const k in page.checkedFolders) map[k] = page.checkedFolders[k];
-                                    if (next) map[modelData.path] = true; else delete map[modelData.path];
-                                    page.checkedFolders = map;
+                                    var next = (folderCheckState !== 2)
+                                    page.scan.resultsModel.selectFolder(modelData.path, next)
                                 }
                             }
                         }
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
-                            name: "folder"
+                            name: isVirtualRoot ? "layers" : "folder"
                             size: 13
-                            color: activeFolder ? page.tokens.text : page.tokens.textMuted
+                            color: activeFolder ? page.tokens.text
+                                 : isVirtualRoot ? page.tokens.accent
+                                 : page.tokens.textMuted
                         }
 
                         Text {
-                            width: parent.width - 44
+                            width: Math.max(32, parent.width - 58)
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideMiddle
                             font.pixelSize: Theme.fontSize.micro
                             font.weight: activeFolder ? Font.DemiBold : Font.Normal
                             color: activeFolder ? page.tokens.text : page.tokens.textSecondary
                             textFormat: Text.PlainText
-                            text: modelData.path + " (" + modelData.fileCount + ")"
+                            text: (modelData.name || modelData.path) + " (" + modelData.fileCount + ")"
                         }
-                    }
-
-                    MouseArea {
-                        id: folderHover
-                        anchors.fill: parent
-                        anchors.leftMargin: 28
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: page.scan.resultsModel.folderPrefix = activeFolder ? "" : modelData.path
                     }
                 }
             }
@@ -949,6 +1088,17 @@ Item {
         model: page.scan.resultsModel
         ScrollBar.vertical: ScrollBar {}
 
+        Keys.onLeftPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+        Keys.onRightPressed: function(event) { page.moveSelection(1); event.accepted = true }
+        Keys.onUpPressed: function(event) { page.moveSelection(-grid.columnsCount); event.accepted = true }
+        Keys.onDownPressed: function(event) { page.moveSelection(grid.columnsCount); event.accepted = true }
+        Keys.onSpacePressed: function(event) {
+            if (page.currentRowIndex >= 0) {
+                page.scan.resultsModel.toggleSelected(page.currentRowIndex)
+                event.accepted = true
+            }
+        }
+
         delegate: Rectangle {
             id: tileCard
             width: grid.cellWidth - 10
@@ -965,8 +1115,12 @@ Item {
             Accessible.role: Accessible.ListItem
             Accessible.name: name
 
-            Keys.onReturnPressed: page.selectRow(index)
-            Keys.onSpacePressed: page.scan.resultsModel.toggleSelected(index)
+            Keys.onLeftPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+            Keys.onRightPressed: function(event) { page.moveSelection(1); event.accepted = true }
+            Keys.onUpPressed: function(event) { page.moveSelection(-grid.columnsCount); event.accepted = true }
+            Keys.onDownPressed: function(event) { page.moveSelection(grid.columnsCount); event.accepted = true }
+            Keys.onReturnPressed: function(event) { page.selectRow(index); event.accepted = true }
+            Keys.onSpacePressed: function(event) { page.scan.resultsModel.toggleSelected(index); event.accepted = true }
 
             Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
             Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
@@ -983,6 +1137,11 @@ Item {
                 color: page.tokens.placeholder
                 clip: true
 
+                readonly property bool isImageThumb: page.isImageRow(category, extension)
+                readonly property bool isPdfThumb: !isImageThumb && page.isPdfRow(extension)
+                readonly property bool isVideoThumb: !isImageThumb && !isPdfThumb && page.isVideoRow(category, extension) && sizeBytes > 0
+                readonly property bool hasThumb: isImageThumb || isPdfThumb || isVideoThumb
+
                 Image {
                     id: thumb
                     anchors.fill: parent
@@ -991,13 +1150,41 @@ Item {
                     cache: false
                     sourceSize.width: 220
                     sourceSize.height: 220
-                    visible: page.isImageRow(category, extension)
-                    source: visible ? ("image://preview/" + fileId + "/" + page.generation + "/" + page.scan.sessionToken) : ""
+                    visible: thumbFrame.hasThumb
+                    source: thumbFrame.isImageThumb
+                            ? ("image://preview/" + fileId + "/" + page.generation + "/" + page.scan.sessionToken)
+                            : thumbFrame.isPdfThumb
+                              ? ("image://preview-pdf/" + fileId + "/0/" + page.scan.sessionToken)
+                              : thumbFrame.isVideoThumb
+                                ? ("image://preview-video/" + fileId + "/" + sizeBytes + "/10/" + page.scan.sessionToken)
+                                : ""
+                }
+
+                Rectangle {
+                    visible: thumbFrame.isVideoThumb && thumb.status === Image.Ready
+                    anchors.left: parent.left
+                    anchors.bottom: parent.bottom
+                    anchors.margins: 6
+                    width: 24
+                    height: 24
+                    radius: 12
+                    color: page.tokens.primaryBg
+                    opacity: 0.88
+                    border.width: 1
+                    border.color: page.tokens.borderStrong
+
+                    AppIcon {
+                        anchors.centerIn: parent
+                        anchors.horizontalCenterOffset: 1
+                        name: "play"
+                        size: 11
+                        color: page.tokens.primaryFg
+                    }
                 }
 
                 Column {
                     anchors.centerIn: parent
-                    visible: !thumb.visible || thumb.status === Image.Error
+                    visible: !thumb.visible || thumb.status !== Image.Ready
                     spacing: 6
 
                     AppIcon {
@@ -1118,6 +1305,15 @@ Item {
         model: page.scan.resultsModel
         ScrollBar.vertical: ScrollBar {}
 
+        Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+        Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
+        Keys.onSpacePressed: function(event) {
+            if (page.currentRowIndex >= 0) {
+                page.scan.resultsModel.toggleSelected(page.currentRowIndex)
+                event.accepted = true
+            }
+        }
+
         delegate: Rectangle {
             id: listCard
             width: listView.width
@@ -1135,8 +1331,10 @@ Item {
             Accessible.role: Accessible.ListItem
             Accessible.name: name
 
-            Keys.onReturnPressed: page.selectRow(index)
-            Keys.onSpacePressed: page.scan.resultsModel.toggleSelected(index)
+            Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+            Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
+            Keys.onReturnPressed: function(event) { page.selectRow(index); event.accepted = true }
+            Keys.onSpacePressed: function(event) { page.scan.resultsModel.toggleSelected(index); event.accepted = true }
 
             MouseArea {
                 id: rowHover

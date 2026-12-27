@@ -27,7 +27,6 @@ ApplicationWindow {
                                             scanController.recoveryRunning ||
                                             scanController.tools.imageRunning ||
                                             scanController.tools.raidSearching
-    readonly property bool hasSource: (scanController.sourceId || "").length > 0
     property string activeSection: "drives"
     property bool forceClose: false
 
@@ -58,6 +57,9 @@ ApplicationWindow {
         if (!local || local.length === 0) return
         var parts = local.replace(/\\/g, "/").split("/")
         var name = parts[parts.length - 1] || local
+        if (scanController && scanController.setSourceSelection) {
+            scanController.setSourceSelection(local, name)
+        }
         window.activeSection = "drives"
         stack.pop(null)
         stack.push(Qt.resolvedUrl("ScanTypePage.qml"), {
@@ -65,7 +67,8 @@ ApplicationWindow {
             driveLabel: name,
             isSsd: 0,
             encryption: 0,
-            scan: scanController
+            scan: scanController,
+            drives: drivesModel
         })
     }
 
@@ -86,23 +89,41 @@ ApplicationWindow {
         if (window.operationActive || window.activeSection === "raid") return
         window.activeSection = "raid"
         stack.pop(null)
-        stack.push(Qt.resolvedUrl("RaidPage.qml"), {scan: scanController})
+        stack.push(Qt.resolvedUrl("RaidPage.qml"), {scan: scanController, drives: drivesModel})
+    }
+
+    function isExpertToolSibling() {
+        if (!stack.currentItem) return false
+        if (stack.currentItem.objectName === "byteInspectorPage") return true
+        var sec = stack.currentItem.navSection
+        return sec === "driveDetails" || sec === "imaging" || sec === "byteInspector"
     }
 
     function navigateExpertDrive() {
-        if (window.operationActive || !window.hasSource || window.activeSection === "driveDetails") return
-        var swapSibling = stack.currentItem && (stack.currentItem.navSection === "driveDetails" || stack.currentItem.navSection === "imaging")
+        if (window.operationActive || window.activeSection === "driveDetails") return
+        var swapSibling = window.isExpertToolSibling()
         window.activeSection = "driveDetails"
-        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
-        else stack.push(Qt.resolvedUrl("ExpertDrivePage.qml"), {scan: scanController})
+        var props = {scan: scanController, drives: drivesModel}
+        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertDrivePage.qml"), props)
+        else stack.push(Qt.resolvedUrl("ExpertDrivePage.qml"), props)
     }
 
     function navigateExpertImage() {
-        if (window.operationActive || !window.hasSource || window.activeSection === "imaging") return
-        var swapSibling = stack.currentItem && (stack.currentItem.navSection === "driveDetails" || stack.currentItem.navSection === "imaging")
+        if (window.operationActive || window.activeSection === "imaging") return
+        var swapSibling = window.isExpertToolSibling()
         window.activeSection = "imaging"
-        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
-        else stack.push(Qt.resolvedUrl("ExpertImagePage.qml"), {scan: scanController})
+        var props = {scan: scanController, drives: drivesModel}
+        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertImagePage.qml"), props)
+        else stack.push(Qt.resolvedUrl("ExpertImagePage.qml"), props)
+    }
+
+    function navigateByteInspector() {
+        if (window.operationActive || window.activeSection === "byteInspector") return
+        var swapSibling = window.isExpertToolSibling()
+        window.activeSection = "byteInspector"
+        var props = {scan: scanController, row: ({}), drives: drivesModel, objectName: "byteInspectorPage"}
+        if (swapSibling) stack.replace(Qt.resolvedUrl("ExpertPage.qml"), props)
+        else stack.push(Qt.resolvedUrl("ExpertPage.qml"), props)
     }
 
     DrivesModel {
@@ -474,15 +495,15 @@ ApplicationWindow {
                     }
                 }
 
-                // Drive Details (active source)
+                // Drive Details
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
                     height: 34
                     radius: Theme.radius.control
                     color: window.activeSection === "driveDetails" ? window.tokens.surfaceActive
-                         : (window.hasSource && !window.operationActive && navHealthHover.hovered) ? window.tokens.surfaceHover : "transparent"
-                    opacity: (window.hasSource && !window.operationActive) ? 1.0 : 0.38
+                         : (!window.operationActive && navHealthHover.hovered) ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
                     Accessible.role: Accessible.Button
                     Accessible.name: qsTr("Drive details")
                     ToolTip.visible: window.compactRail && navHealthHover.hovered
@@ -527,23 +548,23 @@ ApplicationWindow {
 
                     HoverHandler {
                         id: navHealthHover
-                        cursorShape: (window.hasSource && !window.operationActive) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
                     }
                     TapHandler {
-                        enabled: window.hasSource && !window.operationActive
+                        enabled: !window.operationActive
                         onTapped: window.navigateExpertDrive()
                     }
                 }
 
-                // Create Disk Image (active source)
+                // Create Disk Image
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
                     height: 34
                     radius: Theme.radius.control
                     color: window.activeSection === "imaging" ? window.tokens.surfaceActive
-                         : (window.hasSource && !window.operationActive && navImagingHover.hovered) ? window.tokens.surfaceHover : "transparent"
-                    opacity: (window.hasSource && !window.operationActive) ? 1.0 : 0.38
+                         : (!window.operationActive && navImagingHover.hovered) ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
                     Accessible.role: Accessible.Button
                     Accessible.name: qsTr("Create disk image")
                     ToolTip.visible: window.compactRail && navImagingHover.hovered
@@ -588,11 +609,72 @@ ApplicationWindow {
 
                     HoverHandler {
                         id: navImagingHover
-                        cursorShape: (window.hasSource && !window.operationActive) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
                     }
                     TapHandler {
-                        enabled: window.hasSource && !window.operationActive
+                        enabled: !window.operationActive
                         onTapped: window.navigateExpertImage()
+                    }
+                }
+
+                // Raw Byte Inspector
+                Rectangle {
+                    visible: window.expertMode
+                    width: parent.width
+                    height: 34
+                    radius: Theme.radius.control
+                    color: window.activeSection === "byteInspector" ? window.tokens.surfaceActive
+                         : (!window.operationActive && navInspectorHover.hovered) ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Raw byte inspector")
+                    ToolTip.visible: window.compactRail && navInspectorHover.hovered
+                    ToolTip.text: qsTr("Raw byte inspector")
+
+                    Rectangle {
+                        visible: window.activeSection === "byteInspector"
+                        width: 2
+                        height: 16
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "code"
+                            size: 16
+                            color: window.activeSection === "byteInspector" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 30)
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            font.weight: window.activeSection === "byteInspector" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "byteInspector" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Raw byte inspector")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navInspectorHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: window.navigateByteInspector()
                     }
                 }
 
@@ -860,7 +942,9 @@ ApplicationWindow {
             anchors.fill: parent
 
             onCurrentItemChanged: {
-                if (currentItem && currentItem.navSection !== undefined) {
+                if (currentItem && currentItem.objectName === "byteInspectorPage") {
+                    window.activeSection = "byteInspector"
+                } else if (currentItem && currentItem.navSection !== undefined) {
                     window.activeSection = currentItem.navSection
                 } else if (depth === 1) {
                     window.activeSection = "drives"

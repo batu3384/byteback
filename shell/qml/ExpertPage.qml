@@ -1,20 +1,24 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
+import "Format.js" as Format
 import "Theme.js" as Theme
 
 // Expert view. Unlike the consumer pages, this one may use technical terms.
 Item {
     id: page
     required property var scan
-    required property var row
+    property var row: ({})
+    property var drives: null
+    property string sourceOverride: ""
     readonly property string navSection: "drives"
 
     readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
     readonly property var tokens: Theme.palette(
         Theme.resolveDark(page.activeThemeMode, Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
     )
-    readonly property bool hasSelection: page.row && page.row.fileId !== undefined
+    readonly property string effectiveSource: page.sourceOverride.length > 0 ? page.sourceOverride : (page.scan.sourceId || "")
+    readonly property bool hasSelection: !!(page.row && page.row.fileId !== undefined)
     property bool rawMode: !hasSelection
     property int hexPageSize: 512
     property var currentOffset: 0
@@ -23,6 +27,93 @@ Item {
     property string selectedFieldName: ""
     property string selectedFieldValue: ""
     property var hexTemplateFields: page.parseTemplateJson()
+    property int inspectorTab: 0 // 0 = Structure, 1 = Data Interpreter
+    property var driveOptions: []
+
+    function findSourceOptionIndex() {
+        var cur = page.effectiveSource
+        if (cur.length === 0) return -1
+        for (var i = 0; i < page.driveOptions.length; ++i) {
+            if (page.driveOptions[i].driveId === cur) return i
+        }
+        return -1
+    }
+
+    function rebuildDriveOptions() {
+        var list = []
+        if (typeof driveMirror !== "undefined" && driveMirror) {
+            for (var i = 0; i < driveMirror.count; ++i) {
+                var it = driveMirror.itemAt(i)
+                if (it && it.rowDriveId.length > 0) {
+                    var display = it.rowLabel.length > 0 ? it.rowLabel : it.rowDriveId
+                    if (it.rowVolumes.length > 0) {
+                        display += " (" + it.rowVolumes + ")"
+                    }
+                    if (it.rowSizeBytes > 0) {
+                        display += " · " + Format.formatSize(it.rowSizeBytes)
+                    }
+                    list.push({
+                        driveId: it.rowDriveId,
+                        label: it.rowLabel.length > 0 ? it.rowLabel : it.rowDriveId,
+                        display: display
+                    })
+                }
+            }
+        }
+        var cur = page.effectiveSource
+        if (cur.length > 0) {
+            var found = false
+            for (var j = 0; j < list.length; ++j) {
+                if (list[j].driveId === cur) {
+                    found = true
+                    break
+                }
+            }
+            if (!found) {
+                var parts = cur.replace(/\\/g, "/").split("/")
+                var shortName = parts[parts.length - 1] || cur
+                list.unshift({
+                    driveId: cur,
+                    label: shortName,
+                    display: shortName
+                })
+            }
+        }
+        page.driveOptions = list
+        if (typeof rawSourceCombo !== "undefined" && rawSourceCombo) {
+            rawSourceCombo.currentIndex = page.findSourceOptionIndex()
+        }
+    }
+
+    function selectRawSource(src, label) {
+        var trimmed = (src || "").trim()
+        if (trimmed.length === 0) return
+        page.sourceOverride = trimmed
+        if (page.scan && page.scan.state === ScanController.Idle && page.scan.setSourceSelection) {
+            page.scan.setSourceSelection(trimmed, label || "")
+        }
+        page.rawMode = true
+        page.selectedFieldName = ""
+        page.selectedFieldValue = ""
+        page.rebuildDriveOptions()
+        page.loadHexAt(0)
+    }
+
+    function formatByteOffset(off) {
+        var n = Math.max(0, Math.floor(Number(off) || 0))
+        var hex = n.toString(16).toUpperCase()
+        if (hex.length < 2) hex = "0" + hex
+        return "0x" + hex
+    }
+
+    function stepCursorOffset(delta) {
+        if (!page.scan || page.scan.hexBytesRead <= 0 || !page.scan.inspectHexByte) return
+        var maxOff = Math.max(0, page.scan.hexBytesRead - 1)
+        var cur = Number(page.scan.hexCursorOffset) || 0
+        var next = Math.max(0, Math.min(maxOff, cur + delta))
+        page.scan.inspectHexByte(next)
+        page.selectFieldBytes(next, 1)
+    }
 
     function redecodeTemplate() {
         if (page.scan && page.scan.decodeHexTemplateAsync) {
@@ -35,12 +126,15 @@ Item {
         page.currentOffset = target
         offsetInput.text = "0x" + target.toString(16)
         if (page.rawMode) {
-            page.scan.loadHexPageAsync(0, target, page.hexPageSize, true)
+            if (page.effectiveSource.length === 0) return
+            page.scan.loadHexPageAsync(0, target, page.hexPageSize, true, page.effectiveSource)
         } else if (page.hasSelection) {
             page.scan.loadHexPageAsync(page.row.fileId, target, page.hexPageSize, false)
         }
         page.redecodeTemplate()
     }
+
+    onEffectiveSourceChanged: page.rebuildDriveOptions()
 
     function parseTemplateName() {
         var raw = page.scan.hexTemplateJson
@@ -88,8 +182,61 @@ Item {
     }
 
     Component.onCompleted: {
-        if (page.hasSelection || (page.scan.sourceId && page.scan.sourceId.length > 0)) {
+        page.rebuildDriveOptions()
+        if (page.hasSelection || page.effectiveSource.length > 0) {
             page.loadHexAt(0)
+        }
+    }
+
+    // Hidden mirror translating DrivesModel roles into plain JS objects for AppCombo.
+    Item {
+        visible: false
+        width: 0
+        height: 0
+
+        Repeater {
+            id: driveMirror
+            model: page.drives || null
+            onItemAdded: Qt.callLater(page.rebuildDriveOptions)
+            onItemRemoved: Qt.callLater(page.rebuildDriveOptions)
+            onCountChanged: Qt.callLater(page.rebuildDriveOptions)
+            delegate: Item {
+                readonly property var srcObj: (typeof modelData !== "undefined" && modelData && typeof modelData === "object") ? modelData : model
+                readonly property string rowDriveId: srcObj && srcObj.driveId !== undefined ? String(srcObj.driveId) : ""
+                readonly property string rowLabel: srcObj && srcObj.label !== undefined ? String(srcObj.label) : ""
+                readonly property real rowSizeBytes: srcObj && srcObj.sizeBytes !== undefined ? Number(srcObj.sizeBytes) : 0
+                readonly property string rowVolumes: srcObj && srcObj.mountedVolumes !== undefined ? String(srcObj.mountedVolumes) : ""
+            }
+        }
+    }
+
+    Connections {
+        target: page.drives
+        function onEnumerationCompleteChanged() {
+            Qt.callLater(page.rebuildDriveOptions)
+        }
+    }
+
+    Connections {
+        target: page.scan
+        function onHexChanged() {
+            if (typeof cursorOffsetField !== "undefined" && cursorOffsetField && !cursorOffsetField.activeFocus) {
+                cursorOffsetField.text = page.formatByteOffset(page.scan.hexCursorOffset)
+            }
+        }
+    }
+
+    FileDialog {
+        id: rawImageDialog
+        title: qsTr("Open disk image for raw hex inspection")
+        nameFilters: page.scan.imageNameFilters ? page.scan.imageNameFilters() : [qsTr("All files (*)")]
+        onAccepted: {
+            var local = page.scan.localPath(selectedFile)
+            if (local.length > 0) {
+                var parts = local.replace(/\\/g, "/").split("/")
+                var label = parts[parts.length - 1] || local
+                page.selectRawSource(local, label)
+            }
         }
     }
 
@@ -111,8 +258,8 @@ Item {
         nameFilters: [qsTr("Byteback Hex Undo (*.hxundo)"), qsTr("All files (*)")]
         onAccepted: {
             var p = page.scan.localPath(selectedFile)
-            if (p.length > 0 && page.scan.tools) {
-                page.scan.tools.applySectorPatch(page.scan.sourceId, page.currentOffset,
+            if (p.length > 0 && page.effectiveSource.length > 0 && page.scan.tools) {
+                page.scan.tools.applySectorPatch(page.effectiveSource, page.currentOffset,
                                                  patchHexInput.text, p)
             }
         }
@@ -126,8 +273,8 @@ Item {
         onAccepted: {
             var p = page.scan.localPath(selectedFile)
             var tpl = page.hexTemplate.length > 0 ? page.hexTemplate : page.detectedTemplateName
-            if (p.length > 0 && tpl.length > 0 && page.selectedFieldName.length > 0 && page.scan.tools) {
-                page.scan.tools.patchHexTemplateField(page.scan.sourceId, page.currentOffset,
+            if (p.length > 0 && page.effectiveSource.length > 0 && tpl.length > 0 && page.selectedFieldName.length > 0 && page.scan.tools) {
+                page.scan.tools.patchHexTemplateField(page.effectiveSource, page.currentOffset,
                                                       tpl, page.selectedFieldName,
                                                       fieldValueEdit.text, p)
             }
@@ -140,8 +287,8 @@ Item {
         nameFilters: [qsTr("Byteback Hex Undo (*.hxundo)"), qsTr("All files (*)")]
         onAccepted: {
             var p = page.scan.localPath(selectedFile)
-            if (p.length > 0 && page.scan.tools) {
-                page.scan.tools.restoreSectorPatchUndo(page.scan.sourceId, p)
+            if (p.length > 0 && page.effectiveSource.length > 0 && page.scan.tools) {
+                page.scan.tools.restoreSectorPatchUndo(page.effectiveSource, p)
             }
         }
     }
@@ -189,7 +336,7 @@ Item {
                 textFormat: Text.PlainText
                 text: qsTr("This writes raw bytes at offset 0x%1 on '%2'. Byteback saves a CRC-32-verified undo backup (.hxundo) first and refuses the active Windows system disk. Continue?")
                       .arg(page.currentOffset.toString(16))
-                      .arg(page.scan.sourceId || "")
+                      .arg(page.effectiveSource)
             }
 
             Row {
@@ -251,7 +398,7 @@ Item {
                     color: page.tokens.textMuted
                     textFormat: Text.PlainText
                     text: page.rawMode
-                          ? qsTr("Raw source: %1").arg(page.scan.sourceId || qsTr("No active source"))
+                          ? qsTr("Raw source: %1").arg(page.effectiveSource || qsTr("No active source"))
                           : (page.hasSelection ? page.row.path : qsTr("Select a file in the results to inspect its bytes."))
                 }
             }
@@ -282,11 +429,73 @@ Item {
                     checked: page.rawMode
                     iconName: "drive"
                     text: qsTr("Raw source")
-                    enabled: !page.scan.hexLoading && (page.scan.sourceId || "").length > 0
+                    enabled: !page.scan.hexLoading
                     onClicked: {
                         page.rawMode = true
-                        page.loadHexAt(0)
+                        if (page.effectiveSource.length > 0) {
+                            page.loadHexAt(0)
+                        }
                     }
+                }
+            }
+        }
+
+        // Compact Raw Source Picker (pre-scan direct drive or disk image inspection)
+        Rectangle {
+            visible: page.rawMode
+            width: parent.width
+            height: rawSourceFlow.implicitHeight + 16
+            radius: Theme.radius.card
+            color: page.tokens.surface
+            border.width: 1
+            border.color: page.tokens.border
+
+            Flow {
+                id: rawSourceFlow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 8
+                spacing: 8
+
+                Text {
+                    height: 30
+                    verticalAlignment: Text.AlignVCenter
+                    font.pixelSize: Theme.fontSize.caption
+                    font.weight: Font.Medium
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("Source:")
+                }
+
+                AppCombo {
+                    id: rawSourceCombo
+                    tokens: page.tokens
+                    compact: true
+                    width: Math.min(360, Math.max(180, parent.width - openRawImageBtn.implicitWidth - 76))
+                    model: page.driveOptions
+                    textRole: "display"
+                    displayText: currentIndex >= 0 ? currentText : qsTr("Select a drive…")
+                    enabled: !page.scan.hexLoading && page.driveOptions.length > 0
+                    Accessible.name: qsTr("Raw source drive selector")
+                    onModelChanged: currentIndex = page.findSourceOptionIndex()
+                    onActivated: function(idx) {
+                        var opt = page.driveOptions[idx]
+                        if (opt && opt.driveId) {
+                            page.selectRawSource(opt.driveId, opt.label)
+                        }
+                    }
+                }
+
+                AppButton {
+                    id: openRawImageBtn
+                    tokens: page.tokens
+                    compact: true
+                    variant: "secondary"
+                    iconName: "disc"
+                    text: qsTr("Open image…")
+                    enabled: !page.scan.hexLoading
+                    onClicked: rawImageDialog.open()
                 }
             }
         }
@@ -359,7 +568,7 @@ Item {
                     compact: true
                     variant: "primary"
                     text: qsTr("Jump")
-                    enabled: !page.scan.hexLoading
+                    enabled: !page.scan.hexLoading && (page.rawMode ? page.effectiveSource.length > 0 : page.hasSelection)
                     onClicked: {
                         var parsed = page.parseOffset(offsetInput.text)
                         if (!isNaN(parsed) && parsed >= 0) page.loadHexAt(parsed)
@@ -417,8 +626,8 @@ Item {
                                  : qsTr("Search raw source ASCII text")
                 Accessible.name: qsTr("Raw source search pattern")
                 onAccepted: {
-                    if (text.trim().length > 0 && !page.scan.hexLoading) {
-                        page.scan.searchSourceHexAsync(text, hexTypeBox.checked)
+                    if (text.trim().length > 0 && !page.scan.hexLoading && page.effectiveSource.length > 0) {
+                        page.scan.searchSourceHexAsync(text, hexTypeBox.checked, page.effectiveSource)
                     }
                 }
             }
@@ -437,8 +646,8 @@ Item {
                 variant: "secondary"
                 iconName: "search"
                 text: qsTr("Search source")
-                enabled: !page.scan.hexLoading && hexQueryInput.text.trim().length > 0 && (page.scan.sourceId || "").length > 0
-                onClicked: page.scan.searchSourceHexAsync(hexQueryInput.text, hexTypeBox.checked)
+                enabled: !page.scan.hexLoading && hexQueryInput.text.trim().length > 0 && page.effectiveSource.length > 0
+                onClicked: page.scan.searchSourceHexAsync(hexQueryInput.text, hexTypeBox.checked, page.effectiveSource)
             }
         }
 
@@ -526,7 +735,7 @@ Item {
         }
     }
 
-    // Structure Inspector — decodes the bytes at the current hex offset
+    // Structure & Live Data Interpreter Inspector
     Rectangle {
         id: inspectorPanel
         anchors.right: parent.right
@@ -535,187 +744,447 @@ Item {
         anchors.rightMargin: Theme.space.lg
         anchors.topMargin: 10
         anchors.bottomMargin: 10
-        width: 300
+        width: Math.min(340, Math.max(270, Math.floor(page.width * 0.28)))
         radius: Theme.radius.panel
         color: page.tokens.surface
         border.width: 1
         border.color: page.tokens.border
         clip: true
 
-        Column {
+        Item {
             anchors.fill: parent
             anchors.margins: 12
-            spacing: 8
 
-            Text {
-                font.pixelSize: 10
-                font.bold: true
-                font.letterSpacing: 0.5
-                color: page.tokens.textMuted
-                textFormat: Text.PlainText
-                text: qsTr("STRUCTURE")
-            }
-
-            AppCombo {
-                id: templateBox
-                tokens: page.tokens
-                compact: true
-                width: parent.width
-                model: [
-                    "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
-                    "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "F2FS Superblock", "XFS Superblock",
-                    "Btrfs Superblock", "APFS Container", "ReFS Boot", "ZFS Uberblock",
-                    "UFS1/2 Superblock", "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB",
-                    "Windows LDM", "BitLocker FVE", "LUKS", "PE Executable", "ELF"
-                ]
-                property var values: [
-                    "", "mbr", "gpt", "ntfs_boot", "mft_record",
-                    "fat32_bpb", "exfat_boot", "ext4_superblock", "f2fs_superblock", "xfs_superblock",
-                    "btrfs_superblock", "apfs_nxsb", "refs_boot", "zfs_uberblock",
-                    "ufs_superblock", "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb",
-                    "ldm_privhead", "bitlocker_fve", "luks", "pe", "elf"
-                ]
-                Accessible.name: qsTr("Structure template")
-                onActivated: function(idx) {
-                    page.hexTemplate = templateBox.values[idx]
-                    page.redecodeTemplate()
-                }
-            }
-
-            BusyIndicator {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: 22
-                height: 22
-                running: page.scan.hexTemplateLoading
-                visible: running
-            }
-
-            Text {
-                width: parent.width
-                visible: !page.scan.hexTemplateLoading && page.hexTemplateFields.length === 0
-                wrapMode: Text.WordWrap
-                font.pixelSize: Theme.fontSize.caption
-                color: page.tokens.textMuted
-                textFormat: Text.PlainText
-                text: qsTr("No structure recognized at this offset.")
-            }
-
-            // Inline template field editor (raw source mode, auto-updates GPT CRC-32)
-            Column {
-                width: parent.width
-                spacing: 6
-                visible: page.rawMode && page.selectedFieldName.length > 0 && page.scan.tools
-
-                Text {
-                    width: parent.width
-                    elide: Text.ElideRight
-                    font.pixelSize: Theme.fontSize.micro
-                    font.bold: true
-                    color: page.tokens.accent
-                    textFormat: Text.PlainText
-                    text: qsTr("Edit field: %1").arg(page.selectedFieldName)
-                }
+            // 2-Tab Switch: Structure vs Data Interpreter
+            Rectangle {
+                id: inspectorTabBar
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: 32
+                radius: Theme.radius.control
+                color: page.tokens.surfaceElevated
+                border.width: 1
+                border.color: page.tokens.borderSubtle
 
                 Row {
-                    width: parent.width
-                    spacing: 6
+                    anchors.fill: parent
+                    anchors.margins: 3
+                    spacing: 3
 
-                    AppField {
-                        id: fieldValueEdit
-                        tokens: page.tokens
-                        width: Math.max(90, parent.width - applyFieldBtn.width - 6)
-                        height: 30
-                        text: page.selectedFieldValue
-                        Accessible.name: qsTr("New template field value")
+                    Rectangle {
+                        width: (parent.width - 3) / 2
+                        height: parent.height
+                        radius: 5
+                        color: page.inspectorTab === 0 ? page.tokens.surface : (structTabHover.hovered ? page.tokens.surfaceHover : "transparent")
+                        border.width: page.inspectorTab === 0 ? 1 : 0
+                        border.color: page.tokens.border
+
+                        Text {
+                            anchors.centerIn: parent
+                            font.pixelSize: Theme.fontSize.caption
+                            font.weight: page.inspectorTab === 0 ? Font.DemiBold : Font.Medium
+                            color: page.inspectorTab === 0 ? page.tokens.text : page.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Structure")
+                        }
+
+                        HoverHandler {
+                            id: structTabHover
+                            cursorShape: Qt.PointingHandCursor
+                        }
+                        TapHandler {
+                            onTapped: page.inspectorTab = 0
+                        }
                     }
 
-                    AppButton {
-                        id: applyFieldBtn
-                        tokens: page.tokens
-                        compact: true
-                        variant: "danger"
-                        text: qsTr("Patch")
-                        enabled: page.scan.tools && !page.scan.tools.hexPatchBusy && fieldValueEdit.text.length > 0
-                        onClicked: fieldUndoSaveDialog.open()
+                    Rectangle {
+                        width: (parent.width - 3) / 2
+                        height: parent.height
+                        radius: 5
+                        color: page.inspectorTab === 1 ? page.tokens.surface : (interpTabHover.hovered ? page.tokens.surfaceHover : "transparent")
+                        border.width: page.inspectorTab === 1 ? 1 : 0
+                        border.color: page.tokens.border
+
+                        Text {
+                            anchors.centerIn: parent
+                            font.pixelSize: Theme.fontSize.caption
+                            font.weight: page.inspectorTab === 1 ? Font.DemiBold : Font.Medium
+                            color: page.inspectorTab === 1 ? page.tokens.text : page.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Data Interpreter")
+                        }
+
+                        HoverHandler {
+                            id: interpTabHover
+                            cursorShape: Qt.PointingHandCursor
+                        }
+                        TapHandler {
+                            onTapped: page.inspectorTab = 1
+                        }
                     }
                 }
             }
 
-            Flickable {
-                width: parent.width
-                height: parent.height - y
-                clip: true
-                contentHeight: fieldCol.implicitHeight
-                visible: page.hexTemplateFields.length > 0
-                ScrollBar.vertical: ScrollBar {}
+            // Tab 0: Structure Template Decoder
+            Item {
+                visible: page.inspectorTab === 0
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: inspectorTabBar.bottom
+                anchors.bottom: parent.bottom
+                anchors.topMargin: 8
 
                 Column {
-                    id: fieldCol
-                    width: parent.width
-                    spacing: 2
+                    id: structHeaderCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    spacing: 8
 
-                    Repeater {
-                        model: page.hexTemplateFields
+                    AppCombo {
+                        id: templateBox
+                        tokens: page.tokens
+                        compact: true
+                        width: parent.width
+                        model: [
+                            "Auto-detect", "MBR", "GPT", "NTFS Boot", "MFT Record",
+                            "FAT32 BPB", "exFAT Boot", "ext4 Superblock", "F2FS Superblock", "XFS Superblock",
+                            "Btrfs Superblock", "APFS Container", "ReFS Boot", "ZFS Uberblock",
+                            "UFS1/2 Superblock", "VMFS VolInfo", "HFS+ Header", "Storage Spaces SDB",
+                            "Windows LDM", "BitLocker FVE", "LUKS", "PE Executable", "ELF"
+                        ]
+                        property var values: [
+                            "", "mbr", "gpt", "ntfs_boot", "mft_record",
+                            "fat32_bpb", "exfat_boot", "ext4_superblock", "f2fs_superblock", "xfs_superblock",
+                            "btrfs_superblock", "apfs_nxsb", "refs_boot", "zfs_uberblock",
+                            "ufs_superblock", "vmfs_volinfo", "hfsplus_header", "storage_spaces_sdb",
+                            "ldm_privhead", "bitlocker_fve", "luks", "pe", "elf"
+                        ]
+                        Accessible.name: qsTr("Structure template")
+                        onActivated: function(idx) {
+                            page.hexTemplate = templateBox.values[idx]
+                            page.redecodeTemplate()
+                        }
+                    }
 
-                        delegate: Rectangle {
-                            required property var modelData
-                            width: fieldCol.width
-                            height: fieldRow.implicitHeight + 8
-                            radius: 4
-                            color: fieldMouse.containsMouse ? page.tokens.surfaceHover : "transparent"
+                    BusyIndicator {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: 22
+                        height: 22
+                        running: page.scan.hexTemplateLoading
+                        visible: running
+                    }
 
-                            MouseArea {
-                                id: fieldMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                onClicked: {
-                                    page.selectFieldBytes(modelData.offset, modelData.length)
-                                    page.selectedFieldName = modelData.name || ""
-                                    page.selectedFieldValue = modelData.value || ""
-                                }
+                    Text {
+                        width: parent.width
+                        visible: !page.scan.hexTemplateLoading && page.hexTemplateFields.length === 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("No structure recognized at this offset.")
+                    }
+
+                    // Inline template field editor (raw source mode, auto-updates GPT CRC-32)
+                    Column {
+                        width: parent.width
+                        spacing: 6
+                        visible: page.rawMode && page.selectedFieldName.length > 0 && page.scan.tools
+
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            font.pixelSize: Theme.fontSize.micro
+                            font.bold: true
+                            color: page.tokens.accent
+                            textFormat: Text.PlainText
+                            text: qsTr("Edit field: %1").arg(page.selectedFieldName)
+                        }
+
+                        Row {
+                            width: parent.width
+                            spacing: 6
+
+                            AppField {
+                                id: fieldValueEdit
+                                tokens: page.tokens
+                                width: Math.max(90, parent.width - applyFieldBtn.width - 6)
+                                height: 30
+                                text: page.selectedFieldValue
+                                Accessible.name: qsTr("New template field value")
                             }
 
-                            Column {
-                                id: fieldRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
-                                spacing: 1
+                            AppButton {
+                                id: applyFieldBtn
+                                tokens: page.tokens
+                                compact: true
+                                variant: "danger"
+                                text: qsTr("Patch")
+                                enabled: page.scan.tools && !page.scan.tools.hexPatchBusy && fieldValueEdit.text.length > 0 && page.effectiveSource.length > 0
+                                onClicked: fieldUndoSaveDialog.open()
+                            }
+                        }
+                    }
+                }
 
-                                Row {
-                                    width: parent.width
-                                    spacing: 6
+                Flickable {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: structHeaderCol.bottom
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 6
+                    clip: true
+                    contentHeight: fieldCol.implicitHeight
+                    visible: page.hexTemplateFields.length > 0
+                    ScrollBar.vertical: ScrollBar {}
+
+                    Column {
+                        id: fieldCol
+                        width: parent.width
+                        spacing: 2
+
+                        Repeater {
+                            model: page.hexTemplateFields
+
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: fieldCol.width
+                                height: fieldRow.implicitHeight + 8
+                                radius: 4
+                                color: fieldMouse.containsMouse ? page.tokens.surfaceHover : "transparent"
+
+                                MouseArea {
+                                    id: fieldMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: {
+                                        page.selectFieldBytes(modelData.offset, modelData.length)
+                                        page.selectedFieldName = modelData.name || ""
+                                        page.selectedFieldValue = modelData.value || ""
+                                        if (page.scan && page.scan.inspectHexByte) {
+                                            page.scan.inspectHexByte(Math.floor(modelData.offset))
+                                        }
+                                    }
+                                }
+
+                                Column {
+                                    id: fieldRow
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: 6
+                                    anchors.rightMargin: 6
+                                    spacing: 1
+
+                                    Row {
+                                        width: parent.width
+                                        spacing: 6
+
+                                        Text {
+                                            font.pixelSize: Theme.fontSize.micro
+                                            font.family: "Consolas"
+                                            color: page.tokens.textMuted
+                                            textFormat: Text.PlainText
+                                            text: "+0x" + modelData.offset.toString(16)
+                                        }
+
+                                        Text {
+                                            width: parent.width - 60
+                                            elide: Text.ElideRight
+                                            font.pixelSize: Theme.fontSize.caption
+                                            font.weight: Font.DemiBold
+                                            color: page.tokens.text
+                                            textFormat: Text.PlainText
+                                            text: modelData.name
+                                        }
+                                    }
 
                                     Text {
+                                        width: parent.width
+                                        elide: Text.ElideMiddle
                                         font.pixelSize: Theme.fontSize.micro
                                         font.family: "Consolas"
-                                        color: page.tokens.textMuted
+                                        color: page.tokens.textSecondary
                                         textFormat: Text.PlainText
-                                        text: "+0x" + modelData.offset.toString(16)
-                                    }
-
-                                    Text {
-                                        width: parent.width - 60
-                                        elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.caption
-                                        font.weight: Font.DemiBold
-                                        color: page.tokens.text
-                                        textFormat: Text.PlainText
-                                        text: modelData.name
+                                        text: modelData.value
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
 
-                                Text {
-                                    width: parent.width
-                                    elide: Text.ElideMiddle
-                                    font.pixelSize: Theme.fontSize.micro
-                                    font.family: "Consolas"
-                                    color: page.tokens.textSecondary
-                                    textFormat: Text.PlainText
-                                    text: modelData.value
+            // Tab 1: Live Data Interpreter
+            Item {
+                visible: page.inspectorTab === 1
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: inspectorTabBar.bottom
+                anchors.bottom: parent.bottom
+                anchors.topMargin: 8
+
+                Column {
+                    id: interpHeaderCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    spacing: 6
+
+                    Flow {
+                        width: parent.width
+                        spacing: 4
+
+                        AppField {
+                            id: cursorOffsetField
+                            tokens: page.tokens
+                            width: 78
+                            height: 30
+                            font.family: "Consolas"
+                            font.pixelSize: Theme.fontSize.caption
+                            text: page.formatByteOffset(page.scan.hexCursorOffset)
+                            placeholderText: qsTr("0x00")
+                            enabled: page.scan.hexBytesRead > 0
+                            Accessible.name: qsTr("Byte offset in page")
+                            function applyTypedOffset() {
+                                var parsed = page.parseOffset(text)
+                                if (!isNaN(parsed) && parsed >= 0 && page.scan.hexBytesRead > 0 && page.scan.inspectHexByte) {
+                                    var clamped = Math.min(page.scan.hexBytesRead - 1, Math.floor(parsed))
+                                    page.scan.inspectHexByte(clamped)
+                                    page.selectFieldBytes(clamped, 1)
                                 }
+                                text = page.formatByteOffset(page.scan.hexCursorOffset)
+                            }
+                            onAccepted: applyTypedOffset()
+                            onEditingFinished: applyTypedOffset()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            compact: true
+                            variant: "secondary"
+                            text: "-1"
+                            enabled: page.scan.hexBytesRead > 0 && (Number(page.scan.hexCursorOffset) || 0) > 0
+                            onClicked: page.stepCursorOffset(-1)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            compact: true
+                            variant: "secondary"
+                            text: "+1"
+                            enabled: page.scan.hexBytesRead > 0 && ((Number(page.scan.hexCursorOffset) || 0) + 1) < page.scan.hexBytesRead
+                            onClicked: page.stepCursorOffset(1)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            compact: true
+                            variant: "secondary"
+                            text: "+4"
+                            enabled: page.scan.hexBytesRead > 0 && ((Number(page.scan.hexCursorOffset) || 0) + 1) < page.scan.hexBytesRead
+                            onClicked: page.stepCursorOffset(4)
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            compact: true
+                            variant: "secondary"
+                            text: "+8"
+                            enabled: page.scan.hexBytesRead > 0 && ((Number(page.scan.hexCursorOffset) || 0) + 1) < page.scan.hexBytesRead
+                            onClicked: page.stepCursorOffset(8)
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: page.scan.hexBytesRead > 0
+                              ? qsTr("Page +%1 / %2 · Abs 0x%3")
+                                    .arg(page.formatByteOffset(page.scan.hexCursorOffset))
+                                    .arg(page.formatByteOffset(page.scan.hexBytesRead - 1))
+                                    .arg((page.currentOffset + (Number(page.scan.hexCursorOffset) || 0)).toString(16))
+                              : qsTr("Load a file or raw source to interpret bytes.")
+                    }
+
+                    Row {
+                        width: parent.width
+                        visible: (page.scan.hexInterpreterRows || []).length > 0
+                        spacing: 6
+
+                        Text {
+                            width: 112
+                            font.pixelSize: Theme.fontSize.micro
+                            font.weight: Font.DemiBold
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Type")
+                        }
+
+                        Text {
+                            width: Math.max(80, parent.width - 118)
+                            font.pixelSize: Theme.fontSize.micro
+                            font.weight: Font.DemiBold
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Value")
+                        }
+                    }
+                }
+
+                ListView {
+                    id: interpreterList
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: interpHeaderCol.bottom
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 4
+                    clip: true
+                    spacing: 2
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: page.scan.hexInterpreterRows || []
+                    ScrollBar.vertical: ScrollBar {}
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        width: interpreterList.width - 10
+                        height: Math.max(24, interpRow.implicitHeight + 6)
+                        radius: 4
+                        color: index % 2 === 0 ? page.tokens.surfaceElevated : "transparent"
+
+                        Row {
+                            id: interpRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            spacing: 6
+
+                            Text {
+                                width: 108
+                                elide: Text.ElideRight
+                                font.pixelSize: Theme.fontSize.micro
+                                font.weight: Font.Medium
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: modelData.label || ""
+                            }
+
+                            Text {
+                                width: Math.max(60, parent.width - 114)
+                                wrapMode: Text.WrapAnywhere
+                                font.family: "Consolas"
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: modelData.value || ""
                             }
                         }
                     }
@@ -769,7 +1238,7 @@ Item {
         // Undo-backed raw hex sector patcher (raw source mode only)
         Flow {
             width: parent.width
-            visible: page.rawMode && (page.scan.sourceId || "").length > 0 && page.scan.tools
+            visible: page.rawMode && page.effectiveSource.length > 0 && page.scan.tools
             spacing: 8
 
             AppField {
@@ -800,9 +1269,9 @@ Item {
                 enabled: page.scan.tools && !page.scan.tools.hexPatchBusy
                 onClicked: {
                     if (page.scan.tools.hexUndoDepth > 0) {
-                        page.scan.tools.popHexUndo(page.scan.sourceId)
+                        page.scan.tools.popHexUndo(page.effectiveSource)
                     } else if (page.scan.tools.lastHexUndoPath && page.scan.tools.lastHexUndoPath.length > 0) {
-                        page.scan.tools.restoreSectorPatchUndo(page.scan.sourceId, page.scan.tools.lastHexUndoPath)
+                        page.scan.tools.restoreSectorPatchUndo(page.effectiveSource, page.scan.tools.lastHexUndoPath)
                     } else {
                         hexUndoOpenDialog.open()
                     }
@@ -856,7 +1325,7 @@ Item {
                 tokens: page.tokens
                 variant: "ghost"
                 iconName: "chevronLeft"
-                text: qsTr("Back to files")
+                text: page.hasSelection ? qsTr("Back to files") : qsTr("Back")
                 onClicked: page.StackView.view.pop()
             }
         }

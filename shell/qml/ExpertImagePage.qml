@@ -8,17 +8,130 @@ import "Format.js" as Format
 Item {
     id: page
     required property var scan
+    property var drives: null
     property string sourceOverride: ""
     readonly property string navSection: "imaging"
 
     readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
-    readonly property string effectiveSource: page.sourceOverride.length > 0 ? page.sourceOverride : page.scan.sourceId
+    readonly property string effectiveSource: page.sourceOverride.length > 0 ? page.sourceOverride : (page.scan.sourceId || "")
     readonly property var tools: page.scan.tools
     readonly property var tokens: Theme.palette(
         Theme.resolveDark(page.activeThemeMode, Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
     )
     property string folder: ""
     property int partialRefreshTick: 0
+    property int driveSyncTick: 0
+    property bool manualCloneTarget: false
+
+    readonly property var detectedDrives: {
+        var _tick = page.driveSyncTick
+        var out = []
+        for (var i = 0; i < driveMirror.count; ++i) {
+            var it = driveMirror.itemAt(i)
+            if (!it || !it.dId || it.dId.length === 0) continue
+            var vols = it.dMountedVolumes.length > 0 ? (" [" + it.dMountedVolumes + "]") : ""
+            var sz = it.dSizeBytes > 0 ? (" · " + Format.formatSize(it.dSizeBytes)) : ""
+            var sys = it.dIsSystem ? (" · " + qsTr("System")) : ""
+            var baseName = it.dLabel.length > 0 ? it.dLabel : it.dId
+            out.push({
+                driveId: it.dId,
+                rawLabel: baseName,
+                sizeBytes: it.dSizeBytes,
+                isRemovable: it.dIsRemovable,
+                isSystem: it.dIsSystem,
+                isSsd: it.dIsSsd,
+                mountedVolumes: it.dMountedVolumes,
+                displayText: baseName + vols + sz + sys + " (" + it.dId + ")"
+            })
+        }
+        return out
+    }
+
+    readonly property var sourceDriveOptions: {
+        var curSrc = (page.effectiveSource || "").trim()
+        var curLow = curSrc.toLowerCase()
+        var list = []
+        var matched = false
+        for (var i = 0; i < page.detectedDrives.length; ++i) {
+            var d = page.detectedDrives[i]
+            var low = d.driveId.toLowerCase()
+            if (low.indexOf("iosbackup:") === 0 || low.indexOf("android-") === 0) continue
+            if (curLow.length > 0 && low === curLow) matched = true
+            list.push({
+                driveId: d.driveId,
+                rawLabel: d.rawLabel,
+                label: d.displayText,
+                isPlaceholder: false
+            })
+        }
+        if (!matched) {
+            list.unshift({
+                driveId: curSrc,
+                rawLabel: "",
+                label: curSrc.length > 0 ? qsTr("Image file: %1").arg(curSrc) : qsTr("Select a detected drive…"),
+                isPlaceholder: true
+            })
+        }
+        return list
+    }
+
+    readonly property var cloneTargetOptions: {
+        var curLow = (page.effectiveSource || "").trim().toLowerCase()
+        var out = []
+        for (var i = 0; i < page.detectedDrives.length; ++i) {
+            var d = page.detectedDrives[i]
+            if (d.isSystem) continue
+            var low = d.driveId.toLowerCase()
+            if (curLow.length > 0 && low === curLow) continue
+            if (low.indexOf("iosbackup:") === 0 || low.indexOf("android-") === 0) continue
+            out.push({
+                driveId: d.driveId,
+                label: d.displayText
+            })
+        }
+        return out
+    }
+
+    readonly property bool useCloneTargetCombo: page.drives !== null && page.cloneTargetOptions.length > 0 && !page.manualCloneTarget
+
+    function syncSourceComboIndex() {
+        var opts = page.sourceDriveOptions
+        if (!opts || opts.length === 0) return
+        var curLow = (page.effectiveSource || "").trim().toLowerCase()
+        var targetIdx = 0
+        for (var i = 0; i < opts.length; ++i) {
+            if (!opts[i].isPlaceholder && curLow.length > 0 && opts[i].driveId.toLowerCase() === curLow) {
+                targetIdx = i
+                break
+            }
+        }
+        sourceDriveCombo.currentIndex = targetIdx
+    }
+
+    function syncCloneTargetCombo() {
+        var opts = page.cloneTargetOptions
+        if (page.useCloneTargetCombo && opts.length > 0) {
+            var curLow = cloneTargetField.text.trim().toLowerCase()
+            var foundIdx = -1
+            for (var i = 0; i < opts.length; ++i) {
+                if (curLow.length > 0 && opts[i].driveId.toLowerCase() === curLow) {
+                    foundIdx = i
+                    break
+                }
+            }
+            if (foundIdx >= 0) {
+                cloneTargetCombo.currentIndex = foundIdx
+            } else {
+                cloneTargetCombo.currentIndex = 0
+                cloneTargetField.text = opts[0].driveId
+            }
+        } else if (opts.length === 0) {
+            var curSrc = (page.effectiveSource || "").trim().toLowerCase()
+            if (curSrc.length > 0 && cloneTargetField.text.trim().toLowerCase() === curSrc) {
+                cloneTargetField.text = ""
+            }
+        }
+    }
     readonly property string rawFileName: nameField.text.trim()
     readonly property bool fileNameValid: page.rawFileName.length > 0 &&
                                           page.rawFileName.indexOf("/") < 0 &&
@@ -46,12 +159,67 @@ Item {
             page.tools.resetImageState()
             if (page.tools.resetEwfVerify) page.tools.resetEwfVerify()
         }
+        page.syncSourceComboIndex()
+        page.syncCloneTargetCombo()
     }
 
     onEffectiveSourceChanged: {
         if (page.tools && !page.tools.imageRunning) {
             page.tools.resetImageState()
             if (page.tools.resetEwfVerify) page.tools.resetEwfVerify()
+        }
+        page.syncSourceComboIndex()
+        page.syncCloneTargetCombo()
+    }
+
+    onCloneTargetOptionsChanged: page.syncCloneTargetCombo()
+    onManualCloneTargetChanged: page.syncCloneTargetCombo()
+
+    // Non-visual mirror of DrivesModel rows for QML dropdown pickers.
+    Item {
+        visible: false
+        Repeater {
+            id: driveMirror
+            model: page.drives ? page.drives : 0
+            onItemAdded: page.driveSyncTick += 1
+            onItemRemoved: page.driveSyncTick += 1
+            delegate: Item {
+                readonly property string dId: (typeof model !== "undefined" && model && model.driveId !== undefined)
+                    ? String(model.driveId)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.driveId !== undefined) ? String(modelData.driveId) : "")
+                readonly property string dLabel: (typeof model !== "undefined" && model && model.label !== undefined)
+                    ? String(model.label)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.label !== undefined) ? String(modelData.label) : "")
+                readonly property real dSizeBytes: (typeof model !== "undefined" && model && model.sizeBytes !== undefined)
+                    ? Number(model.sizeBytes)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.sizeBytes !== undefined) ? Number(modelData.sizeBytes) : 0)
+                readonly property bool dIsRemovable: (typeof model !== "undefined" && model && model.isRemovable === true)
+                    || (typeof modelData !== "undefined" && modelData && modelData.isRemovable === true)
+                readonly property bool dIsSystem: (typeof model !== "undefined" && model && model.isSystem === true)
+                    || (typeof modelData !== "undefined" && modelData && modelData.isSystem === true)
+                readonly property int dIsSsd: (typeof model !== "undefined" && model && model.isSsd !== undefined)
+                    ? Number(model.isSsd)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.isSsd !== undefined) ? Number(modelData.isSsd) : -1)
+                readonly property string dMountedVolumes: (typeof model !== "undefined" && model && model.mountedVolumes !== undefined)
+                    ? String(model.mountedVolumes)
+                    : ((typeof modelData !== "undefined" && modelData && modelData.mountedVolumes !== undefined) ? String(modelData.mountedVolumes) : "")
+            }
+        }
+    }
+
+    FileDialog {
+        id: sourceImageDialog
+        title: qsTr("Choose a source disk image")
+        nameFilters: page.scan.imageNameFilters()
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0) {
+                page.sourceOverride = p
+                if (page.scan && page.scan.setSourceSelection) {
+                    var parts = p.replace(/\\/g, "/").split("/")
+                    page.scan.setSourceSelection(p, parts[parts.length - 1] || p)
+                }
+            }
         }
     }
 
@@ -182,7 +350,9 @@ Item {
             font.pixelSize: Theme.fontSize.body
             color: page.tokens.textSecondary
             textFormat: Text.PlainText
-            text: qsTr("Source: %1").arg(page.effectiveSource)
+            text: page.effectiveSource.length > 0
+                  ? qsTr("Source: %1").arg(page.effectiveSource)
+                  : qsTr("No source selected — choose a drive or disk image below.")
         }
 
         Text {
@@ -212,6 +382,109 @@ Item {
             width: Math.min(parent.width - 56, 920)
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 14
+
+            // Source Selector Card
+            Rectangle {
+                width: parent.width
+                height: sourceCol.implicitHeight + 32
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.effectiveSource.length > 0 ? page.tokens.border : page.tokens.accentBorder
+
+                Column {
+                    id: sourceCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 16
+                    spacing: 10
+
+                    Row {
+                        width: parent.width
+                        spacing: 8
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "drive"
+                            size: 16
+                            color: page.tokens.accent
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.heading
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("Source drive or disk image")
+                        }
+
+                        StatusBadge {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("Read-only")
+                            bgColor: page.tokens.accentSoft
+                            fgColor: page.tokens.accent
+                            borderColor: page.tokens.accentBorder
+                        }
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        AppCombo {
+                            id: sourceDriveCombo
+                            visible: page.drives !== null && page.sourceDriveOptions.length > 0
+                            tokens: page.tokens
+                            width: Math.min(parent.width, Math.max(280, parent.width - 280))
+                            enabled: !page.tools.imageRunning
+                            model: page.sourceDriveOptions
+                            textRole: "label"
+                            Accessible.name: qsTr("Source drive")
+                            onModelChanged: page.syncSourceComboIndex()
+                            onActivated: function(idx) {
+                                var opt = page.sourceDriveOptions[idx]
+                                if (!opt || !opt.driveId || opt.isPlaceholder) return
+                                page.sourceOverride = opt.driveId
+                                if (page.scan && page.scan.setSourceSelection) {
+                                    page.scan.setSourceSelection(opt.driveId, opt.rawLabel || opt.driveId)
+                                }
+                            }
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "disc"
+                            text: qsTr("Choose source image…")
+                            enabled: !page.tools.imageRunning
+                            onClicked: sourceImageDialog.open()
+                        }
+
+                        AppButton {
+                            visible: page.drives !== null && page.drives.refresh !== undefined
+                            tokens: page.tokens
+                            variant: "ghost"
+                            iconName: "refresh"
+                            text: qsTr("Refresh")
+                            enabled: !page.tools.imageRunning && page.drives && page.drives.enumerationComplete
+                            onClicked: if (page.drives && page.drives.refresh) page.drives.refresh()
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WrapAnywhere
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.effectiveSource.length > 0 ? page.tokens.textSecondary : page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: page.effectiveSource.length > 0
+                              ? qsTr("Selected source: %1").arg(page.effectiveSource)
+                              : qsTr("Pick a connected drive above or browse for an existing disk image.")
+                    }
+                }
+            }
 
             Rectangle {
                 width: parent.width
@@ -688,14 +961,43 @@ Item {
                         width: parent.width
                         spacing: 8
 
+                        AppCombo {
+                            id: cloneTargetCombo
+                            visible: page.useCloneTargetCombo
+                            tokens: page.tokens
+                            width: Math.min(parent.width, 380)
+                            enabled: !page.tools.imageRunning
+                            model: page.cloneTargetOptions
+                            textRole: "label"
+                            Accessible.name: qsTr("Target physical drive for disk clone")
+                            onModelChanged: page.syncCloneTargetCombo()
+                            onActivated: function(idx) {
+                                var opt = page.cloneTargetOptions[idx]
+                                if (opt && opt.driveId) {
+                                    cloneTargetField.text = opt.driveId
+                                }
+                            }
+                        }
+
                         AppField {
                             id: cloneTargetField
+                            visible: !page.useCloneTargetCombo
                             tokens: page.tokens
                             iconName: "drive"
                             width: Math.min(280, parent.width)
                             placeholderText: qsTr("Target drive path (e.g. PhysicalDrive2)")
                             enabled: !page.tools.imageRunning
                             Accessible.name: qsTr("Target physical drive for disk clone")
+                        }
+
+                        AppButton {
+                            visible: page.drives !== null && page.cloneTargetOptions.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            text: page.manualCloneTarget ? qsTr("Use drive list") : qsTr("Manual path")
+                            enabled: !page.tools.imageRunning
+                            onClicked: page.manualCloneTarget = !page.manualCloneTarget
                         }
 
                         AppButton {
@@ -734,6 +1036,16 @@ Item {
                             enabled: !page.tools.partRepairLoading && page.effectiveSource.length > 0
                             onClicked: page.tools.restorePartitionUndo(page.effectiveSource, page.tools.lastUndoBackupPath)
                         }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.drives !== null && page.cloneTargetOptions.length === 0 && !page.manualCloneTarget
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("No separate non-system target drive detected. Connect an empty drive and refresh, or enter a target drive path above.")
                     }
 
                     Text {

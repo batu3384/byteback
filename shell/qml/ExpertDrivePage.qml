@@ -8,12 +8,15 @@ import "Theme.js" as Theme
 Item {
     id: page
     required property var scan
+    property var drives: null
+    property string sourceOverride: ""
     readonly property string navSection: "driveDetails"
 
     readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
     readonly property var tokens: Theme.palette(
         Theme.resolveDark(page.activeThemeMode, Qt.styleHints.colorScheme === Qt.ColorScheme.Dark)
     )
+    readonly property string effectiveSource: page.sourceOverride.length > 0 ? page.sourceOverride : (page.scan.sourceId || "")
     readonly property var parts: page.scan.partitions
     readonly property var health: page.scan.health
     readonly property var healthAttributes: page.health.attributes || []
@@ -26,6 +29,15 @@ Item {
     property string repairOutPath: ""
     property string efsPfxPath: ""
     property string pendingRestoreVersionPath: ""
+    property var driveOptions: []
+    property string utilExportStatus: ""
+    property bool utilExportError: false
+    property string mobileFilterMode: "all"
+    property string mobileSearchQuery: ""
+    readonly property var mobileData: page.parseMobileJson(page.scan.tools ? page.scan.tools.mobileArtifactsJson : "")
+    readonly property var mobileFilteredRows: page.filterMobileRows(page.mobileData.rows, page.mobileFilterMode, page.mobileSearchQuery)
+    readonly property var duplicatesData: page.parseDuplicatesJson(page.scan.tools ? page.scan.tools.duplicatesJson : "")
+    readonly property var spaceData: page.parseSpaceJson(page.scan.tools ? page.scan.tools.spaceJson : "")
     readonly property real totalSectors: {
         var end = 0
         for (var i = 0; i < page.parts.length; ++i)
@@ -74,9 +86,381 @@ Item {
         return page.tokens.textMuted
     }
 
+    function findSourceOptionIndex() {
+        var cur = page.effectiveSource
+        if (cur.length === 0) return -1
+        for (var i = 0; i < page.driveOptions.length; ++i) {
+            if (page.driveOptions[i].driveId === cur) return i
+        }
+        return -1
+    }
+
+    function rebuildDriveOptions() {
+        var list = []
+        if (typeof driveMirror !== "undefined" && driveMirror) {
+            for (var i = 0; i < driveMirror.count; ++i) {
+                var it = driveMirror.itemAt(i)
+                if (it && it.rowDriveId.length > 0) {
+                    var display = it.rowLabel.length > 0 ? it.rowLabel : it.rowDriveId
+                    if (it.rowVolumes.length > 0) {
+                        display += " (" + it.rowVolumes + ")"
+                    }
+                    if (it.rowSizeBytes > 0) {
+                        display += " · " + Format.formatSize(it.rowSizeBytes)
+                    }
+                    list.push({
+                        driveId: it.rowDriveId,
+                        label: it.rowLabel.length > 0 ? it.rowLabel : it.rowDriveId,
+                        display: display
+                    })
+                }
+            }
+        }
+        var cur = page.effectiveSource
+        if (cur.length > 0) {
+            var found = false
+            for (var j = 0; j < list.length; ++j) {
+                if (list[j].driveId === cur) {
+                    found = true
+                    break
+                }
+            }
+            if (!found) {
+                var parts = cur.replace(/\\/g, "/").split("/")
+                var shortName = parts[parts.length - 1] || cur
+                list.unshift({
+                    driveId: cur,
+                    label: shortName,
+                    display: shortName
+                })
+            }
+        }
+        page.driveOptions = list
+        if (typeof sourceCombo !== "undefined" && sourceCombo) {
+            sourceCombo.currentIndex = page.findSourceOptionIndex()
+        }
+    }
+
+    function selectSource(src, label) {
+        var trimmed = (src || "").trim()
+        if (trimmed.length === 0) return
+        page.sourceOverride = trimmed
+        if (page.scan && page.scan.state === ScanController.Idle && page.scan.setSourceSelection) {
+            page.scan.setSourceSelection(trimmed, label || "")
+        }
+        page.rebuildDriveOptions()
+        if (page.scan && page.scan.loadDriveInfoFor) {
+            page.scan.loadDriveInfoFor(page.effectiveSource)
+        } else if (page.scan) {
+            page.scan.loadDriveInfo()
+        }
+    }
+
+    function exportUtilityCsv(jsonText, kind, fileUrl) {
+        var local = page.scan.localPath(fileUrl)
+        if (local.length === 0) return
+        var err = page.scan.exportJsonTableCsv
+                  ? page.scan.exportJsonTableCsv(jsonText, kind, local)
+                  : qsTr("CSV export is unavailable.")
+        if (err && err.length > 0) {
+            page.utilExportError = true
+            page.utilExportStatus = err
+        } else {
+            page.utilExportError = false
+            page.utilExportStatus = qsTr("Exported CSV to %1").arg(local)
+        }
+    }
+
+    function formatMobileTimestamp(ts, kind) {
+        var n = Number(ts)
+        if (!isFinite(n) || n <= 0) return ""
+        var ms = 0
+        var isApple = (kind === "ios_sms" || kind === "ios_calls" || kind === "whatsapp_ios")
+        if (isApple) {
+            var appleSecs = n > 1e12 ? (n / 1e9) : n
+            ms = (appleSecs + 978307200) * 1000
+        } else if (n > 1e11) {
+            ms = n
+        } else {
+            ms = n * 1000
+        }
+        var d = new Date(ms)
+        if (isNaN(d.getTime()) || d.getUTCFullYear() < 1980 || d.getUTCFullYear() > 2100) {
+            return String(ts)
+        }
+        return d.toISOString().replace("T", " ").substring(0, 19) + " UTC"
+    }
+
+    function parseMobileJson(raw) {
+        if (!raw || raw.length === 0) {
+            return { valid: false, kind: "", liveCount: 0, deletedCount: 0, rows: [] }
+        }
+        try {
+            var m = JSON.parse(raw)
+            var kind = m.kind || "sqlite"
+            var rows = []
+            var live = Array.isArray(m.live) ? m.live : []
+            for (var i = 0; i < live.length; ++i) {
+                var item = live[i] || {}
+                var contact = item.contact || item.address ||
+                              ((item.first || "") + " " + (item.last || "")).trim()
+                if (!contact || contact.length === 0) contact = qsTr("(no contact)")
+                var body = item.text || item.value || ""
+                if (body.length === 0 && item.type === "call") {
+                    body = qsTr("Duration %1 s · %2")
+                           .arg(Math.round(Number(item.duration) || 0))
+                           .arg(item.answered ? qsTr("Answered") : qsTr("Missed"))
+                }
+                var meta = ""
+                if (item.outgoing !== undefined) {
+                    meta = item.outgoing ? qsTr("Outgoing") : qsTr("Incoming")
+                } else if (item.type) {
+                    meta = String(item.type)
+                }
+                rows.push({
+                    isDeleted: false,
+                    statusLabel: qsTr("Live"),
+                    source: item.source || item.type || kind,
+                    contact: contact,
+                    meta: meta,
+                    body: body,
+                    timestampText: page.formatMobileTimestamp(item.timestamp, kind)
+                })
+            }
+            var del = Array.isArray(m.deleted) ? m.deleted : []
+            for (var j = 0; j < del.length; ++j) {
+                var ditem = del[j] || {}
+                var dsrc = ditem.source || "carved"
+                var pageMeta = qsTr("Page %1 · +0x%2")
+                               .arg(ditem.page !== undefined ? ditem.page : 0)
+                               .arg((Number(ditem.offset) || 0).toString(16))
+                var dcontact = (ditem.contact && String(ditem.contact).length > 0) ? String(ditem.contact) : pageMeta
+                var dmeta = (ditem.contact && String(ditem.contact).length > 0) ? pageMeta : ""
+                var dbody = ditem.text || ""
+                if (dbody.length === 0 && Array.isArray(ditem.fields)) {
+                    dbody = ditem.fields.join(" | ")
+                }
+                rows.push({
+                    isDeleted: true,
+                    statusLabel: qsTr("Deleted · %1").arg(dsrc),
+                    source: dsrc,
+                    contact: dcontact,
+                    meta: dmeta,
+                    body: dbody,
+                    timestampText: ditem.timestamp ? page.formatMobileTimestamp(ditem.timestamp, kind) : ""
+                })
+            }
+            return {
+                valid: true,
+                kind: kind,
+                liveCount: m.liveCount !== undefined ? Number(m.liveCount) : live.length,
+                deletedCount: m.deletedCount !== undefined ? Number(m.deletedCount) : del.length,
+                rows: rows
+            }
+        } catch (e) {
+            return { valid: false, kind: "", liveCount: 0, deletedCount: 0, rows: [] }
+        }
+    }
+
+    function filterMobileRows(rows, mode, query) {
+        if (!Array.isArray(rows) || rows.length === 0) return []
+        var q = (query || "").trim().toLowerCase()
+        var out = []
+        for (var i = 0; i < rows.length; ++i) {
+            var r = rows[i]
+            if (mode === "live" && r.isDeleted) continue
+            if (mode === "deleted" && !r.isDeleted) continue
+            if (q.length > 0) {
+                var hay = ((r.contact || "") + " " + (r.body || "") + " " + (r.source || "") + " " +
+                           (r.meta || "") + " " + (r.timestampText || "")).toLowerCase()
+                if (hay.indexOf(q) < 0) continue
+            }
+            out.push(r)
+        }
+        return out
+    }
+
+    function parseDuplicatesJson(raw) {
+        if (!raw || raw.length === 0) {
+            return { valid: false, totalGroups: 0, totalDuplicateFiles: 0, totalWastedBytes: 0, groups: [] }
+        }
+        try {
+            var d = JSON.parse(raw)
+            var rawGroups = Array.isArray(d.groups) ? d.groups : []
+            var groups = []
+            for (var i = 0; i < rawGroups.length; ++i) {
+                var g = rawGroups[i] || {}
+                var hash = g.sha256 || g.hash || ""
+                var files = Array.isArray(g.files) ? g.files : (Array.isArray(g.paths) ? g.paths : [])
+                var sz = Number(g.size) || 0
+                var wasted = g.wastedBytes !== undefined ? Number(g.wastedBytes) : (files.length > 1 ? sz * (files.length - 1) : 0)
+                groups.push({
+                    sha256: hash,
+                    hashPrefix: hash.length > 16 ? hash.substring(0, 16) : hash,
+                    size: sz,
+                    wastedBytes: wasted,
+                    files: files
+                })
+            }
+            return {
+                valid: true,
+                totalGroups: d.totalGroups !== undefined ? Number(d.totalGroups) : groups.length,
+                totalDuplicateFiles: Number(d.totalDuplicateFiles) || 0,
+                totalWastedBytes: Number(d.totalWastedBytes) || 0,
+                groups: groups
+            }
+        } catch (e) {
+            return { valid: false, totalGroups: 0, totalDuplicateFiles: 0, totalWastedBytes: 0, groups: [] }
+        }
+    }
+
+    function parseSpaceJson(raw) {
+        if (!raw || raw.length === 0) {
+            return { valid: false, root: "", totalBytes: 0, fileCount: 0, entries: [] }
+        }
+        try {
+            var sp = JSON.parse(raw)
+            var totalBytes = Number(sp.totalBytes) || 0
+            var entries = []
+            var folders = Array.isArray(sp.folders) ? sp.folders : []
+            if (folders.length > 0) {
+                if (totalBytes <= 0) {
+                    for (var s = 0; s < folders.length; ++s) {
+                        totalBytes += Number((folders[s] || {}).bytes) || 0
+                    }
+                }
+                for (var i = 0; i < folders.length; ++i) {
+                    var f = folders[i] || {}
+                    var b = Number(f.bytes) || 0
+                    var pct = f.percent !== undefined
+                              ? Number(f.percent)
+                              : (totalBytes > 0 ? (b * 100.0 / totalBytes) : 0)
+                    entries.push({
+                        name: f.path || f.name || "(root)",
+                        bytes: b,
+                        files: Number(f.files) || 0,
+                        percent: Math.max(0, Math.min(100, pct))
+                    })
+                }
+            } else if (Array.isArray(sp.byExtension)) {
+                var exts = sp.byExtension
+                if (totalBytes <= 0) {
+                    for (var t = 0; t < exts.length; ++t) {
+                        totalBytes += Number((exts[t] || {}).bytes) || 0
+                    }
+                }
+                for (var k = 0; k < exts.length; ++k) {
+                    var e = exts[k] || {}
+                    var eb = Number(e.bytes) || 0
+                    var epct = totalBytes > 0 ? (eb * 100.0 / totalBytes) : 0
+                    entries.push({
+                        name: e.ext || "(none)",
+                        bytes: eb,
+                        files: 0,
+                        percent: Math.max(0, Math.min(100, epct))
+                    })
+                }
+            }
+            return {
+                valid: true,
+                root: sp.root || "",
+                totalBytes: totalBytes,
+                fileCount: Number(sp.fileCount) || 0,
+                entries: entries
+            }
+        } catch (e) {
+            return { valid: false, root: "", totalBytes: 0, fileCount: 0, entries: [] }
+        }
+    }
+
+    onEffectiveSourceChanged: page.rebuildDriveOptions()
+
     Component.onCompleted: {
-        page.scan.loadDriveInfo()
+        page.rebuildDriveOptions()
+        if (page.effectiveSource.length > 0) {
+            if (page.scan.loadDriveInfoFor) page.scan.loadDriveInfoFor(page.effectiveSource)
+            else page.scan.loadDriveInfo()
+        }
         if (page.scan.refreshForensicTelemetry) page.scan.refreshForensicTelemetry()
+    }
+
+    // Hidden mirror translating DrivesModel roles into plain JS objects for AppCombo.
+    Item {
+        visible: false
+        width: 0
+        height: 0
+
+        Repeater {
+            id: driveMirror
+            model: page.drives || null
+            onItemAdded: Qt.callLater(page.rebuildDriveOptions)
+            onItemRemoved: Qt.callLater(page.rebuildDriveOptions)
+            onCountChanged: Qt.callLater(page.rebuildDriveOptions)
+            delegate: Item {
+                readonly property var srcObj: (typeof modelData !== "undefined" && modelData && typeof modelData === "object") ? modelData : model
+                readonly property string rowDriveId: srcObj && srcObj.driveId !== undefined ? String(srcObj.driveId) : ""
+                readonly property string rowLabel: srcObj && srcObj.label !== undefined ? String(srcObj.label) : ""
+                readonly property real rowSizeBytes: srcObj && srcObj.sizeBytes !== undefined ? Number(srcObj.sizeBytes) : 0
+                readonly property string rowVolumes: srcObj && srcObj.mountedVolumes !== undefined ? String(srcObj.mountedVolumes) : ""
+            }
+        }
+    }
+
+    Connections {
+        target: page.drives
+        function onEnumerationCompleteChanged() {
+            Qt.callLater(page.rebuildDriveOptions)
+        }
+    }
+
+    FileDialog {
+        id: inspectImageDialog
+        title: qsTr("Choose a disk image to inspect")
+        nameFilters: page.scan.imageNameFilters ? page.scan.imageNameFilters() : [qsTr("All files (*)")]
+        onAccepted: {
+            var p = page.scan.localPath(selectedFile)
+            if (p.length > 0) {
+                var parts = p.replace(/\\/g, "/").split("/")
+                var label = parts[parts.length - 1] || p
+                page.selectSource(p, label)
+            }
+        }
+    }
+
+    FileDialog {
+        id: mobileCsvDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Export mobile SQLite artifacts to CSV")
+        nameFilters: [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan.tools) {
+                page.exportUtilityCsv(page.scan.tools.mobileArtifactsJson, "mobile", selectedFile)
+            }
+        }
+    }
+
+    FileDialog {
+        id: duplicatesCsvDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Export duplicate files to CSV")
+        nameFilters: [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan.tools) {
+                page.exportUtilityCsv(page.scan.tools.duplicatesJson, "duplicates", selectedFile)
+            }
+        }
+    }
+
+    FileDialog {
+        id: spaceCsvDialog
+        fileMode: FileDialog.SaveFile
+        title: qsTr("Export disk space analysis to CSV")
+        nameFilters: [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        onAccepted: {
+            if (page.scan.tools) {
+                page.exportUtilityCsv(page.scan.tools.spaceJson, "space", selectedFile)
+            }
+        }
     }
 
     FileDialog {
@@ -172,7 +556,13 @@ Item {
         nameFilters: [qsTr("SQLite databases (*.db *.sqlite *.sqlitedb *.storedata)"), qsTr("All files (*)")]
         onAccepted: {
             var p = page.scan.localPath(selectedFile)
-            if (p.length > 0 && page.scan.tools) page.scan.tools.extractMobileArtifacts(p)
+            if (p.length > 0 && page.scan.tools) {
+                page.mobileFilterMode = "all"
+                page.mobileSearchQuery = ""
+                mobileSearchField.text = ""
+                page.utilExportStatus = ""
+                page.scan.tools.extractMobileArtifacts(p)
+            }
         }
     }
 
@@ -181,7 +571,10 @@ Item {
         title: qsTr("Choose a folder to scan for duplicate files")
         onAccepted: {
             var p = page.scan.localPath(selectedFolder)
-            if (p.length > 0 && page.scan.tools) page.scan.tools.findDuplicates(p)
+            if (p.length > 0 && page.scan.tools) {
+                page.utilExportStatus = ""
+                page.scan.tools.findDuplicates(p)
+            }
         }
     }
 
@@ -190,7 +583,10 @@ Item {
         title: qsTr("Choose a folder to analyze disk space usage")
         onAccepted: {
             var p = page.scan.localPath(selectedFolder)
-            if (p.length > 0 && page.scan.tools) page.scan.tools.analyzeFolderSpace(p)
+            if (p.length > 0 && page.scan.tools) {
+                page.utilExportStatus = ""
+                page.scan.tools.analyzeFolderSpace(p)
+            }
         }
     }
 
@@ -228,6 +624,82 @@ Item {
                     height: 22
                     running: page.scan.driveInfoLoading
                     visible: running
+                }
+            }
+
+            // Pre-Scan Source Selector Bar (physical drives or disk images)
+            Rectangle {
+                width: parent.width
+                height: sourceSelectorCol.implicitHeight + 24
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: sourceSelectorCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 12
+                    spacing: 8
+
+                    Flow {
+                        width: parent.width
+                        spacing: 8
+
+                        Text {
+                            height: 30
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: Theme.fontSize.caption
+                            font.weight: Font.Medium
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Inspect source:")
+                        }
+
+                        AppCombo {
+                            id: sourceCombo
+                            tokens: page.tokens
+                            compact: true
+                            width: Math.min(380, Math.max(200, parent.width - inspectImgBtn.implicitWidth - 110))
+                            model: page.driveOptions
+                            textRole: "display"
+                            displayText: currentIndex >= 0 ? currentText : qsTr("Select a drive…")
+                            enabled: !page.scan.driveInfoLoading && page.driveOptions.length > 0
+                            Accessible.name: qsTr("Drive or image source selector")
+                            onModelChanged: currentIndex = page.findSourceOptionIndex()
+                            onActivated: function(idx) {
+                                var opt = page.driveOptions[idx]
+                                if (opt && opt.driveId) {
+                                    page.selectSource(opt.driveId, opt.label)
+                                }
+                            }
+                        }
+
+                        AppButton {
+                            id: inspectImgBtn
+                            tokens: page.tokens
+                            compact: true
+                            variant: "secondary"
+                            iconName: "disc"
+                            text: qsTr("Inspect disk image…")
+                            enabled: !page.scan.driveInfoLoading
+                            onClicked: inspectImageDialog.open()
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideMiddle
+                        font.family: page.effectiveSource.length > 0 ? "Consolas" : ""
+                        font.pixelSize: Theme.fontSize.micro
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: page.effectiveSource.length > 0
+                              ? qsTr("Active source: %1").arg(page.effectiveSource)
+                              : qsTr("Choose a drive or disk image above to inspect SMART health, partitions, lost partitions, or VSS snapshots before scanning.")
+                    }
                 }
             }
 
@@ -397,8 +869,8 @@ Item {
                             iconName: "search"
                             text: qsTr("Search whole source")
                             Accessible.name: qsTr("Search whole source for lost partitions")
-                            enabled: !page.scan.tools.lostSearching
-                            onClicked: page.scan.tools.findLostPartitions(page.scan.sourceId)
+                            enabled: page.scan.tools && !page.scan.tools.lostSearching && page.effectiveSource.length > 0
+                            onClicked: page.scan.tools.findLostPartitions(page.effectiveSource)
                         }
 
                         AppButton {
@@ -940,8 +1412,8 @@ Item {
                         compact: true
                         iconName: "layers"
                         text: page.scan.tools.vssLoading ? qsTr("Scanning VSS…") : qsTr("Discover VSS snapshots")
-                        enabled: !page.scan.tools.vssLoading
-                        onClicked: page.scan.tools.loadVssSnapshots(page.scan.sourceId)
+                        enabled: page.scan.tools && !page.scan.tools.vssLoading && page.effectiveSource.length > 0
+                        onClicked: page.scan.tools.loadVssSnapshots(page.effectiveSource)
                     }
 
                     Text {
@@ -1042,23 +1514,32 @@ Item {
                             variant: "secondary"
                             compact: true
                             iconName: "shield"
-                            text: qsTr("Load NSRL hash set")
+                            text: page.scan.tools && page.scan.tools.nsrlLoading ? qsTr("Loading NSRL…") : qsTr("Load NSRL hash set")
+                            enabled: page.scan.tools && !page.scan.tools.nsrlLoading
                             onClicked: nsrlDialog.open()
                         }
 
                         AppButton {
-                            visible: page.scan.tools.nsrlPath.length > 0
+                            visible: page.scan.tools && page.scan.tools.nsrlPath.length > 0
                             tokens: page.tokens
                             variant: "ghost"
                             compact: true
                             iconName: "x"
                             text: qsTr("Clear NSRL")
+                            enabled: page.scan.tools && !page.scan.tools.nsrlLoading
                             onClicked: page.scan.tools.clearNsrlDb()
                         }
 
+                        BusyIndicator {
+                            width: 22
+                            height: 22
+                            running: page.scan.tools && page.scan.tools.nsrlLoading
+                            visible: running
+                        }
+
                         StatusBadge {
-                            visible: page.scan.tools.nsrlCount > 0
-                            text: qsTr("%1 known-good hashes").arg(page.scan.tools.nsrlCount)
+                            visible: page.scan.tools && page.scan.tools.nsrlCount > 0
+                            text: qsTr("%1 known-good hashes").arg(page.scan.tools ? page.scan.tools.nsrlCount : 0)
                             bgColor: page.tokens.successSurface
                             fgColor: page.tokens.success
                         }
@@ -1066,12 +1547,12 @@ Item {
 
                     Text {
                         width: parent.width
-                        visible: page.scan.tools.nsrlError.length > 0
+                        visible: page.scan.tools && page.scan.tools.nsrlError.length > 0
                         wrapMode: Text.WordWrap
                         font.pixelSize: Theme.fontSize.caption
                         color: page.tokens.danger
                         textFormat: Text.PlainText
-                        text: page.scan.tools.nsrlError
+                        text: page.scan.tools ? page.scan.tools.nsrlError : ""
                     }
 
                     Flow {
@@ -1084,6 +1565,7 @@ Item {
                             compact: true
                             iconName: "lock"
                             text: page.efsPfxPath.length > 0 ? qsTr("Change .PFX") : qsTr("Select EFS .PFX certificate")
+                            enabled: page.scan.tools && !page.scan.tools.efsLoading
                             onClicked: efsPfxDialog.open()
                         }
 
@@ -1093,6 +1575,7 @@ Item {
                             width: 180
                             echoMode: TextInput.Password
                             placeholderText: qsTr(".PFX password")
+                            enabled: page.scan.tools && !page.scan.tools.efsLoading
                             Accessible.name: qsTr("EFS certificate password")
                         }
 
@@ -1100,22 +1583,30 @@ Item {
                             tokens: page.tokens
                             variant: "primary"
                             compact: true
-                            text: qsTr("Load EFS key")
-                            enabled: page.efsPfxPath.length > 0
+                            text: page.scan.tools && page.scan.tools.efsLoading ? qsTr("Loading EFS…") : qsTr("Load EFS key")
+                            enabled: page.scan.tools && !page.scan.tools.efsLoading && page.efsPfxPath.length > 0
                             onClicked: page.scan.tools.loadEfsPfx(page.efsPfxPath, efsPasswordField.text)
                         }
 
                         AppButton {
-                            visible: page.scan.tools.efsLoaded
+                            visible: page.scan.tools && page.scan.tools.efsLoaded
                             tokens: page.tokens
                             variant: "ghost"
                             compact: true
                             text: qsTr("Clear EFS")
+                            enabled: page.scan.tools && !page.scan.tools.efsLoading
                             onClicked: {
                                 page.efsPfxPath = ""
                                 efsPasswordField.text = ""
                                 page.scan.tools.clearEfsPfx()
                             }
+                        }
+
+                        BusyIndicator {
+                            width: 22
+                            height: 22
+                            running: page.scan.tools && page.scan.tools.efsLoading
+                            visible: running
                         }
                     }
 
@@ -1234,13 +1725,29 @@ Item {
                     anchors.margins: 16
                     spacing: 10
 
-                    Text {
+                    Flow {
                         width: parent.width
-                        font.pixelSize: Theme.fontSize.heading
-                        font.bold: true
-                        color: page.tokens.text
-                        textFormat: Text.PlainText
-                        text: qsTr("WinPE rescue media, SMART monitor & Recovery Vault")
+                        spacing: 8
+
+                        Text {
+                            font.pixelSize: Theme.fontSize.heading
+                            font.bold: true
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: qsTr("WinPE rescue media, SMART monitor & Recovery Vault")
+                        }
+
+                        StatusBadge {
+                            visible: typeof healthVault !== "undefined" && healthVault && healthVault.vaultUsedBytes !== undefined
+                            text: (typeof healthVault !== "undefined" && healthVault && healthVault.vaultUsedBytes !== undefined)
+                                  ? qsTr("Vault: %1 / %2")
+                                        .arg(Format.formatSize(healthVault.vaultUsedBytes))
+                                        .arg(Format.formatSize(healthVault.maxVaultBytes || 0))
+                                  : ""
+                            bgColor: page.tokens.surfaceElevated
+                            fgColor: page.tokens.accent
+                            borderColor: page.tokens.borderSubtle
+                        }
                     }
 
                     Flow {
@@ -1572,60 +2079,520 @@ Item {
                         text: page.scan.tools ? page.scan.tools.utilityError : ""
                     }
 
-                    Text {
+                    // CSV Export Status Banner
+                    Rectangle {
                         width: parent.width
-                        visible: page.scan.tools && page.scan.tools.mobileArtifactsJson.length > 0
-                        wrapMode: Text.WordWrap
-                        font.family: "Consolas"
-                        font.pixelSize: Theme.fontSize.micro
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: {
-                            if (!page.scan.tools || page.scan.tools.mobileArtifactsJson.length === 0) return ""
-                            try {
-                                var m = JSON.parse(page.scan.tools.mobileArtifactsJson)
-                                return qsTr("SQLite [%1]: %2 live record(s), %3 deleted/WAL record(s) carved.")
-                                    .arg(m.kind || "sqlite").arg(m.liveCount || 0).arg(m.deletedCount || 0)
-                            } catch (e) { return "" }
+                        visible: page.utilExportStatus.length > 0
+                        height: utilExportRow.implicitHeight + 14
+                        radius: Theme.radius.control
+                        color: page.utilExportError ? page.tokens.dangerSurface : page.tokens.successSurface
+                        border.width: 1
+                        border.color: page.utilExportError ? page.tokens.dangerBorder : page.tokens.successBorder
+
+                        Row {
+                            id: utilExportRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 8
+
+                            Text {
+                                width: Math.max(80, parent.width - dismissExportBtn.implicitWidth - 8)
+                                anchors.verticalCenter: parent.verticalCenter
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.utilExportError ? page.tokens.danger : page.tokens.success
+                                textFormat: Text.PlainText
+                                text: page.utilExportStatus
+                            }
+
+                            AppButton {
+                                id: dismissExportBtn
+                                anchors.verticalCenter: parent.verticalCenter
+                                tokens: page.tokens
+                                variant: "ghost"
+                                compact: true
+                                iconName: "x"
+                                Accessible.name: qsTr("Dismiss export status")
+                                onClicked: page.utilExportStatus = ""
+                            }
                         }
                     }
 
-                    Text {
+                    // 1. Mobile SQLite Forensics Interactive Table
+                    Rectangle {
                         width: parent.width
-                        visible: page.scan.tools && page.scan.tools.duplicatesJson.length > 0
-                        wrapMode: Text.WordWrap
-                        font.family: "Consolas"
-                        font.pixelSize: Theme.fontSize.micro
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: {
-                            if (!page.scan.tools || page.scan.tools.duplicatesJson.length === 0) return ""
-                            try {
-                                var d = JSON.parse(page.scan.tools.duplicatesJson)
-                                return qsTr("Duplicates: %1 group(s), %2 redundant file(s), %3 reclaimable.")
-                                    .arg(d.totalGroups || 0).arg(d.totalDuplicateFiles || 0).arg(Format.formatSize(d.totalWastedBytes || 0))
-                            } catch (e) { return "" }
+                        visible: page.mobileData.valid
+                        height: visible ? (mobilePanelCol.implicitHeight + 24) : 0
+                        radius: Theme.radius.control
+                        color: page.tokens.surfaceElevated
+                        border.width: 1
+                        border.color: page.tokens.borderSubtle
+
+                        Column {
+                            id: mobilePanelCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Flow {
+                                width: parent.width
+                                spacing: 8
+
+                                Text {
+                                    height: 30
+                                    verticalAlignment: Text.AlignVCenter
+                                    font.pixelSize: Theme.fontSize.body
+                                    font.bold: true
+                                    color: page.tokens.text
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Mobile SQLite: %1").arg(page.mobileData.kind)
+                                }
+
+                                StatusBadge {
+                                    text: qsTr("%1 live").arg(page.mobileData.liveCount)
+                                    bgColor: page.tokens.successSurface
+                                    fgColor: page.tokens.success
+                                    borderColor: page.tokens.successBorder
+                                }
+
+                                StatusBadge {
+                                    text: qsTr("%1 deleted / WAL").arg(page.mobileData.deletedCount)
+                                    bgColor: page.tokens.warningSurface
+                                    fgColor: page.tokens.warning
+                                    borderColor: page.tokens.warningBorder
+                                }
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    variant: "secondary"
+                                    compact: true
+                                    iconName: "download"
+                                    text: qsTr("Export CSV…")
+                                    onClicked: mobileCsvDialog.open()
+                                }
+                            }
+
+                            Flow {
+                                width: parent.width
+                                spacing: 6
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    compact: true
+                                    variant: page.mobileFilterMode === "all" ? "pill" : "secondary"
+                                    checked: page.mobileFilterMode === "all"
+                                    text: qsTr("All (%1)").arg(page.mobileData.rows.length)
+                                    onClicked: page.mobileFilterMode = "all"
+                                }
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    compact: true
+                                    variant: page.mobileFilterMode === "live" ? "pill" : "secondary"
+                                    checked: page.mobileFilterMode === "live"
+                                    text: qsTr("Live")
+                                    onClicked: page.mobileFilterMode = "live"
+                                }
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    compact: true
+                                    variant: page.mobileFilterMode === "deleted" ? "pill" : "secondary"
+                                    checked: page.mobileFilterMode === "deleted"
+                                    text: qsTr("Deleted / WAL")
+                                    onClicked: page.mobileFilterMode = "deleted"
+                                }
+
+                                AppField {
+                                    id: mobileSearchField
+                                    tokens: page.tokens
+                                    iconName: "search"
+                                    width: Math.min(260, Math.max(160, parent.width - 280))
+                                    height: 30
+                                    placeholderText: qsTr("Search contact or message…")
+                                    Accessible.name: qsTr("Search mobile SQLite records")
+                                    onTextChanged: page.mobileSearchQuery = text
+                                }
+                            }
+
+                            Text {
+                                width: parent.width
+                                visible: page.mobileFilteredRows.length === 0
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("No SQLite records match the current filter.")
+                            }
+
+                            ListView {
+                                id: mobileListView
+                                width: parent.width
+                                height: 260
+                                visible: page.mobileFilteredRows.length > 0
+                                clip: true
+                                spacing: 5
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: page.mobileFilteredRows
+                                ScrollBar.vertical: ScrollBar {}
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: Math.max(120, mobileListView.width - 12)
+                                    height: mobileRowCol.implicitHeight + 14
+                                    radius: 6
+                                    color: page.tokens.surface
+                                    border.width: 1
+                                    border.color: page.tokens.borderSubtle
+
+                                    Column {
+                                        id: mobileRowCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        spacing: 4
+
+                                        Row {
+                                            width: parent.width
+                                            spacing: 8
+
+                                            StatusBadge {
+                                                id: mobStatusBadge
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.statusLabel || ""
+                                                bgColor: modelData.isDeleted ? page.tokens.warningSurface : page.tokens.successSurface
+                                                fgColor: modelData.isDeleted ? page.tokens.warning : page.tokens.success
+                                            }
+
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: Math.max(60, parent.width - mobStatusBadge.implicitWidth - (mobTsText.visible ? mobTsText.implicitWidth + 8 : 0) - 8)
+                                                elide: Text.ElideRight
+                                                font.pixelSize: Theme.fontSize.caption
+                                                font.weight: Font.DemiBold
+                                                color: page.tokens.text
+                                                textFormat: Text.PlainText
+                                                text: (modelData.contact || "") + (modelData.meta && modelData.meta.length > 0 ? (" · " + modelData.meta) : "")
+                                            }
+
+                                            Text {
+                                                id: mobTsText
+                                                visible: (modelData.timestampText || "").length > 0
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                font.family: "Consolas"
+                                                font.pixelSize: Theme.fontSize.micro
+                                                color: page.tokens.textMuted
+                                                textFormat: Text.PlainText
+                                                text: modelData.timestampText || ""
+                                            }
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            visible: (modelData.body || "").length > 0
+                                            wrapMode: Text.WordWrap
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
+                                            font.pixelSize: Theme.fontSize.caption
+                                            color: page.tokens.textSecondary
+                                            textFormat: Text.PlainText
+                                            text: modelData.body || ""
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    Text {
+                    // 2. Duplicate Files Interactive Group List
+                    Rectangle {
                         width: parent.width
-                        visible: page.scan.tools && page.scan.tools.spaceJson.length > 0
-                        wrapMode: Text.WordWrap
-                        font.family: "Consolas"
-                        font.pixelSize: Theme.fontSize.micro
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: {
-                            if (!page.scan.tools || page.scan.tools.spaceJson.length === 0) return ""
-                            try {
-                                var sp = JSON.parse(page.scan.tools.spaceJson)
-                                var top = (sp.folders && sp.folders.length > 0)
-                                    ? (" · " + sp.folders[0].name + " (" + Format.formatSize(sp.folders[0].bytes || 0) + ")")
-                                    : ""
-                                return qsTr("Space: %1 across %2 file(s)%3")
-                                    .arg(Format.formatSize(sp.totalBytes || 0)).arg(sp.fileCount || 0).arg(top)
-                            } catch (e) { return "" }
+                        visible: page.duplicatesData.valid
+                        height: visible ? (dupPanelCol.implicitHeight + 24) : 0
+                        radius: Theme.radius.control
+                        color: page.tokens.surfaceElevated
+                        border.width: 1
+                        border.color: page.tokens.borderSubtle
+
+                        Column {
+                            id: dupPanelCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Flow {
+                                width: parent.width
+                                spacing: 8
+
+                                Text {
+                                    height: 30
+                                    verticalAlignment: Text.AlignVCenter
+                                    font.pixelSize: Theme.fontSize.body
+                                    font.bold: true
+                                    color: page.tokens.text
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Duplicate files")
+                                }
+
+                                StatusBadge {
+                                    text: qsTr("%1 group(s)").arg(page.duplicatesData.totalGroups)
+                                    bgColor: page.tokens.surfaceMuted
+                                    fgColor: page.tokens.textSecondary
+                                }
+
+                                StatusBadge {
+                                    text: qsTr("%1 wasted").arg(Format.formatSize(page.duplicatesData.totalWastedBytes))
+                                    bgColor: page.duplicatesData.totalWastedBytes > 0 ? page.tokens.warningSurface : page.tokens.successSurface
+                                    fgColor: page.duplicatesData.totalWastedBytes > 0 ? page.tokens.warning : page.tokens.success
+                                }
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    variant: "secondary"
+                                    compact: true
+                                    iconName: "download"
+                                    text: qsTr("Export CSV…")
+                                    onClicked: duplicatesCsvDialog.open()
+                                }
+                            }
+
+                            Text {
+                                width: parent.width
+                                visible: page.duplicatesData.groups.length === 0
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("No duplicate files were found in the selected folder.")
+                            }
+
+                            ListView {
+                                id: dupListView
+                                width: parent.width
+                                height: 240
+                                visible: page.duplicatesData.groups.length > 0
+                                clip: true
+                                spacing: 6
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: page.duplicatesData.groups
+                                ScrollBar.vertical: ScrollBar {}
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: Math.max(120, dupListView.width - 12)
+                                    height: dupGroupCol.implicitHeight + 14
+                                    radius: 6
+                                    color: page.tokens.surface
+                                    border.width: 1
+                                    border.color: page.tokens.borderSubtle
+
+                                    Column {
+                                        id: dupGroupCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        spacing: 4
+
+                                        Flow {
+                                            width: parent.width
+                                            spacing: 8
+
+                                            Text {
+                                                height: 20
+                                                verticalAlignment: Text.AlignVCenter
+                                                font.family: "Consolas"
+                                                font.pixelSize: Theme.fontSize.micro
+                                                font.weight: Font.DemiBold
+                                                color: page.tokens.text
+                                                textFormat: Text.PlainText
+                                                text: "SHA-256 " + (modelData.hashPrefix || "—")
+                                            }
+
+                                            Text {
+                                                height: 20
+                                                verticalAlignment: Text.AlignVCenter
+                                                font.pixelSize: Theme.fontSize.micro
+                                                color: page.tokens.textMuted
+                                                textFormat: Text.PlainText
+                                                text: Format.formatSize(modelData.size || 0)
+                                            }
+
+                                            StatusBadge {
+                                                text: qsTr("%1 copies").arg((modelData.files || []).length)
+                                                bgColor: page.tokens.accentSoft
+                                                fgColor: page.tokens.accent
+                                            }
+
+                                            Text {
+                                                height: 20
+                                                verticalAlignment: Text.AlignVCenter
+                                                font.pixelSize: Theme.fontSize.micro
+                                                color: page.tokens.warning
+                                                textFormat: Text.PlainText
+                                                text: qsTr("%1 reclaimable").arg(Format.formatSize(modelData.wastedBytes || 0))
+                                            }
+                                        }
+
+                                        Repeater {
+                                            model: modelData.files || []
+                                            delegate: Text {
+                                                required property var modelData
+                                                width: dupGroupCol.width
+                                                elide: Text.ElideMiddle
+                                                font.family: "Consolas"
+                                                font.pixelSize: Theme.fontSize.micro
+                                                color: page.tokens.textSecondary
+                                                textFormat: Text.PlainText
+                                                text: String(modelData)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Disk Space Analyzer Interactive Breakdown
+                    Rectangle {
+                        width: parent.width
+                        visible: page.spaceData.valid
+                        height: visible ? (spacePanelCol.implicitHeight + 24) : 0
+                        radius: Theme.radius.control
+                        color: page.tokens.surfaceElevated
+                        border.width: 1
+                        border.color: page.tokens.borderSubtle
+
+                        Column {
+                            id: spacePanelCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Flow {
+                                width: parent.width
+                                spacing: 8
+
+                                Text {
+                                    height: 30
+                                    verticalAlignment: Text.AlignVCenter
+                                    font.pixelSize: Theme.fontSize.body
+                                    font.bold: true
+                                    color: page.tokens.text
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Disk space breakdown")
+                                }
+
+                                StatusBadge {
+                                    text: Format.formatSize(page.spaceData.totalBytes)
+                                    bgColor: page.tokens.accentSoft
+                                    fgColor: page.tokens.accent
+                                }
+
+                                StatusBadge {
+                                    text: qsTr("%1 file(s)").arg(page.spaceData.fileCount)
+                                    bgColor: page.tokens.surfaceMuted
+                                    fgColor: page.tokens.textSecondary
+                                }
+
+                                AppButton {
+                                    tokens: page.tokens
+                                    variant: "secondary"
+                                    compact: true
+                                    iconName: "download"
+                                    text: qsTr("Export CSV…")
+                                    onClicked: spaceCsvDialog.open()
+                                }
+                            }
+
+                            Text {
+                                width: parent.width
+                                visible: page.spaceData.entries.length === 0
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("No files were found in the selected folder.")
+                            }
+
+                            ListView {
+                                id: spaceListView
+                                width: parent.width
+                                height: 240
+                                visible: page.spaceData.entries.length > 0
+                                clip: true
+                                spacing: 5
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: page.spaceData.entries
+                                ScrollBar.vertical: ScrollBar {}
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: Math.max(120, spaceListView.width - 12)
+                                    height: spaceRowCol.implicitHeight + 14
+                                    radius: 6
+                                    color: page.tokens.surface
+                                    border.width: 1
+                                    border.color: page.tokens.borderSubtle
+
+                                    Column {
+                                        id: spaceRowCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        spacing: 5
+
+                                        Row {
+                                            width: parent.width
+                                            spacing: 8
+
+                                            Text {
+                                                width: Math.max(80, parent.width - spaceMetaText.implicitWidth - 8)
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                elide: Text.ElideMiddle
+                                                font.pixelSize: Theme.fontSize.caption
+                                                font.weight: Font.DemiBold
+                                                color: page.tokens.text
+                                                textFormat: Text.PlainText
+                                                text: modelData.name || ""
+                                            }
+
+                                            Text {
+                                                id: spaceMetaText
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                font.family: "Consolas"
+                                                font.pixelSize: Theme.fontSize.micro
+                                                color: page.tokens.textSecondary
+                                                textFormat: Text.PlainText
+                                                text: (modelData.files > 0 ? (qsTr("%1 files · ").arg(modelData.files)) : "") +
+                                                      Format.formatSize(modelData.bytes || 0) + " (" +
+                                                      (Number(modelData.percent) || 0).toFixed(1) + "%)"
+                                            }
+                                        }
+
+                                        AppProgress {
+                                            width: parent.width
+                                            barHeight: 6
+                                            tokens: page.tokens
+                                            from: 0
+                                            to: 100
+                                            value: Number(modelData.percent) || 0
+                                            fillColor: page.tokens.accent
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1668,9 +2635,13 @@ Item {
                 variant: "secondary"
                 iconName: "refresh"
                 text: qsTr("Reload")
-                enabled: !page.scan.driveInfoLoading
+                enabled: !page.scan.driveInfoLoading && page.effectiveSource.length > 0
                 onClicked: {
-                    page.scan.loadDriveInfo()
+                    if (page.effectiveSource.length > 0 && page.scan.loadDriveInfoFor) {
+                        page.scan.loadDriveInfoFor(page.effectiveSource)
+                    } else {
+                        page.scan.loadDriveInfo()
+                    }
                     if (page.scan.refreshForensicTelemetry) page.scan.refreshForensicTelemetry()
                 }
             }

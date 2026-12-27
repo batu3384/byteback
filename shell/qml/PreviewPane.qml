@@ -51,9 +51,18 @@ Rectangle {
 
     function isVideoFile() {
         if (!pane.hasSelection) return false
+        if (pane.row.category === "Video") return true
         var e = (pane.row.extension || "").toLowerCase()
         return e === "mp4" || e === "mov" || e === "m4v" || e === "avi" ||
-               e === "wmv" || e === "mkv" || e === "mts" || e === "m2ts" || e === "3gp"
+               e === "wmv" || e === "mkv" || e === "mts" || e === "m2ts" ||
+               e === "3gp" || e === "webm"
+    }
+
+    function formatDurationMs(ms) {
+        var totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+        var mins = Math.floor(totalSec / 60)
+        var secs = totalSec % 60
+        return mins + ":" + (secs < 10 ? "0" + secs : String(secs))
     }
 
     function requestTextPreview() {
@@ -76,6 +85,10 @@ Rectangle {
     readonly property bool showText: pane.hasSelection && !pane.showImage && !pane.showAudio && pane.isTextFile()
     readonly property bool audioPlaying: (pane.scan && pane.scan.audioPlaying === true)
     readonly property string audioError: (pane.scan && pane.scan.audioError) ? pane.scan.audioError : ""
+    readonly property real audioPositionMs: (pane.scan && typeof pane.scan.audioPositionMs !== "undefined") ? Number(pane.scan.audioPositionMs) : 0
+    readonly property real audioDurationMs: (pane.scan && typeof pane.scan.audioDurationMs !== "undefined") ? Number(pane.scan.audioDurationMs) : 0
+    readonly property real audioProgress: (pane.scan && typeof pane.scan.audioProgress !== "undefined") ? Number(pane.scan.audioProgress) : 0
+    readonly property bool showAudioProgress: pane.audioPlaying || pane.audioDurationMs > 0
     readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
     readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
         ? pane.scan.textPreview
@@ -94,6 +107,12 @@ Rectangle {
         if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
         pane.requestTextPreview()
     }
+    onVisibleChanged: {
+        if (!visible) {
+            pane.videoPlaying = false
+            if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
+        }
+    }
     Component.onDestruction: {
         pane.videoPlaying = false
         if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
@@ -102,13 +121,13 @@ Rectangle {
 
     Timer {
         id: videoPlayTimer
-        interval: 900
+        interval: 250
         repeat: true
         running: pane.videoPlaying && pane.showVideo && pane.visible
         onTriggered: {
             if (videoImage.status === Image.Loading) return
-            var next = pane.videoSeekPct + 5
-            if (next > 95) {
+            var next = pane.videoSeekPct + 2
+            if (next > 98) {
                 pane.videoPlaying = false
                 pane.videoSeekPct = 0
                 if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
@@ -317,6 +336,30 @@ Rectangle {
                         }
                     }
 
+                    Column {
+                        width: parent.width
+                        visible: pane.showAudioProgress
+                        spacing: 4
+
+                        AppProgress {
+                            width: parent.width
+                            tokens: pane.tokens
+                            barHeight: 6
+                            value: pane.audioProgress
+                            indeterminate: pane.audioPlaying && pane.audioDurationMs <= 0
+                        }
+
+                        Text {
+                            width: parent.width
+                            horizontalAlignment: Text.AlignHCenter
+                            font.pixelSize: Theme.fontSize.micro
+                            color: pane.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: pane.formatDurationMs(pane.audioPositionMs) + " / " +
+                                  (pane.audioDurationMs > 0 ? pane.formatDurationMs(pane.audioDurationMs) : "--:--")
+                        }
+                    }
+
                     Text {
                         width: parent.width
                         visible: pane.audioError.length > 0
@@ -359,41 +402,142 @@ Rectangle {
                 }
             }
 
-            // Video frame scrubber & continuous frame-step playback
-            Flow {
+            // Video frame scrubber, timeline readout & smooth cached playback
+            Column {
                 width: parent.width
-                spacing: 6
+                spacing: 8
                 visible: pane.showVideo
 
-                AppButton {
-                    tokens: pane.tokens
-                    compact: true
-                    variant: pane.videoPlaying ? "danger" : "primary"
-                    iconName: pane.videoPlaying ? "stop" : "play"
-                    text: pane.videoPlaying ? qsTr("Pause") : qsTr("Play")
-                    onClicked: {
-                        pane.videoPlaying = !pane.videoPlaying
-                        if (pane.scan) {
-                            if (pane.videoPlaying && pane.scan.playAudioPreview) {
-                                pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp4")
-                            } else if (!pane.videoPlaying && pane.scan.stopAudioPreview) {
-                                pane.scan.stopAudioPreview()
-                            }
+                Slider {
+                    id: videoScrubSlider
+                    width: parent.width
+                    height: 22
+                    from: 0
+                    to: 100
+                    stepSize: 1
+                    live: true
+                    hoverEnabled: true
+                    Accessible.name: qsTr("Video position")
+
+                    Binding {
+                        target: videoScrubSlider
+                        property: "value"
+                        value: pane.videoSeekPct
+                        when: !videoScrubSlider.pressed
+                    }
+
+                    onMoved: {
+                        pane.videoPlaying = false
+                        if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
+                        var pct = Math.round(value)
+                        if (pane.videoSeekPct !== pct) pane.videoSeekPct = pct
+                    }
+
+                    HoverHandler {
+                        cursorShape: Qt.PointingHandCursor
+                    }
+
+                    background: Rectangle {
+                        x: videoScrubSlider.leftPadding
+                        y: videoScrubSlider.topPadding + videoScrubSlider.availableHeight / 2 - height / 2
+                        implicitWidth: 160
+                        implicitHeight: 6
+                        width: videoScrubSlider.availableWidth
+                        height: implicitHeight
+                        radius: Theme.radius.pill
+                        color: pane.tokens.surfaceMuted
+
+                        Rectangle {
+                            width: videoScrubSlider.visualPosition * parent.width
+                            height: parent.height
+                            radius: Theme.radius.pill
+                            color: pane.tokens.accent
                         }
+                    }
+
+                    handle: Rectangle {
+                        x: videoScrubSlider.leftPadding + videoScrubSlider.visualPosition * (videoScrubSlider.availableWidth - width)
+                        y: videoScrubSlider.topPadding + videoScrubSlider.availableHeight / 2 - height / 2
+                        implicitWidth: 14
+                        implicitHeight: 14
+                        radius: Theme.radius.pill
+                        color: videoScrubSlider.pressed ? pane.tokens.accentPressed : pane.tokens.surface
+                        border.width: 2
+                        border.color: (videoScrubSlider.hovered || videoScrubSlider.pressed || videoScrubSlider.visualFocus)
+                                      ? pane.tokens.accent
+                                      : pane.tokens.borderStrong
                     }
                 }
 
-                Repeater {
-                    model: [0, 25, 50, 75]
-                    delegate: AppButton {
-                        required property int modelData
+                Item {
+                    width: parent.width
+                    height: 16
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSize.micro
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: pane.videoSeekPct + "%"
+                    }
+
+                    Text {
+                        visible: pane.showAudioProgress
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSize.micro
+                        color: pane.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: pane.formatDurationMs(pane.audioPositionMs) + " / " +
+                              (pane.audioDurationMs > 0 ? pane.formatDurationMs(pane.audioDurationMs) : "--:--")
+                    }
+                }
+
+                AppProgress {
+                    width: parent.width
+                    visible: pane.showAudioProgress
+                    tokens: pane.tokens
+                    barHeight: 4
+                    value: pane.audioProgress
+                    indeterminate: pane.audioPlaying && pane.audioDurationMs <= 0
+                }
+
+                Flow {
+                    width: parent.width
+                    spacing: 6
+
+                    AppButton {
                         tokens: pane.tokens
                         compact: true
-                        variant: pane.videoSeekPct === modelData ? "primary" : "secondary"
-                        text: modelData + "%"
+                        variant: pane.videoPlaying ? "danger" : "primary"
+                        iconName: pane.videoPlaying ? "pause" : "play"
+                        text: pane.videoPlaying ? qsTr("Pause") : qsTr("Play")
                         onClicked: {
-                            pane.videoPlaying = false
-                            pane.videoSeekPct = modelData
+                            pane.videoPlaying = !pane.videoPlaying
+                            if (pane.scan) {
+                                if (pane.videoPlaying && pane.scan.playAudioPreview) {
+                                    pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp4")
+                                } else if (!pane.videoPlaying && pane.scan.stopAudioPreview) {
+                                    pane.scan.stopAudioPreview()
+                                }
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: [0, 25, 50, 75]
+                        delegate: AppButton {
+                            required property int modelData
+                            tokens: pane.tokens
+                            compact: true
+                            variant: pane.videoSeekPct === modelData ? "primary" : "secondary"
+                            text: modelData + "%"
+                            onClicked: {
+                                pane.videoPlaying = false
+                                if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
+                                pane.videoSeekPct = modelData
+                            }
                         }
                     }
                 }

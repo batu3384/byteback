@@ -11,6 +11,7 @@ Item {
     required property string driveLabel
     required property int isSsd
     required property int encryption
+    property var drives: null
     readonly property string navSection: "drives"
 
     readonly property string activeThemeMode: (typeof uiSettings !== "undefined" && uiSettings) ? uiSettings.themeMode : "system"
@@ -45,6 +46,10 @@ Item {
     readonly property bool lostSearching: (page.scan && page.scan.tools && page.scan.tools.lostSearching === true)
     readonly property int lostProgress: (page.scan && page.scan.tools && page.scan.tools.lostProgress) ? page.scan.tools.lostProgress : 0
     readonly property var lostList: (page.scan && page.scan.tools && page.scan.tools.lostPartitions) ? page.scan.tools.lostPartitions : []
+    readonly property bool trimProbing: (page.scan && page.scan.trimProbing === true)
+    readonly property var trimInfo: (page.scan && page.scan.trimInfo) ? page.scan.trimInfo : ({})
+    readonly property bool hasTrimInfo: page.trimInfo && page.trimInfo.valid === true
+    readonly property int trimVerdict: page.hasTrimInfo && page.trimInfo.verdict !== undefined ? Number(page.trimInfo.verdict) : 0
 
     readonly property var areaOptions: {
         var list = [{ label: qsTr("Whole drive"), start: -1, length: 0 }]
@@ -73,6 +78,9 @@ Item {
         }
         if (page.encryption <= 0 && page.scan && page.scan.detectEncryptionAsync) {
             page.scan.detectEncryptionAsync(page.driveId, 0)
+        }
+        if (page.isSsd !== 0 && page.scan && page.scan.probeTrimStatusAsync) {
+            page.scan.probeTrimStatusAsync(page.driveId)
         }
     }
 
@@ -268,6 +276,7 @@ Item {
                         text: qsTr("Create backup image")
                         onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertImagePage.qml"), {
                             scan: page.scan,
+                            drives: page.drives,
                             sourceOverride: page.driveId
                         })
                     }
@@ -745,6 +754,128 @@ Item {
                         visible: page.needsAcknowledgement && !page.acknowledged
                         text: qsTr("I understand, continue")
                         onClicked: page.acknowledged = true
+                    }
+                }
+            }
+
+            // Live 0.5 s Solid-State Erasure Pre-Flight Check Card
+            Rectangle {
+                id: trimPreflightCard
+                width: parent.width
+                visible: page.needsAcknowledgement && (page.trimProbing || page.hasTrimInfo)
+                height: visible ? trimPreflightCol.implicitHeight + 24 : 0
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.trimProbing ? page.tokens.border
+                            : page.trimVerdict === 3 ? page.tokens.dangerBorder
+                            : page.trimVerdict === 2 ? page.tokens.warningBorder
+                            : page.trimVerdict === 1 ? page.tokens.successBorder
+                            : page.tokens.border
+
+                Column {
+                    id: trimPreflightCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 8
+
+                    Row {
+                        width: parent.width
+                        visible: page.trimProbing
+                        spacing: 10
+
+                        BusyIndicator {
+                            width: 18
+                            height: 18
+                            anchors.verticalCenter: parent.verticalCenter
+                            running: page.trimProbing
+                        }
+
+                        Text {
+                            width: Math.max(100, parent.width - 28)
+                            anchors.verticalCenter: parent.verticalCenter
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Running quick 0.5 s solid-state erasure check…")
+                        }
+                    }
+
+                    Flow {
+                        width: parent.width
+                        visible: !page.trimProbing && page.hasTrimInfo
+                        spacing: 8
+
+                        Row {
+                            height: 20
+                            spacing: 6
+
+                            AppIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "ssd"
+                                size: 14
+                                color: page.trimVerdict === 3 ? page.tokens.danger
+                                     : page.trimVerdict === 2 ? page.tokens.warning
+                                     : page.trimVerdict === 1 ? page.tokens.success
+                                     : page.tokens.textMuted
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                font.pixelSize: Theme.fontSize.caption
+                                font.weight: Font.DemiBold
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("Solid-state erasure check")
+                            }
+                        }
+
+                        StatusBadge {
+                            text: page.trimVerdict === 3 ? qsTr("Likely erased")
+                                : page.trimVerdict === 2 ? qsTr("Partially erased")
+                                : page.trimVerdict === 1 ? qsTr("Data still present")
+                                : qsTr("Status unclear")
+                            bgColor: page.trimVerdict === 3 ? page.tokens.dangerSurface
+                                   : page.trimVerdict === 2 ? page.tokens.warningSurface
+                                   : page.trimVerdict === 1 ? page.tokens.successSurface
+                                   : page.tokens.surfaceMuted
+                            fgColor: page.trimVerdict === 3 ? page.tokens.danger
+                                   : page.trimVerdict === 2 ? page.tokens.warning
+                                   : page.trimVerdict === 1 ? page.tokens.success
+                                   : page.tokens.textMuted
+                            borderColor: page.trimVerdict === 3 ? page.tokens.dangerBorder
+                                       : page.trimVerdict === 2 ? page.tokens.warningBorder
+                                       : page.trimVerdict === 1 ? page.tokens.successBorder
+                                       : page.tokens.borderSubtle
+                        }
+
+                        StatusBadge {
+                            text: qsTr("Empty space cleared: %1").arg(Math.round((page.trimInfo.zeroBlockRatio || 0) * 100) + "%")
+                            bgColor: page.tokens.surfaceElevated
+                            fgColor: page.tokens.textSecondary
+                            borderColor: page.tokens.borderSubtle
+                        }
+
+                        StatusBadge {
+                            text: qsTr("Checked in %1").arg((page.trimInfo.elapsedMs || 0) + " ms")
+                            bgColor: page.tokens.surfaceElevated
+                            fgColor: page.tokens.textMuted
+                            borderColor: page.tokens.borderSubtle
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: !page.trimProbing && page.hasTrimInfo && (page.trimInfo.verdictSummary || "").length > 0
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: page.trimInfo.verdictSummary || ""
                     }
                 }
             }
