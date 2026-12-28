@@ -13,7 +13,7 @@ permissions:
 jobs:
   windows-asan:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
@@ -24,11 +24,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'ASan configure failed' }
           cmake --build engine/build-asan --config RelWithDebInfo --target byteback_tests --parallel 4
       - name: Test under ASan
-        run: ctest --test-dir engine/build-asan -C RelWithDebInfo --output-on-failure --no-tests=error
+        run: ctest --test-dir engine/build-asan -C RelWithDebInfo -j 4 --output-on-failure --no-tests=error
 
   linux-sanitizers:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Configure and build ASan and UBSan tests
@@ -39,6 +39,4 @@ jobs:
           cmake -S engine -B engine/build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBYTEBACK_BUILD_TESTS=ON -DBYTEBACK_SANITIZERS=ON
           cmake --build engine/build-asan --parallel 4
       - name: Test under ASan and UBSan
-        run: |
-          ctest --test-dir engine/build-asan --output-on-failure --no-tests=error \
-            -R '^(EwfReaderHostile|PreviewReader|SignatureCarve|RunsCodec|RunsCodecFuzz|VhdExtractFuzz|ParserFuzz|VirtualRaidIo)\.'
+        run: ctest --test-dir engine/build-asan -j 4 --output-on-failure --no-tests=error

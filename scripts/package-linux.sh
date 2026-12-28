@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # package-linux.sh — stage the Linux byteback-shell into dist/ as a portable
-# AppDir, an .AppImage (when appimagetool is available) and a .deb package.
+# AppDir, a portable .tar.gz, an .AppImage (when appimagetool is available)
+# and a .deb package.
 # Phase 5A. Must run after `cmake --build shell/build`.
 set -euo pipefail
 
@@ -34,9 +35,17 @@ done
 [[ -d "$STAGE/resources" ]] || { echo "signature resources not found next to the binary" >&2; exit 1; }
 # Agent ships alongside — the whole point of the LAN feature is running it on
 # the remote PC.
-for cand in shell/build/engine-build/byteback-agent shell/build/byteback-agent engine/build/byteback-agent; do
+for cand in shell/build/engine-build/byteback-agent shell/build/engine-build/Release/byteback-agent shell/build/byteback-agent shell/build/Release/byteback-agent engine/build/byteback-agent; do
   [[ -x "$cand" ]] && cp "$cand" "$STAGE/byteback-agent" && break
 done
+
+# Background Recovery Vault & SMART agent (Qt6Core-only).
+VAULT_EXE=""
+for cand in "$(dirname "$EXE")/byteback-vault-agent" shell/build/byteback-vault-agent shell/build/Release/byteback-vault-agent; do
+  [[ -x "$cand" ]] && VAULT_EXE="$cand" && break
+done
+[[ -n "$VAULT_EXE" ]] || { echo "byteback-vault-agent binary not found — build the shell first" >&2; exit 1; }
+cp "$VAULT_EXE" "$STAGE/byteback-vault-agent.bin"
 
 # Qt runtime: linuxdeployqt is the canonical answer but is unreliable on
 # modern Qt6; copy the libraries the binary actually links against plus the
@@ -87,18 +96,32 @@ if [[ -n "$QT_BIN" && -d "$QT_BIN/../lib" ]]; then
   done
 fi
 
-# Launcher: the binary name itself is a script trampoline in the portable
-# folder so users can run either.
+# Launchers: script trampolines resolve symlinks (e.g. /usr/bin/byteback ->
+# /opt/byteback/byteback-shell) and point LD_LIBRARY_PATH/Qt plugins at lib/.
 mv "$STAGE/byteback-shell" "$STAGE/byteback-shell.bin"
 cat > "$STAGE/byteback-shell" <<'EOF'
 #!/bin/sh
-here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+self="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+here="$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)"
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QT_PLUGIN_PATH="$here/plugins"
 export QML2_IMPORT_PATH="$here/qml"
 exec "$here/byteback-shell.bin" "$@"
 EOF
 chmod +x "$STAGE/byteback-shell"
+
+cat > "$STAGE/byteback-vault-agent" <<'EOF'
+#!/bin/sh
+self="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+here="$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)"
+export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$here/plugins"
+exec "$here/byteback-vault-agent.bin" "$@"
+EOF
+chmod +x "$STAGE/byteback-vault-agent"
+
+# --- portable tarball ------------------------------------------------------
+tar -czf "dist/byteback-${VERSION}-linux-amd64.tar.gz" -C dist "byteback-${VERSION}-linux-amd64"
 
 # --- .deb package ----------------------------------------------------------
 DEBROOT="dist/debroot"
@@ -107,7 +130,19 @@ mkdir -p "$DEBROOT/opt/byteback" "$DEBROOT/usr/bin" "$DEBROOT/usr/share/applicat
          "$DEBROOT/usr/share/icons/hicolor/256x256/apps" "$DEBROOT/DEBIAN"
 cp -a "$STAGE/." "$DEBROOT/opt/byteback/"
 ln -sf /opt/byteback/byteback-shell "$DEBROOT/usr/bin/byteback"
-ln -sf /opt/byteback/byteback-agent "$DEBROOT/usr/bin/byteback-agent" 2>/dev/null || true
+ln -sf /opt/byteback/byteback-vault-agent "$DEBROOT/usr/bin/byteback-vault-agent"
+if [[ -x "$STAGE/byteback-agent" ]]; then
+  ln -sf /opt/byteback/byteback-agent "$DEBROOT/usr/bin/byteback-agent"
+fi
+if [[ -f resources/icon.png ]]; then
+  cp resources/icon.png "$DEBROOT/usr/share/icons/hicolor/256x256/apps/byteback.png"
+elif [[ -f resources/icon.ico ]]; then
+  cp resources/icon.ico "$DEBROOT/usr/share/icons/hicolor/256x256/apps/byteback.ico"
+fi
+if [[ -f resources/icon.svg ]]; then
+  mkdir -p "$DEBROOT/usr/share/icons/hicolor/scalable/apps"
+  cp resources/icon.svg "$DEBROOT/usr/share/icons/hicolor/scalable/apps/byteback.svg"
+fi
 cat > "$DEBROOT/DEBIAN/control" <<EOF
 Package: byteback
 Version: ${VERSION}
@@ -115,10 +150,12 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: Byteback
+Depends: libc6, libstdc++6, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-sync1, libxcb-xfixes0, libxcb-xinerama0, libxcb-xkb1, libdbus-1-3
 Description: Recover deleted files and lost partitions safely
  Byteback scans drives, disk images and RAIDs read-only and recovers
  files to a safe destination. The byteback-agent command serves a PC's
- drives to a Byteback scan over the LAN (read-only, TLS 1.3).
+ drives to a Byteback scan over the LAN (read-only, TLS 1.3), and
+ byteback-vault-agent runs the background Recovery Vault and SMART monitor.
 EOF
 cat > "$DEBROOT/usr/share/applications/byteback.desktop" <<'EOF'
 [Desktop Entry]
@@ -140,6 +177,15 @@ if command -v appimagetool >/dev/null 2>&1; then
   mkdir -p "$APPDIR/usr/bin"
   cp -a "$STAGE/." "$APPDIR/usr/bin/"
   cp "$DEBROOT/usr/share/applications/byteback.desktop" "$APPDIR/"
+  if [[ -f resources/icon.png ]]; then
+    cp resources/icon.png "$APPDIR/byteback.png"
+    ln -sf byteback.png "$APPDIR/.DirIcon"
+  elif [[ -f resources/icon.svg ]]; then
+    cp resources/icon.svg "$APPDIR/byteback.svg"
+    ln -sf byteback.svg "$APPDIR/.DirIcon"
+  elif [[ -f resources/icon.ico ]]; then
+    cp resources/icon.ico "$APPDIR/byteback.ico"
+  fi
   cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -149,7 +195,7 @@ EOF
   appimagetool "$APPDIR" "dist/byteback-${VERSION}-linux-amd64.AppImage" || \
     echo "warning: appimagetool failed — skipping .AppImage" >&2
 else
-  echo "note: appimagetool not on PATH — portable folder + .deb only" >&2
+  echo "note: appimagetool not on PATH — portable folder, .tar.gz + .deb only" >&2
 fi
 
 echo "package-linux: staged in $STAGE"

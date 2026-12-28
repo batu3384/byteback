@@ -10,7 +10,7 @@ on:
       version:
         description: 'Version to package, without the leading v'
         required: true
-        default: '2.0.0'
+        default: '2.1.0'
 
 permissions:
   contents: write
@@ -97,43 +97,17 @@ jobs:
         shell: pwsh
         run: choco install nsis -y --no-progress
 
-      - name: Stage portable folder and zip
+      - name: Stage portable folder (skip zip)
         shell: pwsh
-        run: pwsh -File scripts/package-windows.ps1 -Version '${{ steps.version.outputs.version }}' -QtBin "$env:QT_ROOT_DIR/bin"
+        run: pwsh -File scripts/package-windows.ps1 -Version '${{ steps.version.outputs.version }}' -QtBin "$env:QT_ROOT_DIR/bin" -SkipZip
 
-      - name: Smoke-test the staged application
-        shell: pwsh
-        timeout-minutes: 5
-        env:
-          QT_QPA_PLATFORM: offscreen
-          BYTEBACK_SMOKE_REQUIRE_PHYSICAL_READ: '1'
-        run: |
-          # Drop Qt from PATH, so the run uses only the DLLs staged next to the exe.
-          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Qt\\' }) -join ';'
-          $exe = "dist/byteback-${{ steps.version.outputs.version }}-win64/byteback-shell.exe"
-          $out = & $exe --smoke 2>&1 | Out-String
-          Write-Host $out
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch '(?m)^SMOKE_OK\b' -or $out -notmatch '(?m)^RESOURCE_SIGNATURES=[1-9]\d*') {
-            throw "staged application failed its smoke test"
-          }
-
-      - name: Build installer
-        shell: pwsh
-        run: |
-          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=${{ steps.version.outputs.version }}" installer\byteback.nsi
-          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
-
-      - name: Verify protected installation and uninstall
-        shell: pwsh
-        timeout-minutes: 5
-        run: pwsh -File scripts/test-installer-windows.ps1 -Setup "dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe"
-
-      - name: Authenticode sign (when signing secrets configured)
+      - name: Authenticode sign staged binaries (when signing secrets configured)
         if: ${{ env.AZURE_CLIENT_ID != '' }}
         shell: pwsh
         run: |
-          # Azure Trusted Signing via signtool's Dlib plugin. Signs both the
-          # installer and the staged shell exe, RFC 3161 timestamped.
+          # Azure Trusted Signing via signtool's Dlib plugin. Sign staged
+          # executables BEFORE archiving the portable zip and building the NSIS
+          # installer so both distribution artifacts ship signed binaries.
           $pkg = 'https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/1.0.60'
           Invoke-WebRequest -Uri $pkg -OutFile "$env:RUNNER_TEMP/tsign.zip"
           Expand-Archive "$env:RUNNER_TEMP/tsign.zip" -DestinationPath "$env:RUNNER_TEMP/tsign" -Force
@@ -148,20 +122,82 @@ jobs:
           az login --service-principal -u $env:AZURE_CLIENT_ID -p $env:AZURE_CLIENT_SECRET --tenant $env:AZURE_TENANT_ID | Out-Null
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
             Select-Object -Last 1
-          $targets = @("dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe",
-                       "dist/byteback-${{ steps.version.outputs.version }}-win64/byteback-shell.exe")
+          $stageDir = "dist/byteback-${{ steps.version.outputs.version }}-win64"
+          $requiredTargets = @(
+            "$stageDir/byteback-shell.exe",
+            "$stageDir/byteback-vault-agent.exe"
+          )
+          foreach ($req in $requiredTargets) {
+            if (-not (Test-Path -LiteralPath $req)) { throw "required staged binary missing for signing: $req" }
+          }
+          $targets = @($requiredTargets)
+          $agentExe = "$stageDir/byteback-agent.exe"
+          if (Test-Path -LiteralPath $agentExe) { $targets += $agentExe }
           foreach ($t in $targets) {
-            if (Test-Path $t) {
-              & $signtool.FullName sign /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
-                /dlib $dlib.FullName /dmdf $meta $t
-              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $t" }
-            }
+            & $signtool.FullName sign /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
+              /dlib $dlib.FullName /dmdf $meta $t
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $t" }
           }
 
-      - name: SBOM + provenance attestation
+      - name: Create signed portable zip
+        shell: pwsh
+        run: pwsh -File scripts/package-windows.ps1 -Version '${{ steps.version.outputs.version }}' -QtBin "$env:QT_ROOT_DIR/bin" -ZipOnly
+
+      - name: Smoke-test the staged applications
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          QT_QPA_PLATFORM: offscreen
+          BYTEBACK_SMOKE_REQUIRE_PHYSICAL_READ: '1'
+        run: |
+          # Drop Qt from PATH, so the run uses only the DLLs staged next to the exes.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '\\Qt\\' }) -join ';'
+          $stageDir = "dist/byteback-${{ steps.version.outputs.version }}-win64"
+          $exe = "$stageDir/byteback-shell.exe"
+          $out = & $exe --smoke 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '(?m)^SMOKE_OK\b' -or $out -notmatch '(?m)^RESOURCE_SIGNATURES=[1-9]\d*') {
+            throw "staged byteback-shell.exe failed its smoke test"
+          }
+          $vaultAgent = "$stageDir/byteback-vault-agent.exe"
+          $vaultOut = & $vaultAgent --version 2>&1 | Out-String
+          Write-Host $vaultOut
+          if ($LASTEXITCODE -ne 0 -or $vaultOut -notmatch '(?m)^byteback-vault-agent\b') {
+            throw "staged byteback-vault-agent.exe failed its smoke test"
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=${{ steps.version.outputs.version }}" installer\byteback.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+
+      - name: Verify protected installation and uninstall
+        shell: pwsh
+        timeout-minutes: 5
+        run: pwsh -File scripts/test-installer-windows.ps1 -Setup "dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe"
+
+      - name: Authenticode sign installer (when signing secrets configured)
+        if: ${{ env.AZURE_CLIENT_ID != '' }}
+        shell: pwsh
+        run: |
+          $dlib = Get-ChildItem "$env:RUNNER_TEMP/tsign" -Recurse -Filter 'Azure.CodeSigning.Dlib.dll' |
+            Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          $meta = Join-Path $env:RUNNER_TEMP 'tsign.json'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
+            Select-Object -Last 1
+          $installer = "dist/byteback-${{ steps.version.outputs.version }}-win64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer)) { throw "installer missing for signing: $installer" }
+          & $signtool.FullName sign /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
+            /dlib $dlib.FullName /dmdf $meta $installer
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed for $installer" }
+
+      - name: Attest build provenance
         uses: actions/attest-build-provenance@v1
         with:
-          subject-path: dist/*.exe
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0.17.2

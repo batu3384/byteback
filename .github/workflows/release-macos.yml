@@ -11,7 +11,12 @@ on:
       version:
         description: 'Version to package, without the leading v'
         required: true
-        default: '2.0.0'
+        default: '2.1.0'
+      universal:
+        description: 'Build universal arm64;x86_64 macOS binary (requires universal Qt SDK)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -55,36 +60,69 @@ jobs:
       - name: Configure and build shell (Release)
         env:
           BYTEBACK_VERSION: ${{ steps.version.outputs.version }}
+          BUILD_UNIVERSAL: ${{ inputs.universal == true && '1' || '0' }}
         run: |
+          EXTRA_CMAKE_ARGS=()
+          if [ "$BUILD_UNIVERSAL" = "1" ]; then
+            EXTRA_CMAKE_ARGS+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64")
+          fi
           cmake -S shell -B shell/build -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
             -DCMAKE_BUILD_TYPE=Release -DBYTEBACK_BUILD_TESTS=ON \
-            -DBYTEBACK_VERSION=${{ steps.version.outputs.version }}
+            -DBYTEBACK_VERSION=${{ steps.version.outputs.version }} \
+            ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
           cmake --build shell/build --parallel 4
 
       - name: Engine tests
-        run: ctest --timeout 120 --test-dir shell/build/engine-build --output-on-failure --no-tests=error || true
+        run: ctest --timeout 120 --test-dir shell/build/engine-build --output-on-failure --no-tests=error
 
       - name: Shell tests
         run: ctest --timeout 120 --test-dir shell/build --output-on-failure
         env:
           QT_QPA_PLATFORM: offscreen
 
-      - name: Bundle with macdeployqt
+      - name: Copy agents and signature resources into bundle
         run: |
-          "$QT_ROOT_DIR/bin/macdeployqt" shell/build/byteback-shell.app -qmldir=shell/qml || \
-          "$QT_ROOT_DIR/bin/macdeployqt" shell/build/Release/byteback-shell.app -qmldir=shell/qml
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          [ -d "$APP" ] || { echo "byteback-shell.app not found"; exit 1; }
 
-      - name: Copy agent into bundle
-        run: |
-          for cand in shell/build/engine-build/byteback-agent shell/build/byteback-agent; do
+          AGENT_FOUND=0
+          for cand in shell/build/engine-build/byteback-agent shell/build/engine-build/Release/byteback-agent shell/build/byteback-agent shell/build/Release/byteback-agent; do
             if [ -x "$cand" ]; then
-              cp "$cand" shell/build/byteback-shell.app/Contents/MacOS/byteback-agent 2>/dev/null || \
-              cp "$cand" shell/build/Release/byteback-shell.app/Contents/MacOS/byteback-agent
+              cp "$cand" "$APP/Contents/MacOS/byteback-agent"
+              AGENT_FOUND=1
               break
             fi
           done
+          [ "$AGENT_FOUND" = "1" ] || { echo "byteback-agent not found"; exit 1; }
 
-      - name: Smoke-test the bundled application
+          VAULT_FOUND=0
+          for cand in shell/build/byteback-vault-agent shell/build/Release/byteback-vault-agent; do
+            if [ -x "$cand" ]; then
+              cp "$cand" "$APP/Contents/MacOS/byteback-vault-agent"
+              VAULT_FOUND=1
+              break
+            fi
+          done
+          [ "$VAULT_FOUND" = "1" ] || { echo "byteback-vault-agent not found"; exit 1; }
+
+          # Keep signature JSONs in both Contents/MacOS/resources (applicationDirPath)
+          # and Contents/Resources/resources (standard macOS bundle Resources layout).
+          mkdir -p "$APP/Contents/MacOS/resources" "$APP/Contents/Resources/resources"
+          cp resources/signatures-extended.json resources/signatures-supplement.json resources/signatures-pro.json \
+            "$APP/Contents/MacOS/resources/"
+          cp resources/signatures-extended.json resources/signatures-supplement.json resources/signatures-pro.json \
+            "$APP/Contents/Resources/resources/"
+
+      - name: Bundle with macdeployqt
+        run: |
+          APP=shell/build/byteback-shell.app
+          [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
+          "$QT_ROOT_DIR/bin/macdeployqt" "$APP" \
+            -qmldir=shell/qml \
+            -executable="$APP/Contents/MacOS/byteback-vault-agent"
+
+      - name: Smoke-test the bundled applications
         timeout-minutes: 5
         env:
           QT_QPA_PLATFORM: offscreen
@@ -93,11 +131,17 @@ jobs:
           [ -d "$APP" ] || APP=shell/build/Release/byteback-shell.app
           # macdeployqt ships cocoa only; borrow the SDK offscreen plugin for the headless probe.
           export QT_QPA_PLATFORM_PLUGIN_PATH="$QT_ROOT_DIR/plugins/platforms"
-          unset QT_PLUGIN_PATH QML2_IMPORT_PATH
+          unset QT_PLUGIN_PATH QML2_IMPORT_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
           out="$("$APP/Contents/MacOS/byteback-shell" --smoke 2>&1)" || true
           echo "$out"
           echo "$out" | grep -Eq '^RESOURCE_SIGNATURES=[1-9][0-9]*$' || { echo "signature resources missing from bundle"; exit 1; }
           echo "$out" | grep -q '^SMOKE_OK' || { echo "bundled application failed its smoke test"; exit 1; }
+          vault_out="$("$APP/Contents/MacOS/byteback-vault-agent" --version 2>&1)" || true
+          echo "$vault_out"
+          echo "$vault_out" | grep -q '^byteback-vault-agent' || { echo "bundled byteback-vault-agent failed its smoke test"; exit 1; }
+          for f in signatures-extended.json signatures-supplement.json signatures-pro.json; do
+            [ -f "$APP/Contents/Resources/resources/$f" ] || { echo "missing Contents/Resources/resources/$f"; exit 1; }
+          done
 
       - name: Sign (when certificates configured)
         if: ${{ env.APPLE_CERTIFICATE != '' }}

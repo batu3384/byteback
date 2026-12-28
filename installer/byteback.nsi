@@ -1,13 +1,14 @@
 ; The elevated app and its DLLs/resources use a fixed, protected install root.
-; Build: makensis /DVERSION=1.1.0 installer\byteback.nsi   (run from the repository root)
+; Build: makensis /DVERSION=2.1.0 installer\byteback.nsi   (run from the repository root)
 ; NSIS resolves relative paths against this script's folder, hence the "..\dist" paths.
 
 !ifndef VERSION
-  !error "Pass the release version: makensis /DVERSION=1.1.0 installer\byteback.nsi"
+  !error "Pass the release version: makensis /DVERSION=2.1.0 installer\byteback.nsi"
 !endif
 
 !define APP_NAME "Byteback"
 !define APP_EXE "byteback-shell.exe"
+!define VAULT_AGENT_EXE "byteback-vault-agent.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Byteback"
 
 Unicode true
@@ -97,9 +98,10 @@ descriptor_cleanup:
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 
   ; Windows Explorer folder context menu ("Protect with Byteback Recovery Vault")
+  ; Uses the lightweight asInvoker vault agent rather than the elevated GUI shell.
   WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault" "" "Protect with Byteback Recovery Vault"
   WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault" "Icon" '"$INSTDIR\${APP_EXE}",0'
-  WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault\command" "" '"$INSTDIR\${APP_EXE}" --add-vault-folder "%1"'
+  WriteRegStr HKLM "Software\Classes\Directory\shell\BytebackRecoveryVault\command" "" '"$INSTDIR\${VAULT_AGENT_EXE}" --add-vault-folder "%1"'
   Goto install_done
 install_write_failed:
   RMDir /r "$INSTDIR"
@@ -114,15 +116,31 @@ install_done:
 SectionEnd
 
 Section "Uninstall"
-  ; Verify the executable is not running/locked before removing shortcuts or registry state.
-  IfFileExists "$INSTDIR\${APP_EXE}" 0 do_uninstall
+  ; Stop and delete any installed BytebackVaultService before probing file locks
+  ; or deleting $INSTDIR (ignore non-zero if the service was never installed).
+  IfFileExists "$INSTDIR\${VAULT_AGENT_EXE}" 0 check_app_lock
+  nsExec::ExecToLog '"$INSTDIR\${VAULT_AGENT_EXE}" --uninstall-service'
+  Pop $0
+  ClearErrors
+  Sleep 200
+
+check_app_lock:
+  ; Verify neither the shell nor the vault agent is running/locked before removing shortcuts or registry state.
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 check_vault_lock
   System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APP_EXE}", i 0x10000, i 0, p 0, i 3, i 0, p 0) p .r0'
+  IntCmp $0 -1 app_in_use
+  System::Call 'kernel32::CloseHandle(p r0)'
+
+check_vault_lock:
+  IfFileExists "$INSTDIR\${VAULT_AGENT_EXE}" 0 do_uninstall
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\${VAULT_AGENT_EXE}", i 0x10000, i 0, p 0, i 3, i 0, p 0) p .r0'
   IntCmp $0 -1 app_in_use
   System::Call 'kernel32::CloseHandle(p r0)'
 
 do_uninstall:
   RMDir /r "$INSTDIR"
   IfFileExists "$INSTDIR\${APP_EXE}" uninstall_incomplete
+  IfFileExists "$INSTDIR\${VAULT_AGENT_EXE}" uninstall_incomplete
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"

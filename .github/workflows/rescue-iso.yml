@@ -8,6 +8,11 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package, without the leading v'
+        required: false
+        default: '2.1.0'
   schedule:
     - cron: '0 3 * * 0'
 
@@ -28,8 +33,10 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             v="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            v="${{ inputs.version }}"
           else
-            v="2.0.0"
+            v="2.1.0"
           fi
           echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad version: $v"; exit 1; }
           echo "BYTEBACK_VERSION=$v" >> "$GITHUB_ENV"
@@ -38,7 +45,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libglx-dev libopengl-dev libglu1-mesa-dev libxkbcommon-dev libvulkan-dev ninja-build \
-            cpio debootstrap debian-archive-keyring curl xorriso isolinux syslinux-common qemu-system-x86 qemu-utils
+            cpio debootstrap debian-archive-keyring curl xorriso isolinux syslinux-common grub-efi-amd64-bin mtools dosfstools qemu-system-x86 qemu-utils
           # ubuntu-22.04's debian keyring predates the current bookworm signing key.
           KEYRINGURL=$(curl -fsSL "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/" | grep -oE 'debian-archive-keyring_[^"]+deb12[^"]*_all\.deb' | sort -V | tail -1)
           curl -fsSL -o /tmp/keyring.deb "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRINGURL"

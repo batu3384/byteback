@@ -1,8 +1,9 @@
 name: Release (Linux)
 
 # Phase 5A/5B: a pushed version tag builds, tests, packages (.AppImage +
-# .deb), generates a CycloneDX SBOM, attests build provenance and publishes.
-# A manual run builds the same artifacts without publishing.
+# .deb + portable .tar.gz), generates a CycloneDX SBOM, attests build
+# provenance and publishes. A manual run builds the same artifacts without
+# publishing.
 on:
   push:
     tags: ['v*.*.*']
@@ -11,7 +12,7 @@ on:
       version:
         description: 'Version to package, without the leading v'
         required: true
-        default: '2.0.0'
+        default: '2.1.0'
 
 permissions:
   contents: write
@@ -75,19 +76,23 @@ jobs:
       - name: Stage AppDir
         run: bash scripts/package-linux.sh --version "${{ steps.version.outputs.version }}" --qt-bin "$QT_ROOT_DIR/bin"
 
-      - name: Smoke-test the staged application
+      - name: Smoke-test the staged applications
         timeout-minutes: 5
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          out="$(dist/byteback-${{ steps.version.outputs.version }}-linux-amd64/byteback-shell --smoke 2>&1)" || true
+          stage="dist/byteback-${{ steps.version.outputs.version }}-linux-amd64"
+          out="$("$stage/byteback-shell" --smoke 2>&1)" || true
           echo "$out"
           echo "$out" | grep -q '^SMOKE_OK' || { echo "staged application failed its smoke test"; exit 1; }
+          vault_out="$("$stage/byteback-vault-agent" --version 2>&1)" || true
+          echo "$vault_out"
+          echo "$vault_out" | grep -q '^byteback-vault-agent' || { echo "staged byteback-vault-agent failed its smoke test"; exit 1; }
 
       - name: Checksums
         run: |
           cd dist
-          artifacts=$(ls *.AppImage *.deb 2>/dev/null || true)
+          artifacts=$(ls *.AppImage *.deb *.tar.gz 2>/dev/null || true)
           [ -n "$artifacts" ] || { echo "no artifacts produced"; exit 1; }
           sha256sum $artifacts > SHA256SUMS-linux.txt
           cat SHA256SUMS-linux.txt
@@ -102,7 +107,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v1
         with:
-          subject-path: dist/*.deb
+          subject-path: |
+            dist/*.deb
+            dist/*.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -111,6 +118,7 @@ jobs:
           path: |
             dist/*.AppImage
             dist/*.deb
+            dist/*.tar.gz
             dist/SHA256SUMS-linux.txt
             dist/SBOM-linux.cyclonedx.json
           if-no-files-found: error
@@ -124,7 +132,7 @@ jobs:
           cd dist
           # nullglob: the AppImage is best-effort and expands away when absent.
           shopt -s nullglob
-          files=(*.AppImage *.deb SHA256SUMS-linux.txt SBOM-linux.cyclonedx.json)
+          files=(*.AppImage *.deb *.tar.gz SHA256SUMS-linux.txt SBOM-linux.cyclonedx.json)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --title "Byteback $GITHUB_REF_NAME" --generate-notes || \
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber

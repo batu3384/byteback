@@ -6,7 +6,7 @@
 # read-only udev rule forces every block device ro, and no automounter exists.
 #
 # Prerequisites (debian/ubuntu host or CI runner):
-#   apt-get install live-build xorriso isolinux syslinux-common
+#   apt-get install live-build xorriso isolinux syslinux-common grub-efi-amd64-bin mtools dosfstools
 # Plus a prebuilt Linux byteback-shell tree (engine static lib + Qt6 runtime):
 #   either pass --shell-root <dir> containing bin/byteback-shell and the Qt6
 #   runtime it links against, or let the script invoke the in-repo build
@@ -18,7 +18,7 @@
 # timestamp of SOURCE_DATE_EPOCH, or the latest snapshot when unset).
 set -euo pipefail
 
-VERSION="${BYTEBACK_VERSION:-2.0.0}"
+VERSION="${BYTEBACK_VERSION:-2.1.0}"
 ARCH="amd64"
 WORK="$(pwd)/out/rescue-build"
 OUT="$(pwd)/out"
@@ -46,8 +46,11 @@ if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
 fi
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1" >&2; exit 1; }; }
+PATH="$PATH:/sbin:/usr/sbin"
 need lb
 need xorriso
+need mformat
+need mkfs.vfat
 
 # --shell-root is usually passed relative; the build cd's into $WORK below,
 # so resolve it to an absolute path first.
@@ -100,6 +103,54 @@ cat > config/includes.chroot/usr/local/bin/byteback-allow-destination <<'EOF'
 exec /sbin/blockdev --setrw "$1"
 EOF
 chmod +x config/includes.chroot/usr/local/bin/byteback-allow-destination
+
+# --- kiosk permissions: raw disk read access + narrowly scoped sudoers ----
+# Grant the live `user` membership in the `disk` group (for raw block-device
+# read access while 90-byteback-readonly.rules keeps every evidence disk ro
+# at the kernel level). Configure both live-config's default groups and a
+# boot-time live-config hook + chroot hook so `disk` membership is guaranteed.
+mkdir -p config/includes.chroot/etc/live/config.conf.d \
+         config/includes.chroot/usr/lib/live/config \
+         config/includes.chroot/etc/sudoers.d \
+         config/hooks/live
+cat > config/includes.chroot/etc/live/config.conf.d/10-byteback-user.conf <<'EOF'
+LIVE_USER_DEFAULT_GROUPS="audio cdrom dip floppy video plugdev netdev powerdev scanner bluetooth disk"
+EOF
+
+cat > config/includes.chroot/usr/lib/live/config/9990-byteback-disk-group <<'EOF'
+#!/bin/sh
+set -e
+if id -u user >/dev/null 2>&1; then
+    usermod -aG disk user
+fi
+mkdir -p /var/lib/live/config
+touch /var/lib/live/config/byteback-disk-group
+EOF
+chmod 0755 config/includes.chroot/usr/lib/live/config/9990-byteback-disk-group
+
+cat > config/includes.chroot/etc/sudoers.d/byteback-kiosk <<'EOF'
+# Byteback rescue kiosk: narrowly scoped privileges for raw disk access,
+# SMART queries, and explicit recovery-destination unlock. Evidence devices
+# remain kernel read-only via /etc/udev/rules.d/90-byteback-readonly.rules.
+Defaults:user !requiretty
+Defaults:user env_keep += "DISPLAY XAUTHORITY QT_QUICK_BACKEND LIBGL_ALWAYS_SOFTWARE"
+user ALL=(root) NOPASSWD: /opt/byteback/byteback-shell, /usr/local/bin/byteback-allow-destination, /usr/sbin/smartctl
+EOF
+chmod 0440 config/includes.chroot/etc/sudoers.d/byteback-kiosk
+
+cat > config/hooks/live/0090-byteback-permissions.hook.chroot <<'EOF'
+#!/bin/sh
+set -e
+if [ -f /etc/sudoers.d/byteback-kiosk ]; then
+    chown root:root /etc/sudoers.d/byteback-kiosk
+    chmod 0440 /etc/sudoers.d/byteback-kiosk
+    visudo -cf /etc/sudoers.d/byteback-kiosk
+fi
+if id -u user >/dev/null 2>&1; then
+    usermod -aG disk user
+fi
+EOF
+chmod 0755 config/hooks/live/0090-byteback-permissions.hook.chroot
 
 # --- kiosk: autologin + shell straight into byteback-shell ---------------
 mkdir -p config/includes.chroot/etc/systemd/system/getty@tty1.service.d
@@ -216,7 +267,9 @@ smartmontools
 isolinux
 syslinux
 syslinux-common
-user-setup
+grub-efi-amd64-bin
+mtools
+dosfstools
 sudo
 EOF
 
@@ -234,16 +287,35 @@ prompt 0
 timeout 50
 EOF
 
+# UEFI (grub-efi) shares live-build's grub-pc template via binary_grub_cfg.
+# Copy the stock template and configure a 5-second auto-boot timeout plus
+# conditional serial mirror so QEMU (BIOS & UEFI) and real hardware both boot
+# non-interactively.
+if [[ -d /usr/share/live/build/bootloaders/grub-pc ]]; then
+  mkdir -p config/bootloaders/grub-pc
+  cp -a /usr/share/live/build/bootloaders/grub-pc/. config/bootloaders/grub-pc/
+  cat >> config/bootloaders/grub-pc/config.cfg <<'EOF'
+
+# Byteback rescue media: non-interactive 5-second auto-boot with serial console mirror.
+if serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1; then
+  terminal_input --append serial
+  terminal_output --append serial
+fi
+set default=0
+set timeout=5
+EOF
+fi
+
 # Requires debian's live-build (>= 20230502); ubuntu's 3.0~a57 fork predates
-# bookworm (wrong security suite names, no --bootloaders). BIOS-only syslinux
-# keeps the boot path minimal; the QEMU gate exercises exactly that path.
+# bookworm (wrong security suite names, no --bootloaders). Hybrid BIOS+UEFI
+# (syslinux + grub-efi) supports both legacy BIOS and modern UEFI systems.
 # live-config's xinit component otherwise installs a profile.d startx loop
 # that runs before ~/.profile; the kiosk .profile owns startx instead.
 lb config \
   --distribution bookworm \
   --architectures "$ARCH" \
   --binary-images iso-hybrid \
-  --bootloaders syslinux \
+  --bootloaders "syslinux,grub-efi" \
   --debian-installer none \
   --mirror-bootstrap "$DEBIAN_MIRROR" \
   --mirror-binary "$DEBIAN_MIRROR" \
