@@ -643,16 +643,99 @@ void maybeRepairTiffRawOnDisk(RecoveryResult& result, const FileRecord& record) 
     writeRepairedSidecar(result, outcome.data);
 }
 
-void maybeRepairMp4OnDisk(RecoveryResult& result, const FileRecord& record) {
+void maybeRepairExtendedMediaOnDisk(RecoveryResult& result, const FileRecord& record) {
     const std::string ext = extensionFromRecord(record);
-    if (ext != "mp4" && ext != "mov" && ext != "m4v") return;
+    repair::RepairOutcome (*fn)(const uint8_t*, size_t) = nullptr;
+    if (ext == "cr3") fn = &repair::repairCr3;
+    else if (ext == "heic" || ext == "heif" || ext == "avif") fn = &repair::repairHeic;
+    else if (ext == "webp") fn = &repair::repairWebp;
+    else if (ext == "avi") fn = &repair::repairAvi;
+    else if (ext == "mkv" || ext == "webm") fn = &repair::repairMkv;
+    else if (ext == "wav") fn = &repair::repairWav;
+    else if (ext == "flac") fn = &repair::repairFlac;
+    else if (ext == "mp3") fn = &repair::repairMp3;
+    if (!fn) return;
     std::vector<uint8_t> buf;
     if (!readFileForRepair(result.destPath, buf)) return;
-    if (bufferHasMoovAtom(buf.data(), buf.size())) return; // intact moov present
-    repair::RepairOutcome outcome =
-        repair::repairMp4WithReference(buf.data(), buf.size(), nullptr, 0);
+    repair::RepairOutcome outcome = fn(buf.data(), buf.size());
     if (!outcome.repaired || outcome.data.empty()) return;
     writeRepairedSidecar(result, outcome.data);
+}
+
+void maybeRepairMp4OnDisk(RecoveryResult& result, const FileRecord& record) {
+    const std::string ext = extensionFromRecord(record);
+    if (ext != "mp4" && ext != "mov" && ext != "m4v" && ext != "braw" &&
+        ext != "insv" && ext != "ts" && ext != "mts" && ext != "m2ts") {
+        return;
+    }
+    const auto srcPath = utf8Path(result.destPath);
+    if (ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "braw" || ext == "insv") {
+        // Streaming top-level box check: skip standard finalized non-fragmented MP4s
+        // even when moov lives at the end of a multi-gigabyte file.
+        std::error_code sec;
+        const uint64_t fsz = std::filesystem::file_size(srcPath, sec);
+        std::ifstream f(srcPath, std::ios::binary);
+        if (!sec && fsz >= 16 && f) {
+            uint64_t pos = 0;
+            bool sawMoov = false;
+            bool sawMoof = false;
+            bool mdatTruncated = false;
+            int boxes = 0;
+            uint8_t hdr[16]{};
+            while (pos + 8 <= fsz && boxes < 4096) {
+                ++boxes;
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(16ull, fsz - pos));
+                f.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+                if (!f || !f.read(reinterpret_cast<char*>(hdr), static_cast<std::streamsize>(want))) break;
+                uint64_t bsz = (static_cast<uint64_t>(hdr[0]) << 24) |
+                               (static_cast<uint64_t>(hdr[1]) << 16) |
+                               (static_cast<uint64_t>(hdr[2]) << 8) |
+                               static_cast<uint64_t>(hdr[3]);
+                uint64_t hlen = 8;
+                if (bsz == 1ull) {
+                    if (want < 16) { mdatTruncated = true; break; }
+                    bsz = 0;
+                    for (int k = 0; k < 8; ++k) bsz = (bsz << 8) | static_cast<uint64_t>(hdr[8 + k]);
+                    hlen = 16;
+                } else if (bsz == 0ull) {
+                    if (std::memcmp(hdr + 4, "mdat", 4) == 0) mdatTruncated = true;
+                    bsz = fsz - pos;
+                }
+                if (bsz < hlen || pos + bsz > fsz) {
+                    if (std::memcmp(hdr + 4, "mdat", 4) == 0) mdatTruncated = true;
+                    break;
+                }
+                if (std::memcmp(hdr + 4, "moov", 4) == 0) sawMoov = true;
+                else if (std::memcmp(hdr + 4, "moof", 4) == 0) sawMoof = true;
+                pos += bsz;
+            }
+            if (sawMoov && !sawMoof && !mdatTruncated) return;
+        }
+    }
+    const std::string outExt = (ext == "ts" || ext == "mts" || ext == "m2ts")
+                                   ? ".mp4"
+                                   : pathToUtf8(srcPath.extension());
+    const std::string targetName = pathToUtf8(srcPath.stem()) + "_repaired" + outExt;
+    const std::string targetUtf8 = uniqueDestPath(pathToUtf8(srcPath.parent_path()), targetName);
+    if (targetUtf8.empty()) return;
+
+    const std::string sidecarTmp = result.destPath + ".repaired.tmp";
+    const auto tmpPath = utf8Path(sidecarTmp);
+    repair::MediaRepairReport rep;
+    std::string err;
+    if (repair::repairMediaFile(srcPath, {}, tmpPath, rep, err) && rep.repaired) {
+        const auto target = utf8Path(targetUtf8);
+        std::error_code ec;
+        std::filesystem::rename(tmpPath, target, ec);
+        if (!ec) {
+            result.repairedPath = targetUtf8;
+        } else {
+            std::filesystem::remove(tmpPath, ec);
+        }
+    } else {
+        std::error_code ec;
+        std::filesystem::remove(tmpPath, ec);
+    }
 }
 
 void maybeRebuildPdfXrefOnDisk(RecoveryResult& result, const FileRecord& record) {
@@ -683,6 +766,7 @@ void applyPostRecoveryValidation(RecoveryResult& result, const FileRecord& recor
         maybeRepairJpegOnDisk(result, record);
         maybeRepairPngOnDisk(result, record);
         maybeRepairTiffRawOnDisk(result, record);
+        maybeRepairExtendedMediaOnDisk(result, record);
         maybeRepairMp4OnDisk(result, record);
         maybeRebuildPdfXrefOnDisk(result, record);
         maybeRebuildZipDirectoryOnDisk(result, record);

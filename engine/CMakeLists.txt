@@ -227,6 +227,7 @@ set(CORE_SOURCES
   src/recovery/path_util.cpp
   src/recovery/validation.cpp
   src/recovery/media_repair.cpp
+  src/recovery/media_repair_containers.cpp
   src/recovery/preview_reader.cpp
   src/smart/smart_data.cpp
   src/smart/trim_probe.cpp

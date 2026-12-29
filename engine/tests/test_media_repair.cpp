@@ -708,3 +708,309 @@ TEST(MediaRepair, PostRecoveryValidationRejectsLargeMoovlessMp4AndChecksPngTail)
         EXPECT_TRUE(fs::exists(res.repairedPath));
     }
 }
+
+TEST(MediaRepairAdvanced, JpegDriCorruptSliceResyncsAndDonorRebuildsDestroyedHeader) {
+    // 1) DRI + RST0 + corrupt non-stuffed 0xFF 0xFE + RST1 + valid lower strip + EOI.
+    std::vector<uint8_t> jpeg;
+    jpeg.push_back(0xFF); jpeg.push_back(0xD8);
+    // DQT + DC0/AC0 DHT via baseline helper? Build intact baseline JPEG with DRI=1.
+    jpeg.push_back(0xFF); jpeg.push_back(0xDB); be16(jpeg, 67); jpeg.push_back(0);
+    jpeg.insert(jpeg.end(), 64, 16);
+    // Minimal DHT DC0 + AC0
+    jpeg.push_back(0xFF); jpeg.push_back(0xC4); be16(jpeg, 2 + 1 + 16 + 1);
+    jpeg.push_back(0x00); jpeg.insert(jpeg.end(), 15, 0); jpeg.push_back(1); jpeg.push_back(0);
+    jpeg.push_back(0xFF); jpeg.push_back(0xC4); be16(jpeg, 2 + 1 + 16 + 1);
+    jpeg.push_back(0x10); jpeg.insert(jpeg.end(), 15, 0); jpeg.push_back(1); jpeg.push_back(0);
+    // DRI (restart interval = 1)
+    jpeg.push_back(0xFF); jpeg.push_back(0xDD); be16(jpeg, 4); be16(jpeg, 1);
+    // SOF0 16x16 grayscale
+    jpeg.push_back(0xFF); jpeg.push_back(0xC0); be16(jpeg, 11);
+    jpeg.push_back(8); be16(jpeg, 16); be16(jpeg, 16); jpeg.push_back(1);
+    jpeg.push_back(1); jpeg.push_back(0x11); jpeg.push_back(0);
+    // SOS
+    jpeg.push_back(0xFF); jpeg.push_back(0xDA); be16(jpeg, 8);
+    jpeg.push_back(1); jpeg.push_back(1); jpeg.push_back(0x00);
+    jpeg.push_back(0); jpeg.push_back(63); jpeg.push_back(0);
+    // Slice 0 (intact) + RST0 + corrupted Slice 1 (invalid FF FE) + RST1 + intact Slice 2 + EOI
+    jpeg.insert(jpeg.end(), {0x11, 0x22, 0x33, 0x44});
+    jpeg.push_back(0xFF); jpeg.push_back(0xD0); // RST0
+    jpeg.insert(jpeg.end(), {0x55, 0xFF, 0xFE, 0x66}); // corrupt non-stuffed FF FE inside slice 1
+    jpeg.push_back(0xFF); jpeg.push_back(0xD1); // RST1
+    jpeg.insert(jpeg.end(), {0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC});
+    jpeg.push_back(0xFF); jpeg.push_back(0xD9);
+
+    const auto resynced = repairJpeg(jpeg.data(), jpeg.size());
+    ASSERT_TRUE(resynced.repaired);
+    EXPECT_EQ(resynced.kind, RepairKind::JpegRstSliceResynced);
+    // Lower strip bytes after RST1 MUST survive instead of being truncated away!
+    bool foundRst1AndTail = false;
+    for (size_t i = 0; i + 7 < resynced.data.size(); ++i) {
+        if (resynced.data[i] == 0xFF && resynced.data[i + 1] == 0xD1 &&
+            resynced.data[i + 2] == 0x77 && resynced.data[i + 7] == 0xCC) {
+            foundRst1AndTail = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundRst1AndTail);
+
+    // 2) Destroyed/zeroed header JPEG rebuilt completely from same-camera donor reference.
+    std::vector<uint8_t> donor = buildStrippedJpeg({0x12, 0x34, 0x56, 0x78}, true);
+    auto donorFull = repairJpeg(donor.data(), donor.size());
+    ASSERT_TRUE(donorFull.repaired);
+    // Corrupt file: 64 bytes of zeros (wiped SOI/SOF/DQT/DHT) + surviving raw scan + EOI.
+    std::vector<uint8_t> headless(64, 0x00);
+    headless.insert(headless.end(), 32, 0x3A);
+    headless.push_back(0xFF); headless.push_back(0xD9);
+    const auto rebuilt = repairJpegWithReference(
+        headless.data(), headless.size(), donorFull.data.data(), donorFull.data.size());
+    ASSERT_TRUE(rebuilt.repaired);
+    EXPECT_EQ(rebuilt.kind, RepairKind::JpegDonorHeaderRebuilt);
+    EXPECT_EQ(rebuilt.data[0], 0xFF);
+    EXPECT_EQ(rebuilt.data[1], 0xD8);
+    EXPECT_EQ(rebuilt.data[rebuilt.data.size() - 2], 0xFF);
+    EXPECT_EQ(rebuilt.data[rebuilt.data.size() - 1], 0xD9);
+}
+
+TEST(MediaRepairAdvanced, BigTiffCr3HeicAndWebpRepair) {
+    // 1) BigTIFF (II+\0, 64-bit StripByteCounts overflow + corrupt nextIFD)
+    {
+        std::vector<uint8_t> bt(128, 0);
+        bt[0] = 'I'; bt[1] = 'I'; bt[2] = 0x2B; bt[3] = 0x00; // BigTIFF LE
+        bt[4] = 8; bt[5] = 0; // offset size = 8
+        bt[8] = 16;           // IFD0 at offset 16
+        bt[16] = 2;           // 2 entries (64-bit count)
+        // Entry 0 at 24: tag 273 (StripOffsets), type 16 (LONG8), count 1, value 96
+        bt[24] = 0x11; bt[25] = 0x01; bt[26] = 16; bt[28] = 1; bt[36] = 96;
+        // Entry 1 at 44: tag 279 (StripByteCounts), type 16 (LONG8), count 1, value 5000 (overflows 128)
+        bt[44] = 0x17; bt[45] = 0x01; bt[46] = 16; bt[48] = 1; bt[56] = 0x88; bt[57] = 0x13;
+        // nextIFD at 64: out-of-bounds 9999
+        bt[64] = 0x0F; bt[65] = 0x27;
+        const auto out = repairTiffRaw(bt.data(), bt.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::RawIfdRepaired);
+        // StripByteCounts clamped to 128 - 96 = 32; nextIFD zeroed.
+        EXPECT_EQ(out.data[56], 32u);
+        EXPECT_EQ(out.data[57], 0u);
+        EXPECT_EQ(out.data[64], 0u);
+        EXPECT_EQ(out.data[65], 0u);
+    }
+
+    // 2) Canon CR3: truncated mdat clamped when moov exists, and embedded JPEG salvaged when moov is absent.
+    {
+        std::vector<uint8_t> cr3;
+        be32(cr3, 24); cr3.insert(cr3.end(), {'f','t','y','p','c','r','x',' ',0,0,0,1,'c','r','x',' ','i','s','o','m'});
+        be32(cr3, 16); cr3.insert(cr3.end(), {'m','o','o','v', 0,0,0,8,'m','v','h','d'});
+        be32(cr3, 99999); cr3.insert(cr3.end(), {'m','d','a','t'});
+        cr3.insert(cr3.end(), 64, 0xAB);
+        const auto out = repairCr3(cr3.data(), cr3.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::Cr3Repaired);
+        const uint32_t patchedMdat = (uint32_t(out.data[40]) << 24) | (uint32_t(out.data[41]) << 16) |
+                                     (uint32_t(out.data[42]) << 8) | uint32_t(out.data[43]);
+        EXPECT_EQ(patchedMdat, 72u);
+
+        // Moovless CR3 with embedded JPEG preview
+        std::vector<uint8_t> cr3NoMoov;
+        be32(cr3NoMoov, 24); cr3NoMoov.insert(cr3NoMoov.end(), {'f','t','y','p','c','r','x',' ',0,0,0,1,'c','r','x',' ','i','s','o','m'});
+        be32(cr3NoMoov, 0); cr3NoMoov.insert(cr3NoMoov.end(), {'m','d','a','t'});
+        const auto embJpg = buildStrippedJpeg(std::vector<uint8_t>(64, 0x33), true);
+        cr3NoMoov.insert(cr3NoMoov.end(), embJpg.begin(), embJpg.end());
+        const auto salvaged = repairCr3(cr3NoMoov.data(), cr3NoMoov.size());
+        ASSERT_TRUE(salvaged.repaired);
+        EXPECT_EQ(salvaged.kind, RepairKind::Cr3Repaired);
+        EXPECT_EQ(salvaged.data[0], 0xFF);
+        EXPECT_EQ(salvaged.data[1], 0xD8);
+    }
+
+    // 3) HEIC: truncated mdat + out-of-bounds iloc extent length clamped.
+    {
+        std::vector<uint8_t> heic;
+        be32(heic, 24); heic.insert(heic.end(), {'f','t','y','p','h','e','i','c',0,0,0,0,'m','i','f','1','h','e','i','c'});
+        // meta FullBox (12 + 30 = 42 bytes): version/flags(4) + iloc(30)
+        std::vector<uint8_t> iloc;
+        be32(iloc, 30); iloc.insert(iloc.end(), {'i','l','o','c', 0,0,0,0}); // ver 0
+        iloc.push_back(0x44); // offSize=4, lenSize=4
+        iloc.push_back(0x00); // baseOffSize=0
+        be16(iloc, 1);        // item_count=1
+        be16(iloc, 1);        // item_ID=1
+        be16(iloc, 0);        // data_ref_idx
+        be16(iloc, 1);        // extent_count=1
+        be32(iloc, 74);       // extent_offset = 74 (start of mdat payload: 24 + 42 + 8)
+        be32(iloc, 99999);    // extent_length = 99999 (overflows file!)
+        be32(heic, static_cast<uint32_t>(12 + iloc.size()));
+        heic.insert(heic.end(), {'m','e','t','a', 0,0,0,0});
+        heic.insert(heic.end(), iloc.begin(), iloc.end());
+        const size_t mdatOff = heic.size();
+        be32(heic, 99999); heic.insert(heic.end(), {'m','d','a','t'});
+        heic.insert(heic.end(), 40, 0x55);
+        const auto out = repairHeic(heic.data(), heic.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::HeicRepaired);
+        // Check mdat size clamped to 48 and iloc extent_length clamped to 40
+        const uint32_t mdatSz = (uint32_t(out.data[mdatOff]) << 24) | (uint32_t(out.data[mdatOff + 1]) << 16) |
+                                (uint32_t(out.data[mdatOff + 2]) << 8) | uint32_t(out.data[mdatOff + 3]);
+        EXPECT_EQ(mdatSz, 48u);
+        const size_t ilocLenOff = mdatOff - 4u;
+        const uint32_t clampedIlocLen = (uint32_t(out.data[ilocLenOff]) << 24) | (uint32_t(out.data[ilocLenOff + 1]) << 16) |
+                                        (uint32_t(out.data[ilocLenOff + 2]) << 8) | uint32_t(out.data[ilocLenOff + 3]);
+        EXPECT_EQ(clampedIlocLen, 40u);
+    }
+
+    // 4) WebP: truncated RIFF & odd-sized VP8 chunk fixed with even pad.
+    {
+        std::vector<uint8_t> webp = {'R','I','F','F', 0xFF,0xFF,0x00,0x00, 'W','E','B','P',
+                                     'V','P','8',' ', 0x99,0x99,0x00,0x00};
+        webp.insert(webp.end(), 31, 0x42); // odd payload length
+        const auto out = repairWebp(webp.data(), webp.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::WebpRepaired);
+        EXPECT_EQ(out.data.size() % 2u, 0u);
+        const uint32_t riffSz = uint32_t(out.data[4]) | (uint32_t(out.data[5]) << 8) |
+                                (uint32_t(out.data[6]) << 16) | (uint32_t(out.data[7]) << 24);
+        EXPECT_EQ(riffSz, out.data.size() - 8u);
+        const uint32_t vp8Sz = uint32_t(out.data[16]) | (uint32_t(out.data[17]) << 8) |
+                               (uint32_t(out.data[18]) << 16) | (uint32_t(out.data[19]) << 24);
+        EXPECT_EQ(vp8Sz, 31u);
+    }
+}
+
+TEST(MediaRepairAdvanced, AviMkvWavFlacAndMp3Repair) {
+    auto le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(uint8_t(x & 0xFF)); v.push_back(uint8_t((x >> 8) & 0xFF));
+        v.push_back(uint8_t((x >> 16) & 0xFF)); v.push_back(uint8_t((x >> 24) & 0xFF));
+    };
+
+    // 1) AVI missing idx1 with zero RIFF & movi sizes -> rebuilt with idx1 (2 entries).
+    {
+        std::vector<uint8_t> avi = {'R','I','F','F', 0,0,0,0, 'A','V','I',' '};
+        avi.insert(avi.end(), {'L','I','S','T'}); le32(avi, 16);
+        avi.insert(avi.end(), {'h','d','r','l','J','U','N','K'}); le32(avi, 4); le32(avi, 0);
+        avi.insert(avi.end(), {'L','I','S','T'}); le32(avi, 0); // broken movi size
+        avi.insert(avi.end(), {'m','o','v','i'});
+        avi.insert(avi.end(), {'0','0','d','c'}); le32(avi, 16);
+        avi.push_back(0xFF); avi.push_back(0xD8); avi.insert(avi.end(), 14, 0x11);
+        avi.insert(avi.end(), {'0','1','w','b'}); le32(avi, 12);
+        avi.insert(avi.end(), 12, 0x22);
+        const auto out = repairAvi(avi.data(), avi.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::AviRebuilt);
+        // Must end with idx1 chunk of size 32 (2 * 16).
+        ASSERT_GE(out.data.size(), 40u);
+        EXPECT_EQ(std::memcmp(out.data.data() + out.data.size() - 40, "idx1", 4), 0);
+    }
+
+    // 2) MKV/WebM truncated final SimpleBlock inside Cluster -> trimmed to clean block boundary.
+    {
+        std::vector<uint8_t> mkv = {
+            0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01, // EBML header (len 4)
+            0x18, 0x53, 0x80, 0x67, 0x40, 0xFF,                   // Segment (2B VINT len=255 -> overflows!)
+            0x1F, 0x43, 0xB6, 0x75, 0x40, 0x80,                   // Cluster (2B VINT len=128 -> overflows!)
+            0xE7, 0x81, 0x00,                                     // Timestamp = 0 (3B)
+            0xA3, 0x84, 0x81, 0x00, 0x00, 0x80,                   // Complete SimpleBlock (6B)
+            0xA3, 0xA0, 0x81, 0x00, 0x01                          // Truncated SimpleBlock declaring 32B, only 3B left
+        };
+        const auto out = repairMkv(mkv.data(), mkv.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::MkvRepaired);
+        // Truncated 5-byte SimpleBlock removed cleanly.
+        EXPECT_EQ(out.data.size(), mkv.size() - 5u);
+    }
+
+    // 3) WAV with zero RIFF/data size and unaligned odd trailing byte (blockAlign=4).
+    {
+        std::vector<uint8_t> wav = {'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+                                    'f','m','t',' ', 16,0,0,0,
+                                    1,0, 2,0, 0x80,0xBB,0,0, 0,0xEE,2,0, 4,0, 16,0,
+                                    'd','a','t','a', 0,0,0,0};
+        wav.insert(wav.end(), 67, 0x5A); // 67 bytes -> must align to 64 (multiple of blockAlign=4)
+        const auto out = repairWav(wav.data(), wav.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::WavRepaired);
+        EXPECT_EQ(out.data.size(), 44u + 64u);
+        const uint32_t dataSz = uint32_t(out.data[40]) | (uint32_t(out.data[41]) << 8) |
+                                (uint32_t(out.data[42]) << 16) | (uint32_t(out.data[43]) << 24);
+        EXPECT_EQ(dataSz, 64u);
+    }
+
+    // 4) FLAC with STREAMINFO total_samples==0 + 2 CRC-8-valid frames + trailing zeros.
+    {
+        auto flacCrc8Local = [](const uint8_t* p, size_t n) -> uint8_t {
+            uint8_t c = 0;
+            for (size_t i = 0; i < n; ++i) {
+                c ^= p[i];
+                for (int b = 0; b < 8; ++b) c = (c & 0x80) ? uint8_t((c << 1) ^ 0x07) : uint8_t(c << 1);
+            }
+            return c;
+        };
+        std::vector<uint8_t> flac = {'f','L','a','C', 0x80, 0x00, 0x00, 34}; // last-meta + STREAMINFO(34)
+        std::vector<uint8_t> si(34, 0);
+        // sampleRate 44100 (0x0AC44) in bits 0..19 of si[10..12]
+        si[10] = 0x0A; si[11] = 0xC4; si[12] = 0x42; // 44100 Hz, 2ch, 16-bit, total_samples=0
+        flac.insert(flac.end(), si.begin(), si.end());
+        // Frame 0: sync FFF8, bsCode=1 (192 samples), srCode=9 (44.1kHz), ch=1, sz=4 (16-bit), frame=0
+        uint8_t fh0[5] = {0xFF, 0xF8, 0x19, 0x18, 0x00};
+        flac.insert(flac.end(), fh0, fh0 + 5);
+        flac.push_back(flacCrc8Local(fh0, 5));
+        flac.insert(flac.end(), 16, 0x33);
+        // Frame 1: frame=1, bsCode=1 (192 samples) -> total = 384 samples
+        uint8_t fh1[5] = {0xFF, 0xF8, 0x19, 0x18, 0x01};
+        flac.insert(flac.end(), fh1, fh1 + 5);
+        flac.push_back(flacCrc8Local(fh1, 5));
+        flac.insert(flac.end(), 16, 0x44);
+        flac.insert(flac.end(), 64, 0x00); // trailing zero garbage
+        const auto out = repairFlac(flac.data(), flac.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::FlacRepaired);
+        const uint64_t gotSamples =
+            (uint64_t(out.data[8 + 13] & 0x0F) << 32) | (uint64_t(out.data[8 + 14]) << 24) |
+            (uint64_t(out.data[8 + 15]) << 16) | (uint64_t(out.data[8 + 16]) << 8) |
+            uint64_t(out.data[8 + 17]);
+        EXPECT_EQ(gotSamples, 384ull);
+        EXPECT_LT(out.data.size(), flac.size());
+    }
+
+    // 5) MP3 with leading garbage + 4 complete MPEG-1 Layer III 128kbps 44.1kHz (417B) frames + truncated tail.
+    {
+        std::vector<uint8_t> mp3(37, 0xAA); // leading junk
+        // Header: FF FB 90 00 -> MPEG1, Layer III, 128kbps (idx 9), 44100Hz (idx 0), pad=0 -> 417 bytes
+        for (int f = 0; f < 4; ++f) {
+            mp3.insert(mp3.end(), {0xFF, 0xFB, 0x90, 0x00});
+            mp3.insert(mp3.end(), 413, uint8_t(0x10 + f));
+        }
+        // Truncated 5th frame (only 100 bytes)
+        mp3.insert(mp3.end(), {0xFF, 0xFB, 0x90, 0x00});
+        mp3.insert(mp3.end(), 96, 0xEE);
+        const auto out = repairMp3(mp3.data(), mp3.size());
+        ASSERT_TRUE(out.repaired);
+        EXPECT_EQ(out.kind, RepairKind::Mp3Repaired);
+        EXPECT_EQ(out.data.size(), 4u * 417u);
+        EXPECT_EQ(out.data[0], 0xFF);
+        EXPECT_EQ(out.data[1], 0xFB);
+    }
+
+    // 6) Streaming repairMediaFile end-to-end on Olympus ORF + rich report summary.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmpDir = bytebackTestTemp("byteback_media_repair_adv");
+        fs::create_directories(tmpDir);
+        std::vector<uint8_t> orf(96, 0);
+        orf[0] = 'I'; orf[1] = 'I'; orf[2] = 'R'; orf[3] = 'O'; // Olympus ORF
+        orf[4] = 8; orf[8] = 2;
+        orf[10] = 0x11; orf[11] = 0x01; orf[12] = 4; orf[14] = 1; orf[18] = 64;
+        orf[22] = 0x17; orf[23] = 0x01; orf[24] = 4; orf[26] = 1; orf[30] = 0x88; orf[31] = 0x13;
+        const fs::path inP = tmpDir / "olympus.orf";
+        const fs::path outP = tmpDir / "olympus_fixed.orf";
+        {
+            std::ofstream f(inP, std::ios::binary);
+            ASSERT_TRUE(f.write(reinterpret_cast<const char*>(orf.data()),
+                                static_cast<std::streamsize>(orf.size())));
+        }
+        MediaRepairReport rep;
+        std::string err;
+        ASSERT_TRUE(repairMediaFile(inP, {}, outP, rep, err)) << err;
+        EXPECT_TRUE(rep.repaired);
+        EXPECT_EQ(rep.kind, RepairKind::RawIfdRepaired);
+        EXPECT_FALSE(rep.summary.empty());
+        EXPECT_TRUE(fs::exists(outP));
+    }
+}

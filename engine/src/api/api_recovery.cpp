@@ -1272,80 +1272,21 @@ int bb_repair_media_file(const char* corrupt_path, const char* reference_path,
             }
         }
     }
-    auto readAll = [](const char* path, std::vector<uint8_t>& out, size_t maxCap) -> bool {
-        std::ifstream f(byteback::utf8Path(path), std::ios::binary | std::ios::ate);
-        if (!f) return false;
-        const auto sz = f.tellg();
-        if (sz <= 0 || static_cast<uint64_t>(sz) > maxCap) return false;
-        f.seekg(0, std::ios::beg);
-        out.resize(static_cast<size_t>(sz));
-        return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
-    };
+    const auto corruptFsPath = byteback::utf8Path(corrupt_path);
+    const auto refFsPath = (reference_path && reference_path[0] != '\0')
+        ? byteback::utf8Path(reference_path)
+        : std::filesystem::path{};
+    const auto outFsPath = byteback::utf8Path(output_path);
 
-    std::vector<uint8_t> corrupt;
-    if (!readAll(corrupt_path, corrupt, 512u << 20)) {
-        setError("bb_repair_media_file: cannot read corrupt input file (or exceeds 512 MiB)");
-        return -1;
-    }
-    std::vector<uint8_t> ref;
-    if (reference_path && reference_path[0] != '\0') {
-        if (!readAll(reference_path, ref, 256u << 20)) {
-            setError("bb_repair_media_file: cannot read reference file");
-            return -1;
-        }
-    }
-
-    byteback::repair::RepairOutcome outcome;
-    const uint8_t* d = corrupt.data();
-    const size_t n = corrupt.size();
-    const uint8_t* r = ref.empty() ? nullptr : ref.data();
-    const size_t rn = ref.size();
-
-    if (n >= 4 && d[0] == 0xFF && d[1] == 0xD8) {
-        outcome = byteback::repair::repairJpegWithReference(d, n, r, rn);
-    } else if (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') {
-        outcome = byteback::repair::repairPng(d, n);
-    } else if (n >= 16 && ((d[0] == 'I' && d[1] == 'I' && d[2] == 0x2A && d[3] == 0x00) ||
-                           (d[0] == 'M' && d[1] == 'M' && d[2] == 0x00 && d[3] == 0x2A))) {
-        outcome = byteback::repair::repairTiffRaw(d, n);
-    } else {
-        outcome = byteback::repair::repairMp4WithReference(d, n, r, rn);
-    }
-
-    if (!outcome.repaired || outcome.data.empty()) {
-        if (summary_out && summary_cap > 0) {
-            byteback::api::copyTruncated(summary_out, summary_cap, "no repairable structural defect found");
-        }
-        return 1;
-    }
-
-    std::ofstream out(byteback::utf8Path(output_path), std::ios::binary | std::ios::trunc);
-    if (!out) {
-        setError("bb_repair_media_file: cannot open output file for writing");
-        return -1;
-    }
-    out.write(reinterpret_cast<const char*>(outcome.data.data()),
-              static_cast<std::streamsize>(outcome.data.size()));
-    out.flush();
-    if (!out.good()) {
-        setError("bb_repair_media_file: failed writing repaired output");
+    byteback::repair::MediaRepairReport report;
+    std::string err;
+    if (!byteback::repair::repairMediaFile(corruptFsPath, refFsPath, outFsPath, report, err)) {
+        setError("bb_repair_media_file: " + (err.empty() ? std::string("repair failed") : err));
         return -1;
     }
 
-    const char* label = "repaired";
-    switch (outcome.kind) {
-        case byteback::repair::RepairKind::JpegEoiAppended:        label = "JPEG EOI appended"; break;
-        case byteback::repair::RepairKind::JpegTablesGrafted:      label = "JPEG standard tables grafted"; break;
-        case byteback::repair::RepairKind::JpegDonorTablesGrafted: label = "JPEG camera donor tables grafted"; break;
-        case byteback::repair::RepairKind::JpegScanTruncated:      label = "JPEG corrupt tail truncated"; break;
-        case byteback::repair::RepairKind::PngIdatFixed:           label = "PNG truncated IDAT fixed"; break;
-        case byteback::repair::RepairKind::PngIendAppended:        label = "PNG IEND appended"; break;
-        case byteback::repair::RepairKind::RawIfdRepaired:         label = "TIFF/RAW IFD strip bounds repaired"; break;
-        case byteback::repair::RepairKind::Mp4Rebuilt:             label = "MP4/MOV moov rebuilt"; break;
-        default: break;
-    }
     if (summary_out && summary_cap > 0) {
-        byteback::api::copyTruncated(summary_out, summary_cap, label);
+        byteback::api::copyTruncated(summary_out, summary_cap, report.summary);
     }
-    return 0;
+    return report.repaired ? 0 : 1;
 }
