@@ -680,6 +680,93 @@ inline bool hevcSliceStartsNewPicture(const uint8_t* nal, size_t len) {
     return (nal[2] & 0x80) != 0;
 }
 
+// Parsed HEVC PPS header bits needed for slice_segment_header POC parsing
+// per ITU-T H.265 §7.3.2.3.1.
+struct HevcPpsInfo {
+    uint32_t ppsId = 0;
+    uint32_t spsId = 0;
+    bool dependentSliceSegmentsEnabled = false;
+    bool outputFlagPresent = false;
+    uint8_t numExtraSliceHeaderBits = 0;
+};
+
+inline bool parseHevcPpsInfo(const uint8_t* nal, size_t nalLen, HevcPpsInfo& out) {
+    out = HevcPpsInfo{};
+    if (!nal || nalLen < 4) return false;
+    if ((nal[0] & 0x80) != 0) return false;
+    if (((nal[0] >> 1) & 0x3F) != 34) return false; // NAL_PPS
+    if ((nal[1] & 0x07) == 0) return false;
+    const size_t prefixLen = std::min<size_t>(nalLen - 2, 16u);
+    std::vector<uint8_t> rbsp;
+    if (!hevc::stripEmulationPrevention(nal + 2, prefixLen, rbsp) || rbsp.empty()) return false;
+    AvcBitReader br{rbsp.data(), rbsp.size()};
+    out.ppsId = br.readUe();
+    if (out.ppsId > 63 || br.eof()) return false;
+    out.spsId = br.readUe();
+    if (out.spsId > 15 || br.bitsLeft() < 5) return false;
+    out.dependentSliceSegmentsEnabled = br.getBit();
+    out.outputFlagPresent = br.getBit();
+    out.numExtraSliceHeaderBits = static_cast<uint8_t>(br.readBits(3));
+    return true;
+}
+
+// Parse slice_pic_order_cnt_lsb from an HEVC VCL slice NAL (2-byte header included)
+// per ITU-T H.265 §7.3.6.1. Only succeeds on first_slice_segment_in_pic_flag == 1.
+inline bool hevcSlicePicOrderCntLsb(const uint8_t* nal, size_t len,
+                                    const HevcSpsInfo& sps,
+                                    const HevcPpsInfo* pps,
+                                    uint32_t& pocLsbOut,
+                                    uint32_t* sliceTypeOut = nullptr,
+                                    bool* isIdrOut = nullptr) {
+    if (!nal || len < 4) return false;
+    if ((nal[0] & 0x80) != 0 || (nal[1] & 0x07) == 0) return false;
+    if (sps.log2MaxPicOrderCntLsbMinus4 > 12) return false;
+    const uint8_t nalType = (nal[0] >> 1) & 0x3F;
+    if (nalType > 21) return false;
+
+    const size_t prefixLen = std::min<size_t>(len - 2, 32u);
+    std::vector<uint8_t> rbsp;
+    if (!hevc::stripEmulationPrevention(nal + 2, prefixLen, rbsp) || rbsp.empty()) return false;
+    AvcBitReader br{rbsp.data(), rbsp.size()};
+
+    const bool firstSlice = br.getBit();
+    if (!firstSlice) return false; // dependent/continuation slice has no independent POC header
+    if (nalType >= 16 && nalType <= 23) {
+        if (br.eof()) return false;
+        br.getBit(); // no_output_of_prior_pics_flag
+    }
+    const uint32_t ppsId = br.readUe();
+    if (ppsId > 63 || br.eof()) return false;
+
+    const uint8_t extraBits = pps ? pps->numExtraSliceHeaderBits : 0u;
+    if (extraBits > 0) {
+        if (br.bitsLeft() < extraBits) return false;
+        br.skipBits(extraBits);
+    }
+    const uint32_t sliceType = br.readUe();
+    if (sliceType > 2) return false; // 0=B, 1=P, 2=I
+    if (pps && pps->outputFlagPresent) {
+        if (br.eof()) return false;
+        br.getBit(); // pic_output_flag
+    }
+    if (sps.separateColourPlane) {
+        if (br.bitsLeft() < 2) return false;
+        br.skipBits(2); // colour_plane_id
+    }
+
+    const bool isIdr = (nalType == 19 || nalType == 20);
+    if (isIdrOut) *isIdrOut = isIdr;
+    if (sliceTypeOut) *sliceTypeOut = sliceType;
+    if (isIdr) {
+        pocLsbOut = 0;
+        return true;
+    }
+    const int pocBits = static_cast<int>(sps.log2MaxPicOrderCntLsbMinus4 + 4u);
+    if (br.bitsLeft() < static_cast<size_t>(pocBits)) return false;
+    pocLsbOut = br.readBits(pocBits);
+    return true;
+}
+
 // --- AV1 OBU (Open Bitstream Unit) helpers (AOMedia AV1 Spec §5.3) ---------
 
 // Parse an AV1 OBU header with obu_has_size_field == 1 (ISOBMFF av01 form).
@@ -754,6 +841,114 @@ inline bool looksLikeAv1ObuStream(const uint8_t* data, size_t len, int* frameCou
     }
     if (frameCountOut) *frameCountOut = frames;
     return obus >= 2 && (sawSeqOrTd || frames >= 1);
+}
+
+// Parsed AV1 Sequence Header OBU (AOMedia AV1 Spec §5.5.1) for av1C synthesis.
+struct Av1SeqInfo {
+    uint8_t seqProfile = 0;
+    uint8_t seqLevelIdx0 = 8; // default 4.0
+    uint8_t seqTier0 = 0;
+    bool highBitDepth = false;
+    bool twelveBit = false;
+    bool monochrome = false;
+    bool subsamplingX = true;
+    bool subsamplingY = true;
+    uint8_t chromaSamplePosition = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+inline bool parseAv1SequenceHeader(const uint8_t* payload, size_t len, Av1SeqInfo& out) {
+    out = Av1SeqInfo{};
+    if (!payload || len < 4) return false;
+    AvcBitReader br{payload, len};
+    out.seqProfile = static_cast<uint8_t>(br.readBits(3));
+    if (out.seqProfile > 2) return false;
+    const bool stillPicture = br.getBit();
+    (void)stillPicture;
+    const bool reducedHeader = br.getBit();
+    if (reducedHeader) {
+        out.seqLevelIdx0 = static_cast<uint8_t>(br.readBits(5));
+        out.seqTier0 = 0;
+    } else {
+        const bool timingInfoPresent = br.getBit();
+        bool decoderModelInfoPresent = false;
+        uint32_t bufferDelayLengthMinus1 = 0;
+        if (timingInfoPresent) {
+            br.skipBits(64); // num_units_in_display_tick(32), time_scale(32)
+            if (br.getBit()) { // equal_picture_interval
+                // uvlc(): leading zeros + 1 + value
+                int lz = 0;
+                while (!br.eof() && !br.getBit() && lz < 32) ++lz;
+                if (lz < 32 && lz > 0) br.skipBits(static_cast<size_t>(lz));
+            }
+            decoderModelInfoPresent = br.getBit();
+            if (decoderModelInfoPresent) {
+                bufferDelayLengthMinus1 = br.readBits(5);
+                br.skipBits(32); // num_units_in_decoding_tick
+                br.skipBits(10); // buffer_removal_time_length_minus_1(5) + frame_presentation_time_length_minus_1(5)
+            }
+        }
+        const bool initialDisplayDelayPresent = br.getBit();
+        const uint32_t opCntMinus1 = br.readBits(5);
+        for (uint32_t i = 0; i <= opCntMinus1; ++i) {
+            if (br.eof()) return false;
+            br.skipBits(12); // operating_point_idc
+            const uint8_t lvl = static_cast<uint8_t>(br.readBits(5));
+            uint8_t tier = 0;
+            if (lvl > 7) tier = static_cast<uint8_t>(br.getBit() ? 1 : 0);
+            if (i == 0) {
+                out.seqLevelIdx0 = lvl;
+                out.seqTier0 = tier;
+            }
+            if (decoderModelInfoPresent && br.getBit()) {
+                br.skipBits(static_cast<size_t>(bufferDelayLengthMinus1 + 1) * 2 + 1);
+            }
+            if (initialDisplayDelayPresent && br.getBit()) {
+                br.skipBits(4);
+            }
+        }
+    }
+    if (br.bitsLeft() < 8) return false;
+    const uint32_t wBits = br.readBits(4) + 1u;
+    const uint32_t hBits = br.readBits(4) + 1u;
+    if (wBits > 16 || hBits > 16 || br.bitsLeft() < wBits + hBits) return false;
+    out.width = br.readBits(static_cast<int>(wBits)) + 1u;
+    out.height = br.readBits(static_cast<int>(hBits)) + 1u;
+    if (out.width < 16 || out.height < 16 || out.width > 16384 || out.height > 16384) return false;
+    return true;
+}
+
+// Build an ISO BMFF AV1CodecConfigurationRecord (av1C) from a complete
+// Sequence Header OBU (with its OBU header + size).
+inline bool buildAv1CodecConfigRecord(const uint8_t* seqObu, size_t seqObuLen,
+                                      std::vector<uint8_t>& out, Av1SeqInfo* infoOut = nullptr) {
+    out.clear();
+    uint8_t obuType = 0;
+    uint64_t totalBytes = 0;
+    size_t payOff = 0;
+    if (!parseAv1ObuHeader(seqObu, seqObuLen, obuType, totalBytes, payOff) || obuType != 1) {
+        return false;
+    }
+    Av1SeqInfo info;
+    if (!parseAv1SequenceHeader(seqObu + payOff, static_cast<size_t>(totalBytes) - payOff, info)) {
+        return false;
+    }
+    if (infoOut) *infoOut = info;
+    // av1C: marker(1)=1 | version(7)=1
+    out.push_back(0x81u);
+    out.push_back(static_cast<uint8_t>(((info.seqProfile & 0x07u) << 5) | (info.seqLevelIdx0 & 0x1Fu)));
+    out.push_back(static_cast<uint8_t>(
+        ((info.seqTier0 & 0x01u) << 7) |
+        (info.highBitDepth ? 0x40u : 0x00u) |
+        (info.twelveBit ? 0x20u : 0x00u) |
+        (info.monochrome ? 0x10u : 0x00u) |
+        (info.subsamplingX ? 0x08u : 0x00u) |
+        (info.subsamplingY ? 0x04u : 0x00u) |
+        (info.chromaSamplePosition & 0x03u)));
+    out.push_back(0x00u); // reserved + initial_presentation_delay_present=0
+    out.insert(out.end(), seqObu, seqObu + static_cast<size_t>(totalBytes));
+    return true;
 }
 
 } // namespace carver

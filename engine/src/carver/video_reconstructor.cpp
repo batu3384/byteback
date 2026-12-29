@@ -2938,7 +2938,9 @@ ReconstructionOutcome analyzeHevcMdatPayload(const uint8_t* payload, size_t size
 
     std::vector<uint8_t> hvcC;
     if (!buildHvcC(profile.spsPps, hvcC)) return out;
-    return makeReconstructionOutcome(profile, walk.frames);
+    auto frames = walk.frames;
+    populateHevcCtsOffsets(payload, size, profile, frames);
+    return makeReconstructionOutcome(profile, frames);
 }
 
 ReconstructionOutcome analyzeProResMdatPayload(const uint8_t* payload, size_t size, const CodecProfile* ref) {
@@ -3525,6 +3527,8 @@ std::vector<uint8_t> reconstructMoovlessFragmentedVideo(
 
     if (!hevc) {
         populateAvcCtsOffsets(stitched.data(), stitched.size(), prof, finalWalk.frames);
+    } else {
+        populateHevcCtsOffsets(stitched.data(), stitched.size(), prof, finalWalk.frames);
     }
 
     VideoReconstructor vr;
@@ -3635,6 +3639,8 @@ std::vector<uint8_t> VideoReconstructor::reconstructCameraClip(
             }
             if (!isHevc) {
                 populateAvcCtsOffsets(payload, paySize, prof, walk.frames);
+            } else {
+                populateHevcCtsOffsets(payload, paySize, prof, walk.frames);
             }
             std::vector<uint8_t> movie;
             const bool ok = assembleMovieStreaming(

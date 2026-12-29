@@ -211,6 +211,7 @@ set(CORE_SOURCES
   src/carver/parsers/sqlite_carver.cpp
   src/carver/parsers/mp4_carver.cpp
   src/carver/video_reconstructor.cpp
+  src/carver/video_reconstructor_stream.cpp
   src/carver/parsers/bounded_size_parsers.cpp
   src/carver/parsers/extended_parsers.cpp
   src/carver/parsers/pro_format_parsers.cpp

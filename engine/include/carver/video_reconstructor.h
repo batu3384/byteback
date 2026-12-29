@@ -150,20 +150,35 @@ bool populateAvcCtsOffsets(const uint8_t* payload, size_t size,
                            const CodecProfile& profile,
                            std::vector<VideoFrame>& frames);
 
+// HEVC B-frame composition time offsets (VideoFrame::ctsOffset) derived from
+// ITU-T H.265 §7.3.6.1 slice_pic_order_cnt_lsb and §8.3.1 POC decoding.
+bool populateHevcCtsOffsets(const uint8_t* payload, size_t size,
+                            const CodecProfile& profile,
+                            std::vector<VideoFrame>& frames);
+
+// Streaming AVC/HEVC B-frame ctts offset synthesis for multi-GiB files (reads
+// only the first <=256 bytes of each video access unit via readAt).
+bool populateVideoCtsOffsetsStreaming(
+    const CodecProfile& profile,
+    std::vector<VideoFrame>& frames,
+    const std::function<size_t(uint64_t relOff, uint8_t* dst, size_t want)>& readAt);
+
 // Build an ISO/IEC 14496-15 §8.3.3.1.2 hvcC decoder configuration record from
 // length-prefixed VPS/SPS/PPS NALs, populating real chromaFormat, bit depths
 // (8/10/12-bit, 4:2:0/4:2:2/4:4:4), and profile/tier/level from SPS.
 bool buildHevcDecoderConfigRecord(const std::vector<uint8_t>& paramNals,
                                   std::vector<uint8_t>& out);
 
-// Apple ProRes (icpf) & Motion-JPEG (FFD8..FFD9) pro camera classifiers.
+// Apple ProRes (icpf), Motion-JPEG (FFD8..FFD9) & AV1 (av01 OBU) classifiers.
 ReconstructionOutcome analyzeProResMdatPayload(const uint8_t* payload, size_t size,
                                                const CodecProfile* ref = nullptr);
 ReconstructionOutcome analyzeMjpegMdatPayload(const uint8_t* payload, size_t size,
                                               const CodecProfile* ref = nullptr);
+ReconstructionOutcome analyzeAv1MdatPayload(const uint8_t* payload, size_t size,
+                                            const CodecProfile* ref = nullptr);
 
-// Streaming multi-GiB AVC/HEVC/ProRes/MJPEG mdat analyzer: walks up to 64 GiB
-// in 16 MiB windows without loading the full video into RAM.
+// Streaming multi-GiB AVC/HEVC/ProRes/MJPEG/AV1 mdat analyzer: walks up to
+// 64 GiB in 16 MiB windows without loading the full video into RAM.
 ReconstructionOutcome analyzeVideoMdatStreaming(
     uint64_t mdatPayloadLen, bool hevc, const CodecProfile* ref,
     const std::function<size_t(uint64_t relOff, uint8_t* dst, size_t want)>& readAt);
@@ -174,11 +189,51 @@ ReconstructionOutcome analyzeVideoMdatStreaming(
 // spsPps is converted to length-prefixed form matching inline harvest.
 bool harvestReferenceProfile(const uint8_t* data, size_t size, CodecProfile& out);
 
+// Streaming reference profile harvest: walks top-level boxes of up to 64 GiB
+// MP4/MOV files and reads ONLY the moov atom into memory (capped at 64 MiB).
+bool harvestReferenceProfileStreaming(
+    uint64_t fileSize,
+    const std::function<size_t(uint64_t off, uint8_t* dst, size_t want)>& readAt,
+    CodecProfile& out);
 
 // Locate the first mdat payload inside a carved video file buffer
 // (ftyp/wide boxes first; supports 32-bit size==0 and 64-bit largesize==0
 // unfinalized mdat headers). Returns false when no mdat header is found.
 bool locateMdatPayload(const uint8_t* data, size_t size, uint64_t& payloadOff, uint64_t& payloadLen);
+
+// Streaming top-level box walk to locate the first mdat payload (up to 64 GiB).
+bool locateMdatPayloadStreaming(
+    uint64_t fileSize,
+    const std::function<size_t(uint64_t off, uint8_t* dst, size_t want)>& readAt,
+    uint64_t& payloadOff, uint64_t& payloadLen);
+
+// Diagnostic summary populated by streaming video repair routines.
+struct VideoRepairStats {
+    CodecProfile::Codec codec = CodecProfile::Avc;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t videoFrames = 0;
+    uint64_t keyframes = 0;
+    uint64_t audioSamples = 0;
+    double durationSec = 0.0;
+    bool hasAudio = false;
+    bool hasBFrameSync = false;
+    bool usedReference = false;
+    bool fragmentedMp4 = false;
+    bool annexBStream = false;
+    bool mpegTsStream = false;
+};
+
+// Full 64 GiB streaming repair for MP4/MOV/BRAW/INSV, fragmented MP4 (moof/mdat),
+// AV1 OBU streams, raw Annex-B H.264/H.265, and MPEG-TS/AVCHD (.ts/.mts/.m2ts).
+// Streams directly from readAt to writeChunk with bounded memory.
+bool repairVideoStream(
+    uint64_t fileSize,
+    const std::function<size_t(uint64_t off, uint8_t* dst, size_t want)>& readAt,
+    const CodecProfile* donorProfile,
+    const std::function<bool(const uint8_t*, size_t)>& writeChunk,
+    VideoRepairStats* statsOut = nullptr,
+    uint64_t* outputBytesOut = nullptr);
 
 // Unfinalized camera MP4/MOV detection (battery pull / drone crash where mdat
 // has atomSize == 0 or 64-bit largesize == 0 and no moov box was written).

@@ -2514,3 +2514,365 @@ TEST(VideoReconstructorAcr2, CanonCrmAv1ObuAndMoovWalkerAudioWrapAround) {
         EXPECT_EQ(wrap.wrappedCount, 2u);
     }
 }
+
+TEST(VideoReconstructorAdvanced, HevcBFrameCtsAndStreamingMoovHarvest) {
+    // 1) Build real HEVC VPS/SPS/PPS (log2_max_pic_order_cnt_lsb_minus4 == 0 -> 4-bit POC LSB)
+    //    and B-frame reordered GOP: IDR(0), TRAIL_R P(4), TRAIL_N B(2), TRAIL_N B(1).
+    const auto sps = buildHevcSps(1920, 1080, false);
+    HevcSpsInfo spsInfo;
+    ASSERT_TRUE(parseHevcSpsInfo(sps.data(), sps.size(), spsInfo));
+    const int pocBits = static_cast<int>(spsInfo.log2MaxPicOrderCntLsbMinus4 + 4u);
+
+    auto buildHevcPpsSimple = []() -> std::vector<uint8_t> {
+        // NAL type 34 (PPS): header 0x44 0x01; RBSP: pps_id=0 (1), sps_id=0 (1),
+        // dep_slice=0, output_flag_present=0, num_extra_bits=000 -> 1100000_1 = 0xC1
+        return {0x44, 0x01, 0xC1, 0x80};
+    };
+    auto buildHevcSlice = [pocBits](uint8_t nalType, uint32_t sliceType, uint32_t pocLsb) -> std::vector<uint8_t> {
+        std::vector<uint8_t> nal;
+        nal.push_back(static_cast<uint8_t>((nalType & 0x3F) << 1));
+        nal.push_back(0x01); // nuh_temporal_id_plus1 = 1
+        // Bit-pack slice_segment_header per ITU-T H.265 §7.3.6.1
+        std::vector<uint8_t> bits;
+        auto pushBit = [&](bool b) { bits.push_back(b ? 1 : 0); };
+        auto pushBits = [&](uint32_t v, int n) {
+            for (int i = n - 1; i >= 0; --i) pushBit(((v >> i) & 1u) != 0);
+        };
+        auto pushUe = [&](uint32_t v) {
+            const uint32_t code = v + 1u;
+            int len = 0;
+            for (uint32_t t = code; t > 1; t >>= 1) ++len;
+            for (int i = 0; i < len; ++i) pushBit(false);
+            pushBits(code, len + 1);
+        };
+        pushBit(true); // first_slice_segment_in_pic_flag = 1
+        if (nalType >= 16 && nalType <= 23) pushBit(false); // no_output_of_prior_pics_flag
+        pushUe(0); // slice_pic_parameter_set_id = 0
+        pushUe(sliceType); // 0=B, 1=P, 2=I
+        if (nalType != 19 && nalType != 20) {
+            pushBits(pocLsb, pocBits);
+        }
+        pushBit(true); // trailing stop bit
+        while (bits.size() % 8 != 0) pushBit(false);
+        for (size_t i = 0; i < bits.size(); i += 8) {
+            uint8_t byte = 0;
+            for (int b = 0; b < 8; ++b) byte = static_cast<uint8_t>((byte << 1) | bits[i + b]);
+            nal.push_back(byte);
+        }
+        nal.insert(nal.end(), 16, 0x55);
+        return nal;
+    };
+
+    const std::vector<uint8_t> vps = {0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60};
+    const auto pps = buildHevcPpsSimple();
+
+    std::vector<uint8_t> payload;
+    appendLengthPrefixedNal(payload, vps);
+    appendLengthPrefixedNal(payload, sps);
+    appendLengthPrefixedNal(payload, pps);
+    appendLengthPrefixedNal(payload, buildHevcSlice(19, 2, 0)); // IDR_W_RADL, POC=0
+    appendLengthPrefixedNal(payload, buildHevcSlice(1, 1, 4));  // TRAIL_R P, POC=4
+    appendLengthPrefixedNal(payload, buildHevcSlice(0, 0, 2));  // TRAIL_N B, POC=2
+    appendLengthPrefixedNal(payload, buildHevcSlice(0, 0, 1));  // TRAIL_N B, POC=1
+
+    CodecProfile prof;
+    prof.codec = CodecProfile::Hevc;
+    prof.width = 1920;
+    prof.height = 1080;
+    prof.timescale = 90000;
+    prof.frameDuration = 3000;
+    appendLengthPrefixedNal(prof.spsPps, vps);
+    appendLengthPrefixedNal(prof.spsPps, sps);
+    appendLengthPrefixedNal(prof.spsPps, pps);
+
+    auto walk = walkHevcStream(payload.data(), payload.size(), true, &prof, false);
+    ASSERT_EQ(walk.frames.size(), 4u);
+    ASSERT_TRUE(populateHevcCtsOffsets(payload.data(), payload.size(), prof, walk.frames));
+    // Decode order POC [0, 4, 2, 1] -> display ranks [0, 3, 2, 1] -> deltas [0, +2, 0, -2] * 3000
+    EXPECT_EQ(walk.frames[0].ctsOffset, 0);
+    EXPECT_EQ(walk.frames[1].ctsOffset, 6000);
+    EXPECT_EQ(walk.frames[2].ctsOffset, 0);
+    EXPECT_EQ(walk.frames[3].ctsOffset, -6000);
+
+    VideoReconstructor vr;
+    const auto movie = vr.assembleMovie(prof, walk.frames, payload);
+    ASSERT_FALSE(movie.empty());
+    // Must contain a ctts box with version 1 (signed offsets).
+    bool sawCtts = false;
+    for (size_t i = 0; i + 8 < movie.size(); ++i) {
+        if (std::memcmp(movie.data() + i, "ctts", 4) == 0 && movie[i + 4] == 1) {
+            sawCtts = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(sawCtts);
+
+    // 2) Streaming harvestReferenceProfileStreaming on a virtual 6 GiB MP4 with trailing moov!
+    uint64_t mdatOff = 0, mdatLen = 0;
+    ASSERT_TRUE(locateMdatPayload(movie.data(), movie.size(), mdatOff, mdatLen));
+    size_t moovAt = 0;
+    for (size_t i = 4; i + 4 <= movie.size(); ++i) {
+        if (std::memcmp(movie.data() + i, "moov", 4) == 0) { moovAt = i - 4; break; }
+    }
+    ASSERT_GT(moovAt, 0u);
+    const std::vector<uint8_t> moovAtom(movie.begin() + static_cast<ptrdiff_t>(moovAt), movie.end());
+    const std::vector<uint8_t> ftypAtom(movie.begin(), movie.begin() + 32);
+    const uint64_t kVirtualMdatBytes = 6ull << 30; // 6 GiB (> 4 GiB 32-bit boundary)
+    const uint64_t moovStartVirt = ftypAtom.size() + 16ull + kVirtualMdatBytes;
+    const uint64_t totalVirtSize = moovStartVirt + moovAtom.size();
+
+    auto virtRefRead = [&](uint64_t off, uint8_t* dst, size_t want) -> size_t {
+        std::memset(dst, 0, want);
+        if (off < ftypAtom.size()) {
+            const size_t n = std::min<size_t>(want, ftypAtom.size() - static_cast<size_t>(off));
+            std::memcpy(dst, ftypAtom.data() + off, n);
+            return n;
+        }
+        if (off == ftypAtom.size() && want >= 16) {
+            // 64-bit mdat header: size=1, "mdat", largesize = 16 + 6 GiB
+            dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 1;
+            std::memcpy(dst + 4, "mdat", 4);
+            const uint64_t bigSz = 16ull + kVirtualMdatBytes;
+            for (int i = 0; i < 8; ++i) dst[8 + i] = static_cast<uint8_t>((bigSz >> (8 * (7 - i))) & 0xFFu);
+            return want;
+        }
+        if (off >= moovStartVirt && off < totalVirtSize) {
+            const size_t rel = static_cast<size_t>(off - moovStartVirt);
+            const size_t n = std::min<size_t>(want, moovAtom.size() - rel);
+            std::memcpy(dst, moovAtom.data() + rel, n);
+            return n;
+        }
+        return want;
+    };
+
+    CodecProfile streamed;
+    ASSERT_TRUE(harvestReferenceProfileStreaming(totalVirtSize, virtRefRead, streamed));
+    EXPECT_EQ(streamed.codec, CodecProfile::Hevc);
+    EXPECT_EQ(streamed.width, 1920u);
+    EXPECT_EQ(streamed.height, 1080u);
+}
+
+TEST(VideoReconstructorAdvanced, Av1Fmp4AnnexBAndMpegTsStreamingRepair) {
+    auto writeBe32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(uint8_t((x >> 24) & 0xFF)); v.push_back(uint8_t((x >> 16) & 0xFF));
+        v.push_back(uint8_t((x >> 8) & 0xFF));  v.push_back(uint8_t(x & 0xFF));
+    };
+
+    // 1) AV1 Sequence Header OBU + Keyframe + Inter-frame inside unfinalized MP4 -> av01 MP4.
+    {
+        // Reduced still-picture-header sequence OBU (seq_profile=0, still=0, reduced=1,
+        // level=8 (01000), wBits-1=11 (1011 -> 12b), hBits-1=11 (1011 -> 12b),
+        // width-1=1279 (010011111111), height-1=719 (001011001111)):
+        // Bit stream: 000 0 1 01000 1011 1011 010011111111 001011001111 000000 (48 bits = 6 bytes)
+        // Byte0: 00001010 = 0x0A
+        // Byte1: 00101110 = 0x2E
+        // Byte2: 11010011 = 0xD3
+        // Byte3: 11111100 = 0xFC
+        // Byte4: 10110011 = 0xB3
+        // Byte5: 11000000 = 0xC0
+        std::vector<uint8_t> av1Mdat = {
+            0x12, 0x00,                                           // TD OBU
+            0x0A, 0x06, 0x0A, 0x2E, 0xD3, 0xFC, 0xB3, 0xC0,       // SEQ HDR OBU (1280x720)
+            0x32, 0x08, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, // KEY_FRAME OBU
+            0x12, 0x00,                                           // TD OBU
+            0x32, 0x08, 0x20, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE  // INTER_FRAME OBU
+        };
+        std::vector<uint8_t> av1File;
+        writeBe32(av1File, 20); av1File.insert(av1File.end(), {'f','t','y','p','i','s','o','m',0,0,0,0,'a','v','0','1'});
+        writeBe32(av1File, 0);  av1File.insert(av1File.end(), {'m','d','a','t'});
+        av1File.insert(av1File.end(), av1Mdat.begin(), av1Mdat.end());
+
+        std::vector<uint8_t> outMovie;
+        VideoRepairStats stats;
+        ASSERT_TRUE(repairVideoStream(
+            av1File.size(),
+            [&](uint64_t off, uint8_t* dst, size_t want) -> size_t {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(want, av1File.size() - off));
+                std::memcpy(dst, av1File.data() + off, n);
+                return n;
+            },
+            nullptr,
+            [&](const uint8_t* p, size_t n) -> bool { outMovie.insert(outMovie.end(), p, p + n); return true; },
+            &stats));
+        EXPECT_EQ(stats.codec, CodecProfile::Av1);
+        EXPECT_EQ(stats.width, 1280u);
+        EXPECT_EQ(stats.height, 720u);
+        EXPECT_EQ(stats.videoFrames, 2u);
+        EXPECT_EQ(stats.keyframes, 1u);
+        CodecProfile rt;
+        ASSERT_TRUE(harvestReferenceProfile(outMovie.data(), outMovie.size(), rt));
+        EXPECT_EQ(rt.codec, CodecProfile::Av1);
+        EXPECT_EQ(rt.width, 1280u);
+        EXPECT_EQ(rt.height, 720u);
+    }
+
+    // 2) Fragmented MP4 (ftyp + moov + [moof][mdat] + truncated [moof][mdat]) -> consolidated standard MP4.
+    {
+        const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+        std::vector<uint8_t> initPayload;
+        appendLengthPrefixedNal(initPayload, sps);
+        appendNalt(initPayload, 0x68, 4, 0x43);
+        appendLengthPrefixedNal(initPayload, buildRealAvcSliceNal(true, 3, 0, 2, 0, 0, 20));
+        CodecProfile initProf;
+        initProf.codec = CodecProfile::Avc;
+        initProf.width = 1920; initProf.height = 1080;
+        appendLengthPrefixedNal(initProf.spsPps, sps);
+        appendNalt(initProf.spsPps, 0x68, 4, 0x43);
+        VideoReconstructor vr;
+        const auto refMovie = vr.assembleMovie(initProf, walkAvcStream(initPayload.data(), initPayload.size(), true).frames, initPayload);
+        size_t moovAt = 0;
+        for (size_t i = 4; i + 4 <= refMovie.size(); ++i) {
+            if (std::memcmp(refMovie.data() + i, "moov", 4) == 0) { moovAt = i - 4; break; }
+        }
+        ASSERT_GT(moovAt, 0u);
+
+        std::vector<uint8_t> frag1, frag2;
+        appendLengthPrefixedNal(frag1, buildRealAvcSliceNal(true, 3, 0, 2, 0, 0, 24));
+        appendLengthPrefixedNal(frag1, buildRealAvcSliceNal(false, 2, 0, 0, 1, 2, 24));
+        appendLengthPrefixedNal(frag2, buildRealAvcSliceNal(false, 2, 0, 0, 2, 4, 24));
+
+        std::vector<uint8_t> fmp4;
+        writeBe32(fmp4, 20); fmp4.insert(fmp4.end(), {'f','t','y','p','i','s','o','5',0,0,0,0,'m','p','4','2'});
+        fmp4.insert(fmp4.end(), refMovie.begin() + static_cast<ptrdiff_t>(moovAt), refMovie.end());
+        writeBe32(fmp4, 16); fmp4.insert(fmp4.end(), {'m','o','o','f', 0,0,0,8,'m','f','h','d'});
+        writeBe32(fmp4, static_cast<uint32_t>(8 + frag1.size())); fmp4.insert(fmp4.end(), {'m','d','a','t'});
+        fmp4.insert(fmp4.end(), frag1.begin(), frag1.end());
+        writeBe32(fmp4, 16); fmp4.insert(fmp4.end(), {'m','o','o','f', 0,0,0,8,'m','f','h','d'});
+        writeBe32(fmp4, 999999); fmp4.insert(fmp4.end(), {'m','d','a','t'}); // truncated final fragment mdat!
+        fmp4.insert(fmp4.end(), frag2.begin(), frag2.end());
+
+        std::vector<uint8_t> outMovie;
+        VideoRepairStats stats;
+        ASSERT_TRUE(repairVideoStream(
+            fmp4.size(),
+            [&](uint64_t off, uint8_t* dst, size_t want) -> size_t {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(want, fmp4.size() - off));
+                std::memcpy(dst, fmp4.data() + off, n);
+                return n;
+            },
+            nullptr,
+            [&](const uint8_t* p, size_t n) -> bool { outMovie.insert(outMovie.end(), p, p + n); return true; },
+            &stats));
+        EXPECT_TRUE(stats.fragmentedMp4);
+        EXPECT_EQ(stats.videoFrames, 3u);
+        EXPECT_EQ(stats.keyframes, 1u);
+    }
+
+    // 3) Raw Annex-B H.264 stream (00 00 00 01 start codes) -> standard MP4.
+    {
+        const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+        const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+        const auto idr = buildRealAvcSliceNal(true, 3, 0, 2, 0, 0, 24);
+        const auto pfrm = buildRealAvcSliceNal(false, 2, 0, 0, 1, 2, 24);
+        std::vector<uint8_t> annexB;
+        auto pushSc = [&](const std::vector<uint8_t>& n) {
+            annexB.insert(annexB.end(), {0x00, 0x00, 0x00, 0x01});
+            annexB.insert(annexB.end(), n.begin(), n.end());
+        };
+        pushSc(sps); pushSc(pps); pushSc(idr); pushSc(pfrm);
+
+        std::vector<uint8_t> outMovie;
+        VideoRepairStats stats;
+        ASSERT_TRUE(repairVideoStream(
+            annexB.size(),
+            [&](uint64_t off, uint8_t* dst, size_t want) -> size_t {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(want, annexB.size() - off));
+                std::memcpy(dst, annexB.data() + off, n);
+                return n;
+            },
+            nullptr,
+            [&](const uint8_t* p, size_t n) -> bool { outMovie.insert(outMovie.end(), p, p + n); return true; },
+            &stats));
+        EXPECT_TRUE(stats.annexBStream);
+        EXPECT_EQ(stats.videoFrames, 2u);
+        EXPECT_EQ(stats.width, 1920u);
+        EXPECT_EQ(stats.height, 1080u);
+    }
+
+    // 4) MPEG-TS (188-byte packets with H.264 video PES + ADTS AAC audio PES) -> dual-track MP4.
+    {
+        const auto sps = buildRealHighProfile1080pAvcSps(false, false);
+        const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+        const auto idr = buildRealAvcSliceNal(true, 3, 0, 2, 0, 0, 24);
+        const auto pfrm = buildRealAvcSliceNal(false, 2, 0, 0, 1, 2, 24);
+        std::vector<uint8_t> vidPes = {0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00};
+        auto pushSc = [&](const std::vector<uint8_t>& n) {
+            vidPes.insert(vidPes.end(), {0x00, 0x00, 0x00, 0x01});
+            vidPes.insert(vidPes.end(), n.begin(), n.end());
+        };
+        pushSc(sps); pushSc(pps); pushSc(idr); pushSc(pfrm);
+
+        // ADTS AAC frame (48kHz stereo, 20 bytes total: 7B header + 13B payload)
+        std::vector<uint8_t> audPes = {0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00};
+        for (int k = 0; k < 2; ++k) {
+            // sync=FFF, id=0, layer=00, no-crc=1 -> FF F1
+            // profile=01(LC), srIdx=3(48kHz=0011), priv=0, chCfg=2(010) -> 01001100 = 0x4C, next byte 0x80
+            // frame_length = 20 (0x014) -> bits: len[12..11]=00, len[10..3]=00000010 (0x02), len[2..0]=100 (0x80)
+            audPes.insert(audPes.end(), {0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x9F, 0xFC});
+            audPes.insert(audPes.end(), 13, uint8_t(0x70 + k));
+        }
+
+        std::vector<uint8_t> ts;
+        auto emitTsPackets = [&](uint16_t pid, const std::vector<uint8_t>& pes) {
+            size_t off = 0;
+            bool first = true;
+            uint8_t cc = 0;
+            while (off < pes.size()) {
+                std::vector<uint8_t> pkt(188, 0xFF);
+                pkt[0] = 0x47;
+                pkt[1] = static_cast<uint8_t>((first ? 0x40 : 0x00) | ((pid >> 8) & 0x1F));
+                pkt[2] = static_cast<uint8_t>(pid & 0xFF);
+                const size_t rem = pes.size() - off;
+                if (rem >= 184) {
+                    pkt[3] = static_cast<uint8_t>(0x10 | (cc++ & 0x0F));
+                    std::memcpy(pkt.data() + 4, pes.data() + off, 184);
+                    off += 184;
+                } else {
+                    const size_t pad = 184 - rem;
+                    if (pad == 1) {
+                        pkt[3] = static_cast<uint8_t>(0x30 | (cc++ & 0x0F));
+                        pkt[4] = 0;
+                        std::memcpy(pkt.data() + 5, pes.data() + off, rem);
+                    } else {
+                        pkt[3] = static_cast<uint8_t>(0x30 | (cc++ & 0x0F));
+                        pkt[4] = static_cast<uint8_t>(pad - 1);
+                        pkt[5] = 0x00;
+                        std::memcpy(pkt.data() + 4 + pad, pes.data() + off, rem);
+                    }
+                    off += rem;
+                }
+                ts.insert(ts.end(), pkt.begin(), pkt.end());
+                first = false;
+            }
+        };
+        // Emit >= 4 TS packets so stride detection finds 4 consecutive 0x47 sync bytes.
+        emitTsPackets(0x0100, vidPes);
+        emitTsPackets(0x0101, audPes);
+        // Add 2 null padding packets (PID 0x1FFF) to ensure >= 4 packets total.
+        for (int p = 0; p < 2; ++p) {
+            std::vector<uint8_t> nul(188, 0xFF);
+            nul[0] = 0x47; nul[1] = 0x1F; nul[2] = 0xFF; nul[3] = 0x10;
+            ts.insert(ts.end(), nul.begin(), nul.end());
+        }
+
+        std::vector<uint8_t> outMovie;
+        VideoRepairStats stats;
+        ASSERT_TRUE(repairVideoStream(
+            ts.size(),
+            [&](uint64_t off, uint8_t* dst, size_t want) -> size_t {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(want, ts.size() - off));
+                std::memcpy(dst, ts.data() + off, n);
+                return n;
+            },
+            nullptr,
+            [&](const uint8_t* p, size_t n) -> bool { outMovie.insert(outMovie.end(), p, p + n); return true; },
+            &stats));
+        EXPECT_TRUE(stats.mpegTsStream);
+        EXPECT_EQ(stats.videoFrames, 2u);
+        EXPECT_TRUE(stats.hasAudio);
+        EXPECT_EQ(stats.audioSamples, 2u);
+        VideoReconstructor vr;
+        EXPECT_FALSE(vr.extractFrameBytes(outMovie, 0).empty());
+        EXPECT_FALSE(vr.extractAudioBytes(outMovie, 0).empty());
+    }
+}
