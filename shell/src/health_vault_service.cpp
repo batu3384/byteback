@@ -187,7 +187,9 @@ QString HealthVaultService::normalizeCliFolderArgument(const QString& rawArg)
     s = s.trimmed();
     if (s.isEmpty()) return s;
 
-    while (s.size() > 1 && (s.endsWith(QLatin1Char('\\')) || s.endsWith(QLatin1Char('/')))) {
+    // Normalize backslashes on all platforms so Windows Explorer arguments clean consistently.
+    s.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (s.size() > 1 && s.endsWith(QLatin1Char('/'))) {
         if (s.size() == 3 && s[1] == QLatin1Char(':')) break;
         s.chop(1);
     }

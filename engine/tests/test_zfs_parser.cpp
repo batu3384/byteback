@@ -1960,7 +1960,9 @@ TEST(ZfsParser, EmbeddedBlkptrMicroZapDirAndLz4FileRecovery) {
 
         // psize = 120 (> 112 BPE_PAYLOAD_SIZE) must reject
         uint8_t oversizeRaw[128]{};
-        encodeEmbeddedBlkptr(oversizeRaw, fileLz4.data(), 112, 200, zfs::kCompOff, 19, 0);
+        uint8_t dummy112[112]{};
+        std::memcpy(dummy112, fileLz4.data(), std::min<size_t>(fileLz4.size(), sizeof(dummy112)));
+        encodeEmbeddedBlkptr(oversizeRaw, dummy112, 112, 200, zfs::kCompOff, 19, 0);
         uint64_t prop = 0;
         for (int i = 0; i < 8; ++i) prop |= static_cast<uint64_t>(oversizeRaw[48 + i]) << (i * 8);
         prop = (prop & ~(0x7FULL << 25)) | (119ULL << 25); // psize = 120 > 112

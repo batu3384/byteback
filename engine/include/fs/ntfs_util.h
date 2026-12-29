@@ -90,14 +90,20 @@ inline std::string utf16leToUtf8(const uint16_t* units, size_t count) {
         }
     };
 
+    const auto* rawBytes = reinterpret_cast<const uint8_t*>(units);
+    auto readUnit = [rawBytes](size_t idx) -> uint16_t {
+        uint16_t v = 0;
+        std::memcpy(&v, rawBytes + idx * 2, sizeof(v));
+        return v;
+    };
     for (size_t i = 0; i < count; ++i) {
-        uint16_t u = units[i];
+        uint16_t u = readUnit(i);
         if (u == 0) break; // NT name strings are NUL-terminated
 
         // High surrogate -> expect a low surrogate next.
         if (u >= 0xD800 && u <= 0xDBFF) {
             if (i + 1 < count) {
-                uint16_t lo = units[i + 1];
+                uint16_t lo = readUnit(i + 1);
                 if (lo >= 0xDC00 && lo <= 0xDFFF) {
                     uint32_t cp = 0x10000 +
                                   ((static_cast<uint32_t>(u) - 0xD800) << 10) +
@@ -149,18 +155,21 @@ inline bool applyUsaFixup(uint8_t* record, size_t recordSize, size_t sectorSize,
 
     if (static_cast<size_t>(usaOffset) + sizeof(uint16_t) * usaCount > recordSize) return false;
 
-    const uint16_t* usa = reinterpret_cast<const uint16_t*>(record + usaOffset);
-    uint16_t seq = usa[0];
+    uint16_t seq = 0;
+    std::memcpy(&seq, record + usaOffset, sizeof(seq));
 
     for (uint16_t i = 1; i < usaCount; ++i) {
         size_t sectorEnd = static_cast<size_t>(i) * kUsaStride - sizeof(uint16_t);
         if (sectorEnd + sizeof(uint16_t) > recordSize) return false;
 
-        uint16_t* tail = reinterpret_cast<uint16_t*>(record + sectorEnd);
-        if (*tail != seq) {
+        uint16_t tail = 0;
+        std::memcpy(&tail, record + sectorEnd, sizeof(tail));
+        if (tail != seq) {
             return false;
         }
-        *tail = usa[i];
+        uint16_t saved = 0;
+        std::memcpy(&saved, record + usaOffset + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(saved));
+        std::memcpy(record + sectorEnd, &saved, sizeof(saved));
     }
     return true;
 }

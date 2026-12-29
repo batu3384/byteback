@@ -110,9 +110,10 @@ TEST(MobileNetworkSources, IosBackupDiscoveryScanAndByteExactRecovery) {
     EXPECT_EQ(found[0].fileCount, 1u);
 
     // 2. End-to-end scan through bb_scan_create("iosbackup:<dir>").
+    const std::string dbPathStr = dbPath.u8string();
     bb_scan_options opts{};
     opts.source_id = found[0].id.c_str();
-    opts.db_path = dbPath.u8string().c_str();
+    opts.db_path = dbPathStr.c_str();
     bb_scan_session* s = bb_scan_create(&opts);
     ASSERT_NE(s, nullptr) << bb_last_error();
 
@@ -198,9 +199,10 @@ TEST(MobileNetworkSources, AndroidLogicalFolderScanAndNetworkUriNormalize) {
     writeFileBytes(androidDir / "DCIM" / "Camera" / "note.txt", note);
 
     const std::string srcId = "android:" + androidDir.u8string();
+    const std::string dbPathStr = dbPath.u8string();
     bb_scan_options opts{};
     opts.source_id = srcId.c_str();
-    opts.db_path = dbPath.u8string().c_str();
+    opts.db_path = dbPathStr.c_str();
     bb_scan_session* s = bb_scan_create(&opts);
     ASSERT_NE(s, nullptr) << bb_last_error();
 
@@ -425,10 +427,12 @@ TEST(MobileNetworkSources, EncryptedIosBackupKeybagUnlockAndByteExactRecovery) {
     const std::string srcId = "iosbackup:" + backupDir.u8string();
     EXPECT_EQ(bb_detect_encryption(srcId.c_str()), BB_ENCRYPTION_IOS_BACKUP);
 
+    const std::string dbPathStr = dbPath.u8string();
+
     // Wrong password MUST fail cleanly
     bb_scan_options badOpts{};
     badOpts.source_id = srcId.c_str();
-    badOpts.db_path = dbPath.u8string().c_str();
+    badOpts.db_path = dbPathStr.c_str();
     badOpts.unlock_kind = BB_UNLOCK_IOS_BACKUP;
     badOpts.unlock_secret = "wrong-password";
     EXPECT_EQ(bb_scan_create(&badOpts), nullptr);
@@ -436,7 +440,7 @@ TEST(MobileNetworkSources, EncryptedIosBackupKeybagUnlockAndByteExactRecovery) {
     // Correct password scans & recovers byte-exact decrypted JPEG!
     bb_scan_options okOpts{};
     okOpts.source_id = srcId.c_str();
-    okOpts.db_path = dbPath.u8string().c_str();
+    okOpts.db_path = dbPathStr.c_str();
     okOpts.unlock_kind = BB_UNLOCK_IOS_BACKUP;
     okOpts.unlock_secret = pwd.c_str();
     bb_scan_session* s = bb_scan_create(&okOpts);
@@ -872,9 +876,10 @@ TEST(MobileNetworkSources, AndroidAbChecksumVerificationAndZeroTempLeakVirtualVo
 
     // 4. Valid AOSP v2..v5 UTF-8 checksum scans and recovers byte-exact end-to-end with ZERO %TEMP% leaks.
     const std::string srcId = "androidab:" + validAospUtf8Ab.u8string() + "|pass=" + password;
+    const std::string dbPathStr = dbPath.u8string();
     bb_scan_options opts{};
     opts.source_id = srcId.c_str();
-    opts.db_path = dbPath.u8string().c_str();
+    opts.db_path = dbPathStr.c_str();
     bb_scan_session* s = bb_scan_create(&opts);
     ASSERT_NE(s, nullptr) << bb_last_error();
     EXPECT_EQ(listTempAbEntries(), tempBefore);

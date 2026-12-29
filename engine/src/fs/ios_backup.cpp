@@ -418,15 +418,16 @@ std::vector<uint8_t> decodeBase64(const std::string& in) {
         return -1;
     };
     std::vector<uint8_t> out;
-    int buf = 0, bits = -8;
+    uint32_t buf = 0;
+    int bits = -8;
     for (char c : in) {
         if (c == '=') break;
         const int v = val(c);
         if (v < 0) continue;
-        buf = (buf << 6) | v;
+        buf = (buf << 6) | static_cast<uint32_t>(v);
         bits += 6;
         if (bits >= 0) {
-            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFu));
             bits -= 8;
         }
     }
