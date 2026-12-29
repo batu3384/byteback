@@ -22,6 +22,7 @@ Item {
     property int partialRefreshTick: 0
     property int driveSyncTick: 0
     property bool manualCloneTarget: false
+    property int activeTab: 0 // 0 = Create & verify image, 1 = Clone & partition repair
 
     readonly property var detectedDrives: {
         var _tick = page.driveSyncTick
@@ -363,6 +364,21 @@ Item {
             textFormat: Text.PlainText
             text: qsTr("The source is read-only. Choose a folder on a different drive: an image written onto the source disk is refused.")
         }
+
+        Item { width: 1; height: 6 }
+
+        AppSegmented {
+            width: parent.width
+            tokens: page.tokens
+            variant: "underline"
+            enabled: !page.tools.imageRunning
+            currentValue: page.activeTab
+            items: [
+                { value: 0, icon: "disc",   label: qsTr("Create & verify image") },
+                { value: 1, icon: "wrench", label: qsTr("Clone & partition repair") }
+            ]
+            onActivated: function(v) { page.activeTab = v }
+        }
     }
 
     Flickable {
@@ -487,8 +503,9 @@ Item {
             }
 
             Rectangle {
+                visible: page.activeTab === 0
                 width: parent.width
-                height: destCol.implicitHeight + 32
+                height: visible ? destCol.implicitHeight + 32 : 0
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
@@ -924,8 +941,9 @@ Item {
 
             // Direct Disk-to-Disk Clone & Partition Repair Preview Card
             Rectangle {
+                visible: page.activeTab === 1
                 width: form.width
-                height: cloneCol.implicitHeight + 32
+                height: visible ? cloneCol.implicitHeight + 32 : 0
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
@@ -1021,7 +1039,7 @@ Item {
                         AppButton {
                             tokens: page.tokens
                             variant: "danger"
-                            iconName: "sparkles"
+                            iconName: "wrench"
                             text: qsTr("Apply repair (with undo backup)")
                             enabled: !page.tools.partRepairLoading && page.tools.partRepairJson.length > 0 && page.effectiveSource.length > 0
                             onClicked: undoBackupDialog.open()

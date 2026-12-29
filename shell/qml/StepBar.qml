@@ -1,7 +1,7 @@
 import QtQuick
 import "Theme.js" as Theme
 
-// Restrained macOS/Linear-style inline breadcrumb stepper (no bulky checkout circles).
+// Restrained macOS/Linear-style inline breadcrumb stepper.
 Item {
     id: bar
     property int currentStep: 0
@@ -14,9 +14,11 @@ Item {
         qsTr("Recover")
     ]
 
+    implicitWidth: stepRow.implicitWidth
     implicitHeight: 24
 
     Row {
+        id: stepRow
         anchors.verticalCenter: parent.verticalCenter
         spacing: 6
 

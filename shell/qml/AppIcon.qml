@@ -7,7 +7,7 @@ Item {
     property string name: "file"
     property color color: "#93A4BC"
     property int size: 18
-    property real strokeWidth: 1.8
+    property real strokeWidth: 1.75
 
     implicitWidth: size
     implicitHeight: size
@@ -32,6 +32,8 @@ Item {
             return "<polygon points='12 3 3 8 12 13 21 8 12 3'/><polyline points='3 13 12 18 21 13'/><polyline points='3 17.5 12 22 21 17.5'/>"
         case "code":
             return "<polyline points='16 18 22 12 16 6'/><polyline points='8 6 2 12 8 18'/><line x1='14' y1='4' x2='10' y2='20'/>"
+        case "terminal":
+            return "<polyline points='4 17 10 11 4 5'/><line x1='12' y1='19' x2='20' y2='19'/>"
         case "activity":
             return "<polyline points='3 12 7 12 10 5 14 19 17 12 21 12'/>"
         case "table":
@@ -40,16 +42,28 @@ Item {
             return "<rect x='9' y='9' width='11' height='11' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>"
         case "search":
             return "<circle cx='11' cy='11' r='7'/><line x1='20' y1='20' x2='16.2' y2='16.2'/>"
+        case "zoomIn":
+            return "<circle cx='11' cy='11' r='7'/><line x1='20' y1='20' x2='16.2' y2='16.2'/><line x1='11' y1='8' x2='11' y2='14'/><line x1='8' y1='11' x2='14' y2='11'/>"
         case "zap":
             return "<polygon points='13 2 4 14 12 14 11 22 20 10 12 10 13 2'/>"
+        case "radar":
+            return "<circle cx='12' cy='12' r='9'/><circle cx='12' cy='12' r='5'/><circle cx='12' cy='12' r='1.3' fill='currentColor'/><line x1='12' y1='12' x2='18.2' y2='5.8'/>"
+        case "wrench":
+            return "<path d='M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'/>"
+        case "database":
+            return "<ellipse cx='12' cy='5.5' rx='8' ry='3'/><path d='M4 5.5v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V5.5'/><path d='M4 12v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V12'/>"
         case "sparkles":
-            return "<path d='M12 3l1.8 4.8L18.5 9.5l-4.7 1.7L12 16l-1.8-4.8-4.7-1.7 4.7-1.7L12 3z'/><path d='M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z'/>"
+            return "<circle cx='12' cy='12' r='9'/><circle cx='12' cy='12' r='5'/><line x1='12' y1='12' x2='18.2' y2='5.8'/>"
         case "filter":
             return "<polygon points='3 5 21 5 14 13 14 19 10 21 10 13 3 5'/>"
         case "sliders":
             return "<line x1='4' y1='6' x2='20' y2='6'/><circle cx='9' cy='6' r='2'/><line x1='4' y1='12' x2='20' y2='12'/><circle cx='15' cy='12' r='2'/><line x1='4' y1='18' x2='20' y2='18'/><circle cx='11' cy='18' r='2'/>"
         case "folder":
             return "<path d='M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z'/>"
+        case "panelLeft":
+            return "<rect x='3' y='4' width='18' height='16' rx='2'/><line x1='9' y1='4' x2='9' y2='20'/>"
+        case "panelRight":
+            return "<rect x='3' y='4' width='18' height='16' rx='2'/><line x1='15' y1='4' x2='15' y2='20'/>"
         case "grid":
             return "<rect x='3' y='3' width='7' height='7' rx='1.5'/><rect x='14' y='3' width='7' height='7' rx='1.5'/><rect x='3' y='14' width='7' height='7' rx='1.5'/><rect x='14' y='14' width='7' height='7' rx='1.5'/>"
         case "list":
@@ -64,10 +78,14 @@ Item {
             return "<polyline points='9 18 15 12 9 6'/>"
         case "chevronDown":
             return "<polyline points='6 9 12 15 18 9'/>"
+        case "chevronUp":
+            return "<polyline points='18 15 12 9 6 15'/>"
         case "arrowRight":
             return "<line x1='5' y1='12' x2='19' y2='12'/><polyline points='13 6 19 12 13 18'/>"
         case "check":
             return "<polyline points='20 6 9 17 4 12'/>"
+        case "minus":
+            return "<line x1='5' y1='12' x2='19' y2='12'/>"
         case "x":
             return "<line x1='18' y1='6' x2='6' y2='18'/><line x1='6' y1='6' x2='18' y2='18'/>"
         case "alert":
@@ -76,6 +94,8 @@ Item {
             return "<path d='M12 3L4 6.2v5.6c0 4.5 3.1 8.4 8 9.7 4.9-1.3 8-5.2 8-9.7V6.2L12 3z'/>"
         case "lock":
             return "<rect x='4' y='11' width='16' height='10' rx='2'/><path d='M8 11V7a4 4 0 0 1 8 0v4'/>"
+        case "unlock":
+            return "<rect x='4' y='11' width='16' height='10' rx='2'/><path d='M8 11V7a4 4 0 0 1 7.6-1.7'/>"
         case "play":
             return "<polygon points='6 4 20 12 6 20 6 4'/>"
         case "pause":
@@ -126,7 +146,9 @@ Item {
         fillMode: Image.PreserveAspectFit
         smooth: true
         mipmap: true
+        cache: true
         source: {
+            if (!root.visible) return ""
             var col = root.colorHex(root.color)
             var body = root.svgBody(root.name).replace(/currentColor/g, col)
             var svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='" + col + "' stroke-width='" + root.strokeWidth + "' stroke-linecap='round' stroke-linejoin='round'>" + body + "</svg>"

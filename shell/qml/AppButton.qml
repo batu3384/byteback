@@ -3,8 +3,8 @@ import QtQuick.Controls
 import "Theme.js" as Theme
 
 // Tactile desktop button inheriting QtQuick.Controls.Button.
-// Properly computes implicitWidth without anchor fights, supports leading and
-// trailing icons, subtle 1px top specular highlight, and HoverHandler cursor.
+// Stable bounds on press (zero jitter), subtle 1px top specular bevel, optional
+// leading/trailing icons and optional accent status dot.
 Button {
     id: control
     required property var tokens
@@ -13,7 +13,8 @@ Button {
     property string iconName: ""
     property string trailingIcon: ""
     property bool compact: false
-    property int iconSize: compact ? 13 : 15
+    property bool badgeDot: false
+    property int iconSize: compact ? 13 : 14
 
     readonly property bool isPrimary: variant === "primary" || (highlighted && variant !== "pill" && variant !== "danger")
     readonly property bool isPill: variant === "pill"
@@ -25,12 +26,12 @@ Button {
     bottomInset: 0
     leftInset: 0
     rightInset: 0
-    leftPadding: text.length > 0 ? (compact ? 11 : 14) : 8
+    leftPadding: text.length > 0 ? (compact ? 10 : 13) : 7
     rightPadding: leftPadding
     topPadding: 0
     bottomPadding: 0
-    implicitHeight: compact ? 30 : 34
-    implicitWidth: Math.max(compact ? 30 : 34, contentRow.implicitWidth + leftPadding + rightPadding)
+    implicitHeight: compact ? 28 : 32
+    implicitWidth: Math.max(compact ? 28 : 32, contentRow.implicitWidth + leftPadding + rightPadding)
     hoverEnabled: true
     opacity: enabled ? 1.0 : 0.42
 
@@ -79,7 +80,7 @@ Button {
             return control.tokens.border
         }
 
-        // Tactile 1px top specular bevel on non-ghost surfaces
+        // Tactile 1px top specular highlight on elevated secondary controls
         Rectangle {
             visible: !control.isGhost && !control.down && !control.isPrimary
             anchors.left: parent.left
@@ -123,6 +124,15 @@ Button {
                 color: control.fgColor
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
+            }
+
+            Rectangle {
+                visible: control.badgeDot
+                width: 6
+                height: 6
+                radius: 3
+                anchors.verticalCenter: parent.verticalCenter
+                color: control.tokens.accent
             }
 
             AppIcon {

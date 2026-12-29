@@ -17,6 +17,7 @@ Item {
     readonly property var results: page.scan.resultsModel
     readonly property bool scanActive: page.scan.state === ScanController.Scanning || page.scan.state === ScanController.Paused
     property bool contentSearched: false
+    property bool caseDrawerOpen: false
 
     Component.onCompleted: {
         var info = page.scan.loadCaseInfo()
@@ -46,37 +47,57 @@ Item {
         anchors.margins: Theme.space.lg
         spacing: 10
 
-        Row {
+        Item {
             width: parent.width
-            spacing: 10
+            height: 30
 
-            Text {
+            Row {
+                anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                font.pixelSize: 22
-                font.weight: Font.DemiBold
-                font.letterSpacing: -0.3
-                color: page.tokens.text
-                textFormat: Text.PlainText
-                text: qsTr("Results table")
+                spacing: 10
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 21
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: -0.3
+                    color: page.tokens.text
+                    textFormat: Text.PlainText
+                    text: qsTr("Results table")
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: Theme.fontSize.caption
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("%1 shown of %2 · page %3 · %4 selected")
+                          .arg(page.results.filteredCount)
+                          .arg(page.results.totalCount)
+                          .arg(page.results.pageIndex + 1)
+                          .arg(page.results.selectedCount)
+                }
+
+                BusyIndicator {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 18
+                    height: 18
+                    running: page.scan.expertBusy
+                    visible: running
+                }
             }
 
-            StatusBadge {
+            AppButton {
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("%1 shown of %2 • page %3 • %4 selected")
-                      .arg(page.results.filteredCount)
-                      .arg(page.results.totalCount)
-                      .arg(page.results.pageIndex + 1)
-                      .arg(page.results.selectedCount)
-                bgColor: page.tokens.surfaceElevated
-                fgColor: page.tokens.textMuted
-            }
-
-            BusyIndicator {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 20
-                height: 20
-                running: page.scan.expertBusy
-                visible: running
+                tokens: page.tokens
+                compact: true
+                variant: page.caseDrawerOpen ? "pill" : "secondary"
+                checked: page.caseDrawerOpen
+                badgeDot: caseField.text.length > 0 || investigatorField.text.length > 0 || notesField.text.length > 0
+                iconName: "file"
+                text: qsTr("Case metadata")
+                onClicked: page.caseDrawerOpen = !page.caseDrawerOpen
             }
         }
 
@@ -91,12 +112,14 @@ Item {
         }
 
         Flow {
+            visible: page.caseDrawerOpen
             width: parent.width
             spacing: 8
 
             AppField {
                 id: caseField
                 tokens: page.tokens
+                compact: true
                 width: 170
                 placeholderText: qsTr("Case number (optional)")
                 Accessible.name: qsTr("Case number")
@@ -105,6 +128,7 @@ Item {
             AppField {
                 id: investigatorField
                 tokens: page.tokens
+                compact: true
                 width: 190
                 placeholderText: qsTr("Investigator (optional)")
                 Accessible.name: qsTr("Investigator")
@@ -113,6 +137,7 @@ Item {
             AppField {
                 id: notesField
                 tokens: page.tokens
+                compact: true
                 width: Math.max(200, parent.width - caseField.width - investigatorField.width - 16)
                 placeholderText: qsTr("Case notes (optional)")
                 Accessible.name: qsTr("Case notes")
@@ -165,127 +190,160 @@ Item {
     }
 
     Rectangle {
-        id: header
+        id: tableFrame
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: searchRow.bottom
-        anchors.leftMargin: Theme.space.lg
-        anchors.rightMargin: Theme.space.lg
-        anchors.topMargin: 10
-        height: 36
-        radius: Theme.radius.control
-        color: page.tokens.surfaceMuted
-        border.width: 1
-        border.color: page.tokens.borderSubtle
-
-        Row {
-            anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
-
-            Text { width: 44; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Pick") }
-            Text { width: (parent.width - 44) * 0.28; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Name") }
-            Text { width: (parent.width - 44) * 0.36; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Path") }
-            Text { width: (parent.width - 44) * 0.14; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Size") }
-            Text { width: (parent.width - 44) * 0.12; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Confidence") }
-            Text { width: (parent.width - 44) * 0.10; height: parent.height; verticalAlignment: Text.AlignVCenter; font.bold: true; font.pixelSize: Theme.fontSize.micro; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("Type") }
-        }
-    }
-
-    ListView {
-        id: table
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: header.bottom
         anchors.bottom: matchPanel.top
         anchors.leftMargin: Theme.space.lg
         anchors.rightMargin: Theme.space.lg
-        anchors.topMargin: 4
+        anchors.topMargin: 10
         anchors.bottomMargin: 8
+        radius: Theme.radius.card
+        color: page.tokens.surface
+        border.width: 1
+        border.color: page.tokens.border
         clip: true
-        spacing: 2
-        model: page.results
-        ScrollBar.vertical: ScrollBar {}
 
-        delegate: Rectangle {
-            width: table.width
-            height: 38
-            radius: 6
-            color: index % 2 === 0 ? page.tokens.surface : page.tokens.surfaceElevated
+        Rectangle {
+            id: header
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 32
+            color: page.tokens.surfaceSubtle
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: page.tokens.borderSubtle
+            }
 
             Row {
                 anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
 
-                AppCheck {
-                    id: rowPickBox
-                    tokens: page.tokens
-                    width: 44
-                    anchors.verticalCenter: parent.verticalCenter
-                    Accessible.name: qsTr("Select %1").arg(model.name)
-                    onToggled: page.results.toggleSelected(index)
-                    Binding {
-                        target: rowPickBox
-                        property: "checked"
-                        value: model.selected
+                Text { width: 40; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("PICK") }
+                Text { width: (parent.width - 40) * 0.28; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("NAME") }
+                Text { width: (parent.width - 40) * 0.36; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("PATH") }
+                Text { width: (parent.width - 40) * 0.14; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("SIZE") }
+                Text { width: (parent.width - 40) * 0.12; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("CONFIDENCE") }
+                Text { width: (parent.width - 40) * 0.10; height: parent.height; verticalAlignment: Text.AlignVCenter; font.weight: Font.DemiBold; font.pixelSize: 10; font.letterSpacing: 0.5; color: page.tokens.textMuted; textFormat: Text.PlainText; text: qsTr("TYPE") }
+            }
+        }
+
+        ListView {
+            id: table
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: header.bottom
+            anchors.bottom: parent.bottom
+            clip: true
+            spacing: 0
+            model: page.results
+            ScrollBar.vertical: ScrollBar {}
+
+            delegate: Item {
+                width: table.width
+                height: 36
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: tblHover.hovered ? page.tokens.surfaceHover : "transparent"
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+                }
+
+                Rectangle {
+                    visible: index > 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    height: 1
+                    color: page.tokens.borderSubtle
+                }
+
+                HoverHandler { id: tblHover }
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+
+                    AppCheck {
+                        id: rowPickBox
+                        tokens: page.tokens
+                        width: 40
+                        anchors.verticalCenter: parent.verticalCenter
+                        Accessible.name: qsTr("Select %1").arg(model.name)
+                        onToggled: page.results.toggleSelected(index)
+                        Binding {
+                            target: rowPickBox
+                            property: "checked"
+                            value: model.selected
+                        }
                     }
-                }
 
-                Text {
-                    width: (parent.width - 44) * 0.28
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    elide: Text.ElideRight
-                    font.pixelSize: Theme.fontSize.caption
-                    font.weight: Font.Medium
-                    color: page.tokens.text
-                    textFormat: Text.PlainText
-                    text: model.name
-                }
+                    Text {
+                        width: (parent.width - 40) * 0.28
+                        height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        font.pixelSize: Theme.fontSize.caption
+                        font.weight: Font.Medium
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: model.name
+                    }
 
-                Text {
-                    width: (parent.width - 44) * 0.36
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    elide: Text.ElideMiddle
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.textMuted
-                    textFormat: Text.PlainText
-                    text: model.path
-                }
+                    Text {
+                        width: (parent.width - 40) * 0.36
+                        height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideMiddle
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: model.path
+                    }
 
-                Text {
-                    width: (parent.width - 44) * 0.14
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.textSecondary
-                    textFormat: Text.PlainText
-                    text: Format.formatSize(model.sizeBytes)
-                }
+                    Text {
+                        width: (parent.width - 40) * 0.14
+                        height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: Format.formatSize(model.sizeBytes)
+                    }
 
-                Text {
-                    width: (parent.width - 44) * 0.12
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.text
-                    textFormat: Text.PlainText
-                    text: model.confidence + "%"
-                }
+                    Text {
+                        width: (parent.width - 40) * 0.12
+                        height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: model.confidence + "%"
+                    }
 
-                Text {
-                    width: (parent.width - 44) * 0.10
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    elide: Text.ElideRight
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.accent
-                    textFormat: Text.PlainText
-                    text: model.extension && model.extension.length > 0
-                          ? model.extension.toUpperCase()
-                          : (model.category && model.category.length > 0 ? model.category : model.typeTag)
+                    Text {
+                        width: (parent.width - 40) * 0.10
+                        height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        font.pixelSize: Theme.fontSize.micro
+                        font.weight: Font.Medium
+                        color: page.tokens.accent
+                        textFormat: Text.PlainText
+                        text: model.extension && model.extension.length > 0
+                              ? model.extension.toUpperCase()
+                              : (model.category && model.category.length > 0 ? model.category : model.typeTag)
+                    }
                 }
             }
         }

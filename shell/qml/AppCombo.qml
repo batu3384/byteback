@@ -12,9 +12,9 @@ ComboBox {
     bottomInset: 0
     leftInset: 0
     rightInset: 0
-    implicitHeight: compact ? 30 : 34
-    leftPadding: 11
-    rightPadding: 28
+    implicitHeight: compact ? 28 : 32
+    leftPadding: 10
+    rightPadding: 26
     font.pixelSize: compact ? Theme.fontSize.caption : Theme.fontSize.body
 
     HoverHandler {
@@ -33,10 +33,10 @@ ComboBox {
     }
 
     indicator: AppIcon {
-        x: combo.width - width - 9
+        x: combo.width - width - 8
         y: (combo.height - height) / 2
         name: "chevronDown"
-        size: 14
+        size: 13
         color: combo.tokens.textMuted
     }
 
@@ -56,7 +56,7 @@ ComboBox {
         required property var modelData
         required property int index
         width: combo.width - 8
-        height: 32
+        height: 30
         highlighted: combo.highlightedIndex === index
 
         background: Rectangle {

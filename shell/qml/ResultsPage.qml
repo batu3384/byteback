@@ -46,8 +46,8 @@ Item {
                                                page.scan.resultsModel.sizeMax > 0 ||
                                                page.scan.resultsModel.dateFrom > 0 ||
                                                page.scan.resultsModel.dateTo > 0 ||
-                                               page.scan.resultsModel.includeDuplicates
-                                               || page.scan.resultsModel.extensionFilter.length > 0
+                                               page.scan.resultsModel.includeDuplicates ||
+                                               page.scan.resultsModel.extensionFilter.length > 0
 
     function selectRow(idx) {
         page.currentRowIndex = idx
@@ -85,12 +85,6 @@ Item {
         if (tier === 2) return page.tokens.success
         if (tier === 1) return page.tokens.warning
         return page.tokens.danger
-    }
-
-    function chanceBg(tier) {
-        if (tier === 2) return page.tokens.successSurface
-        if (tier === 1) return page.tokens.warningSurface
-        return page.tokens.dangerSurface
     }
 
     function stateLabel(rowStatus, isReconstructed, lang) {
@@ -241,7 +235,7 @@ Item {
         }
     }
 
-    // Compact Top Header + Single Action Toolbar + Collapsible Filter Drawer
+    // Disciplined Top Header + Unified Command Toolbar + Collapsible Filter Drawer
     Column {
         id: heading
         anchors.left: parent.left
@@ -252,45 +246,51 @@ Item {
         anchors.topMargin: 16
         spacing: 10
 
-        // Row 1: StepBar + Summary + Expert Quick Buttons (responsive wrap at narrow widths)
-        Flow {
+        // Row 1: Breadcrumb + Inline Metrics + View & Expert Controls
+        Item {
             width: parent.width
-            spacing: 8
+            implicitHeight: Math.max(leftHeaderFlow.implicitHeight, rightHeaderRow.implicitHeight)
 
-            StepBar {
-                currentStep: 2
-                tokens: page.tokens
-            }
+            Flow {
+                id: leftHeaderFlow
+                anchors.left: parent.left
+                anchors.right: rightHeaderRow.left
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
 
-            Row {
-                spacing: 6
-
-                StatusBadge {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("%1 shown of %2 · %3 selected")
-                          .arg(page.scan.resultsModel.filteredCount)
-                          .arg(page.scan.resultsModel.totalCount)
-                          .arg(page.scan.resultsModel.selectedCount)
-                    bgColor: page.tokens.surfaceElevated
-                    fgColor: page.tokens.textMuted
-                    borderColor: page.tokens.borderSubtle
+                StepBar {
+                    currentStep: 2
+                    tokens: page.tokens
                 }
 
                 Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: page.scan.resultsModel.selectedCount > 0 && page.scan.selectedTotalBytes > 0
+                    height: 24
+                    verticalAlignment: Text.AlignVCenter
                     font.pixelSize: Theme.fontSize.caption
                     color: page.tokens.textMuted
                     textFormat: Text.PlainText
-                    text: Format.formatSize(page.scan.selectedTotalBytes)
+                    text: qsTr("%1 shown of %2 · %3 selected")
+                          .arg(page.scan.resultsModel.filteredCount)
+                          .arg(page.scan.resultsModel.totalCount)
+                          .arg(page.scan.resultsModel.selectedCount) +
+                          (page.scan.resultsModel.selectedCount > 0 && page.scan.selectedTotalBytes > 0
+                           ? (" (" + Format.formatSize(page.scan.selectedTotalBytes) + ")") : "")
                 }
+            }
+
+            Row {
+                id: rightHeaderRow
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
 
                 AppButton {
                     visible: page.isExpertMode
                     tokens: page.tokens
                     compact: true
-                    variant: "secondary"
-                    iconName: "code"
+                    variant: "ghost"
+                    iconName: "terminal"
                     text: qsTr("Expert view")
                     enabled: page.currentRowIndex >= 0 || (page.scan && (page.scan.sourceId || "").length > 0)
                     onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertPage.qml"), {
@@ -318,19 +318,63 @@ Item {
                     text: qsTr("Table view")
                     onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertResultsPage.qml"), {scan: page.scan})
                 }
+
+                Rectangle {
+                    visible: page.isExpertMode
+                    width: 1
+                    height: 16
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: page.tokens.borderSubtle
+                }
+
+                AppButton {
+                    visible: page.hasFolders
+                    tokens: page.tokens
+                    compact: true
+                    variant: page.folderSidebarOpen ? "secondary" : "ghost"
+                    iconName: "panelLeft"
+                    Accessible.name: qsTr("Folders")
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Folders")
+                    onClicked: page.folderSidebarOpen = !page.folderSidebarOpen
+                }
+
+                AppButton {
+                    tokens: page.tokens
+                    compact: true
+                    variant: page.previewPaneOpen ? "secondary" : "ghost"
+                    iconName: "panelRight"
+                    Accessible.name: qsTr("Preview")
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Preview")
+                    onClicked: page.previewPaneOpen = !page.previewPaneOpen
+                }
+
+                AppSegmented {
+                    tokens: page.tokens
+                    variant: "pill"
+                    compact: true
+                    stretch: false
+                    currentValue: page.listViewMode ? "list" : "grid"
+                    items: [
+                        { value: "grid", icon: "grid", label: "" },
+                        { value: "list", icon: "list", label: "" }
+                    ]
+                    onActivated: function(v) { page.listViewMode = (v === "list") }
+                }
             }
         }
 
-        // Row 2: Unified Search + View + Selection Toolbar
+        // Row 2: Search, Filters & Selection Controls
         Flow {
             width: parent.width
-            spacing: 8
+            spacing: 6
 
             AppField {
                 id: searchBox
                 tokens: page.tokens
                 iconName: "search"
-                width: Math.min(300, Math.max(180, parent.width * 0.30))
+                width: Math.min(310, Math.max(180, parent.width * 0.30))
                 placeholderText: qsTr("Filter by name or folder…")
                 Accessible.name: qsTr("Filter files by name or folder")
                 text: page.scan.resultsModel.searchQuery
@@ -343,30 +387,28 @@ Item {
 
             AppButton {
                 tokens: page.tokens
-                variant: (page.filtersDrawerOpen || page.hasAdvancedFilters) ? "pill" : "secondary"
-                checked: page.filtersDrawerOpen || page.hasAdvancedFilters
+                variant: page.filtersDrawerOpen ? "pill" : "secondary"
+                checked: page.filtersDrawerOpen
+                badgeDot: page.hasAdvancedFilters
                 iconName: "sliders"
-                text: page.hasAdvancedFilters ? qsTr("Filters •") : qsTr("Filters")
+                text: qsTr("Filters")
                 onClicked: page.filtersDrawerOpen = !page.filtersDrawerOpen
             }
 
             AppButton {
-                visible: page.hasFolders
                 tokens: page.tokens
-                variant: page.folderSidebarOpen ? "pill" : "secondary"
-                checked: page.folderSidebarOpen
-                iconName: "folder"
-                text: qsTr("Folders")
-                onClicked: page.folderSidebarOpen = !page.folderSidebarOpen
+                variant: "secondary"
+                text: qsTr("Select matching")
+                enabled: page.scan.resultsModel.filteredCount > 0
+                onClicked: page.scan.resultsModel.selectAllMatching()
             }
 
             AppButton {
                 tokens: page.tokens
-                variant: page.previewPaneOpen ? "pill" : "secondary"
-                checked: page.previewPaneOpen
-                iconName: "eye"
-                text: qsTr("Preview")
-                onClicked: page.previewPaneOpen = !page.previewPaneOpen
+                variant: "ghost"
+                text: qsTr("Clear")
+                visible: page.scan.resultsModel.selectedCount > 0
+                onClicked: page.scan.resultsModel.clearSelection()
             }
 
             AppCombo {
@@ -374,7 +416,7 @@ Item {
                 visible: page.showVirtualMountControls && !page.scan.virtualMountActive
                 tokens: page.tokens
                 compact: true
-                width: 72
+                width: 68
                 model: (page.scan && page.scan.availableMountLetters && page.scan.availableMountLetters.length > 0)
                        ? page.scan.availableMountLetters : ["Z:"]
                 Accessible.name: qsTr("Drive letter for virtual mount")
@@ -398,199 +440,40 @@ Item {
 
             Text {
                 visible: page.showVirtualMountControls && page.scan.virtualMountStatus && page.scan.virtualMountStatus.length > 0
-                height: 36
+                height: 32
                 verticalAlignment: Text.AlignVCenter
-                width: Math.min(320, parent.width)
+                width: Math.min(300, parent.width)
                 elide: Text.ElideRight
                 font.pixelSize: Theme.fontSize.caption
                 color: (page.scan && page.scan.virtualMountActive) ? page.tokens.success : page.tokens.warning
                 textFormat: Text.PlainText
                 text: (page.scan && page.scan.virtualMountStatus) ? page.scan.virtualMountStatus : ""
             }
-
-            // Segmented Grid / List Switch
-            Rectangle {
-                height: 36
-                width: 76
-                radius: Theme.radius.control
-                color: page.tokens.surfaceMuted
-                border.width: 1
-                border.color: page.tokens.borderSubtle
-
-                Row {
-                    anchors.fill: parent
-                    anchors.margins: 3
-                    spacing: 2
-
-                    Rectangle {
-                        width: 34; height: parent.height
-                        radius: 6
-                        color: !page.listViewMode ? page.tokens.surface : "transparent"
-                        border.width: !page.listViewMode ? 1 : 0
-                        border.color: page.tokens.border
-
-                        AppIcon {
-                            anchors.centerIn: parent
-                            name: "grid"
-                            size: 15
-                            color: !page.listViewMode ? page.tokens.accent : page.tokens.textMuted
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: page.listViewMode = false
-                        }
-                    }
-
-                    Rectangle {
-                        width: 34; height: parent.height
-                        radius: 6
-                        color: page.listViewMode ? page.tokens.surface : "transparent"
-                        border.width: page.listViewMode ? 1 : 0
-                        border.color: page.tokens.border
-
-                        AppIcon {
-                            anchors.centerIn: parent
-                            name: "list"
-                            size: 15
-                            color: page.listViewMode ? page.tokens.accent : page.tokens.textMuted
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: page.listViewMode = true
-                        }
-                    }
-                }
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: "secondary"
-                text: qsTr("Select matching")
-                enabled: page.scan.resultsModel.filteredCount > 0
-                onClicked: page.scan.resultsModel.selectAllMatching()
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: "ghost"
-                text: qsTr("Clear")
-                enabled: page.scan.resultsModel.selectedCount > 0
-                onClicked: page.scan.resultsModel.clearSelection()
-            }
         }
 
-        // Row 3: Sleek Category Tab Strip (clean underline tabs — zero pill spam)
-        Rectangle {
+        // Row 3: Clean Underline Category Tabs
+        AppSegmented {
             width: parent.width
-            height: 34
-            color: "transparent"
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: page.tokens.borderSubtle
-            }
-
-            Flickable {
-                anchors.fill: parent
-                contentWidth: tabRow.implicitWidth
-                clip: true
-
-                Row {
-                    id: tabRow
-                    height: parent.height
-                    spacing: 2
-
-                    Repeater {
-                        model: [
-                            { key: "",         icon: "layers",  label: qsTr("All"),       countKey: "total" },
-                            { key: "Image",    icon: "image",   label: qsTr("Images"),    countKey: "image" },
-                            { key: "Document", icon: "file",    label: qsTr("Documents"), countKey: "document" },
-                            { key: "Video",    icon: "video",   label: qsTr("Video"),     countKey: "video" },
-                            { key: "Audio",    icon: "audio",   label: qsTr("Audio"),     countKey: "audio" },
-                            { key: "Archive",  icon: "archive", label: qsTr("Archives"),  countKey: "archive" },
-                            { key: "Other",    icon: "file",    label: qsTr("Other"),     countKey: "other" }
-                        ]
-
-                        delegate: Item {
-                            required property var modelData
-                            readonly property bool active: page.scan.resultsModel.categoryFilter === modelData.key
-                            width: catTabContent.implicitWidth + 18
-                            height: parent.height
-
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.bottomMargin: 2
-                                radius: 6
-                                color: catHover.hovered && !active ? page.tokens.surfaceHover : "transparent"
-                            }
-
-                            Row {
-                                id: catTabContent
-                                anchors.centerIn: parent
-                                spacing: 5
-
-                                AppIcon {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    name: modelData.icon
-                                    size: 13
-                                    color: active ? page.tokens.text : page.tokens.textMuted
-                                }
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    font.pixelSize: Theme.fontSize.caption
-                                    font.weight: active ? Font.DemiBold : Font.Normal
-                                    color: active ? page.tokens.text : page.tokens.textSecondary
-                                    textFormat: Text.PlainText
-                                    text: modelData.label
-                                }
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    font.pixelSize: Theme.fontSize.micro
-                                    color: active ? page.tokens.textSecondary : page.tokens.textMuted
-                                    textFormat: Text.PlainText
-                                    text: String(page.counts[modelData.countKey] || 0)
-                                }
-                            }
-
-                            Rectangle {
-                                visible: active
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.bottom: parent.bottom
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
-                                height: 2
-                                radius: 1
-                                color: page.tokens.accent
-                            }
-
-                            HoverHandler {
-                                id: catHover
-                                cursorShape: Qt.PointingHandCursor
-                            }
-                            TapHandler {
-                                onTapped: page.scan.resultsModel.categoryFilter = modelData.key
-                            }
-                        }
-                    }
-                }
-            }
+            tokens: page.tokens
+            variant: "underline"
+            currentValue: page.scan.resultsModel.categoryFilter
+            items: [
+                { value: "",         icon: "layers",  label: qsTr("All"),       count: page.counts["total"] || 0 },
+                { value: "Image",    icon: "image",   label: qsTr("Images"),    count: page.counts["image"] || 0 },
+                { value: "Document", icon: "file",    label: qsTr("Documents"), count: page.counts["document"] || 0 },
+                { value: "Video",    icon: "video",   label: qsTr("Video"),     count: page.counts["video"] || 0 },
+                { value: "Audio",    icon: "audio",   label: qsTr("Audio"),     count: page.counts["audio"] || 0 },
+                { value: "Archive",  icon: "archive", label: qsTr("Archives"),  count: page.counts["archive"] || 0 },
+                { value: "Other",    icon: "file",    label: qsTr("Other"),     count: page.counts["other"] || 0 }
+            ]
+            onActivated: function(v) { page.scan.resultsModel.categoryFilter = v }
         }
 
-        // Collapsible Advanced Filter Drawer (Zero Clutter by Default)
+        // Collapsible Advanced Filter Drawer
         Rectangle {
             width: parent.width
             visible: page.filtersDrawerOpen
-            height: visible ? filterFlow.implicitHeight + 20 : 0
+            height: visible ? filterFlow.implicitHeight + 18 : 0
             radius: Theme.radius.card
             color: page.tokens.surface
             border.width: 1
@@ -601,14 +484,14 @@ Item {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.margins: 10
+                anchors.margins: 9
                 spacing: 8
 
                 AppCombo {
                     id: statusCombo
                     tokens: page.tokens
                     compact: true
-                    width: 138
+                    width: 136
                     Accessible.name: qsTr("File state filter")
                     model: [qsTr("All states"), qsTr("Deleted"), qsTr("Existing"), qsTr("Reconstructed")]
                     onModelChanged: currentIndex = page.statusComboIndex()
@@ -623,7 +506,7 @@ Item {
                     id: sizeCombo
                     tokens: page.tokens
                     compact: true
-                    width: 130
+                    width: 126
                     Accessible.name: qsTr("File size filter")
                     model: [qsTr("All sizes"), qsTr("< 1 MB"), qsTr("1–10 MB"), qsTr("10–100 MB"), qsTr("> 100 MB")]
                     onModelChanged: currentIndex = page.savedSizeIndex
@@ -653,7 +536,7 @@ Item {
                     id: dateCombo
                     tokens: page.tokens
                     compact: true
-                    width: 138
+                    width: 134
                     Accessible.name: qsTr("Modified date filter")
                     model: [qsTr("Any time"), qsTr("Last 7 days"), qsTr("Last 30 days"), qsTr("Last year")]
                     onModelChanged: currentIndex = page.savedDateIndex
@@ -680,7 +563,7 @@ Item {
                     id: sortCombo
                     tokens: page.tokens
                     compact: true
-                    width: 152
+                    width: 148
                     Accessible.name: qsTr("Sort order")
                     model: [qsTr("Default order"), qsTr("Best chance"), qsTr("Largest first"), qsTr("Smallest first"), qsTr("Name A–Z"), qsTr("Newest first")]
                     onModelChanged: currentIndex = page.sortComboIndex()
@@ -691,18 +574,11 @@ Item {
                     }
                 }
 
-                AppCheck {
-                    id: dupBox
-                    tokens: page.tokens
-                    text: qsTr("Show duplicates")
-                    Component.onCompleted: checked = page.scan.resultsModel.includeDuplicates
-                    onToggled: page.scan.resultsModel.includeDuplicates = checked
-                }
-
                 AppField {
                     id: extensionBox
                     tokens: page.tokens
-                    width: 132
+                    compact: true
+                    width: 124
                     placeholderText: qsTr("jpg, png…")
                     Accessible.name: qsTr("Filter by file extensions")
                     text: page.scan.resultsModel.extensionFilter
@@ -711,6 +587,14 @@ Item {
                         extensionDebounce.stop()
                         page.scan.resultsModel.extensionFilter = text
                     }
+                }
+
+                AppCheck {
+                    id: dupBox
+                    tokens: page.tokens
+                    text: qsTr("Show duplicates")
+                    Component.onCompleted: checked = page.scan.resultsModel.includeDuplicates
+                    onToggled: page.scan.resultsModel.includeDuplicates = checked
                 }
 
                 AppCheck {
@@ -743,38 +627,18 @@ Item {
             }
         }
 
-        // Load Error Notice
-        Row {
-            id: loadErrorNotice
+        AppNotice {
+            width: parent.width
             visible: page.scan.resultsModel.loadFailed
-            spacing: Theme.space.sm
-
-            AppIcon {
-                anchors.verticalCenter: parent.verticalCenter
-                name: "alert"
-                size: 16
-                color: page.tokens.danger
-            }
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                font.pixelSize: Theme.fontSize.body
-                color: page.tokens.danger
-                textFormat: Text.PlainText
-                text: qsTr("Could not load this page of files.")
-            }
-
-            AppButton {
-                tokens: page.tokens
-                compact: true
-                variant: "secondary"
-                text: qsTr("Try again")
-                onClicked: page.scan.resultsModel.reload()
-            }
+            tokens: page.tokens
+            tone: "danger"
+            text: qsTr("Could not load this page of files.")
+            actionText: qsTr("Try again")
+            onActionClicked: page.scan.resultsModel.reload()
         }
     }
 
-    // Left Pane: Explorer Folder Tree (inline when wide, overlay drawer when narrow)
+    // Left Pane: Explorer Folder Tree
     Rectangle {
         id: folderSidebar
         visible: page.showFolderSidebar
@@ -783,10 +647,10 @@ Item {
         anchors.top: heading.bottom
         anchors.bottom: footerBar.top
         anchors.leftMargin: Theme.space.lg
-        anchors.topMargin: 12
-        anchors.bottomMargin: 12
-        width: visible ? (page.folderOverlayMode ? Math.min(268, parent.width - 48) : Math.min(260, Math.max(220, parent.width * 0.22))) : 0
-        radius: Theme.radius.panel
+        anchors.topMargin: 10
+        anchors.bottomMargin: 10
+        width: visible ? (page.folderOverlayMode ? Math.min(264, parent.width - 48) : Math.min(254, Math.max(214, parent.width * 0.21))) : 0
+        radius: Theme.radius.card
         color: page.tokens.surface
         border.width: 1
         border.color: page.folderOverlayMode ? page.tokens.borderStrong : page.tokens.border
@@ -794,8 +658,8 @@ Item {
 
         Column {
             anchors.fill: parent
-            anchors.margins: 10
-            spacing: 6
+            anchors.margins: 8
+            spacing: 5
 
             Item {
                 width: parent.width
@@ -809,7 +673,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
                     font.pixelSize: 10
-                    font.bold: true
+                    font.weight: Font.DemiBold
                     font.letterSpacing: 0.7
                     color: page.tokens.textMuted
                     textFormat: Text.PlainText
@@ -878,7 +742,7 @@ Item {
 
             Rectangle {
                 width: parent.width
-                height: 30
+                height: 28
                 radius: Theme.radius.control
                 color: page.scan.resultsModel.folderPrefix.length === 0 ? page.tokens.surfaceActive : "transparent"
 
@@ -928,9 +792,9 @@ Item {
             ListView {
                 id: folderList
                 width: parent.width
-                height: Math.max(40, parent.height - 64)
+                height: Math.max(40, parent.height - 60)
                 clip: true
-                spacing: 2
+                spacing: 1
                 model: page.scan.resultsModel.folderTreeNodes
                 ScrollBar.vertical: ScrollBar {}
 
@@ -942,14 +806,14 @@ Item {
                     readonly property bool isVirtualRoot: modelData.isVirtualRoot === true
                     readonly property bool rowHovered: folderHover.containsMouse || discloseHover.containsMouse || checkHover.containsMouse
                     width: folderList.width
-                    height: 28
-                    radius: Theme.radius.control
+                    height: 27
+                    radius: 6
                     color: activeFolder ? page.tokens.surfaceActive : (rowHovered ? page.tokens.surfaceHover : "transparent")
 
                     Rectangle {
                         visible: activeFolder
                         width: 2
-                        height: 14
+                        height: 13
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -972,16 +836,15 @@ Item {
                         spacing: 5
 
                         Item {
-                            width: 16
+                            width: 14
                             height: parent.height
 
-                            Text {
+                            AppIcon {
                                 anchors.centerIn: parent
                                 visible: modelData.hasChildren === true
-                                text: modelData.expanded ? "▾" : "▸"
-                                font.pixelSize: 11
+                                name: modelData.expanded ? "chevronDown" : "chevronRight"
+                                size: 11
                                 color: discloseHover.containsMouse ? page.tokens.text : page.tokens.textMuted
-                                textFormat: Text.PlainText
                             }
 
                             MouseArea {
@@ -1001,32 +864,28 @@ Item {
                             height: 14
                             anchors.verticalCenter: parent.verticalCenter
                             radius: 3
-                            color: folderCheckState === 2 ? page.tokens.accent
+                            color: folderCheckState === 2 ? page.tokens.primaryBg
                                  : folderCheckState === 1 ? page.tokens.accentSoft
                                  : "transparent"
-                            border.width: 1.5
-                            border.color: (folderCheckState === 2 || folderCheckState === 1)
-                                          ? page.tokens.accent
-                                          : page.tokens.textMuted
+                            border.width: folderCheckState === 2 ? 0 : 1.2
+                            border.color: folderCheckState === 1 ? page.tokens.accent : page.tokens.borderStrong
 
-                            Text {
+                            AppIcon {
                                 anchors.centerIn: parent
                                 visible: folderCheckState === 2
-                                text: "✓"
-                                font.pixelSize: 10
-                                font.bold: true
-                                color: page.tokens.onAccent
-                                textFormat: Text.PlainText
+                                name: "check"
+                                size: 9
+                                strokeWidth: 2.6
+                                color: page.tokens.primaryFg
                             }
 
-                            Text {
+                            AppIcon {
                                 anchors.centerIn: parent
                                 visible: folderCheckState === 1
-                                text: "–"
-                                font.pixelSize: 10
-                                font.bold: true
+                                name: "minus"
+                                size: 9
+                                strokeWidth: 2.4
                                 color: page.tokens.accent
-                                textFormat: Text.PlainText
                             }
 
                             MouseArea {
@@ -1053,7 +912,7 @@ Item {
                         }
 
                         Text {
-                            width: Math.max(32, parent.width - 58)
+                            width: Math.max(32, parent.width - 54)
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideMiddle
                             font.pixelSize: Theme.fontSize.micro
@@ -1076,15 +935,15 @@ Item {
         anchors.right: page.showPreviewPane ? pane.left : parent.right
         anchors.top: heading.bottom
         anchors.bottom: footerBar.top
-        anchors.leftMargin: page.showInlineFolderSidebar ? 12 : Theme.space.lg
-        anchors.rightMargin: page.showPreviewPane ? 12 : Theme.space.lg
-        anchors.topMargin: 12
-        anchors.bottomMargin: 12
+        anchors.leftMargin: page.showInlineFolderSidebar ? 10 : Theme.space.lg
+        anchors.rightMargin: page.showPreviewPane ? 10 : Theme.space.lg
+        anchors.topMargin: 10
+        anchors.bottomMargin: 10
         clip: true
         focus: !page.listViewMode
-        readonly property int columnsCount: Math.max(1, Math.floor(width / 188))
+        readonly property int columnsCount: Math.max(1, Math.floor(width / 184))
         cellWidth: Math.floor(width / columnsCount)
-        cellHeight: 212
+        cellHeight: 204
         model: page.scan.resultsModel
         ScrollBar.vertical: ScrollBar {}
 
@@ -1107,7 +966,7 @@ Item {
             color: page.currentRowIndex === index ? page.tokens.surfaceActive
                  : tileHover.containsMouse ? page.tokens.surfaceHover
                  : page.tokens.surface
-            border.width: (page.currentRowIndex === index || activeFocus) ? 2 : 1
+            border.width: 1
             border.color: (page.currentRowIndex === index || activeFocus) ? page.tokens.focus
                         : tileHover.containsMouse ? page.tokens.borderStrong
                         : page.tokens.border
@@ -1125,14 +984,14 @@ Item {
             Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
             Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
 
-            // Thumbnail / Vector File-Type Stage
+            // Thumbnail Stage
             Rectangle {
                 id: thumbFrame
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.margins: 8
-                height: 118
+                anchors.margins: 7
+                height: 116
                 radius: Theme.radius.control
                 color: page.tokens.placeholder
                 clip: true
@@ -1147,7 +1006,7 @@ Item {
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectFit
                     asynchronous: true
-                    cache: false
+                    cache: true
                     sourceSize.width: 220
                     sourceSize.height: 220
                     visible: thumbFrame.hasThumb
@@ -1165,19 +1024,17 @@ Item {
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
                     anchors.margins: 6
-                    width: 24
-                    height: 24
-                    radius: 12
+                    width: 22
+                    height: 22
+                    radius: 11
                     color: page.tokens.primaryBg
                     opacity: 0.88
-                    border.width: 1
-                    border.color: page.tokens.borderStrong
 
                     AppIcon {
                         anchors.centerIn: parent
                         anchors.horizontalCenterOffset: 1
                         name: "play"
-                        size: 11
+                        size: 10
                         color: page.tokens.primaryFg
                     }
                 }
@@ -1185,32 +1042,35 @@ Item {
                 Column {
                     anchors.centerIn: parent
                     visible: !thumb.visible || thumb.status !== Image.Ready
-                    spacing: 6
+                    spacing: 5
 
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
                         name: page.categoryIcon(category)
-                        size: 28
+                        size: 24
                         color: page.tokens.textMuted
                     }
 
-                    StatusBadge {
+                    Text {
                         anchors.horizontalCenter: parent.horizontalCenter
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.5
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
                         text: extension.length > 0 ? extension.toUpperCase() : (category.length > 0 ? category : qsTr("FILE"))
-                        bgColor: page.tokens.surface
-                        fgColor: page.tokens.textMuted
                     }
                 }
             }
 
-            // Card Bottom Metadata
+            // Tile Metadata
             Column {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: thumbFrame.bottom
                 anchors.margins: 10
                 anchors.topMargin: 8
-                spacing: 5
+                spacing: 4
 
                 Text {
                     width: parent.width
@@ -1224,7 +1084,7 @@ Item {
 
                 Item {
                     width: parent.width
-                    height: 18
+                    height: 16
 
                     Row {
                         anchors.left: parent.left
@@ -1232,9 +1092,9 @@ Item {
                         spacing: 5
 
                         Rectangle {
-                            width: 7
-                            height: 7
-                            radius: 4
+                            width: 6
+                            height: 6
+                            radius: 3
                             anchors.verticalCenter: parent.verticalCenter
                             color: page.chanceColor(confidenceTier)
                         }
@@ -1274,164 +1134,208 @@ Item {
                 }
             }
 
-            AppCheck {
-                id: tileCheck
-                tokens: page.tokens
+            // Subtle checkbox backing so checkboxes stay crisp over bright photos without double borders
+            Rectangle {
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.margins: 10
-                Accessible.name: qsTr("Select %1").arg(name)
-                onToggled: {
-                    page.lastSelectedAnchor = index
-                    page.scan.resultsModel.toggleSelected(index)
-                }
-                Binding {
-                    target: tileCheck
-                    property: "checked"
-                    value: selected
-                }
-            }
-        }
-    }
-
-    // Center Pane: File List View
-    ListView {
-        id: listView
-        visible: page.listViewMode
-        anchors.fill: grid
-        clip: true
-        spacing: 4
-        focus: page.listViewMode
-        model: page.scan.resultsModel
-        ScrollBar.vertical: ScrollBar {}
-
-        Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
-        Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
-        Keys.onSpacePressed: function(event) {
-            if (page.currentRowIndex >= 0) {
-                page.scan.resultsModel.toggleSelected(page.currentRowIndex)
-                event.accepted = true
-            }
-        }
-
-        delegate: Rectangle {
-            id: listCard
-            width: listView.width
-            height: 56
-            radius: Theme.radius.control
-            clip: true
-            color: page.currentRowIndex === index ? page.tokens.surfaceActive
-                 : rowHover.containsMouse ? page.tokens.surfaceHover
-                 : page.tokens.surface
-            border.width: (page.currentRowIndex === index || activeFocus) ? 2 : 1
-            border.color: (page.currentRowIndex === index || activeFocus) ? page.tokens.focus
-                        : rowHover.containsMouse ? page.tokens.borderStrong
-                        : page.tokens.borderSubtle
-            activeFocusOnTab: true
-            Accessible.role: Accessible.ListItem
-            Accessible.name: name
-
-            Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
-            Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
-            Keys.onReturnPressed: function(event) { page.selectRow(index); event.accepted = true }
-            Keys.onSpacePressed: function(event) { page.scan.resultsModel.toggleSelected(index); event.accepted = true }
-
-            MouseArea {
-                id: rowHover
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: function(mouse) {
-                    listCard.forceActiveFocus()
-                    if ((mouse.modifiers & Qt.ShiftModifier) && page.lastSelectedAnchor >= 0) {
-                        page.scan.resultsModel.selectRange(page.lastSelectedAnchor, index)
-                    }
-                    page.lastSelectedAnchor = index
-                    page.selectRow(index)
-                }
-            }
-
-            Row {
-                anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 12
-                spacing: 10
+                width: 22
+                height: 22
+                radius: 6
+                color: page.tokens.surface
+                opacity: (selected || tileHover.containsMouse || tileCheck.hovered || tileCard.activeFocus) ? 0.94 : 0.78
 
                 AppCheck {
-                    id: listCheck
+                    id: tileCheck
                     tokens: page.tokens
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.centerIn: parent
+                    padding: 0
                     Accessible.name: qsTr("Select %1").arg(name)
                     onToggled: {
                         page.lastSelectedAnchor = index
                         page.scan.resultsModel.toggleSelected(index)
                     }
                     Binding {
-                        target: listCheck
+                        target: tileCheck
                         property: "checked"
                         value: selected
                     }
                 }
+            }
+        }
+    }
+
+    // Center Pane: Precision File List Table (single bordered surface + hairline rows)
+    Rectangle {
+        visible: page.listViewMode
+        anchors.fill: grid
+        radius: Theme.radius.card
+        color: page.tokens.surface
+        border.width: 1
+        border.color: page.tokens.border
+        clip: true
+
+        ListView {
+            id: listView
+            anchors.fill: parent
+            clip: true
+            spacing: 0
+            focus: page.listViewMode
+            model: page.scan.resultsModel
+            ScrollBar.vertical: ScrollBar {}
+
+            Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+            Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
+            Keys.onSpacePressed: function(event) {
+                if (page.currentRowIndex >= 0) {
+                    page.scan.resultsModel.toggleSelected(page.currentRowIndex)
+                    event.accepted = true
+                }
+            }
+
+            delegate: Item {
+                id: listCard
+                width: listView.width
+                height: 46
+                activeFocusOnTab: true
+                Accessible.role: Accessible.ListItem
+                Accessible.name: name
+
+                Keys.onUpPressed: function(event) { page.moveSelection(-1); event.accepted = true }
+                Keys.onDownPressed: function(event) { page.moveSelection(1); event.accepted = true }
+                Keys.onReturnPressed: function(event) { page.selectRow(index); event.accepted = true }
+                Keys.onSpacePressed: function(event) { page.scan.resultsModel.toggleSelected(index); event.accepted = true }
 
                 Rectangle {
-                    width: 34
-                    height: 34
-                    radius: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: page.tokens.surfaceElevated
-                    border.width: 1
-                    border.color: page.tokens.borderSubtle
+                    anchors.fill: parent
+                    color: page.currentRowIndex === index ? page.tokens.surfaceActive
+                         : rowHover.containsMouse ? page.tokens.surfaceHover
+                         : "transparent"
+
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+                }
+
+                Rectangle {
+                    visible: page.currentRowIndex === index
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 2
+                    color: page.tokens.accent
+                }
+
+                Rectangle {
+                    visible: index > 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    height: 1
+                    color: page.tokens.borderSubtle
+                }
+
+                MouseArea {
+                    id: rowHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: function(mouse) {
+                        listCard.forceActiveFocus()
+                        if ((mouse.modifiers & Qt.ShiftModifier) && page.lastSelectedAnchor >= 0) {
+                            page.scan.resultsModel.selectRange(page.lastSelectedAnchor, index)
+                        }
+                        page.lastSelectedAnchor = index
+                        page.selectRow(index)
+                    }
+                }
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 14
+                    spacing: 10
+
+                    AppCheck {
+                        id: listCheck
+                        tokens: page.tokens
+                        anchors.verticalCenter: parent.verticalCenter
+                        Accessible.name: qsTr("Select %1").arg(name)
+                        onToggled: {
+                            page.lastSelectedAnchor = index
+                            page.scan.resultsModel.toggleSelected(index)
+                        }
+                        Binding {
+                            target: listCheck
+                            property: "checked"
+                            value: selected
+                        }
+                    }
 
                     AppIcon {
-                        anchors.centerIn: parent
+                        anchors.verticalCenter: parent.verticalCenter
                         name: page.categoryIcon(category)
                         size: 15
-                        color: page.tokens.textSecondary
-                    }
-                }
-
-                Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Math.max(80, parent.width - listCheck.width - 34 - listSizeLbl.width - listBadge.width - 44)
-                    spacing: 2
-
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideMiddle
-                        font.pixelSize: Theme.fontSize.body
-                        font.weight: Font.DemiBold
-                        color: page.tokens.text
-                        textFormat: Text.PlainText
-                        text: name
-                    }
-
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideMiddle
-                        font.pixelSize: Theme.fontSize.micro
                         color: page.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: path
                     }
-                }
 
-                Text {
-                    id: listSizeLbl
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 74
-                    horizontalAlignment: Text.AlignRight
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.textSecondary
-                    textFormat: Text.PlainText
-                    text: Format.formatSize(sizeBytes)
-                }
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(80, parent.width - listCheck.width - 15 - listSizeLbl.width - listStateRow.implicitWidth - 48)
+                        spacing: 1
 
-                StatusBadge {
-                    id: listBadge
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: page.chanceLabel(confidenceTier, page.scan.language) + " · " + page.stateLabel(status, reconstructed, page.scan.language)
-                    bgColor: page.chanceBg(confidenceTier)
-                    fgColor: page.chanceColor(confidenceTier)
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideMiddle
+                            font.pixelSize: Theme.fontSize.body
+                            font.weight: Font.Medium
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: name
+                        }
+
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideMiddle
+                            font.pixelSize: Theme.fontSize.micro
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: path
+                        }
+                    }
+
+                    Text {
+                        id: listSizeLbl
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 72
+                        horizontalAlignment: Text.AlignRight
+                        font.pixelSize: Theme.fontSize.caption
+                        color: page.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: Format.formatSize(sizeBytes)
+                    }
+
+                    Row {
+                        id: listStateRow
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 5
+
+                        Rectangle {
+                            width: 6
+                            height: 6
+                            radius: 3
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: page.chanceColor(confidenceTier)
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            font.pixelSize: Theme.fontSize.micro
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: page.chanceLabel(confidenceTier, page.scan.language) + " · " + page.stateLabel(status, reconstructed, page.scan.language)
+                        }
+                    }
                 }
             }
         }
@@ -1445,8 +1349,8 @@ Item {
         anchors.right: parent.right
         anchors.bottom: footerBar.top
         anchors.rightMargin: Theme.space.lg
-        anchors.topMargin: 12
-        anchors.bottomMargin: 12
+        anchors.topMargin: 10
+        anchors.bottomMargin: 10
         width: visible ? Math.min(316, Math.max(240, parent.width * 0.27)) : 0
         row: page.selectedRow
         generation: page.generation
@@ -1458,12 +1362,12 @@ Item {
         anchors.centerIn: grid
         width: Math.min(360, grid.width - 32)
         visible: grid.count === 0
-        spacing: 10
+        spacing: 8
 
         AppIcon {
             anchors.horizontalCenter: parent.horizontalCenter
             name: "search"
-            size: 32
+            size: 28
             color: page.tokens.textMuted
         }
 
@@ -1488,7 +1392,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: 60
+        height: 56
         color: page.tokens.headerBg
 
         Rectangle {
@@ -1539,7 +1443,7 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: Theme.space.lg
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 10
+            spacing: 8
 
             AppButton {
                 visible: page.scan.openedSessionResumable && !page.scanActive

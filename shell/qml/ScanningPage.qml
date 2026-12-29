@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Shapes
 import "Format.js" as Format
 import "Theme.js" as Theme
 
@@ -74,7 +73,7 @@ Item {
             id: headerCol
             width: Math.min(parent.width - 56, 860)
             anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 18
+            spacing: 16
 
             StepBar {
                 width: parent.width
@@ -82,7 +81,7 @@ Item {
                 tokens: page.tokens
             }
 
-            // Hero Progress Ring Card
+            // Authoritative Precision Scan Console (single progress bar + hairline-divided telemetry strip)
             Rectangle {
                 width: parent.width
                 height: mainCardCol.implicitHeight + 44
@@ -99,181 +98,160 @@ Item {
                     anchors.margins: 22
                     spacing: 18
 
-                    // Precision Circular Gauge
+                    // Header Row: Status + Source on left, Crisp Percentage on right
                     Item {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: 156
-                        height: 156
+                        width: parent.width
+                        implicitHeight: Math.max(statusTitleCol.implicitHeight, pctCol.implicitHeight)
 
-                        Shape {
-                            anchors.fill: parent
-                            vendorExtensionsEnabled: false
-                            layer.enabled: true
-                            layer.samples: 4
+                        Column {
+                            id: statusTitleCol
+                            anchors.left: parent.left
+                            anchors.right: pctCol.left
+                            anchors.rightMargin: 16
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5
 
-                            ShapePath {
-                                strokeColor: page.tokens.border
-                                strokeWidth: 7
-                                fillColor: "transparent"
-                                capStyle: ShapePath.RoundCap
+                            Row {
+                                spacing: 8
 
-                                PathAngleArc {
-                                    centerX: 78; centerY: 78
-                                    radiusX: 68; radiusY: 68
-                                    startAngle: 0; sweepAngle: 360
+                                Rectangle {
+                                    width: 8
+                                    height: 8
+                                    radius: 4
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: page.statusColor()
+                                }
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 19
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: -0.3
+                                    color: page.tokens.text
+                                    textFormat: Text.PlainText
+                                    text: page.titleText(page.scan.language)
+                                }
+
+                                StatusBadge {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: page.scan.deepScan ? qsTr("Deep") : qsTr("Quick")
+                                    bgColor: page.tokens.surfaceElevated
+                                    fgColor: page.tokens.textMuted
+                                    borderColor: page.tokens.borderSubtle
                                 }
                             }
 
-                            ShapePath {
-                                strokeColor: page.statusColor()
-                                strokeWidth: 7
-                                fillColor: "transparent"
-                                capStyle: ShapePath.RoundCap
+                            Text {
+                                width: parent.width
+                                visible: page.scan.sourceLabel && page.scan.sourceLabel.length > 0
+                                elide: Text.ElideMiddle
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: page.scan.sourceLabel || ""
+                            }
 
-                                PathAngleArc {
-                                    id: progressArc
-                                    centerX: 78; centerY: 78
-                                    radiusX: 68; radiusY: 68
-                                    startAngle: -90
-                                    sweepAngle: Math.max(page.isScanning ? 8 : 0, page.clampedProgress * 360)
+                            Text {
+                                width: parent.width
+                                visible: page.isPaused
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.warning
+                                textFormat: Text.PlainText
+                                text: qsTr("Paused. Resume to pick up where the search stopped.")
+                            }
 
-                                    Behavior on sweepAngle {
-                                        NumberAnimation { duration: Theme.anim.normal; easing.type: Easing.OutCubic }
-                                    }
-                                }
+                            Text {
+                                width: parent.width
+                                visible: page.scan.state === ScanController.Failed && page.scan.errorMessage.length > 0
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSize.caption
+                                color: page.tokens.danger
+                                textFormat: Text.PlainText
+                                text: page.scan.errorMessage
                             }
                         }
 
                         Column {
-                            anchors.centerIn: parent
-                            spacing: 4
+                            id: pctCol
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
 
                             Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                font.pixelSize: 28
+                                anchors.right: parent.right
+                                font.pixelSize: 30
                                 font.weight: Font.DemiBold
+                                font.letterSpacing: -0.8
                                 color: page.tokens.text
                                 textFormat: Text.PlainText
                                 text: Math.round(page.clampedProgress * 100) + "%"
                             }
 
-                            StatusBadge {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: page.scan.deepScan ? qsTr("Deep") : qsTr("Quick")
-                                bgColor: page.tokens.surfaceElevated
-                                fgColor: page.tokens.textMuted
-                                borderColor: page.tokens.borderSubtle
+                            Text {
+                                anchors.right: parent.right
+                                visible: page.etaLabel().length > 0
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: page.etaLabel()
                             }
-                        }
-                    }
-
-                    Column {
-                        width: parent.width
-                        spacing: 6
-
-                        Text {
-                            width: parent.width
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.title
-                            font.bold: true
-                            color: page.tokens.text
-                            textFormat: Text.PlainText
-                            text: page.titleText(page.scan.language)
-                        }
-
-                        Text {
-                            width: parent.width
-                            visible: page.scan.sourceLabel && page.scan.sourceLabel.length > 0
-                            horizontalAlignment: Text.AlignHCenter
-                            elide: Text.ElideMiddle
-                            font.pixelSize: Theme.fontSize.caption
-                            color: page.tokens.textMuted
-                            textFormat: Text.PlainText
-                            text: page.scan.sourceLabel || ""
-                        }
-
-                        Text {
-                            width: parent.width
-                            visible: page.scan.state === ScanController.Failed && page.scan.errorMessage.length > 0
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.body
-                            color: page.tokens.danger
-                            textFormat: Text.PlainText
-                            text: page.scan.errorMessage
-                        }
-
-                        Text {
-                            width: parent.width
-                            visible: page.isPaused
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.body
-                            color: page.tokens.warning
-                            textFormat: Text.PlainText
-                            text: qsTr("Paused. Resume to pick up where the search stopped.")
                         }
                     }
 
                     AppProgress {
                         width: parent.width
                         tokens: page.tokens
+                        barHeight: 6
                         value: page.clampedProgress
                         fillColor: page.statusColor()
                         indeterminate: page.isScanning && page.scan.progress <= 0.0
                         Accessible.name: qsTr("Search progress")
                     }
 
-                    // 4 Static KPI Metric Cards (zero delegate churn per progress tick)
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: page.tokens.borderSubtle
+                    }
+
+                    // Unified 4-Column Hairline-Divided Telemetry Strip (zero nested boxes)
                     Grid {
                         id: kpiGrid
                         width: parent.width
-                        columns: width >= 560 ? 4 : 2
-                        spacing: 10
-                        readonly property real cardWidth: (width - spacing * (columns - 1)) / columns
+                        columns: width >= 540 ? 4 : 2
+                        columnSpacing: 0
+                        rowSpacing: 14
+                        readonly property real cellWidth: width / columns
 
-                        Rectangle {
-                            width: kpiGrid.cardWidth
-                            height: 74
-                            radius: Theme.radius.card
-                            color: page.tokens.surfaceElevated
-                            border.width: 1
-                            border.color: page.tokens.borderSubtle
+                        // Metric 1: Files Found
+                        Item {
+                            width: kpiGrid.cellWidth
+                            height: 44
 
                             Column {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.margins: 12
-                                spacing: 6
+                                anchors.rightMargin: 12
+                                spacing: 3
 
-                                Row {
+                                Text {
                                     width: parent.width
-                                    spacing: 6
-
-                                    AppIcon {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: "file"
-                                        size: 13
-                                        color: page.tokens.accent
-                                    }
-
-                                    Text {
-                                        width: parent.width - 20
-                                        elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.micro
-                                        color: page.tokens.textMuted
-                                        textFormat: Text.PlainText
-                                        text: qsTr("Files found")
-                                    }
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.6
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Files found").toUpperCase()
                                 }
 
                                 Text {
                                     width: parent.width
                                     elide: Text.ElideRight
                                     font.pixelSize: 16
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     color: page.tokens.text
                                     textFormat: Text.PlainText
                                     text: String(page.scan.filesFound)
@@ -281,47 +259,45 @@ Item {
                             }
                         }
 
-                        Rectangle {
-                            width: kpiGrid.cardWidth
-                            height: 74
-                            radius: Theme.radius.card
-                            color: page.tokens.surfaceElevated
-                            border.width: 1
-                            border.color: page.tokens.borderSubtle
+                        // Metric 2: Data Read
+                        Item {
+                            width: kpiGrid.cellWidth
+                            height: 44
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
+                                width: 1
+                                color: page.tokens.borderSubtle
+                            }
 
                             Column {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.margins: 12
-                                spacing: 6
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 12
+                                spacing: 3
 
-                                Row {
+                                Text {
                                     width: parent.width
-                                    spacing: 6
-
-                                    AppIcon {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: "drive"
-                                        size: 13
-                                        color: page.tokens.accent
-                                    }
-
-                                    Text {
-                                        width: parent.width - 20
-                                        elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.micro
-                                        color: page.tokens.textMuted
-                                        textFormat: Text.PlainText
-                                        text: qsTr("Data read")
-                                    }
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.6
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Data read").toUpperCase()
                                 }
 
                                 Text {
                                     width: parent.width
                                     elide: Text.ElideRight
                                     font.pixelSize: 16
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     color: page.tokens.text
                                     textFormat: Text.PlainText
                                     text: page.scan.bytesTotal > 0
@@ -331,47 +307,46 @@ Item {
                             }
                         }
 
-                        Rectangle {
-                            width: kpiGrid.cardWidth
-                            height: 74
-                            radius: Theme.radius.card
-                            color: page.tokens.surfaceElevated
-                            border.width: 1
-                            border.color: page.tokens.borderSubtle
+                        // Metric 3: Speed
+                        Item {
+                            width: kpiGrid.cellWidth
+                            height: 44
+
+                            Rectangle {
+                                visible: kpiGrid.columns === 4
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
+                                width: 1
+                                color: page.tokens.borderSubtle
+                            }
 
                             Column {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.margins: 12
-                                spacing: 6
+                                anchors.leftMargin: kpiGrid.columns === 4 ? 14 : 0
+                                anchors.rightMargin: 12
+                                spacing: 3
 
-                                Row {
+                                Text {
                                     width: parent.width
-                                    spacing: 6
-
-                                    AppIcon {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: "zap"
-                                        size: 13
-                                        color: page.tokens.accent
-                                    }
-
-                                    Text {
-                                        width: parent.width - 20
-                                        elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.micro
-                                        color: page.tokens.textMuted
-                                        textFormat: Text.PlainText
-                                        text: qsTr("Speed")
-                                    }
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.6
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Speed").toUpperCase()
                                 }
 
                                 Text {
                                     width: parent.width
                                     elide: Text.ElideRight
                                     font.pixelSize: 16
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     color: page.tokens.text
                                     textFormat: Text.PlainText
                                     text: Format.formatSpeed(page.scan.scanRateBytesPerSec)
@@ -379,54 +354,47 @@ Item {
                             }
                         }
 
-                        Rectangle {
-                            width: kpiGrid.cardWidth
-                            height: 74
-                            radius: Theme.radius.card
-                            color: page.tokens.surfaceElevated
-                            border.width: 1
-                            border.color: page.tokens.borderSubtle
+                        // Metric 4: Elapsed
+                        Item {
+                            width: kpiGrid.cellWidth
+                            height: 44
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
+                                width: 1
+                                color: page.tokens.borderSubtle
+                            }
 
                             Column {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.margins: 12
-                                spacing: 6
+                                anchors.leftMargin: 14
+                                spacing: 3
 
-                                Row {
+                                Text {
                                     width: parent.width
-                                    spacing: 6
-
-                                    AppIcon {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: "clock"
-                                        size: 13
-                                        color: page.tokens.accent
-                                    }
-
-                                    Text {
-                                        width: parent.width - 20
-                                        elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.micro
-                                        color: page.tokens.textMuted
-                                        textFormat: Text.PlainText
-                                        text: qsTr("Elapsed")
-                                    }
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.6
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Elapsed").toUpperCase()
                                 }
 
                                 Text {
                                     width: parent.width
                                     elide: Text.ElideRight
                                     font.pixelSize: 16
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     color: page.tokens.text
                                     textFormat: Text.PlainText
-                                    text: {
-                                        var elapsed = Format.formatDuration((page.elapsedTick * 0) + page.scan.scanElapsedSeconds)
-                                        var eta = page.etaLabel()
-                                        return eta.length > 0 ? (elapsed + " · " + eta) : elapsed
-                                    }
+                                    text: Format.formatDuration((page.elapsedTick * 0) + page.scan.scanElapsedSeconds)
                                 }
                             }
                         }
@@ -434,42 +402,12 @@ Item {
                 }
             }
 
-            // Evidence-disk Warning Notice
-            Rectangle {
-                id: evidenceNotice
+            AppNotice {
                 width: parent.width
                 visible: page.scan.scanDbOnEvidence
-                height: visible ? evRow.implicitHeight + 22 : 0
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.warningBorder
-
-                Row {
-                    id: evRow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.margins: 14
-                    spacing: 10
-
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
-                    }
-
-                    Text {
-                        width: parent.width - 22
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: qsTr("Scan data is being saved on the drive being scanned, because no other drive is available. Saving can overwrite deleted files on that drive. Connect a second drive to avoid this.")
-                    }
-                }
+                tokens: page.tokens
+                tone: "warning"
+                text: qsTr("Scan data is being saved on the drive being scanned, because no other drive is available. Saving can overwrite deleted files on that drive. Connect a second drive to avoid this.")
             }
 
             Text {
@@ -491,7 +429,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: 64
+        height: 56
         color: page.tokens.headerBg
 
         Rectangle {
@@ -503,14 +441,14 @@ Item {
         }
 
         Row {
-            anchors.right: parent.right
-            anchors.rightMargin: Theme.space.lg
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.space.lg
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.space.sm
 
             AppButton {
                 tokens: page.tokens
-                variant: "secondary"
+                variant: "ghost"
                 iconName: "chevronLeft"
                 text: qsTr("Back")
                 visible: page.scan.state === ScanController.Failed
@@ -525,6 +463,13 @@ Item {
                 visible: !page.active
                 onClicked: page.StackView.view.pop(null)
             }
+        }
+
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.space.lg
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.space.sm
 
             AppButton {
                 tokens: page.tokens

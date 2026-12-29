@@ -34,6 +34,7 @@ Item {
     property bool utilExportError: false
     property string mobileFilterMode: "all"
     property string mobileSearchQuery: ""
+    property int activeTab: 0 // 0 = Health & Partitions, 1 = Forensics & Snapshots, 2 = Repair & Vault, 3 = Disk & Mobile Tools
     readonly property var mobileData: page.parseMobileJson(page.scan.tools ? page.scan.tools.mobileArtifactsJson : "")
     readonly property var mobileFilteredRows: page.filterMobileRows(page.mobileData.rows, page.mobileFilterMode, page.mobileSearchQuery)
     readonly property var duplicatesData: page.parseDuplicatesJson(page.scan.tools ? page.scan.tools.duplicatesJson : "")
@@ -590,27 +591,30 @@ Item {
         }
     }
 
-    ScrollView {
-        id: scroller
+    // Pinned Workspace Header + Source Picker + 4-Tab Navigation
+    Column {
+        id: topBar
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.bottom: footerBar.top
-        anchors.margins: Theme.space.lg
-        contentWidth: availableWidth
-        clip: true
+        anchors.leftMargin: Theme.space.lg
+        anchors.rightMargin: Theme.space.lg
+        anchors.topMargin: 20
+        spacing: 12
 
-        Column {
-            width: scroller.availableWidth
-            spacing: Theme.space.md
+        Item {
+            width: parent.width
+            implicitHeight: Math.max(titleRow.implicitHeight, sourceInlineFlow.implicitHeight)
 
             Row {
-                width: parent.width
-                spacing: 10
+                id: titleRow
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    font.pixelSize: 22
+                    font.pixelSize: 21
                     font.weight: Font.DemiBold
                     font.letterSpacing: -0.3
                     color: page.tokens.text
@@ -620,105 +624,133 @@ Item {
 
                 BusyIndicator {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 22
-                    height: 22
+                    width: 18
+                    height: 18
                     running: page.scan.driveInfoLoading
                     visible: running
                 }
             }
 
-            // Pre-Scan Source Selector Bar (physical drives or disk images)
-            Rectangle {
-                width: parent.width
-                height: sourceSelectorCol.implicitHeight + 24
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.border
+            Flow {
+                id: sourceInlineFlow
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(parent.width - titleRow.implicitWidth - 16, 520)
+                layoutDirection: Qt.RightToLeft
+                spacing: 6
 
-                Column {
-                    id: sourceSelectorCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: 12
-                    spacing: 8
+                AppButton {
+                    id: inspectImgBtn
+                    tokens: page.tokens
+                    compact: true
+                    variant: "secondary"
+                    iconName: "disc"
+                    text: qsTr("Inspect disk image…")
+                    enabled: !page.scan.driveInfoLoading
+                    onClicked: inspectImageDialog.open()
+                }
 
-                    Flow {
-                        width: parent.width
-                        spacing: 8
-
-                        Text {
-                            height: 30
-                            verticalAlignment: Text.AlignVCenter
-                            font.pixelSize: Theme.fontSize.caption
-                            font.weight: Font.Medium
-                            color: page.tokens.textMuted
-                            textFormat: Text.PlainText
-                            text: qsTr("Inspect source:")
+                AppCombo {
+                    id: sourceCombo
+                    tokens: page.tokens
+                    compact: true
+                    width: Math.min(320, Math.max(180, sourceInlineFlow.width - inspectImgBtn.implicitWidth - 8))
+                    model: page.driveOptions
+                    textRole: "display"
+                    displayText: currentIndex >= 0 ? currentText : qsTr("Select a drive…")
+                    enabled: !page.scan.driveInfoLoading && page.driveOptions.length > 0
+                    Accessible.name: qsTr("Drive or image source selector")
+                    onModelChanged: currentIndex = page.findSourceOptionIndex()
+                    onActivated: function(idx) {
+                        var opt = page.driveOptions[idx]
+                        if (opt && opt.driveId) {
+                            page.selectSource(opt.driveId, opt.label)
                         }
-
-                        AppCombo {
-                            id: sourceCombo
-                            tokens: page.tokens
-                            compact: true
-                            width: Math.min(380, Math.max(200, parent.width - inspectImgBtn.implicitWidth - 110))
-                            model: page.driveOptions
-                            textRole: "display"
-                            displayText: currentIndex >= 0 ? currentText : qsTr("Select a drive…")
-                            enabled: !page.scan.driveInfoLoading && page.driveOptions.length > 0
-                            Accessible.name: qsTr("Drive or image source selector")
-                            onModelChanged: currentIndex = page.findSourceOptionIndex()
-                            onActivated: function(idx) {
-                                var opt = page.driveOptions[idx]
-                                if (opt && opt.driveId) {
-                                    page.selectSource(opt.driveId, opt.label)
-                                }
-                            }
-                        }
-
-                        AppButton {
-                            id: inspectImgBtn
-                            tokens: page.tokens
-                            compact: true
-                            variant: "secondary"
-                            iconName: "disc"
-                            text: qsTr("Inspect disk image…")
-                            enabled: !page.scan.driveInfoLoading
-                            onClicked: inspectImageDialog.open()
-                        }
-                    }
-
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideMiddle
-                        font.family: page.effectiveSource.length > 0 ? "Consolas" : ""
-                        font.pixelSize: Theme.fontSize.micro
-                        color: page.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: page.effectiveSource.length > 0
-                              ? qsTr("Active source: %1").arg(page.effectiveSource)
-                              : qsTr("Choose a drive or disk image above to inspect SMART health, partitions, lost partitions, or VSS snapshots before scanning.")
                     }
                 }
             }
+        }
 
-            Text {
-                width: parent.width
-                visible: page.scan.driveInfoLoading
-                font.pixelSize: Theme.fontSize.body
-                color: page.tokens.textMuted
-                textFormat: Text.PlainText
-                text: qsTr("Reading the partition table and SMART health...")
+        AppSegmented {
+            width: parent.width
+            tokens: page.tokens
+            variant: "underline"
+            currentValue: page.activeTab
+            items: [
+                { value: 0, icon: "activity", label: qsTr("Health & Partitions") },
+                { value: 1, icon: "shield",   label: qsTr("Forensics & Snapshots") },
+                { value: 2, icon: "wrench",   label: qsTr("Repair & Vault") },
+                { value: 3, icon: "database", label: qsTr("Disk & Mobile Tools") }
+            ]
+            onActivated: function(v) {
+                page.activeTab = v
+                scroller.contentY = 0
             }
+        }
+    }
 
-            // Visual Partition Map
+    Flickable {
+        id: scroller
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: topBar.bottom
+        anchors.bottom: footerBar.top
+        anchors.leftMargin: Theme.space.lg
+        anchors.rightMargin: Theme.space.lg
+        anchors.topMargin: 12
+        anchors.bottomMargin: 8
+        contentWidth: width
+        contentHeight: mainTabHost.implicitHeight + 24
+        clip: true
+        ScrollBar.vertical: ScrollBar {
+            id: vbar
+            policy: ScrollBar.AsNeeded
+            contentItem: Rectangle {
+                implicitWidth: 6
+                radius: 3
+                color: vbar.pressed ? page.tokens.borderStrong : page.tokens.border
+                opacity: vbar.active ? 0.9 : 0.45
+            }
+            background: Rectangle { color: "transparent" }
+        }
+
+        Column {
+            id: mainTabHost
+            width: Math.max(200, scroller.width - (vbar.visible ? 12 : 0))
+            spacing: Theme.space.md
+
+            // TAB 0: Health & Partitions
+            Column {
+                width: parent.width
+                visible: page.activeTab === 0
+                spacing: 14
+
+                Text {
+                    width: parent.width
+                    visible: page.effectiveSource.length === 0 && !page.scan.driveInfoLoading
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: Theme.fontSize.caption
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("Choose a drive or disk image above to inspect SMART health, partitions, lost partitions, or VSS snapshots before scanning.")
+                }
+
+                Text {
+                    width: parent.width
+                    visible: page.scan.driveInfoLoading
+                    font.pixelSize: Theme.fontSize.body
+                    color: page.tokens.textMuted
+                    textFormat: Text.PlainText
+                    text: qsTr("Reading the partition table and SMART health...")
+                }
+
+            // Visual Partition Map (restrained architectural blocks, zero neon slabs)
             Rectangle {
                 id: diskMap
                 width: parent.width
-                height: 54
+                height: 46
                 radius: Theme.radius.card
-                color: page.tokens.surfaceElevated
+                color: page.tokens.surfaceSubtle
                 border.width: 1
                 border.color: page.tokens.border
                 clip: true
@@ -727,29 +759,37 @@ Item {
                     model: page.parts
                     delegate: Rectangle {
                         required property var modelData
-                        readonly property real unit: diskMap.width / Math.max(1, page.totalSectors)
-                        x: modelData.startSector * unit
-                        width: Math.max(4, modelData.sizeSectors * unit)
-                        y: 5
-                        height: diskMap.height - 10
+                        readonly property real unit: (diskMap.width - 8) / Math.max(1, page.totalSectors)
+                        x: 4 + modelData.startSector * unit
+                        width: Math.max(6, modelData.sizeSectors * unit - 2)
+                        y: 4
+                        height: diskMap.height - 8
                         radius: 6
-                        color: modelData.active ? page.tokens.accent : page.tokens.accentHover
-                        opacity: modelData.active ? 1.0 : 0.72
+                        color: modelData.active ? page.tokens.accentSoft : page.tokens.surfaceElevated
                         border.width: 1
-                        border.color: page.tokens.window
+                        border.color: modelData.active ? page.tokens.accentBorder : page.tokens.borderStrong
                         clip: true
+
+                        Rectangle {
+                            visible: modelData.active
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            height: 2
+                            color: page.tokens.accent
+                        }
 
                         Text {
                             anchors.centerIn: parent
-                            width: parent.width - 8
-                            visible: parent.width >= 44
+                            width: parent.width - 10
+                            visible: parent.width >= 48
                             horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
                             font.pixelSize: Theme.fontSize.micro
-                            font.bold: true
-                            color: page.tokens.onAccent
+                            font.weight: Font.DemiBold
+                            color: modelData.active ? page.tokens.accent : page.tokens.textSecondary
                             textFormat: Text.PlainText
-                            text: "P" + modelData.number + (modelData.type ? " " + modelData.type : "")
+                            text: "P" + modelData.number + (modelData.type ? " · " + modelData.type : "")
                         }
                     }
                 }
@@ -768,58 +808,84 @@ Item {
                        qsTr("%1 partition(s)").arg(page.parts.length))
             }
 
-            Repeater {
-                model: page.parts
-                delegate: Rectangle {
-                    required property var modelData
+            Rectangle {
+                visible: page.parts.length > 0
+                width: parent.width
+                height: visible ? partRowsCol.implicitHeight : 0
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+                clip: true
+
+                Column {
+                    id: partRowsCol
                     width: parent.width
-                    height: 62
-                    radius: Theme.radius.card
-                    color: page.tokens.surface
-                    border.width: 1
-                    border.color: page.tokens.border
 
-                    Column {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 16
-                        anchors.rightMargin: 16
-                        spacing: 3
+                    Repeater {
+                        model: page.parts
+                        delegate: Item {
+                            required property var modelData
+                            required property int index
+                            width: partRowsCol.width
+                            height: 54
 
-                        Row {
-                            width: parent.width
-                            spacing: 8
-
-                            Text {
-                                width: Math.min(implicitWidth, Math.max(80, parent.width - (activeBadge.visible ? activeBadge.implicitWidth + 8 : 0)))
-                                anchors.verticalCenter: parent.verticalCenter
-                                elide: Text.ElideRight
-                                font.pixelSize: Theme.fontSize.body
-                                font.bold: true
-                                color: page.tokens.text
-                                textFormat: Text.PlainText
-                                text: qsTr("Partition %1  %2").arg(modelData.number).arg(modelData.type) +
-                                      (modelData.label.length > 0 ? "  " + modelData.label : "")
+                            Rectangle {
+                                visible: index > 0
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.leftMargin: 16
+                                anchors.rightMargin: 16
+                                height: 1
+                                color: page.tokens.borderSubtle
                             }
 
-                            StatusBadge {
-                                id: activeBadge
+                            Column {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                visible: modelData.active
-                                text: qsTr("Active")
-                                bgColor: page.tokens.accentSoft
-                                fgColor: page.tokens.accent
-                            }
-                        }
+                                anchors.leftMargin: 16
+                                anchors.rightMargin: 16
+                                spacing: 2
 
-                        Text {
-                            width: parent.width
-                            elide: Text.ElideRight
-                            font.pixelSize: Theme.fontSize.caption
-                            color: page.tokens.textMuted
-                            textFormat: Text.PlainText
-                            text: qsTr("Starts at sector %1, %2").arg(modelData.startSector).arg(Format.formatSize(modelData.sizeSectors * 512))
+                                Row {
+                                    width: parent.width
+                                    spacing: 8
+
+                                    Text {
+                                        width: Math.min(implicitWidth, Math.max(80, parent.width - (activeBadge.visible ? activeBadge.implicitWidth + 8 : 0)))
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        elide: Text.ElideRight
+                                        font.pixelSize: Theme.fontSize.body
+                                        font.weight: Font.DemiBold
+                                        color: page.tokens.text
+                                        textFormat: Text.PlainText
+                                        text: qsTr("Partition %1  %2").arg(modelData.number).arg(modelData.type) +
+                                              (modelData.label.length > 0 ? "  " + modelData.label : "")
+                                    }
+
+                                    StatusBadge {
+                                        id: activeBadge
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: modelData.active
+                                        text: qsTr("Active")
+                                        dotColor: page.tokens.accent
+                                        bgColor: page.tokens.surfaceElevated
+                                        fgColor: page.tokens.text
+                                        borderColor: page.tokens.borderSubtle
+                                    }
+                                }
+
+                                Text {
+                                    width: parent.width
+                                    elide: Text.ElideRight
+                                    font.pixelSize: Theme.fontSize.caption
+                                    color: page.tokens.textMuted
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Starts at sector %1, %2").arg(Number(modelData.startSector).toFixed(0)).arg(Format.formatSize(modelData.sizeSectors * 512))
+                                }
+                            }
                         }
                     }
                 }
@@ -1205,6 +1271,13 @@ Item {
                     }
                 }
             }
+            } // end Tab 0
+
+            // TAB 1: Forensics & Snapshots
+            Column {
+                width: parent.width
+                visible: page.activeTab === 1
+                spacing: 14
 
             // NTFS USN Journal Timeline Card
             Rectangle {
@@ -1621,6 +1694,13 @@ Item {
                     }
                 }
             }
+            } // end Tab 1
+
+            // TAB 2: Repair & Vault
+            Column {
+                width: parent.width
+                visible: page.activeTab === 2
+                spacing: 14
 
             // Standalone Corrupt Photo / Video Repair Card
             Rectangle {
@@ -1689,7 +1769,7 @@ Item {
                             tokens: page.tokens
                             variant: "primary"
                             compact: true
-                            iconName: "sparkles"
+                            iconName: "wrench"
                             text: page.scan.tools.repairRunning ? qsTr("Repairing…") : qsTr("Repair file")
                             enabled: !page.scan.tools.repairRunning && page.repairCorruptPath.length > 0 && page.repairOutPath.length > 0
                             onClicked: page.scan.tools.repairMediaFile(page.repairCorruptPath, page.repairRefPath, page.repairOutPath)
@@ -1991,6 +2071,13 @@ Item {
                     }
                 }
             }
+            } // end Tab 2
+
+            // TAB 3: Disk & Mobile Tools
+            Column {
+                width: parent.width
+                visible: page.activeTab === 3
+                spacing: 14
 
             // Forensic & Maintenance Utilities (SQLite Mobile Artifacts, Duplicate Finder, Disk Space Analyzer)
             Rectangle {
@@ -2597,6 +2684,7 @@ Item {
                     }
                 }
             }
+            } // end Tab 3
         }
     }
 
@@ -2605,7 +2693,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: 60
+        height: 56
         color: page.tokens.headerBg
 
         Rectangle {

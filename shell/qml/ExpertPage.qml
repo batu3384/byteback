@@ -28,6 +28,7 @@ Item {
     property string selectedFieldValue: ""
     property var hexTemplateFields: page.parseTemplateJson()
     property int inspectorTab: 0 // 0 = Structure, 1 = Data Interpreter
+    property bool rawPatchDrawerOpen: false
     property var driveOptions: []
 
     function findSourceOptionIndex() {
@@ -403,38 +404,27 @@ Item {
                 }
             }
 
-            Row {
+            AppSegmented {
                 id: modeSwitchRow
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 6
-
-                AppButton {
-                    tokens: page.tokens
-                    compact: true
-                    variant: !page.rawMode ? "pill" : "secondary"
-                    checked: !page.rawMode
-                    iconName: "file"
-                    text: qsTr("Selected file")
-                    enabled: page.hasSelection && !page.scan.hexLoading
-                    onClicked: {
+                tokens: page.tokens
+                variant: "pill"
+                compact: true
+                stretch: false
+                enabled: !page.scan.hexLoading
+                currentValue: page.rawMode ? "raw" : "file"
+                items: [
+                    { value: "file", icon: "file",  label: qsTr("Selected file") },
+                    { value: "raw",  icon: "drive", label: qsTr("Raw source") }
+                ]
+                onActivated: function(v) {
+                    if (v === "file") {
+                        if (!page.hasSelection) return
                         page.rawMode = false
                         page.loadHexAt(0)
-                    }
-                }
-
-                AppButton {
-                    tokens: page.tokens
-                    compact: true
-                    variant: page.rawMode ? "pill" : "secondary"
-                    checked: page.rawMode
-                    iconName: "drive"
-                    text: qsTr("Raw source")
-                    enabled: !page.scan.hexLoading
-                    onClicked: {
+                    } else {
                         page.rawMode = true
-                        if (page.effectiveSource.length > 0) {
-                            page.loadHexAt(0)
-                        }
+                        if (page.effectiveSource.length > 0) page.loadHexAt(0)
                     }
                 }
             }
@@ -694,7 +684,7 @@ Item {
         }
     }
 
-    // Hex Dump Viewport
+    // Hex Dump Viewport with Pinned Offset Column Ruler
     Rectangle {
         id: dumpFrame
         anchors.left: parent.left
@@ -702,19 +692,54 @@ Item {
         anchors.top: heading.bottom
         anchors.bottom: actions.top
         anchors.leftMargin: Theme.space.lg
-        anchors.rightMargin: 6
+        anchors.rightMargin: 8
         anchors.topMargin: 10
         anchors.bottomMargin: 10
-        radius: Theme.radius.panel
+        radius: Theme.radius.card
         color: page.tokens.surface
         border.width: 1
         border.color: page.tokens.border
         clip: true
 
+        Rectangle {
+            id: hexRuler
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 26
+            color: page.tokens.surfaceSubtle
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: page.tokens.borderSubtle
+            }
+
+            Text {
+                anchors.left: parent.left
+                anchors.leftMargin: 14
+                anchors.verticalCenter: parent.verticalCenter
+                font.family: "Consolas"
+                font.pixelSize: Theme.fontSize.micro
+                font.weight: Font.DemiBold
+                color: page.tokens.textMuted
+                textFormat: Text.PlainText
+                text: "OFFSET    00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  ASCII"
+            }
+        }
+
         Flickable {
             id: dumpFlick
-            anchors.fill: parent
-            anchors.margins: 14
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: hexRuler.bottom
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.topMargin: 8
+            anchors.bottomMargin: 10
             contentWidth: dumpText.width
             contentHeight: dumpText.height
             clip: true
@@ -745,7 +770,7 @@ Item {
         anchors.topMargin: 10
         anchors.bottomMargin: 10
         width: Math.min(340, Math.max(270, Math.floor(page.width * 0.28)))
-        radius: Theme.radius.panel
+        radius: Theme.radius.card
         color: page.tokens.surface
         border.width: 1
         border.color: page.tokens.border
@@ -755,75 +780,21 @@ Item {
             anchors.fill: parent
             anchors.margins: 12
 
-            // 2-Tab Switch: Structure vs Data Interpreter
-            Rectangle {
+            AppSegmented {
                 id: inspectorTabBar
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                height: 32
-                radius: Theme.radius.control
-                color: page.tokens.surfaceElevated
-                border.width: 1
-                border.color: page.tokens.borderSubtle
-
-                Row {
-                    anchors.fill: parent
-                    anchors.margins: 3
-                    spacing: 3
-
-                    Rectangle {
-                        width: (parent.width - 3) / 2
-                        height: parent.height
-                        radius: 5
-                        color: page.inspectorTab === 0 ? page.tokens.surface : (structTabHover.hovered ? page.tokens.surfaceHover : "transparent")
-                        border.width: page.inspectorTab === 0 ? 1 : 0
-                        border.color: page.tokens.border
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.pixelSize: Theme.fontSize.caption
-                            font.weight: page.inspectorTab === 0 ? Font.DemiBold : Font.Medium
-                            color: page.inspectorTab === 0 ? page.tokens.text : page.tokens.textSecondary
-                            textFormat: Text.PlainText
-                            text: qsTr("Structure")
-                        }
-
-                        HoverHandler {
-                            id: structTabHover
-                            cursorShape: Qt.PointingHandCursor
-                        }
-                        TapHandler {
-                            onTapped: page.inspectorTab = 0
-                        }
-                    }
-
-                    Rectangle {
-                        width: (parent.width - 3) / 2
-                        height: parent.height
-                        radius: 5
-                        color: page.inspectorTab === 1 ? page.tokens.surface : (interpTabHover.hovered ? page.tokens.surfaceHover : "transparent")
-                        border.width: page.inspectorTab === 1 ? 1 : 0
-                        border.color: page.tokens.border
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.pixelSize: Theme.fontSize.caption
-                            font.weight: page.inspectorTab === 1 ? Font.DemiBold : Font.Medium
-                            color: page.inspectorTab === 1 ? page.tokens.text : page.tokens.textSecondary
-                            textFormat: Text.PlainText
-                            text: qsTr("Data Interpreter")
-                        }
-
-                        HoverHandler {
-                            id: interpTabHover
-                            cursorShape: Qt.PointingHandCursor
-                        }
-                        TapHandler {
-                            onTapped: page.inspectorTab = 1
-                        }
-                    }
-                }
+                tokens: page.tokens
+                variant: "pill"
+                compact: true
+                stretch: true
+                currentValue: page.inspectorTab
+                items: [
+                    { value: 0, label: qsTr("Structure") },
+                    { value: 1, label: qsTr("Data Interpreter") }
+                ]
+                onActivated: function(v) { page.inspectorTab = v }
             }
 
             // Tab 0: Structure Template Decoder
@@ -1226,19 +1197,30 @@ Item {
                 onClicked: exportDialog.open()
             }
 
+            AppButton {
+                visible: page.rawMode && page.effectiveSource.length > 0 && page.scan.tools
+                tokens: page.tokens
+                compact: true
+                variant: page.rawPatchDrawerOpen ? "pill" : "secondary"
+                checked: page.rawPatchDrawerOpen
+                iconName: "wrench"
+                text: qsTr("Raw sector patch")
+                onClicked: page.rawPatchDrawerOpen = !page.rawPatchDrawerOpen
+            }
+
             BusyIndicator {
                 anchors.verticalCenter: parent.verticalCenter
-                width: 22
-                height: 22
+                width: 20
+                height: 20
                 running: page.scan.expertBusy || (page.scan.tools && page.scan.tools.hexPatchBusy)
                 visible: running
             }
         }
 
-        // Undo-backed raw hex sector patcher (raw source mode only)
+        // Collapsible Undo-Backed Raw Hex Sector Patcher (raw source mode only)
         Flow {
             width: parent.width
-            visible: page.rawMode && page.effectiveSource.length > 0 && page.scan.tools
+            visible: page.rawPatchDrawerOpen && page.rawMode && page.effectiveSource.length > 0 && page.scan.tools
             spacing: 8
 
             AppField {

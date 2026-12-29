@@ -153,6 +153,8 @@ qt_add_qml_module(byteback-shell
     qml/AppCheck.qml
     qml/AppSwitch.qml
     qml/AppProgress.qml
+    qml/AppSegmented.qml
+    qml/AppNotice.qml
     qml/StatusBadge.qml
     qml/StepBar.qml
     qml/DrivePage.qml

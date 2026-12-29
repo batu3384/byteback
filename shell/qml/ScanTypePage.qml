@@ -164,11 +164,11 @@ Item {
 
     Column {
         id: heading
-        width: Math.min(parent.width - 56, 960)
+        width: Math.min(parent.width - 56, 920)
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 24
-        spacing: 14
+        spacing: 12
 
         StepBar {
             width: parent.width
@@ -178,11 +178,11 @@ Item {
 
         Column {
             width: parent.width
-            spacing: 4
+            spacing: 3
 
             Text {
                 width: parent.width
-                font.pixelSize: 22
+                font.pixelSize: 21
                 font.weight: Font.DemiBold
                 font.letterSpacing: -0.3
                 color: page.tokens.text
@@ -191,12 +191,12 @@ Item {
             }
 
             Row {
-                spacing: 7
+                spacing: 6
 
                 AppIcon {
                     anchors.verticalCenter: parent.verticalCenter
                     name: page.isSsd === 1 ? "ssd" : "drive"
-                    size: 14
+                    size: 13
                     color: page.tokens.textMuted
                 }
 
@@ -225,334 +225,194 @@ Item {
 
         Column {
             id: cardsColumn
-            width: Math.min(parent.width - 56, 960)
+            width: Math.min(parent.width - 56, 920)
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 14
 
-            // Health Warning Notice
-            Rectangle {
-                id: healthWarningCard
+            // Health Advisory Notice (only when drive reports caution/bad health)
+            AppNotice {
                 width: parent.width
                 visible: page.healthUnhealthy
-                height: visible ? healthRow.implicitHeight + 24 : 0
+                tokens: page.tokens
+                tone: page.driveHealthVerdict === 3 ? "danger" : "warning"
+                text: qsTr("This drive reported a health warning (%1). Create a disk backup image first and search the image instead to reduce stress on the drive.").arg(page.driveHealth)
+                actionText: qsTr("Create backup image")
+                actionIcon: "copy"
+                onActionClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertImagePage.qml"), {
+                    scan: page.scan,
+                    drives: page.drives,
+                    sourceOverride: page.driveId
+                })
+            }
+
+            // Unified SSD Advisory & Live 0.5 s Erasure Diagnostic Panel (preserves ssdNotice / ssdAck)
+            Rectangle {
+                id: ssdNoticeCard
+                width: parent.width
+                height: visible ? ssdPanelCol.implicitHeight + 24 : 0
+                visible: page.needsAcknowledgement
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
-                border.color: page.driveHealthVerdict === 3 ? page.tokens.dangerBorder : page.tokens.warningBorder
+                border.color: page.tokens.border
+                clip: true
 
-                Row {
-                    id: healthRow
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 3
+                    color: page.hasTrimInfo && page.trimVerdict === 3 ? page.tokens.danger
+                         : page.hasTrimInfo && page.trimVerdict === 1 ? page.tokens.success
+                         : page.tokens.warning
+                }
+
+                Column {
+                    id: ssdPanelCol
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.leftMargin: 16
                     anchors.rightMargin: 14
-                    spacing: 12
+                    spacing: 10
+
+                    Item {
+                        width: parent.width
+                        implicitHeight: Math.max(ssdNotice.implicitHeight, ssdAck.visible ? ssdAck.implicitHeight : 0)
+
+                        Text {
+                            id: ssdNotice
+                            objectName: "ssdNotice"
+                            anchors.left: parent.left
+                            anchors.right: ssdAck.visible ? ssdAck.left : parent.right
+                            anchors.rightMargin: ssdAck.visible ? 12 : 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: page.needsAcknowledgement
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("This drive is an SSD, or we could not confirm it is not. On SSDs, deleted files are often erased quickly and may not be recoverable. Recovery is still worth trying.")
+                        }
+
+                        AppButton {
+                            id: ssdAck
+                            objectName: "ssdAck"
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            tokens: page.tokens
+                            variant: "primary"
+                            compact: true
+                            visible: page.needsAcknowledgement && !page.acknowledged
+                            text: qsTr("I understand, continue")
+                            onClicked: page.acknowledged = true
+                        }
+                    }
 
                     Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: page.driveHealthVerdict === 3 ? page.tokens.danger : page.tokens.warning
+                        visible: page.trimProbing || page.hasTrimInfo
+                        width: parent.width
+                        height: 1
+                        color: page.tokens.borderSubtle
                     }
-
-                    Text {
-                        width: Math.max(120, parent.width - imageFirstButton.width - 36)
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: qsTr("This drive reported a health warning (%1). Create a disk backup image first and search the image instead to reduce stress on the drive.").arg(page.driveHealth)
-                    }
-
-                    AppButton {
-                        id: imageFirstButton
-                        tokens: page.tokens
-                        variant: "secondary"
-                        compact: true
-                        iconName: "copy"
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Create backup image")
-                        onClicked: page.StackView.view.push(Qt.resolvedUrl("ExpertImagePage.qml"), {
-                            scan: page.scan,
-                            drives: page.drives,
-                            sourceOverride: page.driveId
-                        })
-                    }
-                }
-            }
-
-            // Target Area & Partition Selector Card
-            Rectangle {
-                id: areaCard
-                width: parent.width
-                height: areaCol.implicitHeight + 32
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.border
-
-                Column {
-                    id: areaCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.margins: 16
-                    spacing: 10
 
                     Row {
                         width: parent.width
+                        visible: page.trimProbing
                         spacing: 8
 
-                        AppIcon {
+                        BusyIndicator {
+                            width: 16
+                            height: 16
                             anchors.verticalCenter: parent.verticalCenter
-                            name: "layers"
-                            size: 16
-                            color: page.tokens.accent
+                            running: page.trimProbing
                         }
 
                         Text {
+                            width: Math.max(100, parent.width - 24)
                             anchors.verticalCenter: parent.verticalCenter
-                            font.pixelSize: Theme.fontSize.caption
-                            font.bold: true
-                            color: page.tokens.text
-                            textFormat: Text.PlainText
-                            text: qsTr("Area to search")
-                        }
-
-                        Text {
-                            visible: page.infoLoading || page.encryptionProbing
-                            anchors.verticalCenter: parent.verticalCenter
-                            font.pixelSize: Theme.fontSize.caption
-                            color: page.tokens.accent
-                            textFormat: Text.PlainText
-                            text: page.infoLoading ? qsTr("Loading partitions…") : qsTr("Checking encryption…")
-                        }
-                    }
-
-                    Flow {
-                        width: parent.width
-                        spacing: Theme.space.sm
-
-                        AppCombo {
-                            id: areaCombo
-                            tokens: page.tokens
-                            width: Math.min(parent.width, Math.max(260, parent.width - lostButton.implicitWidth - Theme.space.sm))
-                            Accessible.name: qsTr("Area to search")
-                            model: page.areaOptions
-                            textRole: "label"
-                            onModelChanged: {
-                                var matchIdx = 0
-                                for (var i = 0; i < page.areaOptions.length; ++i) {
-                                    if (page.areaOptions[i].start === page.selectedStart &&
-                                        page.areaOptions[i].length === page.selectedLength) {
-                                        matchIdx = i
-                                        break
-                                    }
-                                }
-                                currentIndex = matchIdx
-                            }
-                            onActivated: {
-                                var opt = page.areaOptions[currentIndex]
-                                page.selectedStart = opt.start
-                                page.selectedLength = opt.length
-                                if (page.scan && page.scan.detectEncryptionAsync) {
-                                    page.scan.detectEncryptionAsync(page.driveId, opt.start > 0 ? opt.start : 0)
-                                }
-                            }
-                        }
-
-                        AppButton {
-                            id: lostButton
-                            tokens: page.tokens
-                            variant: page.lostSearching ? "danger" : "secondary"
-                            iconName: page.lostSearching ? "stop" : "search"
-                            text: page.lostSearching ? qsTr("Stop search") : qsTr("Find lost partitions")
-                            onClicked: {
-                                if (!page.scan || !page.scan.tools) return
-                                if (page.lostSearching) page.scan.tools.stopLostSearch()
-                                else page.scan.tools.findLostPartitions(page.driveId)
-                            }
-                        }
-                    }
-
-                    AppProgress {
-                        width: parent.width
-                        visible: page.lostSearching
-                        tokens: page.tokens
-                        from: 0
-                        to: 100
-                        value: page.lostProgress
-                        barHeight: 6
-                    }
-
-                    Text {
-                        width: parent.width
-                        visible: !page.infoLoading && page.scan && page.scan.partitionError && page.scan.partitionError.length > 0
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.warning
-                        textFormat: Text.PlainText
-                        text: qsTr("Partitions could not be listed (%1). You can still search the whole drive.").arg((page.scan && page.scan.partitionError) ? page.scan.partitionError : "")
-                    }
-
-                    Text {
-                        width: parent.width
-                        visible: page.lostSearching || page.lostList.length > 0
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: page.lostSearching
-                              ? qsTr("Searching for missing partitions (%1%)…").arg(page.lostProgress)
-                              : qsTr("%1 lost partition(s) added to the list above.").arg(page.lostList.length)
-                    }
-                }
-            }
-
-            // Drive Protection Options (Overheating auto-pause & live backup copy)
-            Rectangle {
-                id: protectionCard
-                width: parent.width
-                visible: page.scan && page.scan.thermalLimitC !== undefined
-                height: visible ? protectionCol.implicitHeight + 24 : 0
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.border
-
-                Column {
-                    id: protectionCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    spacing: 8
-
-                    Text {
-                        width: parent.width
-                        font.pixelSize: Theme.fontSize.caption
-                        font.bold: true
-                        color: page.tokens.text
-                        textFormat: Text.PlainText
-                        text: qsTr("Drive protection (optional)")
-                    }
-
-                    Flow {
-                        width: parent.width
-                        spacing: 8
-
-                        Text {
-                            height: 30
-                            verticalAlignment: Text.AlignVCenter
+                            wrapMode: Text.WordWrap
                             font.pixelSize: Theme.fontSize.caption
                             color: page.tokens.textMuted
                             textFormat: Text.PlainText
-                            text: qsTr("Pause if drive gets hot:")
-                        }
-
-                        AppCombo {
-                            id: thermalLimitBox
-                            tokens: page.tokens
-                            compact: true
-                            width: 112
-                            model: [qsTr("Off"), "55 °C", "60 °C", "65 °C"]
-                            property var values: [0, 55, 60, 65]
-                            Accessible.name: qsTr("Overheating temperature limit")
-                            onActivated: function(idx) {
-                                if (page.scan && page.scan.thermalLimitC !== undefined) {
-                                    page.scan.thermalLimitC = thermalLimitBox.values[idx]
-                                }
-                            }
-                        }
-
-                        AppButton {
-                            tokens: page.tokens
-                            variant: "secondary"
-                            compact: true
-                            iconName: "copy"
-                            text: (page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0)
-                                  ? qsTr("Live copy: %1").arg(page.scan.runtimeImagePath.split(/[\\/]/).pop())
-                                  : qsTr("Save live copy while scanning…")
-                            onClicked: runtimeImageDialog.open()
-                        }
-
-                        AppButton {
-                            visible: page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0
-                            tokens: page.tokens
-                            variant: "ghost"
-                            compact: true
-                            iconName: "x"
-                            text: qsTr("Clear")
-                            onClicked: {
-                                if (page.scan && page.scan.runtimeImagePath !== undefined) {
-                                    page.scan.runtimeImagePath = ""
-                                }
-                            }
+                            text: qsTr("Running quick 0.5 s solid-state erasure check…")
                         }
                     }
-                }
-            }
 
-            // Opt-in VeraCrypt toggle (VeraCrypt volumes have no identifiable header)
-            Rectangle {
-                id: veraCryptCard
-                width: parent.width
-                height: visible ? veraCryptCol.implicitHeight + 24 : 0
-                visible: page.effectiveEncryption <= 0 && !page.encryptionProbing
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.manualVeraCrypt ? page.tokens.accentBorder : page.tokens.border
-
-                Column {
-                    id: veraCryptCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    spacing: 4
-
-                    AppCheck {
-                        id: veraCryptToggle
-                        objectName: "veraCryptToggle"
-                        tokens: page.tokens
-                        checked: page.manualVeraCrypt
-                        text: qsTr("This drive or file is encrypted with VeraCrypt")
-                        onToggled: page.manualVeraCrypt = checked
-                    }
-
-                    Text {
+                    Column {
                         width: parent.width
-                        leftPadding: 27
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: qsTr("VeraCrypt volumes have no visible header, so select this option manually to enter your password.")
+                        visible: !page.trimProbing && page.hasTrimInfo
+                        spacing: 6
+
+                        Flow {
+                            width: parent.width
+                            spacing: 8
+
+                            StatusBadge {
+                                text: page.trimVerdict === 3 ? qsTr("Likely erased")
+                                    : page.trimVerdict === 2 ? qsTr("Partially erased")
+                                    : page.trimVerdict === 1 ? qsTr("Data still present")
+                                    : qsTr("Status unclear")
+                                dotColor: page.trimVerdict === 3 ? page.tokens.danger
+                                        : page.trimVerdict === 2 ? page.tokens.warning
+                                        : page.trimVerdict === 1 ? page.tokens.success
+                                        : page.tokens.textMuted
+                                bgColor: page.tokens.surfaceElevated
+                                fgColor: page.tokens.text
+                                borderColor: page.tokens.borderSubtle
+                            }
+
+                            Text {
+                                height: 20
+                                verticalAlignment: Text.AlignVCenter
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.textMuted
+                                textFormat: Text.PlainText
+                                text: qsTr("Empty space cleared: %1").arg(Math.round((page.trimInfo.zeroBlockRatio || 0) * 100) + "%") +
+                                      " · " + qsTr("Checked in %1").arg((page.trimInfo.elapsedMs || 0) + " ms")
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: (page.trimInfo.verdictSummary || "").length > 0
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: page.trimInfo.verdictSummary || ""
+                        }
                     }
                 }
             }
 
-            // Encryption Unlock Card
+            // Encryption Unlock Card (only when volume is encrypted or VeraCrypt is selected)
             Rectangle {
                 id: unlockCard
                 width: parent.width
-                height: visible ? unlockColumn.implicitHeight + 32 : 0
+                height: visible ? unlockColumn.implicitHeight + 28 : 0
                 visible: page.needsSecret
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
-                border.color: page.tokens.accentBorder
+                border.color: page.tokens.border
+                clip: true
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 3
+                    color: page.tokens.accent
+                }
 
                 Column {
                     id: unlockColumn
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    anchors.margins: 16
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
                     spacing: 10
 
                     Row {
@@ -562,15 +422,15 @@ Item {
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "lock"
-                            size: 18
+                            size: 16
                             color: page.tokens.accent
                         }
 
                         Text {
-                            width: parent.width - 28
+                            width: parent.width - 26
                             wrapMode: Text.WordWrap
                             font.pixelSize: Theme.fontSize.body
-                            font.bold: true
+                            font.weight: Font.DemiBold
                             color: page.tokens.text
                             textFormat: Text.PlainText
                             text: page.effectiveEncryption === 6
@@ -615,7 +475,7 @@ Item {
                         }
                     }
 
-                    // BitLocker .BEK startup keyfile & Clear-Key unlock shortcuts
+                    // BitLocker .BEK & Clear-Key unlock shortcuts
                     Flow {
                         width: parent.width
                         spacing: 8
@@ -648,8 +508,10 @@ Item {
                             text: page.clearKeySelected
                                   ? qsTr("Clear Key active")
                                   : qsTr("Key file: %1").arg(page.bekKeyfilePath.split(/[\\/]/).pop())
-                            bgColor: page.tokens.successSurface
-                            fgColor: page.tokens.success
+                            dotColor: page.tokens.success
+                            bgColor: page.tokens.surfaceElevated
+                            fgColor: page.tokens.text
+                            borderColor: page.tokens.borderSubtle
                         }
 
                         AppButton {
@@ -675,6 +537,7 @@ Item {
                         AppField {
                             id: veraPimField
                             tokens: page.tokens
+                            compact: true
                             width: 140
                             placeholderText: qsTr("PIM (optional)")
                             Accessible.name: qsTr("VeraCrypt PIM")
@@ -691,7 +554,7 @@ Item {
 
                         Text {
                             visible: page.veraKeyfilePath.length > 0
-                            height: 32
+                            height: 28
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideMiddle
                             width: Math.min(260, parent.width)
@@ -704,217 +567,45 @@ Item {
                 }
             }
 
-            // SSD Advisory Notice (preserves ssdNotice / ssdAck objectNames)
-            Rectangle {
-                id: ssdNoticeCard
-                width: parent.width
-                height: visible ? noticeRow.implicitHeight + 24 : 0
-                visible: page.needsAcknowledgement
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.warningBorder
-
-                Row {
-                    id: noticeRow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 14
-                    spacing: 12
-
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
-                    }
-
-                    Text {
-                        id: ssdNotice
-                        objectName: "ssdNotice"
-                        width: Math.max(120, parent.width - 24 - (ssdAck.visible ? ssdAck.width + 14 : 0))
-                        visible: page.needsAcknowledgement
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: qsTr("This drive is an SSD, or we could not confirm it is not. On SSDs, deleted files are often erased quickly and may not be recoverable. Recovery is still worth trying.")
-                    }
-
-                    AppButton {
-                        id: ssdAck
-                        objectName: "ssdAck"
-                        tokens: page.tokens
-                        variant: "primary"
-                        compact: true
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: page.needsAcknowledgement && !page.acknowledged
-                        text: qsTr("I understand, continue")
-                        onClicked: page.acknowledged = true
-                    }
-                }
-            }
-
-            // Live 0.5 s Solid-State Erasure Pre-Flight Check Card
-            Rectangle {
-                id: trimPreflightCard
-                width: parent.width
-                visible: page.needsAcknowledgement && (page.trimProbing || page.hasTrimInfo)
-                height: visible ? trimPreflightCol.implicitHeight + 24 : 0
-                radius: Theme.radius.card
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.trimProbing ? page.tokens.border
-                            : page.trimVerdict === 3 ? page.tokens.dangerBorder
-                            : page.trimVerdict === 2 ? page.tokens.warningBorder
-                            : page.trimVerdict === 1 ? page.tokens.successBorder
-                            : page.tokens.border
-
-                Column {
-                    id: trimPreflightCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    spacing: 8
-
-                    Row {
-                        width: parent.width
-                        visible: page.trimProbing
-                        spacing: 10
-
-                        BusyIndicator {
-                            width: 18
-                            height: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            running: page.trimProbing
-                        }
-
-                        Text {
-                            width: Math.max(100, parent.width - 28)
-                            anchors.verticalCenter: parent.verticalCenter
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.caption
-                            color: page.tokens.textSecondary
-                            textFormat: Text.PlainText
-                            text: qsTr("Running quick 0.5 s solid-state erasure check…")
-                        }
-                    }
-
-                    Flow {
-                        width: parent.width
-                        visible: !page.trimProbing && page.hasTrimInfo
-                        spacing: 8
-
-                        Row {
-                            height: 20
-                            spacing: 6
-
-                            AppIcon {
-                                anchors.verticalCenter: parent.verticalCenter
-                                name: "ssd"
-                                size: 14
-                                color: page.trimVerdict === 3 ? page.tokens.danger
-                                     : page.trimVerdict === 2 ? page.tokens.warning
-                                     : page.trimVerdict === 1 ? page.tokens.success
-                                     : page.tokens.textMuted
-                            }
-
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                font.pixelSize: Theme.fontSize.caption
-                                font.weight: Font.DemiBold
-                                color: page.tokens.text
-                                textFormat: Text.PlainText
-                                text: qsTr("Solid-state erasure check")
-                            }
-                        }
-
-                        StatusBadge {
-                            text: page.trimVerdict === 3 ? qsTr("Likely erased")
-                                : page.trimVerdict === 2 ? qsTr("Partially erased")
-                                : page.trimVerdict === 1 ? qsTr("Data still present")
-                                : qsTr("Status unclear")
-                            bgColor: page.trimVerdict === 3 ? page.tokens.dangerSurface
-                                   : page.trimVerdict === 2 ? page.tokens.warningSurface
-                                   : page.trimVerdict === 1 ? page.tokens.successSurface
-                                   : page.tokens.surfaceMuted
-                            fgColor: page.trimVerdict === 3 ? page.tokens.danger
-                                   : page.trimVerdict === 2 ? page.tokens.warning
-                                   : page.trimVerdict === 1 ? page.tokens.success
-                                   : page.tokens.textMuted
-                            borderColor: page.trimVerdict === 3 ? page.tokens.dangerBorder
-                                       : page.trimVerdict === 2 ? page.tokens.warningBorder
-                                       : page.trimVerdict === 1 ? page.tokens.successBorder
-                                       : page.tokens.borderSubtle
-                        }
-
-                        StatusBadge {
-                            text: qsTr("Empty space cleared: %1").arg(Math.round((page.trimInfo.zeroBlockRatio || 0) * 100) + "%")
-                            bgColor: page.tokens.surfaceElevated
-                            fgColor: page.tokens.textSecondary
-                            borderColor: page.tokens.borderSubtle
-                        }
-
-                        StatusBadge {
-                            text: qsTr("Checked in %1").arg((page.trimInfo.elapsedMs || 0) + " ms")
-                            bgColor: page.tokens.surfaceElevated
-                            fgColor: page.tokens.textMuted
-                            borderColor: page.tokens.borderSubtle
-                        }
-                    }
-
-                    Text {
-                        width: parent.width
-                        visible: !page.trimProbing && page.hasTrimInfo && (page.trimInfo.verdictSummary || "").length > 0
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: page.trimInfo.verdictSummary || ""
-                    }
-                }
-            }
-
-            // Side-by-Side Mode Comparison Cards
+            // Primary Decision: Quick Search vs Deep Search
             Grid {
                 width: parent.width
                 columns: width >= 620 ? 2 : 1
-                spacing: 14
+                spacing: 12
+
+                readonly property real cardWidth: (width - spacing * (columns - 1)) / columns
+                readonly property real cardHeight: Math.max(176, quickContent.implicitHeight + 36, deepContent.implicitHeight + 36)
 
                 // Quick Search Card
                 Rectangle {
                     id: quickCard
-                    width: (parent.width - parent.spacing * (parent.columns - 1)) / parent.columns
-                    height: Math.max(204, quickContent.implicitHeight + 36)
+                    width: parent.cardWidth
+                    height: parent.cardHeight
                     radius: Theme.radius.card
                     color: quickHover.hovered && page.canStart ? page.tokens.surfaceHover : page.tokens.surface
                     border.width: 1
                     border.color: quickHover.hovered && page.canStart ? page.tokens.borderStrong : page.tokens.border
 
                     Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
 
-                    HoverHandler {
-                        id: quickHover
-                    }
+                    HoverHandler { id: quickHover }
 
                     Column {
                         id: quickContent
-                        anchors.fill: parent
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
                         anchors.margins: 18
-                        spacing: 12
+                        spacing: 10
 
                         Row {
                             width: parent.width
-                            spacing: 12
+                            spacing: 10
 
                             Rectangle {
-                                width: 36
-                                height: 36
+                                width: 34
+                                height: 34
                                 radius: 8
                                 color: page.tokens.surfaceElevated
                                 border.width: 1
@@ -923,31 +614,18 @@ Item {
                                 AppIcon {
                                     anchors.centerIn: parent
                                     name: "zap"
-                                    size: 18
+                                    size: 16
                                     color: page.tokens.textSecondary
                                 }
                             }
 
-                            Row {
+                            Text {
                                 anchors.verticalCenter: parent.verticalCenter
-                                spacing: 8
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    font.pixelSize: 15
-                                    font.weight: Font.DemiBold
-                                    color: page.tokens.text
-                                    textFormat: Text.PlainText
-                                    text: qsTr("Quick search")
-                                }
-
-                                StatusBadge {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: qsTr("Fast")
-                                    bgColor: page.tokens.surfaceElevated
-                                    fgColor: page.tokens.textMuted
-                                    borderColor: page.tokens.borderSubtle
-                                }
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("Quick search")
                             }
                         }
 
@@ -959,61 +637,63 @@ Item {
                             textFormat: Text.PlainText
                             text: qsTr("Checks the drive's file list. Fast. Finds recently deleted and existing files.")
                         }
+                    }
 
-                        Item { width: 1; height: 8 }
-
-                        AppButton {
-                            id: quickButton
-                            objectName: "quickStart"
-                            width: parent.width
-                            tokens: page.tokens
-                            variant: "secondary"
-                            text: qsTr("Start quick search")
-                            trailingIcon: "arrowRight"
-                            enabled: page.canStart
-                            onClicked: page.startSearch(false)
-                        }
+                    AppButton {
+                        id: quickButton
+                        objectName: "quickStart"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 18
+                        tokens: page.tokens
+                        variant: "secondary"
+                        text: qsTr("Start quick search")
+                        trailingIcon: "arrowRight"
+                        enabled: page.canStart
+                        onClicked: page.startSearch(false)
                     }
                 }
 
                 // Deep Search Card (Recommended)
                 Rectangle {
                     id: deepCard
-                    width: (parent.width - parent.spacing * (parent.columns - 1)) / parent.columns
-                    height: Math.max(204, deepContent.implicitHeight + 36)
+                    width: parent.cardWidth
+                    height: parent.cardHeight
                     radius: Theme.radius.card
                     color: deepHover.hovered && page.canStart ? page.tokens.surfaceHover : page.tokens.surface
                     border.width: 1
                     border.color: page.canStart ? page.tokens.borderStrong : page.tokens.border
 
                     Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
 
-                    HoverHandler {
-                        id: deepHover
-                    }
+                    HoverHandler { id: deepHover }
 
                     Column {
                         id: deepContent
-                        anchors.fill: parent
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
                         anchors.margins: 18
-                        spacing: 12
+                        spacing: 10
 
                         Row {
                             width: parent.width
-                            spacing: 12
+                            spacing: 10
 
                             Rectangle {
-                                width: 36
-                                height: 36
+                                width: 34
+                                height: 34
                                 radius: 8
-                                color: page.tokens.surfaceElevated
+                                color: page.tokens.accentSoft
                                 border.width: 1
-                                border.color: page.tokens.borderSubtle
+                                border.color: page.tokens.accentBorder
 
                                 AppIcon {
                                     anchors.centerIn: parent
-                                    name: "sparkles"
-                                    size: 18
+                                    name: "radar"
+                                    size: 16
                                     color: page.tokens.accent
                                 }
                             }
@@ -1049,20 +729,244 @@ Item {
                             textFormat: Text.PlainText
                             text: qsTr("Also inspects free space for formatted or long-deleted files by file type. Can be paused and resumed.")
                         }
+                    }
 
-                        Item { width: 1; height: 8 }
+                    AppButton {
+                        id: deepButton
+                        objectName: "deepStart"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 18
+                        tokens: page.tokens
+                        variant: "primary"
+                        highlighted: true
+                        text: qsTr("Start deep search")
+                        trailingIcon: "arrowRight"
+                        enabled: page.canStart
+                        onClicked: page.startSearch(true)
+                    }
+                }
+            }
+
+            // Unified Grouped Configuration Sheet (Area + Drive Protection + VeraCrypt)
+            Rectangle {
+                id: optionsSheet
+                width: parent.width
+                height: optionsCol.implicitHeight + 28
+                radius: Theme.radius.card
+                color: page.tokens.surface
+                border.width: 1
+                border.color: page.tokens.border
+
+                Column {
+                    id: optionsCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 12
+
+                    // Row 1: Target Area & Lost Partitions
+                    Column {
+                        width: parent.width
+                        spacing: 8
+
+                        Row {
+                            width: parent.width
+                            spacing: 8
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                font.pixelSize: Theme.fontSize.caption
+                                font.weight: Font.DemiBold
+                                color: page.tokens.text
+                                textFormat: Text.PlainText
+                                text: qsTr("Area to search")
+                            }
+
+                            Text {
+                                visible: page.infoLoading || page.encryptionProbing
+                                anchors.verticalCenter: parent.verticalCenter
+                                font.pixelSize: Theme.fontSize.micro
+                                color: page.tokens.accent
+                                textFormat: Text.PlainText
+                                text: page.infoLoading ? qsTr("Loading partitions…") : qsTr("Checking encryption…")
+                            }
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: Theme.space.sm
+
+                            AppCombo {
+                                id: areaCombo
+                                tokens: page.tokens
+                                width: Math.min(parent.width, Math.max(240, parent.width - lostButton.implicitWidth - Theme.space.sm))
+                                Accessible.name: qsTr("Area to search")
+                                model: page.areaOptions
+                                textRole: "label"
+                                onModelChanged: {
+                                    var matchIdx = 0
+                                    for (var i = 0; i < page.areaOptions.length; ++i) {
+                                        if (page.areaOptions[i].start === page.selectedStart &&
+                                            page.areaOptions[i].length === page.selectedLength) {
+                                            matchIdx = i
+                                            break
+                                        }
+                                    }
+                                    currentIndex = matchIdx
+                                }
+                                onActivated: {
+                                    var opt = page.areaOptions[currentIndex]
+                                    page.selectedStart = opt.start
+                                    page.selectedLength = opt.length
+                                    if (page.scan && page.scan.detectEncryptionAsync) {
+                                        page.scan.detectEncryptionAsync(page.driveId, opt.start > 0 ? opt.start : 0)
+                                    }
+                                }
+                            }
+
+                            AppButton {
+                                id: lostButton
+                                tokens: page.tokens
+                                variant: page.lostSearching ? "danger" : "secondary"
+                                iconName: page.lostSearching ? "stop" : "search"
+                                text: page.lostSearching ? qsTr("Stop search") : qsTr("Find lost partitions")
+                                onClicked: {
+                                    if (!page.scan || !page.scan.tools) return
+                                    if (page.lostSearching) page.scan.tools.stopLostSearch()
+                                    else page.scan.tools.findLostPartitions(page.driveId)
+                                }
+                            }
+                        }
+
+                        AppProgress {
+                            width: parent.width
+                            visible: page.lostSearching
+                            tokens: page.tokens
+                            from: 0
+                            to: 100
+                            value: page.lostProgress
+                            barHeight: 5
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: !page.infoLoading && page.scan && page.scan.partitionError && page.scan.partitionError.length > 0
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.warning
+                            textFormat: Text.PlainText
+                            text: qsTr("Partitions could not be listed (%1). You can still search the whole drive.").arg((page.scan && page.scan.partitionError) ? page.scan.partitionError : "")
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: page.lostSearching || page.lostList.length > 0
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: page.lostSearching
+                                  ? qsTr("Searching for missing partitions (%1%)…").arg(page.lostProgress)
+                                  : qsTr("%1 lost partition(s) added to the list above.").arg(page.lostList.length)
+                        }
+                    }
+
+                    // Row 2: Optional Drive Protection
+                    Rectangle {
+                        visible: page.scan && page.scan.thermalLimitC !== undefined
+                        width: parent.width
+                        height: 1
+                        color: page.tokens.borderSubtle
+                    }
+
+                    Flow {
+                        visible: page.scan && page.scan.thermalLimitC !== undefined
+                        width: parent.width
+                        spacing: 8
+
+                        Text {
+                            height: 28
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: Theme.fontSize.caption
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("Pause if drive gets hot:")
+                        }
+
+                        AppCombo {
+                            id: thermalLimitBox
+                            tokens: page.tokens
+                            compact: true
+                            width: 104
+                            model: [qsTr("Off"), "55 °C", "60 °C", "65 °C"]
+                            property var values: [0, 55, 60, 65]
+                            Accessible.name: qsTr("Overheating temperature limit")
+                            onActivated: function(idx) {
+                                if (page.scan && page.scan.thermalLimitC !== undefined) {
+                                    page.scan.thermalLimitC = thermalLimitBox.values[idx]
+                                }
+                            }
+                        }
 
                         AppButton {
-                            id: deepButton
-                            objectName: "deepStart"
-                            width: parent.width
                             tokens: page.tokens
-                            variant: "primary"
-                            highlighted: true
-                            text: qsTr("Start deep search")
-                            trailingIcon: "arrowRight"
-                            enabled: page.canStart
-                            onClicked: page.startSearch(true)
+                            variant: "secondary"
+                            compact: true
+                            iconName: "copy"
+                            text: (page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0)
+                                  ? qsTr("Live copy: %1").arg(page.scan.runtimeImagePath.split(/[\\/]/).pop())
+                                  : qsTr("Save live copy while scanning…")
+                            onClicked: runtimeImageDialog.open()
+                        }
+
+                        AppButton {
+                            visible: page.scan && page.scan.runtimeImagePath && page.scan.runtimeImagePath.length > 0
+                            tokens: page.tokens
+                            variant: "ghost"
+                            compact: true
+                            iconName: "x"
+                            text: qsTr("Clear")
+                            onClicked: {
+                                if (page.scan && page.scan.runtimeImagePath !== undefined) {
+                                    page.scan.runtimeImagePath = ""
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 3: Manual VeraCrypt Opt-In (preserves veraCryptToggle objectName)
+                    Rectangle {
+                        visible: page.effectiveEncryption <= 0 && !page.encryptionProbing
+                        width: parent.width
+                        height: 1
+                        color: page.tokens.borderSubtle
+                    }
+
+                    Column {
+                        width: parent.width
+                        visible: page.effectiveEncryption <= 0 && !page.encryptionProbing
+                        spacing: 2
+
+                        AppCheck {
+                            id: veraCryptToggle
+                            objectName: "veraCryptToggle"
+                            tokens: page.tokens
+                            checked: page.manualVeraCrypt
+                            text: qsTr("This drive or file is encrypted with VeraCrypt")
+                            onToggled: page.manualVeraCrypt = checked
+                        }
+
+                        Text {
+                            width: parent.width
+                            leftPadding: 27
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontSize.micro
+                            color: page.tokens.textMuted
+                            textFormat: Text.PlainText
+                            text: qsTr("VeraCrypt volumes have no visible header, so select this option manually to enter your password.")
                         }
                     }
                 }
@@ -1070,19 +974,35 @@ Item {
         }
     }
 
-    Row {
+    Rectangle {
         id: footerBar
         anchors.left: parent.left
+        anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.margins: Theme.space.lg
-        spacing: Theme.space.sm
+        height: 56
+        color: page.tokens.headerBg
 
-        AppButton {
-            tokens: page.tokens
-            variant: "ghost"
-            iconName: "chevronLeft"
-            text: qsTr("Back")
-            onClicked: page.StackView.view.pop()
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 1
+            color: page.tokens.borderSubtle
+        }
+
+        Row {
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.space.lg
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.space.sm
+
+            AppButton {
+                tokens: page.tokens
+                variant: "ghost"
+                iconName: "chevronLeft"
+                text: qsTr("Back")
+                onClicked: page.StackView.view.pop()
+            }
         }
     }
 }

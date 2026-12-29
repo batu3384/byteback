@@ -141,28 +141,28 @@ ApplicationWindow {
         onAccepted: window.openImagePath(scanController.localPath(selectedFile))
     }
 
-    // Recessed Left Navigation Rail (Linear / macOS Sequoia proportion)
+    // Recessed Left Navigation Rail
     Item {
         id: sidebar
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: window.compactRail ? 62 : 244
+        width: window.compactRail ? 58 : 236
         z: 10
 
         Behavior on width { NumberAnimation { duration: Theme.anim.normal; easing.type: Easing.OutCubic } }
 
-        // Minimalist Monochrome Brand Lockup
+        // Minimalist Brand Lockup + Subtle Read-Only Guarantee
         Item {
             id: brandArea
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            height: 58
+            height: 60
 
             Row {
                 anchors.left: parent.left
-                anchors.leftMargin: window.compactRail ? 17 : 18
+                anchors.leftMargin: window.compactRail ? 15 : 16
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 10
 
@@ -177,20 +177,32 @@ ApplicationWindow {
                         anchors.centerIn: parent
                         name: "brand"
                         size: 16
-                        strokeWidth: 2.1
+                        strokeWidth: 2.0
                         color: window.tokens.primaryFg
                     }
                 }
 
-                Text {
+                Column {
                     visible: !window.compactRail
                     anchors.verticalCenter: parent.verticalCenter
-                    font.pixelSize: 15
-                    font.weight: Font.DemiBold
-                    font.letterSpacing: -0.2
-                    color: window.tokens.text
-                    textFormat: Text.PlainText
-                    text: "Byteback"
+                    spacing: 1
+
+                    Text {
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: -0.2
+                        color: window.tokens.text
+                        textFormat: Text.PlainText
+                        text: "Byteback"
+                    }
+
+                    Text {
+                        font.pixelSize: 10
+                        font.weight: Font.Medium
+                        color: window.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("Read-only recovery")
+                    }
                 }
             }
         }
@@ -201,8 +213,8 @@ ApplicationWindow {
             anchors.right: parent.right
             anchors.top: brandArea.bottom
             anchors.bottom: sidebarFooter.top
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
             anchors.topMargin: 2
             anchors.bottomMargin: 8
             clip: true
@@ -218,7 +230,7 @@ ApplicationWindow {
                     width: parent.width
                     leftPadding: 10
                     topPadding: 4
-                    bottomPadding: 6
+                    bottomPadding: 5
                     font.pixelSize: 10
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.7
@@ -230,7 +242,7 @@ ApplicationWindow {
                 // Drives
                 Rectangle {
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "drives" ? window.tokens.surfaceActive
                          : navDrivesHover.hovered ? window.tokens.surfaceHover : "transparent"
@@ -240,10 +252,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navDrivesHover.hovered
                     ToolTip.text: qsTr("Drives")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "drives"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -253,23 +267,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "drive"
-                            size: 16
+                            size: 15
                             color: window.activeSection === "drives" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 46)
+                            width: Math.max(40, parent.width - 44)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "drives" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "drives" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -300,7 +314,7 @@ ApplicationWindow {
                 // Open Disk Image
                 Rectangle {
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: navImgHover.hovered ? window.tokens.surfaceHover : "transparent"
                     opacity: window.operationActive ? 0.45 : 1.0
@@ -309,25 +323,27 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navImgHover.hovered
                     ToolTip.text: qsTr("Open disk image")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "disc"
-                            size: 16
+                            size: 15
                             color: window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 30)
+                            width: Math.max(40, parent.width - 28)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             color: window.tokens.textSecondary
                             textFormat: Text.PlainText
                             text: qsTr("Open disk image")
@@ -347,7 +363,7 @@ ApplicationWindow {
                 // Recent Sessions
                 Rectangle {
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "sessions" ? window.tokens.surfaceActive
                          : navSessHover.hovered ? window.tokens.surfaceHover : "transparent"
@@ -357,10 +373,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navSessHover.hovered
                     ToolTip.text: qsTr("Recent sessions")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "sessions"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -370,23 +388,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "clock"
-                            size: 16
+                            size: 15
                             color: window.activeSection === "sessions" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 46)
+                            width: Math.max(40, parent.width - 44)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "sessions" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "sessions" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -418,14 +436,14 @@ ApplicationWindow {
                 Item {
                     visible: window.expertMode
                     width: parent.width
-                    height: 14
+                    height: 12
                 }
 
                 Text {
                     visible: window.expertMode && !window.compactRail
                     width: parent.width
                     leftPadding: 10
-                    bottomPadding: 6
+                    bottomPadding: 5
                     font.pixelSize: 10
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.7
@@ -438,7 +456,7 @@ ApplicationWindow {
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "raid" ? window.tokens.surfaceActive
                          : navRaidHover.hovered ? window.tokens.surfaceHover : "transparent"
@@ -448,10 +466,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navRaidHover.hovered
                     ToolTip.text: qsTr("RAID & Volumes")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "raid"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -461,23 +481,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "layers"
-                            size: 16
+                            size: 15
                             color: window.activeSection === "raid" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 30)
+                            width: Math.max(40, parent.width - 28)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "raid" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "raid" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -499,7 +519,7 @@ ApplicationWindow {
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "driveDetails" ? window.tokens.surfaceActive
                          : (!window.operationActive && navHealthHover.hovered) ? window.tokens.surfaceHover : "transparent"
@@ -509,10 +529,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navHealthHover.hovered
                     ToolTip.text: qsTr("Drive details")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "driveDetails"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -522,23 +544,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "activity"
-                            size: 16
+                            size: 15
                             color: window.activeSection === "driveDetails" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 30)
+                            width: Math.max(40, parent.width - 28)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "driveDetails" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "driveDetails" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -560,7 +582,7 @@ ApplicationWindow {
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "imaging" ? window.tokens.surfaceActive
                          : (!window.operationActive && navImagingHover.hovered) ? window.tokens.surfaceHover : "transparent"
@@ -570,10 +592,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navImagingHover.hovered
                     ToolTip.text: qsTr("Create disk image")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "imaging"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -583,23 +607,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "copy"
-                            size: 16
+                            size: 15
                             color: window.activeSection === "imaging" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 30)
+                            width: Math.max(40, parent.width - 28)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "imaging" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "imaging" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -621,7 +645,7 @@ ApplicationWindow {
                 Rectangle {
                     visible: window.expertMode
                     width: parent.width
-                    height: 34
+                    height: 32
                     radius: Theme.radius.control
                     color: window.activeSection === "byteInspector" ? window.tokens.surfaceActive
                          : (!window.operationActive && navInspectorHover.hovered) ? window.tokens.surfaceHover : "transparent"
@@ -631,10 +655,12 @@ ApplicationWindow {
                     ToolTip.visible: window.compactRail && navInspectorHover.hovered
                     ToolTip.text: qsTr("Raw byte inspector")
 
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
                     Rectangle {
                         visible: window.activeSection === "byteInspector"
                         width: 2
-                        height: 16
+                        height: 14
                         radius: 1
                         anchors.left: parent.left
                         anchors.leftMargin: 2
@@ -644,23 +670,23 @@ ApplicationWindow {
 
                     Row {
                         anchors.fill: parent
-                        anchors.leftMargin: window.compactRail ? 12 : 11
+                        anchors.leftMargin: window.compactRail ? 13 : 10
                         anchors.rightMargin: 10
                         spacing: 9
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
-                            name: "code"
-                            size: 16
+                            name: "terminal"
+                            size: 15
                             color: window.activeSection === "byteInspector" ? window.tokens.text : window.tokens.textMuted
                         }
 
                         Text {
                             visible: !window.compactRail
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(40, parent.width - 30)
+                            width: Math.max(40, parent.width - 28)
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSize.body
                             font.weight: window.activeSection === "byteInspector" ? Font.DemiBold : Font.Normal
                             color: window.activeSection === "byteInspector" ? window.tokens.text : window.tokens.textSecondary
                             textFormat: Text.PlainText
@@ -707,16 +733,16 @@ ApplicationWindow {
                             spacing: 6
 
                             Rectangle {
-                                width: 7
-                                height: 7
-                                radius: 4
+                                width: 6
+                                height: 6
+                                radius: 3
                                 anchors.verticalCenter: parent.verticalCenter
                                 color: scanController.state === ScanController.Paused
                                        ? window.tokens.warning : window.tokens.accent
                             }
 
                             Text {
-                                width: parent.width - 46
+                                width: parent.width - 44
                                 elide: Text.ElideRight
                                 font.pixelSize: Theme.fontSize.micro
                                 font.weight: Font.DemiBold
@@ -761,10 +787,10 @@ ApplicationWindow {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            anchors.bottomMargin: 12
-            spacing: 10
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            anchors.bottomMargin: 10
+            spacing: 8
 
             Rectangle {
                 width: parent.width
@@ -789,69 +815,21 @@ ApplicationWindow {
                 }
             }
 
-            // Sleek 3-Way Segmented Theme Switcher
-            Rectangle {
+            // Unified 3-Way Segmented Theme Switcher
+            AppSegmented {
                 visible: !window.compactRail
                 width: parent.width
-                height: 30
-                radius: Theme.radius.control
-                color: window.tokens.surfaceMuted
-                border.width: 1
-                border.color: window.tokens.borderSubtle
-
-                Row {
-                    anchors.fill: parent
-                    anchors.margins: 2
-                    spacing: 2
-
-                    Repeater {
-                        model: [
-                            { mode: "system", icon: "monitor", label: qsTr("Auto") },
-                            { mode: "dark",   icon: "moon",    label: qsTr("Dark") },
-                            { mode: "light",  icon: "sun",     label: qsTr("Light") }
-                        ]
-
-                        delegate: Rectangle {
-                            required property var modelData
-                            readonly property bool active: window.themeMode === modelData.mode
-                            width: (parent.width - 4) / 3
-                            height: parent.height
-                            radius: 5
-                            color: active ? window.tokens.surface : (tHover.hovered ? window.tokens.surfaceHover : "transparent")
-                            border.width: active ? 1 : 0
-                            border.color: window.tokens.border
-
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 3
-
-                                AppIcon {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    name: modelData.icon
-                                    size: 11
-                                    color: active ? window.tokens.text : window.tokens.textMuted
-                                }
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    font.pixelSize: 11
-                                    font.weight: active ? Font.DemiBold : Font.Normal
-                                    color: active ? window.tokens.text : window.tokens.textMuted
-                                    textFormat: Text.PlainText
-                                    text: modelData.label
-                                }
-                            }
-
-                            HoverHandler {
-                                id: tHover
-                                cursorShape: Qt.PointingHandCursor
-                            }
-                            TapHandler {
-                                onTapped: window.setTheme(modelData.mode)
-                            }
-                        }
-                    }
-                }
+                tokens: window.tokens
+                variant: "pill"
+                compact: true
+                stretch: true
+                currentValue: window.themeMode
+                items: [
+                    { value: "system", icon: "monitor", label: qsTr("Auto") },
+                    { value: "dark",   icon: "moon",    label: qsTr("Dark") },
+                    { value: "light",  icon: "sun",     label: qsTr("Light") }
+                ]
+                onActivated: function(v) { window.setTheme(v) }
             }
 
             // Compact Theme Cycle (when rail is collapsed)
@@ -888,7 +866,7 @@ ApplicationWindow {
                 spacing: 6
 
                 AppButton {
-                    width: window.compactRail ? parent.width : 58
+                    width: window.compactRail ? parent.width : 56
                     compact: true
                     variant: "secondary"
                     tokens: window.tokens
@@ -900,7 +878,7 @@ ApplicationWindow {
 
                 AppButton {
                     visible: !window.compactRail
-                    width: parent.width - 102
+                    width: parent.width - 98
                     compact: true
                     variant: "ghost"
                     tokens: window.tokens
@@ -912,7 +890,7 @@ ApplicationWindow {
                 Text {
                     visible: !window.compactRail
                     anchors.verticalCenter: parent.verticalCenter
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSize.micro
                     color: window.tokens.textMuted
                     textFormat: Text.PlainText
                     text: "v" + Qt.application.version
@@ -921,7 +899,7 @@ ApplicationWindow {
         }
     }
 
-    // Inset Rounded Workspace Sheet (Linear / macOS Studio Craft)
+    // Inset Rounded Workspace Sheet
     Rectangle {
         id: workspaceSheet
         anchors.left: sidebar.right
@@ -976,10 +954,10 @@ ApplicationWindow {
         id: aboutDialog
         property string exportStatus: ""
         anchors.centerIn: parent
-        width: Math.min(parent.width - Theme.space.lg * 2, 430)
+        width: Math.min(parent.width - Theme.space.lg * 2, 420)
         modal: true
         focus: true
-        padding: 24
+        padding: 22
 
         Overlay.modal: Rectangle {
             color: window.tokens.scrim
@@ -1008,7 +986,7 @@ ApplicationWindow {
                     AppIcon {
                         anchors.centerIn: parent
                         name: "brand"
-                        size: 20
+                        size: 19
                         strokeWidth: 2.0
                         color: window.tokens.primaryFg
                     }
@@ -1020,7 +998,7 @@ ApplicationWindow {
 
                     Text {
                         color: window.tokens.text
-                        font.pixelSize: 16
+                        font.pixelSize: 15
                         font.weight: Font.DemiBold
                         textFormat: Text.PlainText
                         text: "Byteback " + Qt.application.version
@@ -1086,14 +1064,14 @@ ApplicationWindow {
         }
     }
 
-    // Close Confirmation Modal (when scan, recovery, or imaging is still running)
+    // Close Confirmation Modal
     Popup {
         id: closeConfirmPopup
         anchors.centerIn: parent
-        width: Math.min(parent.width - Theme.space.lg * 2, 420)
+        width: Math.min(parent.width - Theme.space.lg * 2, 410)
         modal: true
         focus: true
-        padding: 24
+        padding: 22
 
         Overlay.modal: Rectangle {
             color: window.tokens.scrim
@@ -1115,13 +1093,13 @@ ApplicationWindow {
                 AppIcon {
                     anchors.verticalCenter: parent.verticalCenter
                     name: "alert"
-                    size: 20
+                    size: 18
                     color: window.tokens.warning
                 }
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    font.pixelSize: 16
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     color: window.tokens.text
                     textFormat: Text.PlainText

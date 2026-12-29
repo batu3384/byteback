@@ -299,7 +299,8 @@ int runProductionQmlSmoke()
     const QStringList productionQml = {
         QStringLiteral("Main.qml"), QStringLiteral("AppIcon.qml"), QStringLiteral("AppButton.qml"),
         QStringLiteral("AppField.qml"), QStringLiteral("AppCombo.qml"), QStringLiteral("AppCheck.qml"),
-        QStringLiteral("AppSwitch.qml"), QStringLiteral("AppProgress.qml"), QStringLiteral("StatusBadge.qml"),
+        QStringLiteral("AppSwitch.qml"), QStringLiteral("AppProgress.qml"), QStringLiteral("AppSegmented.qml"),
+        QStringLiteral("AppNotice.qml"), QStringLiteral("StatusBadge.qml"),
         QStringLiteral("StepBar.qml"), QStringLiteral("DrivePage.qml"), QStringLiteral("ScanTypePage.qml"),
         QStringLiteral("ScanningPage.qml"), QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
         QStringLiteral("RecoveryPage.qml"), QStringLiteral("SessionsPage.qml"), QStringLiteral("ExpertPage.qml"),

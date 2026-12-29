@@ -7,18 +7,19 @@ TextField {
     id: field
     required property var tokens
     property string iconName: ""
+    property bool compact: false
 
     topInset: 0
     bottomInset: 0
     leftInset: 0
     rightInset: 0
-    implicitHeight: 34
-    leftPadding: iconName.length > 0 ? 32 : 11
-    rightPadding: 11
+    implicitHeight: compact ? 28 : 32
+    leftPadding: iconName.length > 0 ? 30 : 10
+    rightPadding: 10
     topPadding: 0
     bottomPadding: 0
     verticalAlignment: TextInput.AlignVCenter
-    font.pixelSize: Theme.fontSize.body
+    font.pixelSize: compact ? Theme.fontSize.caption : Theme.fontSize.body
     color: tokens.text
     placeholderTextColor: tokens.textMuted
     selectionColor: tokens.accentSoft
@@ -28,10 +29,10 @@ TextField {
     AppIcon {
         visible: field.iconName.length > 0
         anchors.left: parent.left
-        anchors.leftMargin: 10
+        anchors.leftMargin: 9
         anchors.verticalCenter: parent.verticalCenter
         name: field.iconName
-        size: 14
+        size: 13
         color: field.activeFocus ? field.tokens.text : field.tokens.textMuted
     }
 

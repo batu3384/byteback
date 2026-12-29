@@ -312,79 +312,22 @@ Item {
             }
         }
 
-        Flow {
+        AppSegmented {
             width: parent.width
-            spacing: 8
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 0 ? "pill" : "secondary"
-                checked: page.volumeMode === 0
-                iconName: "layers"
-                text: qsTr("RAID array")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 0
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 1 ? "pill" : "secondary"
-                checked: page.volumeMode === 1
-                iconName: "drive"
-                text: qsTr("LVM2 volume")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 1
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 2 ? "pill" : "secondary"
-                checked: page.volumeMode === 2
-                iconName: "drive"
-                text: qsTr("Windows LDM")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 2
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 3 ? "pill" : "secondary"
-                checked: page.volumeMode === 3
-                iconName: "drive"
-                text: qsTr("Storage Spaces")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 3
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 4 ? "pill" : "secondary"
-                checked: page.volumeMode === 4
-                iconName: "drive"
-                text: qsTr("ZFS raidz pool")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 4
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 5 ? "pill" : "secondary"
-                checked: page.volumeMode === 5
-                iconName: "drive"
-                text: qsTr("Btrfs multi-device")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 5
-            }
-
-            AppButton {
-                tokens: page.tokens
-                variant: page.volumeMode === 6 ? "pill" : "secondary"
-                checked: page.volumeMode === 6
-                iconName: "drive"
-                text: qsTr("Apple Fusion Drive")
-                enabled: !page.tools.raidSearching
-                onClicked: page.volumeMode = 6
-            }
+            tokens: page.tokens
+            variant: "underline"
+            enabled: !page.tools.raidSearching
+            currentValue: page.volumeMode
+            items: [
+                { value: 0, icon: "layers", label: qsTr("RAID array") },
+                { value: 1, icon: "drive",  label: qsTr("LVM2 volume") },
+                { value: 2, icon: "drive",  label: qsTr("Windows LDM") },
+                { value: 3, icon: "drive",  label: qsTr("Storage Spaces") },
+                { value: 4, icon: "drive",  label: qsTr("ZFS raidz pool") },
+                { value: 5, icon: "drive",  label: qsTr("Btrfs multi-device") },
+                { value: 6, icon: "drive",  label: qsTr("Apple Fusion Drive") }
+            ]
+            onActivated: function(v) { page.volumeMode = v }
         }
     }
 
@@ -676,7 +619,7 @@ Item {
                                             tokens: page.tokens
                                             compact: true
                                             variant: "ghost"
-                                            text: "↑"
+                                            iconName: "chevronUp"
                                             enabled: !page.tools.raidSearching && index > 0
                                             Accessible.name: qsTr("Move member #%1 up").arg(index)
                                             onClicked: page.moveMember(index, -1)
@@ -686,7 +629,7 @@ Item {
                                             tokens: page.tokens
                                             compact: true
                                             variant: "ghost"
-                                            text: "↓"
+                                            iconName: "chevronDown"
                                             enabled: !page.tools.raidSearching && index < page.members.length - 1
                                             Accessible.name: qsTr("Move member #%1 down").arg(index)
                                             onClicked: page.moveMember(index, 1)
@@ -696,7 +639,7 @@ Item {
                                             tokens: page.tokens
                                             compact: true
                                             variant: "danger"
-                                            text: "✕"
+                                            iconName: "x"
                                             enabled: !page.tools.raidSearching
                                             Accessible.name: qsTr("Remove member #%1").arg(index)
                                             onClicked: page.removeMember(index)

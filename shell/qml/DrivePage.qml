@@ -63,7 +63,7 @@ Item {
         onAccepted: page.openImageLocalPath(page.scan.localPath(selectedFile))
     }
 
-    // Full-page drag-and-drop target so users can drop a disk image anywhere on the start screen.
+    // Full-page drag-and-drop target for disk image files
     DropArea {
         id: pageDropArea
         anchors.fill: parent
@@ -91,7 +91,7 @@ Item {
         z: 51
         radius: Theme.radius.panel
         color: page.tokens.accentSoft
-        opacity: 0.92
+        opacity: 0.94
         border.width: 2
         border.color: page.tokens.accent
 
@@ -102,13 +102,13 @@ Item {
             AppIcon {
                 anchors.horizontalCenter: parent.horizontalCenter
                 name: "disc"
-                size: 32
+                size: 30
                 color: page.tokens.accent
             }
 
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                font.pixelSize: 16
+                font.pixelSize: 15
                 font.weight: Font.DemiBold
                 color: page.tokens.text
                 textFormat: Text.PlainText
@@ -121,47 +121,46 @@ Item {
         id: scroller
         anchors.fill: parent
         contentWidth: width
-        contentHeight: Math.max(height, canvasCol.implicitHeight + 56)
+        contentHeight: Math.max(height, canvasCol.implicitHeight + 48)
         clip: true
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         Column {
             id: canvasCol
-            width: Math.min(parent.width - 56, 960)
+            width: Math.min(parent.width - 56, 920)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: parent.top
             anchors.topMargin: 24
-            spacing: 20
+            spacing: 18
 
-            // Minimal Breadcrumb Step Bar
             StepBar {
                 width: parent.width
                 currentStep: 0
                 tokens: page.tokens
             }
 
-            // Crisp Page Header + Secondary Actions (wraps cleanly at narrow widths)
+            // Crisp Page Header + Action Cluster
             Column {
                 width: parent.width
                 spacing: 10
 
                 Item {
                     width: parent.width
-                    height: parent.width >= 680
+                    height: parent.width >= 660
                             ? Math.max(headerTitles.implicitHeight, headerActionsWide.implicitHeight)
                             : headerTitles.implicitHeight
 
                     Column {
                         id: headerTitles
                         anchors.left: parent.left
-                        anchors.right: parent.width >= 680 ? headerActionsWide.left : parent.right
-                        anchors.rightMargin: parent.width >= 680 ? 16 : 0
+                        anchors.right: parent.width >= 660 ? headerActionsWide.left : parent.right
+                        anchors.rightMargin: parent.width >= 660 ? 16 : 0
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 4
+                        spacing: 3
 
                         Text {
                             width: parent.width
-                            font.pixelSize: 22
+                            font.pixelSize: 21
                             font.weight: Font.DemiBold
                             font.letterSpacing: -0.3
                             color: page.tokens.text
@@ -181,18 +180,10 @@ Item {
 
                     Row {
                         id: headerActionsWide
-                        visible: parent.width >= 680
+                        visible: parent.width >= 660
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 8
-
-                        AppButton {
-                            tokens: page.tokens
-                            variant: "secondary"
-                            iconName: "disc"
-                            text: qsTr("Open disk image")
-                            onClicked: imageDialog.open()
-                        }
+                        spacing: 6
 
                         AppButton {
                             tokens: page.tokens
@@ -201,6 +192,14 @@ Item {
                             visible: page.isExpertMode
                             text: qsTr("Connect to remote PC")
                             onClicked: remoteConnectDialog.open()
+                        }
+
+                        AppButton {
+                            tokens: page.tokens
+                            variant: "secondary"
+                            iconName: "disc"
+                            text: qsTr("Open disk image")
+                            onClicked: imageDialog.open()
                         }
 
                         AppButton {
@@ -215,17 +214,9 @@ Item {
                 }
 
                 Flow {
-                    visible: parent.width < 680
+                    visible: parent.width < 660
                     width: parent.width
-                    spacing: 8
-
-                    AppButton {
-                        tokens: page.tokens
-                        variant: "secondary"
-                        iconName: "disc"
-                        text: qsTr("Open disk image")
-                        onClicked: imageDialog.open()
-                    }
+                    spacing: 6
 
                     AppButton {
                         tokens: page.tokens
@@ -234,6 +225,14 @@ Item {
                         visible: page.isExpertMode
                         text: qsTr("Connect to remote PC")
                         onClicked: remoteConnectDialog.open()
+                    }
+
+                    AppButton {
+                        tokens: page.tokens
+                        variant: "secondary"
+                        iconName: "disc"
+                        text: qsTr("Open disk image")
+                        onClicked: imageDialog.open()
                     }
 
                     AppButton {
@@ -247,152 +246,80 @@ Item {
                 }
             }
 
-            // Calm Non-Admin Status Strip (restrained — zero loud yellow box)
-            Rectangle {
+            // Calm Inline Status Advisories (left 3px rail, zero loud banners)
+            AppNotice {
                 width: parent.width
                 visible: !page.scan.isElevated
-                height: visible ? adminInner.implicitHeight + 18 : 0
-                radius: Theme.radius.control + 1
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.border
-
-                Item {
-                    id: adminInner
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 12
-                    implicitHeight: Math.max(adminText.implicitHeight, elevateBtn.implicitHeight)
-
-                    Rectangle {
-                        id: adminDot
-                        width: 7
-                        height: 7
-                        radius: 4
-                        anchors.left: parent.left
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
-                    }
-
-                    Text {
-                        id: adminText
-                        anchors.left: adminDot.right
-                        anchors.leftMargin: 10
-                        anchors.right: elevateBtn.left
-                        anchors.rightMargin: 12
-                        anchors.verticalCenter: parent.verticalCenter
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: qsTr("Running without administrator privileges. Physical drives cannot be scanned directly — restart Byteback as administrator, or open a disk image file.")
-                    }
-
-                    AppButton {
-                        id: elevateBtn
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        tokens: page.tokens
-                        compact: true
-                        variant: "secondary"
-                        iconName: "shield"
-                        text: qsTr("Restart as admin")
-                        onClicked: {
-                            if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.relaunchAsAdministrator) {
-                                uiSettings.relaunchAsAdministrator()
-                            }
-                        }
+                tokens: page.tokens
+                tone: "warning"
+                text: qsTr("Running without administrator privileges. Physical drives cannot be scanned directly — restart Byteback as administrator, or open a disk image file.")
+                actionText: qsTr("Restart as admin")
+                actionIcon: "shield"
+                onActionClicked: {
+                    if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.relaunchAsAdministrator) {
+                        uiSettings.relaunchAsAdministrator()
                     }
                 }
             }
 
-            // Missing Signatures Notice
-            Rectangle {
+            AppNotice {
                 width: parent.width
                 visible: !page.scan.signaturesLoaded
-                height: visible ? sigInner.implicitHeight + 18 : 0
-                radius: Theme.radius.control + 1
-                color: page.tokens.surface
-                border.width: 1
-                border.color: page.tokens.border
-
-                Row {
-                    id: sigInner
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 14
-                    spacing: 10
-
-                    Rectangle {
-                        width: 7
-                        height: 7
-                        radius: 4
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: page.tokens.warning
-                    }
-
-                    Text {
-                        width: parent.width - 20
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.fontSize.caption
-                        color: page.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: qsTr("Extended file type definitions could not be loaded from the application folder. Built-in file types remain available.")
-                    }
-                }
+                tokens: page.tokens
+                tone: "warning"
+                text: qsTr("Extended file type definitions could not be loaded from the application folder. Built-in file types remain available.")
             }
 
-            // Interrupted Session Resume Strip
+            // Interrupted Session Resume Bar
             Rectangle {
                 id: resumeBanner
                 width: parent.width
                 visible: !page.resumeBannerDismissed && page.scan.interruptedSession.id !== undefined
-                height: visible ? resumeCol.implicitHeight + 22 : 0
+                height: visible ? resumeRow.implicitHeight + 20 : 0
                 radius: Theme.radius.card
                 color: page.tokens.surface
                 border.width: 1
-                border.color: page.tokens.accentBorder
+                border.color: page.tokens.border
+                clip: true
 
-                Column {
-                    id: resumeCol
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 3
+                    color: page.tokens.accent
+                }
+
+                Item {
+                    id: resumeRow
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    anchors.margins: 14
-                    spacing: 10
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 12
+                    implicitHeight: Math.max(resumeText.implicitHeight, resumeButtons.implicitHeight)
 
-                    Row {
-                        width: parent.width
-                        spacing: 10
-
-                        Rectangle {
-                            width: 8
-                            height: 8
-                            radius: 4
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: page.tokens.accent
-                        }
-
-                        Text {
-                            width: parent.width - 24
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.body
-                            font.weight: Font.Medium
-                            color: page.tokens.text
-                            textFormat: Text.PlainText
-                            text: page.scan.interruptedSession.label !== undefined
-                                  ? qsTr("A previous search on %1 did not finish.").arg(page.scan.interruptedSession.label)
-                                  : ""
-                        }
+                    Text {
+                        id: resumeText
+                        anchors.left: parent.left
+                        anchors.right: resumeButtons.left
+                        anchors.rightMargin: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontSize.caption
+                        font.weight: Font.Medium
+                        color: page.tokens.text
+                        textFormat: Text.PlainText
+                        text: page.scan.interruptedSession.label !== undefined
+                              ? qsTr("A previous search on %1 did not finish.").arg(page.scan.interruptedSession.label)
+                              : ""
                     }
 
-                    Flow {
-                        width: parent.width
-                        spacing: 8
+                    Row {
+                        id: resumeButtons
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
 
                         AppButton {
                             tokens: page.tokens
@@ -407,7 +334,6 @@ Item {
                             tokens: page.tokens
                             variant: "secondary"
                             compact: true
-                            iconName: "folder"
                             text: qsTr("Open results")
                             onClicked: page.tryOpenSession(page.scan.interruptedSession.id, false)
                         }
@@ -416,36 +342,25 @@ Item {
                             tokens: page.tokens
                             variant: "ghost"
                             compact: true
-                            text: qsTr("Dismiss")
+                            iconName: "x"
+                            Accessible.name: qsTr("Dismiss")
                             onClicked: page.resumeBannerDismissed = true
                         }
                     }
                 }
             }
 
-            // Session Error Banner
-            Rectangle {
+            AppNotice {
                 width: parent.width
                 visible: page.sessionError.length > 0
-                height: visible ? sessErrText.implicitHeight + 18 : 0
-                radius: Theme.radius.control + 1
-                color: page.tokens.dangerSurface
-                border.width: 1
-                border.color: page.tokens.dangerBorder
-
-                Text {
-                    id: sessErrText
-                    anchors.fill: parent
-                    anchors.margins: 10
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: Theme.fontSize.caption
-                    color: page.tokens.danger
-                    textFormat: Text.PlainText
-                    text: page.sessionError
-                }
+                tokens: page.tokens
+                tone: "danger"
+                text: page.sessionError
+                dismissible: true
+                onDismissed: page.sessionError = ""
             }
 
-            // Section 1: Connected Storage (Full-width precision hardware list)
+            // Connected Storage Hardware Table
             Column {
                 width: parent.width
                 spacing: 8
@@ -457,9 +372,9 @@ Item {
                     Text {
                         anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
-                        font.pixelSize: 11
+                        font.pixelSize: 10
                         font.weight: Font.DemiBold
-                        font.letterSpacing: 0.6
+                        font.letterSpacing: 0.7
                         color: page.tokens.textMuted
                         textFormat: Text.PlainText
                         text: qsTr("CONNECTED STORAGE")
@@ -476,7 +391,6 @@ Item {
                     }
                 }
 
-                // Grouped Hardware List Container
                 Rectangle {
                     visible: page.drives.enumerationComplete && page.drives.errorString.length === 0 && page.drives.count > 0
                     width: parent.width
@@ -497,7 +411,7 @@ Item {
                             delegate: Item {
                                 id: driveRow
                                 width: driveRowsCol.width
-                                height: 72
+                                height: 64
                                 activeFocusOnTab: true
                                 Accessible.role: Accessible.ListItem
                                 Accessible.name: label
@@ -528,7 +442,6 @@ Item {
                                     Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
                                 }
 
-                                // 1px Row Separator
                                 Rectangle {
                                     visible: index > 0
                                     anchors.left: parent.left
@@ -549,19 +462,18 @@ Item {
                                     onTapped: driveRow.chooseDrive()
                                 }
 
-                                // Left Hardware Icon + Model Name & Clean Metadata
                                 Row {
                                     anchors.left: parent.left
                                     anchors.right: rightMeta.left
                                     anchors.verticalCenter: parent.verticalCenter
                                     anchors.leftMargin: 16
                                     anchors.rightMargin: 16
-                                    spacing: 14
+                                    spacing: 12
 
                                     Rectangle {
-                                        width: 40
-                                        height: 40
-                                        radius: 9
+                                        width: 36
+                                        height: 36
+                                        radius: 8
                                         anchors.verticalCenter: parent.verticalCenter
                                         color: page.tokens.surfaceElevated
                                         border.width: 1
@@ -570,20 +482,20 @@ Item {
                                         AppIcon {
                                             anchors.centerIn: parent
                                             name: isRemovable ? "usb" : (isSsd === 1 ? "ssd" : "drive")
-                                            size: 19
+                                            size: 17
                                             color: rowHover.hovered ? page.tokens.text : page.tokens.textSecondary
                                         }
                                     }
 
                                     Column {
-                                        width: Math.max(100, parent.width - 54)
+                                        width: Math.max(100, parent.width - 48)
                                         anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 3
+                                        spacing: 2
 
                                         Text {
                                             width: parent.width
                                             elide: Text.ElideRight
-                                            font.pixelSize: 14
+                                            font.pixelSize: 13
                                             font.weight: Font.DemiBold
                                             color: page.tokens.text
                                             textFormat: Text.PlainText
@@ -609,13 +521,12 @@ Item {
                                     }
                                 }
 
-                                // Right Cluster: Single Subtle Media Tag + Capacity + Action
                                 Row {
                                     id: rightMeta
                                     anchors.right: parent.right
                                     anchors.rightMargin: 16
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 14
+                                    spacing: 12
 
                                     StatusBadge {
                                         visible: isSsd >= 0
@@ -628,7 +539,7 @@ Item {
 
                                     Text {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        font.pixelSize: 14
+                                        font.pixelSize: 13
                                         font.weight: Font.DemiBold
                                         color: page.tokens.text
                                         textFormat: Text.PlainText
@@ -650,11 +561,11 @@ Item {
                     }
                 }
 
-                // Loading / Empty / Error State (when no drives listed)
+                // Loading / Empty / Error State
                 Rectangle {
                     visible: !page.drives.enumerationComplete || page.drives.errorString.length > 0 || page.drives.count === 0
                     width: parent.width
-                    height: emptyCol.implicitHeight + 44
+                    height: emptyCol.implicitHeight + 40
                     radius: Theme.radius.card
                     color: page.tokens.surface
                     border.width: 1
@@ -665,18 +576,18 @@ Item {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.margins: 24
-                        spacing: 10
+                        anchors.margins: 20
+                        spacing: 8
 
                         Item {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            width: 36
-                            height: 36
+                            width: 32
+                            height: 32
 
                             BusyIndicator {
                                 anchors.centerIn: parent
-                                width: 24
-                                height: 24
+                                width: 22
+                                height: 22
                                 running: !page.drives.enumerationComplete
                                 visible: running
                             }
@@ -685,7 +596,7 @@ Item {
                                 anchors.centerIn: parent
                                 visible: page.drives.enumerationComplete
                                 name: page.drives.errorString.length > 0 ? "alert" : "drive"
-                                size: 22
+                                size: 20
                                 color: page.drives.errorString.length > 0 ? page.tokens.danger : page.tokens.textMuted
                             }
                         }
@@ -705,363 +616,228 @@ Item {
                 }
             }
 
-            // Section 2: Balanced 2-Column Studio Bento (Disk Image DropZone + Recent/Safety)
-            Grid {
+            // Compact Single-Line Disk Image Drop Strip (replaces redundant bento card)
+            Rectangle {
                 width: parent.width
-                columns: width >= 620 ? 2 : 1
-                columnSpacing: 14
-                rowSpacing: 14
+                height: 52
+                radius: Theme.radius.card
+                color: imgDropArea.containsDrag ? page.tokens.accentSoft : page.tokens.surfaceSubtle
+                border.width: 1
+                border.color: imgDropArea.containsDrag ? page.tokens.accent
+                            : dropStripHover.hovered ? page.tokens.borderStrong
+                            : page.tokens.border
 
-                readonly property real cardWidth: columns === 2 ? (width - columnSpacing) / 2 : width
-                readonly property real bentoHeight: Math.max(188, dropCardCol.implicitHeight + 36, (page.scan.recentSessions.length > 0 ? recentCardCol.implicitHeight : safetyCardCol.implicitHeight) + 36)
+                Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+                Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
 
-                // Left Card: Interactive Drag-and-Drop Disk Image Zone
-                Rectangle {
-                    width: parent.cardWidth
-                    height: parent.bentoHeight
-                    radius: Theme.radius.card
-                    color: imgDropArea.containsDrag ? page.tokens.accentSoft : page.tokens.surface
-                    border.width: 1
-                    border.color: imgDropArea.containsDrag ? page.tokens.accent
-                                : dropCardHover.hovered ? page.tokens.borderStrong
-                                : page.tokens.border
-
-                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
-                    Behavior on border.color { ColorAnimation { duration: Theme.anim.fast } }
-
-                    DropArea {
-                        id: imgDropArea
-                        anchors.fill: parent
-                        onEntered: function(drag) {
-                            drag.accepted = drag.hasUrls
-                        }
-                        onDropped: function(drop) {
-                            if (drop.hasUrls && drop.urls.length > 0) {
-                                var url = drop.urls[0]
-                                if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.isLocalFile && !uiSettings.isLocalFile(url)) {
-                                    page.sessionError = qsTr("Drop a single disk image file, not a folder.")
-                                    return
-                                }
-                                page.sessionError = ""
-                                page.openImageLocalPath(page.scan.localPath(url))
+                DropArea {
+                    id: imgDropArea
+                    anchors.fill: parent
+                    onEntered: function(drag) { drag.accepted = drag.hasUrls }
+                    onDropped: function(drop) {
+                        if (drop.hasUrls && drop.urls.length > 0) {
+                            var url = drop.urls[0]
+                            if (typeof uiSettings !== "undefined" && uiSettings && uiSettings.isLocalFile && !uiSettings.isLocalFile(url)) {
+                                page.sessionError = qsTr("Drop a single disk image file, not a folder.")
+                                return
                             }
-                        }
-                    }
-
-                    HoverHandler {
-                        id: dropCardHover
-                    }
-
-                    Column {
-                        id: dropCardCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 18
-                        spacing: 10
-
-                        Row {
-                            width: parent.width
-                            spacing: 10
-
-                            Rectangle {
-                                width: 32
-                                height: 32
-                                radius: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: page.tokens.surfaceElevated
-                                border.width: 1
-                                border.color: page.tokens.borderSubtle
-
-                                AppIcon {
-                                    anchors.centerIn: parent
-                                    name: "disc"
-                                    size: 16
-                                    color: imgDropArea.containsDrag ? page.tokens.accent : page.tokens.textSecondary
-                                }
-                            }
-
-                            Column {
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 1
-
-                                Text {
-                                    font.pixelSize: 14
-                                    font.weight: Font.DemiBold
-                                    color: page.tokens.text
-                                    textFormat: Text.PlainText
-                                    text: qsTr("Scan a disk image")
-                                }
-
-                                Text {
-                                    font.pixelSize: Theme.fontSize.micro
-                                    color: page.tokens.textMuted
-                                    textFormat: Text.PlainText
-                                    text: "RAW · IMG · VHD · VHDX · VMDK · QCOW2 · DMG"
-                                }
-                            }
-                        }
-
-                        Text {
-                            width: parent.width
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.fontSize.caption
-                            color: page.tokens.textSecondary
-                            textFormat: Text.PlainText
-                            text: imgDropArea.containsDrag
-                                  ? qsTr("Drop disk image file to start configuring recovery.")
-                                  : qsTr("Drag and drop a backup image or virtual disk file here to search it safely without administrator rights.")
-                        }
-
-                        Item { width: 1; height: 2 }
-
-                        AppButton {
-                            tokens: page.tokens
-                            variant: "secondary"
-                            compact: true
-                            iconName: "folder"
-                            text: qsTr("Browse image file")
-                            onClicked: imageDialog.open()
+                            page.sessionError = ""
+                            page.openImageLocalPath(page.scan.localPath(url))
                         }
                     }
                 }
 
-                // Right Card: Recent Sessions (when available) or Read-Only Safety Overview
-                Rectangle {
-                    width: parent.cardWidth
-                    height: parent.bentoHeight
-                    radius: Theme.radius.card
-                    color: page.tokens.surface
-                    border.width: 1
-                    border.color: page.tokens.border
+                HoverHandler {
+                    id: dropStripHover
+                    cursorShape: Qt.PointingHandCursor
+                }
 
-                    // Recent Sessions Mode
-                    Column {
-                        id: recentCardCol
-                        visible: page.scan.recentSessions.length > 0
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 18
-                        spacing: 10
+                TapHandler {
+                    onTapped: imageDialog.open()
+                }
 
-                        Item {
-                            width: parent.width
-                            height: 22
+                Item {
+                    anchors.fill: parent
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 12
 
-                            Row {
-                                anchors.left: parent.left
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 8
-
-                                AppIcon {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    name: "clock"
-                                    size: 15
-                                    color: page.tokens.textSecondary
-                                }
-
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    font.pixelSize: 14
-                                    font.weight: Font.DemiBold
-                                    color: page.tokens.text
-                                    textFormat: Text.PlainText
-                                    text: qsTr("Recent sessions")
-                                }
-                            }
-
-                            AppButton {
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                tokens: page.tokens
-                                variant: "ghost"
-                                compact: true
-                                text: qsTr("View all")
-                                trailingIcon: "chevronRight"
-                                onClicked: page.StackView.view.push(Qt.resolvedUrl("SessionsPage.qml"), {scan: page.scan})
-                            }
-                        }
-
-                        Column {
-                            width: parent.width
-                            spacing: 4
-
-                            Repeater {
-                                model: Math.min(3, page.scan.recentSessions.length)
-
-                                delegate: Rectangle {
-                                    required property int index
-                                    readonly property var sess: page.scan.recentSessions[index]
-                                    width: parent.width
-                                    height: 36
-                                    radius: 6
-                                    color: recentHover.hovered ? page.tokens.surfaceHover : page.tokens.surfaceElevated
-
-                                    Row {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 10
-                                        anchors.rightMargin: 10
-                                        spacing: 8
-
-                                        Rectangle {
-                                            width: 6
-                                            height: 6
-                                            radius: 3
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            color: sess.state === "completed" ? page.tokens.success : page.tokens.warning
-                                        }
-
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: Math.max(60, parent.width - 110)
-                                            elide: Text.ElideRight
-                                            font.pixelSize: Theme.fontSize.caption
-                                            font.weight: Font.Medium
-                                            color: page.tokens.text
-                                            textFormat: Text.PlainText
-                                            text: sess.label || ""
-                                        }
-
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            font.pixelSize: Theme.fontSize.micro
-                                            color: page.tokens.textMuted
-                                            textFormat: Text.PlainText
-                                            text: qsTr("%1 files").arg(sess.filesFound || 0)
-                                        }
-
-                                        AppIcon {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            name: "chevronRight"
-                                            size: 13
-                                            color: page.tokens.textMuted
-                                        }
-                                    }
-
-                                    HoverHandler {
-                                        id: recentHover
-                                        cursorShape: Qt.PointingHandCursor
-                                    }
-                                    TapHandler {
-                                        onTapped: page.tryOpenSession(sess.id, false)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Subtle bottom read-only footer inside Recent Sessions card
                     Row {
-                        visible: page.scan.recentSessions.length > 0 && page.scan.recentSessions.length < 3
+                        id: dropStripLeft
                         anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        anchors.leftMargin: 18
-                        anchors.rightMargin: 18
-                        anchors.bottomMargin: 14
-                        spacing: 7
+                        anchors.right: browseStripBtn.left
+                        anchors.rightMargin: 16
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10
+                        clip: true
 
                         AppIcon {
                             anchors.verticalCenter: parent.verticalCenter
-                            name: "shield"
-                            size: 13
-                            color: page.tokens.accent
+                            name: "disc"
+                            size: 16
+                            color: imgDropArea.containsDrag ? page.tokens.accent : page.tokens.textMuted
                         }
 
                         Text {
-                            width: parent.width - 20
+                            id: dropPrimaryLabel
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.min(implicitWidth, Math.max(80, dropStripLeft.width - 26))
+                            elide: Text.ElideRight
+                            font.pixelSize: Theme.fontSize.body
+                            font.weight: Font.Medium
+                            color: page.tokens.text
+                            textFormat: Text.PlainText
+                            text: imgDropArea.containsDrag
+                                  ? qsTr("Drop disk image file to start configuring recovery.")
+                                  : qsTr("Drop a disk image here")
+                        }
+
+                        Text {
+                            readonly property real availW: dropStripLeft.width - 36 - dropPrimaryLabel.width
+                            visible: !imgDropArea.containsDrag && availW > 110
+                            width: Math.max(0, availW)
                             elide: Text.ElideRight
                             anchors.verticalCenter: parent.verticalCenter
                             font.pixelSize: Theme.fontSize.micro
                             color: page.tokens.textMuted
                             textFormat: Text.PlainText
-                            text: qsTr("Every scan opens drives strictly read-only.")
+                            text: "RAW · IMG · VHD · VHDX · VMDK · QCOW2 · DMG"
                         }
                     }
 
-                    // Read-Only Protection Mode (when no recent sessions exist yet)
-                    Column {
-                        id: safetyCardCol
-                        visible: page.scan.recentSessions.length === 0
-                        anchors.left: parent.left
+                    AppButton {
+                        id: browseStripBtn
                         anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 18
-                        spacing: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        tokens: page.tokens
+                        compact: true
+                        variant: "secondary"
+                        text: qsTr("Browse image file")
+                        onClicked: imageDialog.open()
+                    }
+                }
+            }
 
-                        Row {
-                            spacing: 10
+            // Recent Sessions (only rendered when actual sessions exist — zero filler cards)
+            Column {
+                width: parent.width
+                visible: page.scan.recentSessions.length > 0
+                spacing: 8
 
-                            Rectangle {
-                                width: 32
-                                height: 32
-                                radius: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: page.tokens.surfaceElevated
-                                border.width: 1
-                                border.color: page.tokens.borderSubtle
+                Item {
+                    width: parent.width
+                    height: 22
 
-                                AppIcon {
-                                    anchors.centerIn: parent
-                                    name: "shield"
-                                    size: 16
-                                    color: page.tokens.accent
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.7
+                        color: page.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("RECENT SESSIONS")
+                    }
+
+                    AppButton {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        tokens: page.tokens
+                        variant: "ghost"
+                        compact: true
+                        text: qsTr("View all")
+                        trailingIcon: "chevronRight"
+                        onClicked: page.StackView.view.push(Qt.resolvedUrl("SessionsPage.qml"), {scan: page.scan})
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: recentRowsCol.implicitHeight
+                    radius: Theme.radius.card
+                    color: page.tokens.surface
+                    border.width: 1
+                    border.color: page.tokens.border
+                    clip: true
+
+                    Column {
+                        id: recentRowsCol
+                        width: parent.width
+
+                        Repeater {
+                            model: Math.min(4, page.scan.recentSessions.length)
+
+                            delegate: Item {
+                                required property int index
+                                readonly property var sess: page.scan.recentSessions[index]
+                                width: recentRowsCol.width
+                                height: 44
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    color: recentHover.hovered ? page.tokens.surfaceHover : "transparent"
+                                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
                                 }
-                            }
 
-                            Column {
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 1
-
-                                Text {
-                                    font.pixelSize: 14
-                                    font.weight: Font.DemiBold
-                                    color: page.tokens.text
-                                    textFormat: Text.PlainText
-                                    text: qsTr("Read-only by design")
+                                Rectangle {
+                                    visible: index > 0
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.leftMargin: 16
+                                    anchors.rightMargin: 16
+                                    height: 1
+                                    color: page.tokens.borderSubtle
                                 }
 
-                                Text {
-                                    font.pixelSize: Theme.fontSize.micro
-                                    color: page.tokens.textMuted
-                                    textFormat: Text.PlainText
-                                    text: qsTr("Your source drive is never modified")
-                                }
-                            }
-                        }
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 16
+                                    anchors.rightMargin: 14
+                                    spacing: 10
 
-                        Column {
-                            width: parent.width
-                            spacing: 7
-
-                            Repeater {
-                                model: [
-                                    qsTr("Every scan opens drives strictly read-only."),
-                                    qsTr("Recovered files are always saved to a separate destination."),
-                                    qsTr("Pause long searches and resume them anytime.")
-                                ]
-
-                                delegate: Row {
-                                    required property string modelData
-                                    width: parent.width
-                                    spacing: 8
-
-                                    AppIcon {
+                                    Rectangle {
+                                        width: 6
+                                        height: 6
+                                        radius: 3
                                         anchors.verticalCenter: parent.verticalCenter
-                                        name: "check"
-                                        size: 13
-                                        color: page.tokens.accent
+                                        color: sess.state === "completed" ? page.tokens.success : page.tokens.warning
                                     }
 
                                     Text {
-                                        width: parent.width - 22
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.max(80, parent.width - 130)
                                         elide: Text.ElideRight
-                                        font.pixelSize: Theme.fontSize.caption
-                                        color: page.tokens.textSecondary
+                                        font.pixelSize: Theme.fontSize.body
+                                        font.weight: Font.Medium
+                                        color: page.tokens.text
                                         textFormat: Text.PlainText
-                                        text: modelData
+                                        text: sess.label || ""
                                     }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 80
+                                        horizontalAlignment: Text.AlignRight
+                                        font.pixelSize: Theme.fontSize.caption
+                                        color: page.tokens.textMuted
+                                        textFormat: Text.PlainText
+                                        text: qsTr("%1 files").arg(sess.filesFound || 0)
+                                    }
+
+                                    AppIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        name: "chevronRight"
+                                        size: 13
+                                        color: page.tokens.textMuted
+                                    }
+                                }
+
+                                HoverHandler {
+                                    id: recentHover
+                                    cursorShape: Qt.PointingHandCursor
+                                }
+                                TapHandler {
+                                    onTapped: page.tryOpenSession(sess.id, false)
                                 }
                             }
                         }
@@ -1093,7 +869,7 @@ Item {
     Popup {
         id: sessionPasswordPopup
         anchors.centerIn: parent
-        width: Math.min(parent.width - Theme.space.lg * 2, 420)
+        width: Math.min(parent.width - Theme.space.lg * 2, 410)
         modal: true
         focus: true
         padding: 22
@@ -1131,13 +907,13 @@ Item {
                 AppIcon {
                     anchors.verticalCenter: parent.verticalCenter
                     name: "lock"
-                    size: 18
+                    size: 17
                     color: page.tokens.accent
                 }
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    font.pixelSize: 16
+                    font.pixelSize: 15
                     font.weight: Font.DemiBold
                     color: page.tokens.text
                     textFormat: Text.PlainText

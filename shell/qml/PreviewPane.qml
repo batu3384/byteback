@@ -90,9 +90,7 @@ Rectangle {
     readonly property real audioProgress: (pane.scan && typeof pane.scan.audioProgress !== "undefined") ? Number(pane.scan.audioProgress) : 0
     readonly property bool showAudioProgress: pane.audioPlaying || pane.audioDurationMs > 0
     readonly property bool textLoading: pane.showText && pane.scan && pane.scan.textPreviewLoading === true
-    readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview)
-        ? pane.scan.textPreview
-        : ""
+    readonly property string textSnippet: (pane.showText && pane.scan && pane.scan.textPreview) ? pane.scan.textPreview : ""
 
     onPdfPageCountChanged: {
         if (pane.pdfPageCount > 0 && pane.pdfPage >= pane.pdfPageCount) {
@@ -137,7 +135,7 @@ Rectangle {
         }
     }
 
-    radius: Theme.radius.panel
+    radius: Theme.radius.card
     color: pane.tokens.surface
     border.width: 1
     border.color: pane.tokens.border
@@ -147,28 +145,20 @@ Rectangle {
         anchors.centerIn: parent
         width: parent.width - 36
         visible: !pane.hasSelection
-        spacing: 10
+        spacing: 8
 
-        Rectangle {
+        AppIcon {
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 48
-            height: 48
-            radius: 12
-            color: pane.tokens.surfaceMuted
-
-            AppIcon {
-                anchors.centerIn: parent
-                name: "eye"
-                size: 22
-                color: pane.tokens.textMuted
-            }
+            name: "eye"
+            size: 22
+            color: pane.tokens.textMuted
         }
 
         Text {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
-            font.pixelSize: Theme.fontSize.body
+            font.pixelSize: Theme.fontSize.caption
             color: pane.tokens.textMuted
             textFormat: Text.PlainText
             text: qsTr("Select a file to see its preview.")
@@ -177,7 +167,7 @@ Rectangle {
 
     Flickable {
         anchors.fill: parent
-        anchors.margins: 14
+        anchors.margins: 12
         visible: pane.hasSelection
         clip: true
         contentHeight: previewCol.implicitHeight + 8
@@ -190,13 +180,18 @@ Rectangle {
 
             // Framed Preview Stage
             Rectangle {
+                id: previewStage
                 width: parent.width
-                height: Math.min(230, width)
-                radius: Theme.radius.card
+                height: Math.min(220, width)
+                radius: Theme.radius.control + 1
                 color: pane.tokens.placeholder
                 border.width: 1
                 border.color: pane.tokens.borderSubtle
                 clip: true
+
+                readonly property bool zoomable: (pane.showImage && large.status === Image.Ready) ||
+                                                 (pane.showPdf && pdfImage.status === Image.Ready) ||
+                                                 (pane.showVideo && videoImage.status === Image.Ready)
 
                 Image {
                     id: large
@@ -274,31 +269,31 @@ Rectangle {
                     }
                 }
 
-                // Click-to-zoom trigger for visual previews (images, PDFs, video keyframes)
                 MouseArea {
+                    id: stageMouse
                     anchors.fill: parent
-                    visible: (pane.showImage && large.status === Image.Ready) ||
-                             (pane.showPdf && pdfImage.status === Image.Ready) ||
-                             (pane.showVideo && videoImage.status === Image.Ready)
+                    hoverEnabled: true
+                    visible: previewStage.zoomable
                     cursorShape: Qt.PointingHandCursor
                     onClicked: zoomPopup.open()
                 }
 
                 Rectangle {
-                    visible: (pane.showImage && large.status === Image.Ready) ||
-                             (pane.showPdf && pdfImage.status === Image.Ready) ||
-                             (pane.showVideo && videoImage.status === Image.Ready)
+                    visible: previewStage.zoomable
+                    opacity: stageMouse.containsMouse ? 0.96 : 0.72
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     anchors.margins: 8
-                    width: 24
-                    height: 24
+                    width: 26
+                    height: 26
                     radius: 6
                     color: pane.tokens.scrim
 
+                    Behavior on opacity { NumberAnimation { duration: Theme.anim.fast } }
+
                     AppIcon {
                         anchors.centerIn: parent
-                        name: "search"
+                        name: "zoomIn"
                         size: 13
                         color: "#FFFFFF"
                     }
@@ -314,25 +309,21 @@ Rectangle {
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
                         name: "audio"
-                        size: 32
+                        size: 28
                         color: pane.tokens.accent
                     }
 
-                    Row {
+                    AppButton {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        spacing: 8
-
-                        AppButton {
-                            tokens: pane.tokens
-                            variant: pane.audioPlaying ? "danger" : "primary"
-                            compact: true
-                            iconName: pane.audioPlaying ? "stop" : "play"
-                            text: pane.audioPlaying ? qsTr("Stop audio") : qsTr("Play preview")
-                            onClicked: {
-                                if (!pane.scan) return
-                                if (pane.audioPlaying) pane.scan.stopAudioPreview()
-                                else pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp3")
-                            }
+                        tokens: pane.tokens
+                        variant: pane.audioPlaying ? "danger" : "primary"
+                        compact: true
+                        iconName: pane.audioPlaying ? "stop" : "play"
+                        text: pane.audioPlaying ? qsTr("Stop audio") : qsTr("Play preview")
+                        onClicked: {
+                            if (!pane.scan) return
+                            if (pane.audioPlaying) pane.scan.stopAudioPreview()
+                            else pane.scan.playAudioPreview(pane.row.fileId, pane.row.extension || "mp3")
                         }
                     }
 
@@ -344,7 +335,7 @@ Rectangle {
                         AppProgress {
                             width: parent.width
                             tokens: pane.tokens
-                            barHeight: 6
+                            barHeight: 5
                             value: pane.audioProgress
                             indeterminate: pane.audioPlaying && pane.audioDurationMs <= 0
                         }
@@ -384,7 +375,7 @@ Rectangle {
                     AppIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
                         name: "file"
-                        size: 26
+                        size: 24
                         color: pane.tokens.textMuted
                     }
 
@@ -402,7 +393,7 @@ Rectangle {
                 }
             }
 
-            // Video frame scrubber, timeline readout & smooth cached playback
+            // Video Frame Scrubber & Playback Controls
             Column {
                 width: parent.width
                 spacing: 8
@@ -411,7 +402,7 @@ Rectangle {
                 Slider {
                     id: videoScrubSlider
                     width: parent.width
-                    height: 22
+                    height: 20
                     from: 0
                     to: 100
                     stepSize: 1
@@ -433,15 +424,13 @@ Rectangle {
                         if (pane.videoSeekPct !== pct) pane.videoSeekPct = pct
                     }
 
-                    HoverHandler {
-                        cursorShape: Qt.PointingHandCursor
-                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
 
                     background: Rectangle {
                         x: videoScrubSlider.leftPadding
                         y: videoScrubSlider.topPadding + videoScrubSlider.availableHeight / 2 - height / 2
                         implicitWidth: 160
-                        implicitHeight: 6
+                        implicitHeight: 5
                         width: videoScrubSlider.availableWidth
                         height: implicitHeight
                         radius: Theme.radius.pill
@@ -458,8 +447,8 @@ Rectangle {
                     handle: Rectangle {
                         x: videoScrubSlider.leftPadding + videoScrubSlider.visualPosition * (videoScrubSlider.availableWidth - width)
                         y: videoScrubSlider.topPadding + videoScrubSlider.availableHeight / 2 - height / 2
-                        implicitWidth: 14
-                        implicitHeight: 14
+                        implicitWidth: 12
+                        implicitHeight: 12
                         radius: Theme.radius.pill
                         color: videoScrubSlider.pressed ? pane.tokens.accentPressed : pane.tokens.surface
                         border.width: 2
@@ -471,7 +460,7 @@ Rectangle {
 
                 Item {
                     width: parent.width
-                    height: 16
+                    height: 15
 
                     Text {
                         anchors.left: parent.left
@@ -503,11 +492,12 @@ Rectangle {
                     indeterminate: pane.audioPlaying && pane.audioDurationMs <= 0
                 }
 
-                Flow {
+                Row {
                     width: parent.width
                     spacing: 6
 
                     AppButton {
+                        id: videoPlayBtn
                         tokens: pane.tokens
                         compact: true
                         variant: pane.videoPlaying ? "danger" : "primary"
@@ -525,25 +515,29 @@ Rectangle {
                         }
                     }
 
-                    Repeater {
-                        model: [0, 25, 50, 75]
-                        delegate: AppButton {
-                            required property int modelData
-                            tokens: pane.tokens
-                            compact: true
-                            variant: pane.videoSeekPct === modelData ? "primary" : "secondary"
-                            text: modelData + "%"
-                            onClicked: {
-                                pane.videoPlaying = false
-                                if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
-                                pane.videoSeekPct = modelData
-                            }
+                    AppSegmented {
+                        width: Math.max(100, parent.width - videoPlayBtn.width - 6)
+                        tokens: pane.tokens
+                        variant: "pill"
+                        compact: true
+                        stretch: true
+                        currentValue: pane.videoSeekPct
+                        items: [
+                            { value: 0,  label: "0%" },
+                            { value: 25, label: "25%" },
+                            { value: 50, label: "50%" },
+                            { value: 75, label: "75%" }
+                        ]
+                        onActivated: function(v) {
+                            pane.videoPlaying = false
+                            if (pane.scan && pane.scan.stopAudioPreview) pane.scan.stopAudioPreview()
+                            pane.videoSeekPct = v
                         }
                     }
                 }
             }
 
-            // PDF page navigation
+            // PDF Page Navigation (crisp vector chevrons)
             Row {
                 width: parent.width
                 spacing: 8
@@ -552,7 +546,8 @@ Rectangle {
                 AppButton {
                     tokens: pane.tokens
                     compact: true
-                    text: "‹"
+                    variant: "secondary"
+                    iconName: "chevronLeft"
                     enabled: pane.pdfPage > 0
                     onClicked: pane.pdfPage = Math.max(0, pane.pdfPage - 1)
                     Accessible.name: qsTr("Previous page")
@@ -569,48 +564,55 @@ Rectangle {
                 AppButton {
                     tokens: pane.tokens
                     compact: true
-                    text: "›"
+                    variant: "secondary"
+                    iconName: "chevronRight"
                     enabled: pane.pdfPage < pane.pdfPageCount - 1
                     onClicked: pane.pdfPage = Math.min(pane.pdfPageCount - 1, pane.pdfPage + 1)
                     Accessible.name: qsTr("Next page")
                 }
             }
 
-            // Title & Badges
-            Text {
-                width: parent.width
-                elide: Text.ElideMiddle
-                font.pixelSize: 15
-                font.bold: true
-                color: pane.tokens.text
-                textFormat: Text.PlainText
-                text: pane.hasSelection ? pane.row.name : ""
-            }
-
-            Flow {
+            // File Title & Restrained Status Tags
+            Column {
                 width: parent.width
                 spacing: 6
 
-                StatusBadge {
-                    text: pane.hasSelection
-                          ? (pane.row.confidenceTier === 2 ? qsTr("Good chance")
-                             : pane.row.confidenceTier === 1 ? qsTr("Fair chance") : qsTr("Low chance"))
-                          : ""
-                    bgColor: pane.hasSelection && pane.row.confidenceTier === 2 ? pane.tokens.successSurface
-                           : pane.hasSelection && pane.row.confidenceTier === 1 ? pane.tokens.warningSurface
-                           : pane.tokens.dangerSurface
-                    fgColor: pane.hasSelection && pane.row.confidenceTier === 2 ? pane.tokens.success
-                           : pane.hasSelection && pane.row.confidenceTier === 1 ? pane.tokens.warning
-                           : pane.tokens.danger
+                Text {
+                    width: parent.width
+                    elide: Text.ElideMiddle
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    color: pane.tokens.text
+                    textFormat: Text.PlainText
+                    text: pane.hasSelection ? pane.row.name : ""
                 }
 
-                StatusBadge {
-                    text: pane.hasSelection
-                          ? (pane.row.reconstructed ? qsTr("Reconstructed")
-                             : (pane.row.status === 1 ? qsTr("Existing") : qsTr("Deleted")))
-                          : ""
-                    bgColor: pane.tokens.surfaceMuted
-                    fgColor: pane.tokens.textMuted
+                Flow {
+                    width: parent.width
+                    spacing: 6
+
+                    StatusBadge {
+                        text: pane.hasSelection
+                              ? (pane.row.confidenceTier === 2 ? qsTr("Good chance")
+                                 : pane.row.confidenceTier === 1 ? qsTr("Fair chance") : qsTr("Low chance"))
+                              : ""
+                        dotColor: pane.hasSelection && pane.row.confidenceTier === 2 ? pane.tokens.success
+                                : pane.hasSelection && pane.row.confidenceTier === 1 ? pane.tokens.warning
+                                : pane.tokens.danger
+                        bgColor: pane.tokens.surfaceElevated
+                        fgColor: pane.tokens.text
+                        borderColor: pane.tokens.borderSubtle
+                    }
+
+                    StatusBadge {
+                        text: pane.hasSelection
+                              ? (pane.row.reconstructed ? qsTr("Reconstructed")
+                                 : (pane.row.status === 1 ? qsTr("Existing") : qsTr("Deleted")))
+                              : ""
+                        bgColor: pane.tokens.surfaceElevated
+                        fgColor: pane.tokens.textMuted
+                        borderColor: pane.tokens.borderSubtle
+                    }
                 }
             }
 
@@ -620,27 +622,28 @@ Rectangle {
                 color: pane.tokens.borderSubtle
             }
 
-            // Structured Metadata Inspector
+            // Crisp Key-Value Metadata Inspector
             Column {
                 width: parent.width
                 spacing: 8
 
-                Column {
+                Item {
                     width: parent.width
-                    spacing: 2
+                    height: 18
 
                     Text {
-                        font.pixelSize: 10
-                        font.bold: true
-                        font.letterSpacing: 0.5
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSize.micro
                         color: pane.tokens.textMuted
                         textFormat: Text.PlainText
                         text: qsTr("SIZE")
                     }
 
                     Text {
-                        width: parent.width
-                        font.pixelSize: Theme.fontSize.body
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSize.caption
                         font.weight: Font.DemiBold
                         color: pane.tokens.text
                         textFormat: Text.PlainText
@@ -648,46 +651,23 @@ Rectangle {
                     }
                 }
 
-                Column {
+                Item {
                     width: parent.width
-                    spacing: 2
-
-                    Text {
-                        font.pixelSize: 10
-                        font.bold: true
-                        font.letterSpacing: 0.5
-                        color: pane.tokens.textMuted
-                        textFormat: Text.PlainText
-                        text: qsTr("LOCATION")
-                    }
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.WrapAnywhere
-                        font.pixelSize: Theme.fontSize.caption
-                        color: pane.tokens.textSecondary
-                        textFormat: Text.PlainText
-                        text: pane.hasSelection ? pane.row.path : ""
-                    }
-                }
-
-                Column {
-                    width: parent.width
+                    height: 18
                     visible: pane.hasSelection && ((pane.row.category && pane.row.category.length > 0) || (pane.row.modifiedAt && pane.row.modifiedAt > 0))
-                    spacing: 2
 
                     Text {
-                        font.pixelSize: 10
-                        font.bold: true
-                        font.letterSpacing: 0.5
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSize.micro
                         color: pane.tokens.textMuted
                         textFormat: Text.PlainText
                         text: qsTr("DETAILS")
                     }
 
                     Text {
-                        width: parent.width
-                        wrapMode: Text.WordWrap
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
                         font.pixelSize: Theme.fontSize.caption
                         color: pane.tokens.textSecondary
                         textFormat: Text.PlainText
@@ -702,11 +682,32 @@ Rectangle {
                         }
                     }
                 }
+
+                Column {
+                    width: parent.width
+                    spacing: 3
+
+                    Text {
+                        font.pixelSize: Theme.fontSize.micro
+                        color: pane.tokens.textMuted
+                        textFormat: Text.PlainText
+                        text: qsTr("LOCATION")
+                    }
+
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WrapAnywhere
+                        font.pixelSize: Theme.fontSize.caption
+                        color: pane.tokens.textSecondary
+                        textFormat: Text.PlainText
+                        text: pane.hasSelection ? pane.row.path : ""
+                    }
+                }
             }
         }
     }
 
-    // Full-size Lightbox Popup for inspecting recovered photos, PDFs, and video keyframes
+    // Full-size Lightbox Popup
     Popup {
         id: zoomPopup
         parent: Overlay.overlay
@@ -718,9 +719,7 @@ Rectangle {
         padding: 16
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
-        Overlay.modal: Rectangle {
-            color: pane.tokens.scrim
-        }
+        Overlay.modal: Rectangle { color: pane.tokens.scrim }
 
         background: Rectangle {
             radius: Theme.radius.panel
@@ -734,7 +733,7 @@ Rectangle {
 
             Item {
                 width: parent.width
-                height: 32
+                height: 30
 
                 Text {
                     anchors.left: parent.left
@@ -764,7 +763,7 @@ Rectangle {
 
             Rectangle {
                 width: parent.width
-                height: Math.max(120, parent.height - 42)
+                height: Math.max(120, parent.height - 40)
                 radius: Theme.radius.card
                 color: pane.tokens.placeholder
                 border.width: 1
