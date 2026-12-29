@@ -42,6 +42,7 @@ struct ActiveCarve {
     uint64_t startSector;
     uint64_t endOffsetLimit;
     std::string filename;
+    uint8_t jpegInnerEoiSkips = 0;
 };
 
 inline constexpr const char* kCarverUnreadPath = "/carver-unread/";

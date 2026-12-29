@@ -213,6 +213,17 @@ struct bb_scan_session {
     sqlite3* queryDb = nullptr;
     std::atomic<bool> hideKnownOs{false};
 
+    // Persistent cached reader & media-verify TTL for preview/prefix/range
+    // reads (api_recovery.cpp). Guarded by previewMu; torn down cleanly in
+    // bb_scan_destroy before the store closes.
+    std::mutex previewMu;
+    std::unique_ptr<byteback::DiskReader> previewReader;
+    bool previewReaderBound = false;
+    std::chrono::steady_clock::time_point lastPreviewMediaVerify{};
+    uint64_t cachedPreviewFileId = 0;
+    uint32_t cachedPreviewGen = UINT32_MAX;
+    byteback::FileRecord cachedPreviewRec;
+
     ~bb_scan_session() {
         if (!unlockSecret.empty()) {
             volatile char* p = &unlockSecret[0];

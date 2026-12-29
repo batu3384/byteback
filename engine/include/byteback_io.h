@@ -468,7 +468,7 @@ private:
 
     mutable std::mutex ioMutex_;
     mutable std::mutex badSectorMutex_;
-    uint64_t badSectorReads_ = 0;
+    std::atomic<uint64_t> badSectorReads_{0};
     std::vector<uint64_t> badSectorList_; // capped; representative samples
 
     void* handle_; // HANDLE on Windows

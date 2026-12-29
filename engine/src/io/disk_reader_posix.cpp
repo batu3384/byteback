@@ -544,10 +544,15 @@ bool DiskReader::setBitLockerFvek(const uint8_t* key, size_t keyBytes, DiskCiphe
         (mode == DiskCipherMode::BitLockerAes256Cbc && (keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes128CbcElephant && (keyBytes == 32 || keyBytes == 64)) ||
         (mode == DiskCipherMode::BitLockerAes256CbcElephant && keyBytes == 64) ||
-        ((mode == DiskCipherMode::VeraCryptSerpent || mode == DiskCipherMode::VeraCryptTwofish) && keyBytes == 64) ||
+        ((mode == DiskCipherMode::VeraCryptSerpent || mode == DiskCipherMode::VeraCryptTwofish ||
+          mode == DiskCipherMode::VeraCryptCamellia) && keyBytes == 64) ||
         ((mode == DiskCipherMode::VeraCryptAesTwofish || mode == DiskCipherMode::VeraCryptSerpentAes ||
-          mode == DiskCipherMode::VeraCryptTwofishSerpent) && keyBytes == 128) ||
-        ((mode == DiskCipherMode::VeraCryptAesTwofishSerpent || mode == DiskCipherMode::VeraCryptSerpentTwofishAes) && keyBytes == 192);
+          mode == DiskCipherMode::VeraCryptTwofishSerpent ||
+          mode == DiskCipherMode::VeraCryptCamelliaSerpent) && keyBytes == 128) ||
+        ((mode == DiskCipherMode::VeraCryptAesTwofishSerpent || mode == DiskCipherMode::VeraCryptSerpentTwofishAes) && keyBytes == 192) ||
+        ((mode == DiskCipherMode::WdInitio1607 || mode == DiskCipherMode::WdJMicron538 ||
+          mode == DiskCipherMode::WdSymwave6316 || mode == DiskCipherMode::WdOxford943) &&
+         (keyBytes == 16 || keyBytes == 32));
     if (!key || !validLen) {
         xtsKeyLen_ = 0;
         cipherMode_ = DiskCipherMode::Xts;
@@ -1119,8 +1124,7 @@ int DiskReader::getDriveIndex() const {
 }
 
 uint64_t DiskReader::getBadSectorReads() const {
-    std::lock_guard<std::mutex> lock(badSectorMutex_);
-    return badSectorReads_;
+    return badSectorReads_.load(std::memory_order_acquire);
 }
 
 std::vector<uint64_t> DiskReader::getBadSectors() const {
@@ -1131,9 +1135,10 @@ std::vector<uint64_t> DiskReader::getBadSectors() const {
 void DiskReader::mergeBadSectorTelemetryFrom(const DiskReader& src) {
     if (this == &src) return;
     std::lock_guard<std::mutex> lockSrc(src.badSectorMutex_);
-    if (src.badSectorReads_ == 0 && src.badSectorList_.empty()) return;
+    const uint64_t srcReads = src.badSectorReads_.load(std::memory_order_relaxed);
+    if (srcReads == 0 && src.badSectorList_.empty()) return;
     std::lock_guard<std::mutex> lockDst(badSectorMutex_);
-    badSectorReads_ += src.badSectorReads_;
+    badSectorReads_.fetch_add(srcReads, std::memory_order_release);
     for (uint64_t s : src.badSectorList_) {
         if (badSectorList_.size() >= kMaxBadSamples) break;
         badSectorList_.push_back(s);
@@ -1154,7 +1159,7 @@ void DiskReader::noteBadRead(uint64_t offsetBytes, uint32_t sizeBytes) {
     uint64_t startSector = offsetBytes / ss;
     uint64_t count = (sizeBytes + ss - 1) / ss;
     std::lock_guard<std::mutex> lock(badSectorMutex_);
-    badSectorReads_ += count;
+    badSectorReads_.fetch_add(count, std::memory_order_release);
     // Keep a bounded, representative sample for the map.
     for (uint64_t i = 0; i < count && badSectorList_.size() < kMaxBadSamples; ++i) {
         // Sub-sample large failures so one dead region doesn't fill the cap.

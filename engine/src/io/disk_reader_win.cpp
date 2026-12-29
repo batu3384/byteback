@@ -567,7 +567,7 @@ bool DiskReader::openDrive(int driveIndex) {
     // but the counters belong to the previous volume).
     {
         std::lock_guard<std::mutex> lock(badSectorMutex_);
-        badSectorReads_ = 0;
+        badSectorReads_.store(0, std::memory_order_release);
         badSectorList_.clear();
     }
 
@@ -647,7 +647,7 @@ bool DiskReader::openVolumePath(const std::string& path) {
     closeDriveUnlocked();
     {
         std::lock_guard<std::mutex> lock(badSectorMutex_);
-        badSectorReads_ = 0;
+        badSectorReads_.store(0, std::memory_order_release);
         badSectorList_.clear();
     }
 
@@ -1127,7 +1127,7 @@ void DiskReader::noteBadRead(uint64_t offsetBytes, uint32_t sizeBytes) {
     uint64_t startSector = offsetBytes / ss;
     uint64_t count = (sizeBytes + ss - 1) / ss;
     std::lock_guard<std::mutex> lock(badSectorMutex_);
-    badSectorReads_ += count;
+    badSectorReads_.fetch_add(count, std::memory_order_release);
     // Keep a bounded, representative sample for the map.
     for (uint64_t i = 0; i < count && badSectorList_.size() < kMaxBadSamples; ++i) {
         // Sub-sample large failures so one dead region doesn't fill the cap.
@@ -1139,9 +1139,10 @@ void DiskReader::noteBadRead(uint64_t offsetBytes, uint32_t sizeBytes) {
 void DiskReader::mergeBadSectorTelemetryFrom(const DiskReader& src) {
     if (this == &src) return;
     std::lock_guard<std::mutex> lockSrc(src.badSectorMutex_);
-    if (src.badSectorReads_ == 0 && src.badSectorList_.empty()) return;
+    const uint64_t srcReads = src.badSectorReads_.load(std::memory_order_relaxed);
+    if (srcReads == 0 && src.badSectorList_.empty()) return;
     std::lock_guard<std::mutex> lockDst(badSectorMutex_);
-    badSectorReads_ += src.badSectorReads_;
+    badSectorReads_.fetch_add(srcReads, std::memory_order_release);
     for (uint64_t s : src.badSectorList_) {
         if (badSectorList_.size() >= kMaxBadSamples) break;
         badSectorList_.push_back(s);
@@ -1149,8 +1150,7 @@ void DiskReader::mergeBadSectorTelemetryFrom(const DiskReader& src) {
 }
 
 uint64_t DiskReader::getBadSectorReads() const {
-    std::lock_guard<std::mutex> lock(badSectorMutex_);
-    return badSectorReads_;
+    return badSectorReads_.load(std::memory_order_acquire);
 }
 
 std::vector<uint64_t> DiskReader::getBadSectors() const {

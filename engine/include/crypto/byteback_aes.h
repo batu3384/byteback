@@ -84,6 +84,11 @@ public:
     bool cryptAtBlock(const uint8_t tweak[16], uint32_t startCipherBlock,
                       const uint8_t* in, uint8_t* out, size_t len, bool encrypt) const;
 
+    // Decrypt/encrypt multiple consecutive unit-aligned data units in one pass,
+    // loading AES-NI round keys and scrubbing scratch registers once per buffer.
+    bool cryptUnits(uint64_t firstTweakNumber, uint64_t tweakStep, uint32_t unitBytes,
+                    const uint8_t* in, uint8_t* out, size_t numUnits, bool encrypt) const;
+
 private:
     AesKeySchedule dataKey_;
     AesKeySchedule tweakKey_;

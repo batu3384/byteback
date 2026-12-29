@@ -2009,6 +2009,29 @@ int64_t MetadataStore::searchFilesCount(int64_t scanId, const std::string& query
             sqlite3_finalize(stmt);
             if (n > 0) return n;
         }
+
+        // Direct SQL COUNT(*) for non-FTS LIKE fallback — avoids hydrating up to 500k FileRecords.
+        std::string likeSql = "SELECT COUNT(*) FROM files WHERE scan_id = ?";
+        appendListFilter(likeSql, filter, "");
+        likeSql += " AND (LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(path) LIKE LOWER(?) ESCAPE '\\')";
+        std::string pattern = "%";
+        for (char c : query) {
+            if (c == '%' || c == '_' || c == '\\') pattern += '\\';
+            pattern += c;
+        }
+        pattern += '%';
+        if (sqlite3_prepare_v2(db_, likeSql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            int bind = 1;
+            sqlite3_bind_int64(stmt, bind++, scanId);
+            bindListFilter(stmt, bind, filter);
+            sqlite3_bind_text(stmt, bind++, pattern.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, bind++, pattern.c_str(), -1, SQLITE_TRANSIENT);
+            int64_t n = 0;
+            if (sqlite3_step(stmt) == SQLITE_ROW) n = sqlite3_column_int64(stmt, 0);
+            sqlite3_finalize(stmt);
+            return n;
+        }
+        return 0;
     }
 
     auto page = searchFiles(scanId, query, 0, 10000, useRegex, filter);

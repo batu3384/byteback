@@ -940,48 +940,97 @@ void bb_recover_cancel(bb_scan_session* s) {
     if (s) s->recoverContinue.store(false);
 }
 
-// Resolves one file of the current generation and binds a reader to its bytes.
-// Shared by the preview and the expert byte reads. Sets the facade error on failure.
-bool bindFileReader(bb_scan_session* s, uint64_t fileId, const char* caller,
-                    byteback::FileRecord& rec, byteback::DiskReader& reader) {
+// Resolves one file of the current generation and executes fn(rec, reader)
+// using the session's persistent cached reader (or a fresh reader for VSS
+// snapshots) so streaming video/hex/thumbnail calls avoid per-call drive opens,
+// storage property IOCTLs, container BAT parses, and repeated SQLite lookups.
+template <typename Fn>
+int withPreviewReader(bb_scan_session* s, uint64_t fileId, const char* caller, Fn&& fn) {
     if (s->state.load(std::memory_order_acquire) == bb_scan_session::StateCreated) {
         setError(std::string(caller) + ": no scan has started on this session");
-        return false;
+        return -1;
     }
     if (s->resetFailed.load()) {
         setError(std::string(caller) + ": results could not be reset; the scan stopped");
-        return false;
+        return -1;
     }
-    std::vector<byteback::FileRecord> records;
-    uint64_t missing = 0;
-    if (!resolveIds(s, &fileId, 1, records, missing)) {
-        setError(std::string(caller) + ": file is not in scan results");
-        return false;
+    std::lock_guard<std::mutex> previewLock(s->previewMu);
+    const uint32_t curGen = s->resultsGeneration.load();
+    byteback::FileRecord rec;
+    if (s->cachedPreviewFileId == fileId && s->cachedPreviewGen == curGen) {
+        rec = s->cachedPreviewRec;
+    } else {
+        std::vector<byteback::FileRecord> records;
+        uint64_t missing = 0;
+        if (!resolveIds(s, &fileId, 1, records, missing)) {
+            setError(std::string(caller) + ": file is not in scan results");
+            return -1;
+        }
+        rec = std::move(records[0]);
+        if (s->resultsGeneration.load() == curGen) {
+            s->cachedPreviewFileId = fileId;
+            s->cachedPreviewGen = curGen;
+            s->cachedPreviewRec = rec;
+        }
     }
+
+    if (!rec.residentData.empty()) {
+        byteback::DiskReader unusedReader;
+        return fn(rec, unusedReader);
+    }
+
     byteback::ScanTarget target;
     std::string drivePath;
     int driveIndex = 0;
     if (!byteback::api::resolveScanSource(*s, drivePath, target, driveIndex)) {
         setError(std::string(caller) + ": invalid source id: " + s->sourceId);
-        return false;
+        return -1;
     }
-    std::string err;
-    if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
-        setError(std::string(caller) + ": " + err);
-        return false;
+
+    const bool isVss = !byteback::vssDevicePathFromRecord(rec).empty();
+    if (isVss) {
+        std::string err;
+        if (driveIndex >= 0 && !byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
+            setError(std::string(caller) + ": " + err);
+            return -1;
+        }
+        byteback::DiskReader localReader;
+        if (!byteback::bindReaderForRecord(localReader, rec, s->raid ? -1 : driveIndex, s->raid, err, target.imagePath)) {
+            setError(std::string(caller) + ": " + err);
+            return -1;
+        }
+        // VSS shadow copies already expose decrypted filesystem blocks through the
+        // OS volume device — never double-decrypt them with the raw FVEK.
+        return fn(rec, localReader);
     }
-    rec = records[0];
-    if (rec.residentData.empty() &&
-        !byteback::bindReaderForRecord(reader, rec, s->raid ? -1 : driveIndex, s->raid, err, target.imagePath)) {
-        setError(std::string(caller) + ": " + err);
-        return false;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (driveIndex >= 0 &&
+        (!s->previewReaderBound || now - s->lastPreviewMediaVerify >= std::chrono::seconds(5))) {
+        std::string err;
+        if (!byteback::api::verifySessionPhysicalMedia(*s, driveIndex, err)) {
+            s->previewReader.reset();
+            s->previewReaderBound = false;
+            setError(std::string(caller) + ": " + err);
+            return -1;
+        }
+        s->lastPreviewMediaVerify = now;
     }
-    // VSS shadow copies already expose decrypted filesystem blocks through the
-    // OS volume device — never double-decrypt them with the raw FVEK.
-    if (s->fvek && byteback::vssDevicePathFromRecord(rec).empty()) {
-        reader.copyXtsFvekFrom(*s->fvek);
+
+    if (!s->previewReaderBound || !s->previewReader || !s->previewReader->isOpen()) {
+        auto r = std::make_unique<byteback::DiskReader>();
+        std::string err;
+        if (!byteback::bindReaderForRecord(*r, rec, s->raid ? -1 : driveIndex, s->raid, err, target.imagePath)) {
+            setError(std::string(caller) + ": " + err);
+            return -1;
+        }
+        if (s->fvek) {
+            r->copyXtsFvekFrom(*s->fvek);
+        }
+        s->previewReader = std::move(r);
+        s->previewReaderBound = true;
     }
-    return true;
+    return fn(rec, *s->previewReader);
 }
 
 int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t cap,
@@ -996,35 +1045,33 @@ int bb_read_preview(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t
     }
     std::memset(info, 0, sizeof(*info));
     info->kind = BB_PREVIEW_NONE;
-    byteback::FileRecord rec;
-    byteback::DiskReader reader;
-    if (!bindFileReader(s, file_id, "bb_read_preview", rec, reader)) {
-        return -1;
-    }
-    const size_t previewCap = std::min<size_t>(cap, byteback::kImagePreviewMaxBytes);
-    const byteback::FilePreviewResult preview =
-        byteback::readFilePreview(reader, rec, previewCap);
-    if (!preview.success) {
-        setError("bb_read_preview: " + preview.error);
-        return -1;
-    }
+    return withPreviewReader(s, file_id, "bb_read_preview",
+        [&](const byteback::FileRecord& rec, byteback::DiskReader& reader) -> int {
+            const size_t previewCap = std::min<size_t>(cap, byteback::kImagePreviewMaxBytes);
+            const byteback::FilePreviewResult preview =
+                byteback::readFilePreview(reader, rec, previewCap);
+            if (!preview.success) {
+                setError("bb_read_preview: " + preview.error);
+                return -1;
+            }
 
-    std::snprintf(info->mime, sizeof(info->mime), "%s", preview.mime.c_str());
-    std::snprintf(info->note, sizeof(info->note), "%s", preview.note.c_str());
-    if (preview.kind == "image") {
-        info->kind = BB_PREVIEW_IMAGE;
-    } else if (preview.kind == "text") {
-        info->kind = BB_PREVIEW_TEXT;
-    } else if (preview.kind == "binary") {
-        info->kind = BB_PREVIEW_NONE;
-        return 0;
-    } else {
-        info->kind = BB_PREVIEW_OTHER;
-        return 0;
-    }
-    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(preview.data.size(), cap));
-    std::memcpy(buf, preview.data.data(), n);
-    return static_cast<int>(n);
+            std::snprintf(info->mime, sizeof(info->mime), "%s", preview.mime.c_str());
+            std::snprintf(info->note, sizeof(info->note), "%s", preview.note.c_str());
+            if (preview.kind == "image") {
+                info->kind = BB_PREVIEW_IMAGE;
+            } else if (preview.kind == "text") {
+                info->kind = BB_PREVIEW_TEXT;
+            } else if (preview.kind == "binary") {
+                info->kind = BB_PREVIEW_NONE;
+                return 0;
+            } else {
+                info->kind = BB_PREVIEW_OTHER;
+                return 0;
+            }
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(preview.data.size(), cap));
+            std::memcpy(buf, preview.data.data(), n);
+            return static_cast<int>(n);
+        });
 }
 
 int bb_read_prefix(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t cap) {
@@ -1036,19 +1083,17 @@ int bb_read_prefix(bb_scan_session* s, uint64_t file_id, uint8_t* buf, uint32_t 
         setError("bb_read_prefix: buffer smaller than the preview prefix");
         return -1;
     }
-    byteback::FileRecord rec;
-    byteback::DiskReader reader;
-    if (!bindFileReader(s, file_id, "bb_read_prefix", rec, reader)) {
-        return -1;
-    }
-    std::vector<uint8_t> bytes;
-    if (!byteback::readRecordPrefix(reader, rec, bytes, byteback::kPreviewMaxBytes)) {
-        setError("bb_read_prefix: could not read the file's bytes");
-        return -1;
-    }
-    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(bytes.size(), cap));
-    std::memcpy(buf, bytes.data(), n);
-    return static_cast<int>(n);
+    return withPreviewReader(s, file_id, "bb_read_prefix",
+        [&](const byteback::FileRecord& rec, byteback::DiskReader& reader) -> int {
+            std::vector<uint8_t> bytes;
+            if (!byteback::readRecordPrefix(reader, rec, bytes, byteback::kPreviewMaxBytes)) {
+                setError("bb_read_prefix: could not read the file's bytes");
+                return -1;
+            }
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(bytes.size(), cap));
+            std::memcpy(buf, bytes.data(), n);
+            return static_cast<int>(n);
+        });
 }
 
 int bb_read_file_range(bb_scan_session* s, uint64_t file_id, uint64_t offset,
@@ -1060,11 +1105,8 @@ int bb_read_file_range(bb_scan_session* s, uint64_t file_id, uint64_t offset,
     *out_len = 0;
     if (len == 0) return 0;
     const uint32_t want = std::min<uint32_t>(len, static_cast<uint32_t>(byteback::kPreviewMaxBytes));
-    byteback::FileRecord rec;
-    byteback::DiskReader reader;
-    if (!bindFileReader(s, file_id, "bb_read_file_range", rec, reader)) {
-        return -1;
-    }
+    return withPreviewReader(s, file_id, "bb_read_file_range",
+        [&](const byteback::FileRecord& rec, byteback::DiskReader& reader) -> int {
     if (!rec.residentData.empty()) {
         if (offset >= rec.residentData.size()) return 0;
         const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(want, rec.residentData.size() - offset));
@@ -1165,6 +1207,7 @@ int bb_read_file_range(bb_scan_session* s, uint64_t file_id, uint64_t offset,
     }
     *out_len = static_cast<uint32_t>(std::min<size_t>(remaining, res.bytesRead));
     return 0;
+        });
 }
 
 int bb_recover_file_hashes(bb_scan_session* s, uint64_t file_id,

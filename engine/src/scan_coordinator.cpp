@@ -178,8 +178,14 @@ unsigned parallelCarveWorkers() {
 
 namespace {
 
-void syncBadSectors(DiskReader& reader, std::vector<uint64_t>* badSectorOut) {
+void syncBadSectors(DiskReader& reader, std::vector<uint64_t>* badSectorOut,
+                    uint64_t* lastSyncedBadReads = nullptr) {
     if (!badSectorOut) return;
+    if (lastSyncedBadReads) {
+        const uint64_t cur = reader.getBadSectorReads();
+        if (cur == *lastSyncedBadReads) return;
+        *lastSyncedBadReads = cur;
+    }
     *badSectorOut = reader.getBadSectors();
 }
 
@@ -613,6 +619,7 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
         uint64_t bestPos = 0;
         int bestScore = 0;
         std::vector<uint8_t> bestBuf;
+        std::vector<uint8_t> probeScratch(probeBytes);
         for (uint64_t pos = searchFrom; pos < searchFrom + kWindow && pos + probeBytes <= diskSize; pos += kAlign) {
             // Owned clusters are never stream continuations: a live file
             // sitting there means the camera wrote elsewhere. Skipping them
@@ -620,22 +627,24 @@ carver::ReconstructionOutcome tryFragmentedAvcChain(DiskReader& reader, uint64_t
             if (unalloc && !unalloc->empty()) {
                 const uint64_t sec = pos / 512;
                 const uint64_t secEnd = (pos + probeBytes - 1) / 512;
+                auto it = std::upper_bound(
+                    unalloc->begin(), unalloc->end(), sec,
+                    [](uint64_t s, const SectorRange& r) { return s < r.start; });
                 bool inside = false;
-                for (const auto& r : *unalloc) {
-                    if (sec >= r.start && secEnd < r.start + r.count) { inside = true; break; }
-                    if (r.start > secEnd) break;
+                if (it != unalloc->begin()) {
+                    --it;
+                    inside = (sec >= it->start && secEnd < it->start + it->count);
                 }
                 if (!inside) continue;
             }
-            std::vector<uint8_t> buf(probeBytes);
-            auto res = reader.readBytes(pos, probeBytes, buf.data());
+            auto res = reader.readBytes(pos, probeBytes, probeScratch.data());
             if (!res.success || res.bytesRead < skip + 8) continue;
-            buf.resize(res.bytesRead);
-            const int score = carver::scoreAvcContinuation(buf.data(), buf.size(), static_cast<uint32_t>(skip), hevc);
+            const size_t gotBytes = static_cast<size_t>(res.bytesRead);
+            const int score = carver::scoreAvcContinuation(probeScratch.data(), gotBytes, static_cast<uint32_t>(skip), hevc);
             if (score > bestScore) {
                 bestScore = score;
                 bestPos = pos;
-                bestBuf = std::move(buf);
+                bestBuf.assign(probeScratch.data(), probeScratch.data() + gotBytes);
             }
         }
         if (bestScore == 0) break;
@@ -794,6 +803,8 @@ void scanMoovsAndUnfinalizedMdats(DiskReader& reader,
     std::vector<RawMoovLoc> rawMoovs;
     std::set<uint64_t> seenMoovOffs;
 
+    std::vector<uint8_t> buf(kOverlap + static_cast<size_t>(kChunk));
+    std::vector<uint8_t> extraProbe;
     for (const auto& range : ranges) {
         if (rawMoovs.size() >= 2048 && unfinalizedOut.size() >= 512) break;
         if (isRunning && !(*isRunning)) break;
@@ -802,24 +813,18 @@ void scanMoovsAndUnfinalizedMdats(DiskReader& reader,
         const uint64_t begin = range.start * static_cast<uint64_t>(ss);
         const uint64_t end = std::min<uint64_t>(diskSize, begin + sectorCount * static_cast<uint64_t>(ss));
         uint64_t pos = begin;
-        std::vector<uint8_t> tail;
+        size_t tailLen = 0;
         while (pos < end) {
             if (isRunning && !(*isRunning)) return;
             const uint64_t want64 = std::min<uint64_t>(kChunk, end - pos);
             const uint32_t want = static_cast<uint32_t>(want64);
-            std::vector<uint8_t> fresh(want);
-            const auto rr = reader.readBytes(pos, want, fresh.data());
+            const auto rr = reader.readBytes(pos, want, buf.data() + tailLen);
             if (!rr.success || rr.bytesRead == 0) break;
-            fresh.resize(rr.bytesRead);
+            const size_t curLen = tailLen + static_cast<size_t>(rr.bytesRead);
+            const uint64_t base = pos - tailLen;
 
-            std::vector<uint8_t> buf;
-            buf.reserve(tail.size() + fresh.size());
-            buf.insert(buf.end(), tail.begin(), tail.end());
-            buf.insert(buf.end(), fresh.begin(), fresh.end());
-            const uint64_t base = pos - tail.size();
-
-            for (size_t i = 4; i + 12 <= buf.size(); ++i) {
-                if (i + 4096 <= buf.size() && simd::isAllZeroBlock(buf.data() + i, 4096)) {
+            for (size_t i = 4; i + 12 <= curLen; ++i) {
+                if (i + 4096 <= curLen && simd::isAllZeroBlock(buf.data() + i, 4096)) {
                     i += 4095;
                     continue;
                 }
@@ -852,8 +857,7 @@ void scanMoovsAndUnfinalizedMdats(DiskReader& reader,
                     const size_t probeWant = static_cast<size_t>(std::min<uint64_t>(65536ull, availInRange));
                     const uint8_t* probePtr = nullptr;
                     size_t probeLen = 0;
-                    std::vector<uint8_t> extraProbe;
-                    if (i - 4 + probeWant <= buf.size()) {
+                    if (i - 4 + probeWant <= curLen) {
                         probePtr = buf.data() + (i - 4);
                         probeLen = probeWant;
                     } else {
@@ -884,10 +888,11 @@ void scanMoovsAndUnfinalizedMdats(DiskReader& reader,
                     }
                 }
             }
-            if (buf.size() > kOverlap) {
-                tail.assign(buf.end() - static_cast<std::ptrdiff_t>(kOverlap), buf.end());
+            if (curLen > kOverlap) {
+                std::memmove(buf.data(), buf.data() + (curLen - kOverlap), kOverlap);
+                tailLen = kOverlap;
             } else {
-                tail = std::move(buf);
+                tailLen = curLen;
             }
             pos += rr.bytesRead;
             if (rr.bytesRead < want) break;
@@ -1543,6 +1548,7 @@ void runQuickScan(DiskReader& reader,
         onProgress(meter.tick(mapped), progressTotal);
     };
 
+    uint64_t lastSyncedBadReads = 0;
     auto callbackWrapper = [&](const FileRecord& fr) {
         if (isRunning && !(*isRunning)) return;
         FileRecord out = fr;
@@ -1560,7 +1566,7 @@ void runQuickScan(DiskReader& reader,
             ++workUnits;
             emitProgress(workUnits, std::max<uint64_t>(workUnits, 64));
         }
-        syncBadSectors(reader, badSectorOut);
+        syncBadSectors(reader, badSectorOut, &lastSyncedBadReads);
     };
 
     bool bitlockerVolume = false;
@@ -2125,12 +2131,13 @@ void runCarveScanRangesImpl(DiskReader& reader,
 
     auto stopped = [&] { return isRunning && !(*isRunning); };
 
+    uint64_t lastSyncedBadReads = 0;
     auto callbackWrapper = [&](const FileRecord& fr) {
         if (stopped()) return;
         FileRecord out = fr;
         tagRaidScanSource(out, reader);
         if (!out.name.empty() || out.id != -1) onFileFound(out);
-        syncBadSectors(reader, badSectorOut);
+        syncBadSectors(reader, badSectorOut, &lastSyncedBadReads);
     };
 
     // Resume cursor, in resumeCarveSector units. It only moves forward, and

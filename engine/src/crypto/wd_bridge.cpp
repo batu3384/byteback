@@ -237,31 +237,38 @@ bool detectWdKeyblock(DiskReader& reader, KeyblockInfo& out) {
     return false;
 }
 
-bool cryptSector(Chip chip, const uint8_t* key, size_t keyLen,
-                 const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) {
-    if (!key || !in || !out || sectorBytes == 0 || (sectorBytes % 16u) != 0) return false;
-    if (keyLen != 16u && keyLen != 32u) return false;
-
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    const int rc = encrypt
-        ? mbedtls_aes_setkey_enc(&aes, key, static_cast<unsigned int>(keyLen * 8u))
-        : mbedtls_aes_setkey_dec(&aes, key, static_cast<unsigned int>(keyLen * 8u));
-    if (rc != 0) {
-        mbedtls_aes_free(&aes);
+bool WdBridgeSchedule::init(Chip chip, const uint8_t* key, size_t keyLen, bool needDecrypt) {
+    clear();
+    if (chip != Chip::Initio1607 && chip != Chip::JMicron538 &&
+        chip != Chip::Symwave6316 && chip != Chip::Oxford943) {
         return false;
     }
-    const int mode = encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT;
+    if (!key || (keyLen != 16u && keyLen != 32u)) return false;
+    if (!aes_.init(key, keyLen, needDecrypt)) return false;
+    chip_ = chip;
+    return true;
+}
 
-    if (chip == Chip::Initio1607) {
+void WdBridgeSchedule::clear() {
+    aes_.clear();
+    chip_ = Chip::None;
+}
+
+bool WdBridgeSchedule::cryptSector(const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) const {
+    if (!valid() || !in || !out || sectorBytes == 0 || (sectorBytes % 16u) != 0) return false;
+
+    if (chip_ == Chip::Initio1607) {
         // Initio INIC-1607E reverses every 16-byte AES block before and after AES-ECB.
         for (size_t off = 0; off < sectorBytes; off += 16u) {
             uint8_t blk[16], tmp[16];
             for (int i = 0; i < 16; ++i) blk[i] = in[off + 15 - i];
-            mbedtls_aes_crypt_ecb(&aes, mode, blk, tmp);
+            if (encrypt) aes_.encryptBlock(blk, tmp);
+            else aes_.decryptBlock(blk, tmp);
             for (int i = 0; i < 16; ++i) out[off + i] = tmp[15 - i];
         }
-    } else if (chip == Chip::JMicron538) {
+        return true;
+    }
+    if (chip_ == Chip::JMicron538) {
         // JMicron JMS538S swaps byte order of each 32-bit word around AES-ECB.
         for (size_t off = 0; off < sectorBytes; off += 16u) {
             uint8_t blk[16], tmp[16];
@@ -271,7 +278,8 @@ bool cryptSector(Chip chip, const uint8_t* key, size_t keyLen,
                 blk[w + 2] = in[off + w + 1];
                 blk[w + 3] = in[off + w + 0];
             }
-            mbedtls_aes_crypt_ecb(&aes, mode, blk, tmp);
+            if (encrypt) aes_.encryptBlock(blk, tmp);
+            else aes_.decryptBlock(blk, tmp);
             for (int w = 0; w < 16; w += 4) {
                 out[off + w + 0] = tmp[w + 3];
                 out[off + w + 1] = tmp[w + 2];
@@ -279,24 +287,32 @@ bool cryptSector(Chip chip, const uint8_t* key, size_t keyLen,
                 out[off + w + 3] = tmp[w + 0];
             }
         }
-    } else if (chip == Chip::Symwave6316) {
+        return true;
+    }
+    if (chip_ == Chip::Symwave6316) {
         for (size_t off = 0; off < sectorBytes; off += 16u) {
-            mbedtls_aes_crypt_ecb(&aes, mode, in + off, out + off);
+            if (encrypt) aes_.encryptBlock(in + off, out + off);
+            else aes_.decryptBlock(in + off, out + off);
         }
-    } else if (chip == Chip::Oxford943) {
+        return true;
+    }
+    if (chip_ == Chip::Oxford943) {
         // Oxford OXUF943SE uses AES-CBC with zero IV reset per 512-byte sector.
+        static const uint8_t kZeroIv[16]{};
         for (size_t off = 0; off < sectorBytes; off += 512u) {
             const size_t chunk = std::min<size_t>(512u, sectorBytes - off);
-            uint8_t iv[16]{};
-            mbedtls_aes_crypt_cbc(&aes, mode, chunk, iv, in + off, out + off);
+            if (!aes_.cbcCrypt(kZeroIv, in + off, out + off, chunk, encrypt)) return false;
         }
-    } else {
-        mbedtls_aes_free(&aes);
-        return false;
+        return true;
     }
+    return false;
+}
 
-    mbedtls_aes_free(&aes);
-    return true;
+bool cryptSector(Chip chip, const uint8_t* key, size_t keyLen,
+                 const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) {
+    WdBridgeSchedule sched;
+    if (!sched.init(chip, key, keyLen, !encrypt)) return false;
+    return sched.cryptSector(in, out, sectorBytes, encrypt);
 }
 
 bool buildWdKeyblock(Chip chip, const std::string& password, const uint8_t salt[8],

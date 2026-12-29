@@ -1647,6 +1647,10 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
     using ExpiryKey = std::pair<uint64_t, uint64_t>;
     std::priority_queue<ExpiryKey, std::vector<ExpiryKey>, std::greater<ExpiryKey>> expiryHeap;
     std::vector<uint64_t> pendingFooterless;
+    // Reusable per-worker scratch buffers so hot footer hits avoid per-hit
+    // multi-MB heap allocations and std::set deep copies.
+    std::vector<uint8_t> footerScratch;
+    std::vector<uint64_t> footerCloseOffsets;
     auto eraseCarve = [&](std::map<uint64_t, ActiveCarve>::iterator it)
         -> std::map<uint64_t, ActiveCarve>::iterator {
         const auto s = startsBySig.find(it->second.sigId);
@@ -1922,23 +1926,33 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
             for (int sigId : acNodes[currentState].footerMatches) {
                 const auto& sig = signatures[sigId];
 
-                // Find matching active carves: iterate this signature's starts
-                // in startOffset order (the old vector order).
+                // Find matching active carves in startOffset order without
+                // deep-copying the red-black tree on every footer hit.
                 auto sigIt = startsBySig.find(sigId);
                 if (sigIt == startsBySig.end()) continue;
-                const std::set<uint64_t> starts = sigIt->second; // copy: closes erase below
-                for (uint64_t startOffset : starts) {
+                footerCloseOffsets.clear();
+                for (uint64_t startOffset : sigIt->second) {
                     auto it = activeCarves.find(startOffset);
                     if (it == activeCarves.end()) continue;
-                    const ActiveCarve& carve = it->second;
+                    ActiveCarve& carve = it->second;
                     {
                         uint64_t fileEndOffset = currentAbsoluteOffset + 1; // End of footer
                         std::string ext = sig.extension.empty() ? "" : sig.extension.substr(1);
                         if (isZipFamilyExt(ext) && fileEndOffset + 18 <= diskSize) {
                             // ZIP EOCD footer PK\x05\x06 is followed by 18 fixed bytes + commentLen.
                             uint8_t eocdTail[18]{};
-                            auto tailRes = reader.readBytes(fileEndOffset, sizeof(eocdTail), eocdTail);
-                            if (tailRes.success && tailRes.bytesRead == sizeof(eocdTail)) {
+                            bool gotTail = false;
+                            if (fileEndOffset >= baseOffset &&
+                                fileEndOffset + sizeof(eocdTail) <= baseOffset + chunkLen) {
+                                std::memcpy(eocdTail,
+                                            chunkData + static_cast<size_t>(fileEndOffset - baseOffset),
+                                            sizeof(eocdTail));
+                                gotTail = true;
+                            } else {
+                                auto tailRes = reader.readBytes(fileEndOffset, sizeof(eocdTail), eocdTail);
+                                gotTail = tailRes.success && tailRes.bytesRead == sizeof(eocdTail);
+                            }
+                            if (gotTail) {
                                 const uint16_t commentLen = static_cast<uint16_t>(
                                     eocdTail[16] | (static_cast<uint16_t>(eocdTail[17]) << 8));
                                 const uint64_t extended = fileEndOffset + 18ull + commentLen;
@@ -1948,24 +1962,50 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                         if (fileEndOffset <= carve.endOffsetLimit) {
                             uint64_t actualSize = fileEndOffset - carve.startOffset;
 
-                            // Fast Object Validation: run structural validation
-                            // regardless of BGC budget; BGC budget only caps
-                            // expensive gap-carving attempts.
+                            // Fast Object Validation: reuse in-chunk RAM bytes
+                            // directly when the candidate fits inside the 4 MiB
+                            // chunk (zero extra I/O & zero alloc); fall back to
+                            // one read into reusable footerScratch when straddling.
                             int confidence = 70; // header+footer baseline
                             bool bgcRescued = false;
                             BgcResult bgc{};
+                            const uint8_t* validPtr = nullptr;
+                            size_t validLen = 0;
                             if (actualSize > 0 && actualSize <= (16u << 20)) {
-                                uint32_t alignedSize = ((static_cast<uint32_t>(actualSize) + sectorSize - 1) / sectorSize) * sectorSize;
-                                std::vector<uint8_t> alignedBuf(alignedSize);
-                                auto rres = reader.readBytes(carve.startOffset, alignedSize, alignedBuf.data());
-                                if (rres.success && rres.bytesRead >= actualSize) {
-                                    confidence = dispatchValidator(ext, alignedBuf.data(), static_cast<size_t>(actualSize));
+                                const bool fullInChunk =
+                                    (carve.startOffset >= baseOffset &&
+                                     carve.startOffset <= baseOffset + chunkLen &&
+                                     actualSize <= (baseOffset + chunkLen) - carve.startOffset);
+                                if (fullInChunk) {
+                                    validPtr = chunkData + static_cast<size_t>(carve.startOffset - baseOffset);
+                                    validLen = static_cast<size_t>(actualSize);
+                                } else {
+                                    uint32_t alignedSize = ((static_cast<uint32_t>(actualSize) + sectorSize - 1) / sectorSize) * sectorSize;
+                                    if (footerScratch.size() < alignedSize) footerScratch.resize(alignedSize);
+                                    auto rres = reader.readBytes(carve.startOffset, alignedSize, footerScratch.data());
+                                    if (rres.success && rres.bytesRead >= actualSize) {
+                                        validPtr = footerScratch.data();
+                                        validLen = static_cast<size_t>(actualSize);
+                                    }
+                                }
+                                if (validPtr != nullptr) {
+                                    confidence = dispatchValidator(ext, validPtr, validLen);
                                     // EXIF thumbnail guard: a smartphone/DSLR JPEG carries an embedded
-                                    // APP1 thumbnail ending in FF D9 before the main image's SOS marker.
-                                    // validateJpeg returns < 60 (!sawSos) on that inner FF D9 — keep the
-                                    // active carve alive so the real image's final FF D9 closes it.
+                                    // APP1/APP2 thumbnail ending in FF D9 before the main image's SOS marker.
+                                    // validateJpeg returns < 60 (!sawSos) on that inner FF D9 — keep valid
+                                    // JPEGs alive within realistic thumbnail bounds, but immediately drop
+                                    // random false-positive FF D8 FF hits so they do not re-read up to 16 MiB
+                                    // on every subsequent FF D9.
                                     if ((ext == "jpg" || ext == "jpeg") && confidence < 60 &&
                                         fileEndOffset < carve.endOffsetLimit) {
+                                        const bool validJpegMarker =
+                                            (validLen >= 4 && validPtr[3] >= 0xC0u && validPtr[3] != 0xFFu);
+                                        if (validJpegMarker && carve.jpegInnerEoiSkips < 4 &&
+                                            actualSize <= (2u << 20)) {
+                                            ++carve.jpegInnerEoiSkips;
+                                            continue;
+                                        }
+                                        footerCloseOffsets.push_back(startOffset);
                                         continue;
                                     }
                                     if (actualSize > 4096 && confidence >= 40 && confidence < 85 &&
@@ -1979,18 +2019,18 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                         }
                                         if (acquired) {
                                             bgc = bifragmentedGapCarve(
-                                                alignedBuf.data(), static_cast<size_t>(actualSize),
-                                                0, static_cast<size_t>(actualSize),
-                                                static_cast<size_t>(actualSize) / 4,
+                                                validPtr, validLen,
+                                                0, validLen,
+                                                validLen / 4,
                                                 [&ext](const uint8_t* d, size_t n) {
                                                     return dispatchValidator(ext, d, n);
                                                 },
                                                 sectorSize, /*attemptBudget=*/8192, isRunning);
                                             if (!bgc.found) {
                                                 bgc = triFragmentedGapCarve(
-                                                    alignedBuf.data(), static_cast<size_t>(actualSize),
-                                                    0, static_cast<size_t>(actualSize),
-                                                    static_cast<size_t>(actualSize) / 4,
+                                                    validPtr, validLen,
+                                                    0, validLen,
+                                                    validLen / 4,
                                                     [&ext](const uint8_t* d, size_t n) {
                                                         return dispatchValidator(ext, d, n);
                                                     },
@@ -2002,39 +2042,45 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                 }
                             }
 
-                            // CA-006: resolve the RIFF subtype into the real
-                            // extension so the record is named what it is.
-                            // Independent 512-byte header read — works for
-                            // candidates of every size, not just the BGC window.
+                            // Reuse the already-validated slice (in-chunk or
+                            // footerScratch) for structural refinement, RIFF
+                            // subtype detection, content hashing, and EXIF
+                            // stamping instead of re-reading from disk 2x more.
                             std::string effExt = ext;
                             std::string effName = carve.filename;
                             std::vector<uint8_t> probeBuf;
+                            const uint8_t* probePtr = validPtr;
+                            size_t probeLen = validPtr ? std::min<size_t>(validLen, size_t{1u << 20}) : 0;
+
                             if (isZipFamilyExt(effExt) || effExt == "sqlite" || effExt == "db" ||
                                 isMp4FamilyExt(effExt) || effExt == "mkv" || effExt == "webm" ||
                                 effExt == "ogg" || effExt == "mp3") {
-                                // One shared probe read; bounded formats also fetch
-                                // headers beyond it via targeted reads.
-                                uint32_t probe = static_cast<uint32_t>(std::min<uint64_t>(actualSize, 1u << 20));
-                                probe = ((probe + sectorSize - 1) / sectorSize) * sectorSize;
-                                if (probe > 0) {
-                                    probeBuf.resize(probe);
-                                    if (!reader.readBytes(carve.startOffset, probe, probeBuf.data()).success) {
-                                        probeBuf.clear();
+                                if (!probePtr) {
+                                    uint32_t probe = static_cast<uint32_t>(std::min<uint64_t>(actualSize, 1u << 20));
+                                    probe = ((probe + sectorSize - 1) / sectorSize) * sectorSize;
+                                    if (probe > 0) {
+                                        probeBuf.resize(probe);
+                                        if (reader.readBytes(carve.startOffset, probe, probeBuf.data()).success) {
+                                            probePtr = probeBuf.data();
+                                            probeLen = probeBuf.size();
+                                        } else {
+                                            probeBuf.clear();
+                                        }
                                     }
                                 }
-                                if (!probeBuf.empty()) {
+                                if (probePtr && probeLen > 0) {
                                     // CA-018/CA-022: targeted reads beat the 1MB probe clamp.
                                     // NB: maxSize==actualSize here on purpose — the footer already
                                     // fixed the exact size; the walk may only refine within it.
                                     bool footerBounded = false;
                                     if (!applyBoundedTargetedParse(effExt, reader, carve.startOffset,
-                                                                   probeBuf.data(), probeBuf.size(),
+                                                                   probePtr, probeLen,
                                                                    actualSize, actualSize, effExt, confidence,
                                                                    footerBounded)) {
                                         // CA-003: actualSize can exceed the 1MB probe; never
                                         // hand the parser a size larger than the buffer.
-                                        applyStructuralRefinement(effExt, probeBuf.data(),
-                                                                  static_cast<size_t>(std::min<uint64_t>(actualSize, probeBuf.size())),
+                                        applyStructuralRefinement(effExt, probePtr,
+                                                                  static_cast<size_t>(std::min<uint64_t>(actualSize, probeLen)),
                                                                   actualSize, effExt, confidence);
                                     }
                                 }
@@ -2043,12 +2089,17 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                 effName += std::string(".") + effExt;
                             }
                             if (ext == "riff") {
-                                uint8_t hdr[512];
-                                uint32_t hdrAligned = ((512u + sectorSize - 1) / sectorSize) * sectorSize;
-                                std::vector<uint8_t> hdrBuf(hdrAligned);
-                                if (reader.readBytes(carve.startOffset, hdrAligned, hdrBuf.data()).success) {
-                                    std::memcpy(hdr, hdrBuf.data(), 512);
-                                    if (const char* sub = byteback::carver::detectRiffSubtype(hdr, 512)) {
+                                const uint8_t* hdrPtr = (probePtr && probeLen >= 512) ? probePtr : nullptr;
+                                std::vector<uint8_t> hdrBuf;
+                                if (!hdrPtr) {
+                                    uint32_t hdrAligned = ((512u + sectorSize - 1) / sectorSize) * sectorSize;
+                                    hdrBuf.resize(hdrAligned);
+                                    if (reader.readBytes(carve.startOffset, hdrAligned, hdrBuf.data()).success) {
+                                        hdrPtr = hdrBuf.data();
+                                    }
+                                }
+                                if (hdrPtr) {
+                                    if (const char* sub = byteback::carver::detectRiffSubtype(hdrPtr, 512)) {
                                         effExt = sub;
                                         auto dot = effName.find_last_of('.');
                                         if (dot != std::string::npos) effName = effName.substr(0, dot);
@@ -2056,16 +2107,18 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                     }
                                 }
                             }
-                            // P0-6: the probe above only runs for bounded-parse
-                            // formats; fetch a 64 KB prefix for everything else
-                            // so content dedup covers jpg/png/pdf/... carves too.
-                            if (probeBuf.empty() && actualSize > 0) {
+                            // P0-6: fetch a 64 KB prefix only if neither validPtr
+                            // nor bounded-parse probeBuf already populated probePtr.
+                            if (!probePtr && actualSize > 0) {
                                 const uint32_t hashProbe = clampProbeToDisk(
                                     std::min<uint64_t>(actualSize, 64 * 1024),
                                     carve.startOffset, diskSize);
                                 if (hashProbe > 0) {
                                     probeBuf.resize(hashProbe);
-                                    if (!reader.readBytes(carve.startOffset, hashProbe, probeBuf.data()).success) {
+                                    if (reader.readBytes(carve.startOffset, hashProbe, probeBuf.data()).success) {
+                                        probePtr = probeBuf.data();
+                                        probeLen = probeBuf.size();
+                                    } else {
                                         // Raw/physical backends reject the aligned
                                         // overread of a partial final sector: retry
                                         // sector-rounded so tail carves still hash.
@@ -2073,7 +2126,10 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                         const uint32_t aligned = (hashProbe / sectorSize) * sectorSize;
                                         if (aligned > 0) {
                                             probeBuf.resize(aligned);
-                                            if (!reader.readBytes(carve.startOffset, aligned, probeBuf.data()).success) {
+                                            if (reader.readBytes(carve.startOffset, aligned, probeBuf.data()).success) {
+                                                probePtr = probeBuf.data();
+                                                probeLen = probeBuf.size();
+                                            } else {
                                                 probeBuf.clear();
                                             }
                                         }
@@ -2083,7 +2139,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                             if (bgcRescued) {
                                 const uint64_t totalGaps = static_cast<uint64_t>(bgc.gapLen) + bgc.gap2Len;
                                 if (totalGaps >= actualSize) {
-                                    eraseCarve(it);
+                                    footerCloseOffsets.push_back(startOffset);
                                     continue;
                                 }
                                 std::string effExtBgc = effExt;
@@ -2142,12 +2198,12 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                                 // the gap sits below 64 KiB) gap bytes, so equal
                                 // reassemblies over different gap junk hash apart —
                                 // a dedup miss, never a false duplicate.
-                                stampContentHash(fr, probeBuf.data(), probeBuf.size(), fr.sizeBytes);
-                                stampCarveExif(fr, effExtBgc, reader, carve.startOffset, fr.sizeBytes, nullptr, 0);
+                                stampContentHash(fr, probePtr, probeLen, fr.sizeBytes);
+                                stampCarveExif(fr, effExtBgc, reader, carve.startOffset, fr.sizeBytes, probePtr, probeLen);
 
                                 emit(fr);
 
-                                eraseCarve(it);
+                                footerCloseOffsets.push_back(startOffset);
                                 continue;
                             }
 
@@ -2160,7 +2216,7 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                             fr.sizeBytes = actualSize;
                             fr.startSector = carve.startSector;
                             fr.startByteOffset = carve.startOffset % sectorSize;
-                            stampContentHash(fr, probeBuf.data(), probeBuf.size(), actualSize);
+                            stampContentHash(fr, probePtr, probeLen, actualSize);
                             fr.endSector = (fileEndOffset + sectorSize - 1) / sectorSize;
                             fr.status = 0;
                             fr.confidence = confidence;
@@ -2168,15 +2224,18 @@ bool CarvingEngine::scanRangeSingle(DiskReader& reader, uint64_t firstSector, ui
                             fr.source = "carver";
                             fr.createdAt = 0;
                             fr.modifiedAt = 0;
-                            stampCarveExif(fr, effExt, reader, carve.startOffset, actualSize, nullptr, 0);
+                            stampCarveExif(fr, effExt, reader, carve.startOffset, actualSize, probePtr, probeLen);
                             
                             emit(fr);
                             
-                            // Remove from active carves
-                            eraseCarve(it);
+                            footerCloseOffsets.push_back(startOffset);
                             continue;
                         }
                     }
+                }
+                for (uint64_t closedStart : footerCloseOffsets) {
+                    auto cit = activeCarves.find(closedStart);
+                    if (cit != activeCarves.end()) eraseCarve(cit);
                 }
             }
         }

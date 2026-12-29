@@ -21,6 +21,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace byteback::shell {
 
@@ -293,17 +294,28 @@ PreviewRead readPreview(PreviewGate& gate, uint64_t fileId)
     if (gate.session == nullptr) {
         return read;
     }
-    QByteArray buffer(static_cast<qsizetype>(kPreviewCapBytes), Qt::Uninitialized);
+    // Reuse a per-thread virtual buffer to avoid 32 MiB VirtualAlloc/VirtualFree
+    // churn on every thumbnail; copy only the n bytes returned into QByteArray.
+    thread_local std::vector<uint8_t> tlsScratch;
+    if (tlsScratch.size() < kPreviewCapBytes) {
+        tlsScratch.resize(kPreviewCapBytes);
+    }
     bb_preview_info info{};
-    const int n = bb_read_preview(gate.session, fileId, reinterpret_cast<uint8_t*>(buffer.data()),
+    const int n = bb_read_preview(gate.session, fileId, tlsScratch.data(),
                                   kPreviewCapBytes, &info);
     if (n < 0) {
         return read;
     }
-    buffer.truncate(n);
     read.ok = true;
     read.image = info.kind == BB_PREVIEW_IMAGE;
-    read.bytes = std::move(buffer);
+    if (n > 0) {
+        read.bytes = QByteArray(reinterpret_cast<const char*>(tlsScratch.data()),
+                                static_cast<qsizetype>(n));
+    }
+    // Release physical RSS if a single huge RAW/HEIC image dirtied >4 MiB.
+    if (n > 4 * 1024 * 1024) {
+        std::vector<uint8_t>().swap(tlsScratch);
+    }
     read.mime = QString::fromUtf8(info.mime);
     read.note = QString::fromUtf8(info.note);
     return read;

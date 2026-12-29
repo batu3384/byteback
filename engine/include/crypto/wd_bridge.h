@@ -16,6 +16,8 @@
 // Supports factory-default passwordless drives (password == "" runs the "WDC." KDF) and fails
 // closed whenever outer keyblock CRC32 or unwrapped DEK verification fails.
 
+#include "crypto/byteback_aes.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -105,6 +107,27 @@ UnlockResult unlockWdBridge(DiskReader& reader, const std::string& secret);
 
 // Apply unlocked WD bridge DEK & chip mode to DiskReader for transparent sector decryption.
 bool applyWdBridgeKey(DiskReader& reader, const UnlockResult& res);
+
+// Pre-expanded AES-NI-accelerated WD hardware bridge sector cipher schedule.
+// Reuses expanded round keys across all sectors of a read instead of re-expanding
+// per 512B sector; destructor scrubs key material via AesKeySchedule.
+class WdBridgeSchedule {
+public:
+    WdBridgeSchedule() = default;
+    ~WdBridgeSchedule() { clear(); }
+    WdBridgeSchedule(const WdBridgeSchedule&) = delete;
+    WdBridgeSchedule& operator=(const WdBridgeSchedule&) = delete;
+
+    bool init(Chip chip, const uint8_t* key, size_t keyLen, bool needDecrypt = true);
+    void clear();
+    bool valid() const { return chip_ != Chip::None && aes_.valid(); }
+
+    bool cryptSector(const uint8_t* in, uint8_t* out, size_t sectorBytes, bool encrypt) const;
+
+private:
+    Chip chip_ = Chip::None;
+    crypto::AesKeySchedule aes_;
+};
 
 // Sector-level encrypt/decrypt (512-byte sectors) for all 4 WD bridge chips.
 bool cryptSector(Chip chip, const uint8_t* key, size_t keyLen,

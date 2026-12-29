@@ -1029,10 +1029,15 @@ void ScanController::resultsCallback(const bb_file_entry* batch, uint32_t count,
     if (batch == nullptr || count == 0 || user == nullptr) {
         return;
     }
-    FacadeMessage message;
-    message.type = FacadeMessage::Type::Results;
-    message.streamedCount = count;
-    static_cast<ScanController*>(user)->postFacadeMessage(std::move(message));
+    auto* self = static_cast<ScanController*>(user);
+    const uint64_t epoch = self->resultsEpoch_.load(std::memory_order_acquire);
+    self->pendingStreamedResults_.fetch_add(count, std::memory_order_relaxed);
+    if (!self->resultsFlushQueued_.exchange(true, std::memory_order_acq_rel)) {
+        FacadeMessage message;
+        message.type = FacadeMessage::Type::Results;
+        message.resultsEpoch = epoch;
+        self->postFacadeMessage(std::move(message));
+    }
 }
 
 void ScanController::eventCallback(bb_scan_event_kind kind, const char* error, void* user)
@@ -1040,11 +1045,17 @@ void ScanController::eventCallback(bb_scan_event_kind kind, const char* error, v
     if (user == nullptr) {
         return;
     }
+    auto* self = static_cast<ScanController*>(user);
+    if (kind == BB_SCAN_EVENT_RESET) {
+        self->resultsEpoch_.fetch_add(1, std::memory_order_acq_rel);
+        self->pendingStreamedResults_.store(0, std::memory_order_release);
+        self->resultsFlushQueued_.store(false, std::memory_order_release);
+    }
     FacadeMessage message;
     message.type = FacadeMessage::Type::Event;
     message.eventKind = kind;
     message.error = QString::fromUtf8(error ? error : "");
-    static_cast<ScanController*>(user)->postFacadeMessage(std::move(message));
+    self->postFacadeMessage(std::move(message));
 }
 
 void ScanController::postFacadeMessage(FacadeMessage message)
@@ -1057,6 +1068,16 @@ void ScanController::postFacadeMessage(FacadeMessage message)
 void ScanController::deliverFacadeMessage(FacadeMessage message)
 {
     if (startingAsync_) {
+        if (message.type == FacadeMessage::Type::Results && message.streamedCount == 0) {
+            if (message.resultsEpoch != resultsEpoch_.load(std::memory_order_acquire)) {
+                return;
+            }
+            resultsFlushQueued_.store(false, std::memory_order_release);
+            message.streamedCount = pendingStreamedResults_.exchange(0, std::memory_order_acq_rel);
+            if (message.streamedCount == 0) {
+                return;
+            }
+        }
         deferredFacadeMessages_.push_back(std::move(message));
         return;
     }
@@ -1090,10 +1111,21 @@ void ScanController::deliverFacadeMessage(FacadeMessage message)
         emit progressChanged();
         break;
     }
-    case FacadeMessage::Type::Results:
-        resultsModel_.noteStreamed(static_cast<int>(message.streamedCount));
-        setFilesFound(resultsModel_.totalCount());
+    case FacadeMessage::Type::Results: {
+        uint32_t delta = message.streamedCount;
+        if (delta == 0) {
+            if (message.resultsEpoch != resultsEpoch_.load(std::memory_order_acquire)) {
+                break;
+            }
+            resultsFlushQueued_.store(false, std::memory_order_release);
+            delta = pendingStreamedResults_.exchange(0, std::memory_order_acq_rel);
+        }
+        if (delta > 0) {
+            resultsModel_.noteStreamed(static_cast<int>(delta));
+            setFilesFound(resultsModel_.totalCount());
+        }
         break;
+    }
     case FacadeMessage::Type::Event:
         handleScanEvent(message.eventKind, message.error);
         break;
@@ -1104,6 +1136,18 @@ void ScanController::handleScanEvent(bb_scan_event_kind kind, const QString& err
 {
     if (terminalEventSeen_) {
         return;
+    }
+
+    if (kind == BB_SCAN_EVENT_RESET) {
+        pendingStreamedResults_.store(0, std::memory_order_relaxed);
+        resultsFlushQueued_.store(false, std::memory_order_release);
+    } else {
+        const uint32_t tail = pendingStreamedResults_.exchange(0, std::memory_order_acq_rel);
+        resultsFlushQueued_.store(false, std::memory_order_release);
+        if (tail > 0) {
+            resultsModel_.noteStreamed(static_cast<int>(tail));
+            setFilesFound(resultsModel_.totalCount());
+        }
     }
 
     switch (kind) {
@@ -1155,6 +1199,9 @@ void ScanController::destroySession()
     ++recoveryGeneration_;
     ++startScanGeneration_;
     ++openSessionGeneration_;
+    resultsEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    pendingStreamedResults_.store(0, std::memory_order_relaxed);
+    resultsFlushQueued_.store(false, std::memory_order_release);
 
     // Signal every cancellation token BEFORE waiting or unbinding so in-flight
     // chunk loops (CSV, HTML report, hex search, file reads, audio) abort in <10 ms.

@@ -450,6 +450,76 @@ bool AesXtsSchedule::cryptAtBlock(const uint8_t tweak[16], uint32_t startCipherB
     return true;
 }
 
+bool AesXtsSchedule::cryptUnits(uint64_t firstTweakNumber, uint64_t tweakStep, uint32_t unitBytes,
+                                const uint8_t* in, uint8_t* out, size_t numUnits, bool encrypt) const {
+    if (!valid() || !in || !out || unitBytes == 0 || (unitBytes % 16u) != 0) return false;
+    if (numUnits == 0) return true;
+
+    const int rounds = dataKey_.rounds_;
+#if BB_HAVE_AESNI
+    if (dataKey_.hasNi_ && tweakKey_.hasNi_ && (encrypt || dataKey_.hasDec_)) {
+        __m128i dataRk[15];
+        __m128i tweakRk[15];
+        const uint8_t* srcDataRk = encrypt ? dataKey_.encNi_ : dataKey_.decNi_;
+        for (int r = 0; r <= rounds; ++r) {
+            dataRk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcDataRk + r * 16));
+            tweakRk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweakKey_.encNi_ + r * 16));
+        }
+
+        uint8_t tweakBytes[16]{};
+        uint8_t t[16]{};
+        for (size_t u = 0; u < numUnits; ++u) {
+            const uint64_t tweakNum = firstTweakNumber + static_cast<uint64_t>(u) * tweakStep;
+            for (int i = 0; i < 8; ++i) tweakBytes[i] = static_cast<uint8_t>(tweakNum >> (8 * i));
+            std::memset(tweakBytes + 8, 0, 8);
+            const __m128i tv = aesNiEncryptBlock(
+                tweakRk, rounds, _mm_loadu_si128(reinterpret_cast<const __m128i*>(tweakBytes)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(t), tv);
+
+            uint64_t tLo = 0, tHi = 0;
+            for (int i = 0; i < 8; ++i) {
+                tLo |= static_cast<uint64_t>(t[i]) << (8 * i);
+                tHi |= static_cast<uint64_t>(t[8 + i]) << (8 * i);
+            }
+
+            const uint8_t* unitIn = in + u * static_cast<size_t>(unitBytes);
+            uint8_t* unitOut = out + u * static_cast<size_t>(unitBytes);
+            for (size_t off = 0; off < unitBytes; off += 16) {
+                const __m128i curT = _mm_set_epi64x(static_cast<long long>(tHi),
+                                                    static_cast<long long>(tLo));
+                const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(unitIn + off));
+                const __m128i x = _mm_xor_si128(src, curT);
+                const __m128i y = encrypt ? aesNiEncryptBlock(dataRk, rounds, x)
+                                          : aesNiDecryptBlock(dataRk, rounds, x);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(unitOut + off), _mm_xor_si128(y, curT));
+
+                const uint64_t carryLo = tLo >> 63;
+                const uint64_t carryHi = tHi >> 63;
+                tLo = (tLo << 1) ^ (carryHi ? 0x87ULL : 0ULL);
+                tHi = (tHi << 1) | carryLo;
+            }
+            tLo = 0;
+            tHi = 0;
+        }
+        scrubBytes(tweakBytes, sizeof(tweakBytes));
+        scrubBytes(t, sizeof(t));
+        scrubBytes(dataRk, sizeof(dataRk));
+        scrubBytes(tweakRk, sizeof(tweakRk));
+        return true;
+    }
+#endif
+
+    for (size_t u = 0; u < numUnits; ++u) {
+        const uint64_t tweakNum = firstTweakNumber + static_cast<uint64_t>(u) * tweakStep;
+        uint8_t tweak[16]{};
+        for (int i = 0; i < 8; ++i) tweak[i] = static_cast<uint8_t>(tweakNum >> (8 * i));
+        const uint8_t* unitIn = in + u * static_cast<size_t>(unitBytes);
+        uint8_t* unitOut = out + u * static_cast<size_t>(unitBytes);
+        if (!cryptAtBlock(tweak, 0, unitIn, unitOut, unitBytes, encrypt)) return false;
+    }
+    return true;
+}
+
 bool BitLockerCbcSchedule::init(const uint8_t* fvek, size_t fvekBytes,
                                 size_t aesKeyBytes, bool withElephant) {
     clear();

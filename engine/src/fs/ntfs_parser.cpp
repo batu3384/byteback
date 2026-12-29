@@ -527,9 +527,11 @@ void parseMftRecord(uint8_t* rec, uint32_t recordSize, uint32_t sectorSize,
                 size_t siOff = attrOffset + resAttr->valueOffset;
                 // SI is at least 48 bytes (creation, modified, mft-change, access).
                 if (siOff + 4 * sizeof(uint64_t) <= recordSize) {
-                    const uint64_t* times = reinterpret_cast<const uint64_t*>(rec + siOff);
-                    createdAt  = ntfs::filetimeToUnix(times[0]);
-                    modifiedAt = ntfs::filetimeToUnix(times[1]);
+                    uint64_t createdRaw = 0, modifiedRaw = 0;
+                    std::memcpy(&createdRaw, rec + siOff, sizeof(createdRaw));
+                    std::memcpy(&modifiedRaw, rec + siOff + sizeof(uint64_t), sizeof(modifiedRaw));
+                    createdAt  = ntfs::filetimeToUnix(createdRaw);
+                    modifiedAt = ntfs::filetimeToUnix(modifiedRaw);
                 }
                 if (siOff + 36 <= recordSize) {
                     const uint32_t fileAttrs = ntfs::u32le(rec + siOff + 32);
@@ -1288,17 +1290,27 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
 
                 if (!pass.orphan) {
                     ++recordsProcessed;
-                    FileRecord progressTick{};
-                    progressTick.id = -1;
-                    progressTick.startSector = recordsProcessed;
-                    progressTick.sizeBytes = estimatedMftRecords;
-                    callback(progressTick);
+                    if (recordsProcessed == 1 || (recordsProcessed & 4095u) == 0 ||
+                        recordsProcessed == estimatedMftRecords) {
+                        FileRecord progressTick{};
+                        progressTick.id = -1;
+                        progressTick.startSector = recordsProcessed;
+                        progressTick.sizeBytes = estimatedMftRecords;
+                        callback(progressTick);
+                    }
                 }
             }
         }
         }
     }
     }
+    }
+    if (recordsProcessed > 0) {
+        FileRecord progressTick{};
+        progressTick.id = -1;
+        progressTick.startSector = recordsProcessed;
+        progressTick.sizeBytes = estimatedMftRecords;
+        callback(progressTick);
     }
 
     // Post-processing: LogFile hints + USN deleted refs are collected BEFORE
@@ -1985,17 +1997,29 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
     auto sectorOwned = [&](uint64_t s) {
         return ownedI30.contains(s) || ownedMftDataSectors.contains(s);
     };
+    std::vector<uint8_t> i30HeadBuf(sectorSize);
+    std::vector<uint8_t> i30FullBuf;
     auto tryI30CarveBind = [&](const ntfs::IndexNameHint& h) {
         // ponytail: JPEG/PNG/PDF/ZIP + FILE_NAME size + nearby unalloc; no BGC.
         constexpr uint64_t kNearbyClusters = 64;
         constexpr uint64_t kMaxBytes = 16ull << 20;
         const std::string ext = nameExt(h.name);
-        if ((ext != "jpg" && ext != "jpeg" && ext != "png" && ext != "pdf" && ext != "zip") ||
+        const bool isJpg = (ext == "jpg" || ext == "jpeg");
+        const bool isPng = (ext == "png");
+        const bool isPdf = (ext == "pdf");
+        const bool isZip = (ext == "zip");
+        if ((!isJpg && !isPng && !isPdf && !isZip) ||
             h.realSize < 8 || h.realSize > kMaxBytes) return;
         if (recSectors == 0 || sectorSize == 0 || unallocWalk.empty()) return;
         const uint64_t needSectors = (h.realSize + sectorSize - 1) / sectorSize;
         if (needSectors == 0) return;
         const uint64_t originClus = h.indxStartSector / recSectors;
+        const uint64_t minClus = originClus > kNearbyClusters ? originClus - kNearbyClusters : 0;
+        const uint64_t maxClus = originClus + kNearbyClusters;
+        const uint64_t minSec = minClus * recSectors;
+        const uint64_t maxSec = (maxClus < UINT64_MAX / recSectors - 1)
+            ? (maxClus + 1) * recSectors
+            : UINT64_MAX;
         uint64_t foundStart = UINT64_MAX;
         int hits = 0;
         auto consider = [&](uint64_t startSec) {
@@ -2007,20 +2031,39 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             for (uint64_t i = 0; i < needSectors; ++i) {
                 if (sectorOwned(startSec + i)) return;
             }
-            const uint32_t take = static_cast<uint32_t>(needSectors * sectorSize);
-            std::vector<uint8_t> buf(take);
-            if (!readComplete(reader.readSectors(startSec * sectorSize, take, buf.data()), take))
+            // Fast 1-sector magic header check before reading up to 16 MiB.
+            if (!readComplete(reader.readSectors(startSec * sectorSize, sectorSize, i30HeadBuf.data()), sectorSize))
                 return;
-            if (h.realSize > buf.size()) return;
-            const uint8_t* p = buf.data();
+            const uint8_t* hp = i30HeadBuf.data();
+            if (isJpg) {
+                if (hp[0] != 0xFF || hp[1] != 0xD8) return;
+            } else if (isPng) {
+                static const uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+                if (h.realSize < 24 || std::memcmp(hp, sig, 8) != 0) return;
+            } else if (isZip) {
+                if (hp[0] != 'P' || hp[1] != 'K' || hp[2] != 0x03 || hp[3] != 0x04) return;
+            } else if (isPdf) {
+                if (std::memcmp(hp, "%PDF-", 5) != 0) return;
+            }
+
+            const uint8_t* p = hp;
             const size_t n = static_cast<size_t>(h.realSize);
+            if (needSectors > 1) {
+                const uint32_t take = static_cast<uint32_t>(needSectors * sectorSize);
+                if (i30FullBuf.size() < take) i30FullBuf.resize(take);
+                if (!readComplete(reader.readSectors(startSec * sectorSize, take, i30FullBuf.data()), take))
+                    return;
+                p = i30FullBuf.data();
+            } else if (h.realSize > i30HeadBuf.size()) {
+                return;
+            }
             bool ok = false;
-            if (ext == "jpg" || ext == "jpeg") {
+            if (isJpg) {
                 ok = p[0] == 0xFF && p[1] == 0xD8 && p[n - 2] == 0xFF && p[n - 1] == 0xD9;
-            } else if (ext == "png" && n >= 24) {
+            } else if (isPng && n >= 24) {
                 static const uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
                 ok = std::memcmp(p, sig, 8) == 0 && std::memcmp(p + n - 8, "IEND", 4) == 0;
-            } else if (ext == "zip" && n >= 8) {
+            } else if (isZip && n >= 8) {
                 if (p[0] == 'P' && p[1] == 'K' && p[2] == 0x03 && p[3] == 0x04) {
                     const size_t tail = n > 64 ? n - 64 : 0;
                     for (size_t i = tail; i + 4 <= n; ++i) {
@@ -2030,7 +2073,7 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                         }
                     }
                 }
-            } else if (ext == "pdf" && n >= 8) {
+            } else if (isPdf && n >= 8) {
                 if (std::memcmp(p, "%PDF-", 5) == 0) {
                     const size_t tail = n > 16 ? n - 16 : 0;
                     for (size_t i = tail; i + 5 <= n; ++i) {
@@ -2046,11 +2089,17 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
             ++hits;
             foundStart = startSec;
         };
-        for (const auto& r : unallocWalk) {
+        // Binary search sorted unallocWalk to visit only ranges overlapping [minSec, maxSec).
+        auto it = std::lower_bound(
+            unallocWalk.begin(), unallocWalk.end(), minSec,
+            [](const SectorRange& r, uint64_t target) { return r.start + r.count <= target; });
+        for (; it != unallocWalk.end(); ++it) {
+            const auto& r = *it;
+            if (r.start >= maxSec) break;
             if (recSectors == 0 || r.count < recSectors) continue;
-            uint64_t s = r.start;
+            uint64_t s = std::max<uint64_t>(r.start, minSec);
             if (s % recSectors) s += recSectors - (s % recSectors);
-            const uint64_t end = r.start + r.count;
+            const uint64_t end = std::min<uint64_t>(r.start + r.count, maxSec);
             for (; s + recSectors <= end; s += recSectors) {
                 if (isRunning && !(*isRunning)) break;
                 consider(s);
@@ -2098,6 +2147,8 @@ bool NTFSParser::scanAt(DiskReader& reader, FileRecordCallback callback, std::at
                                                     partitionOffsetBytes, volBytes);
         if (!unallocRanges.empty()) {
             unallocWalk = std::move(unallocRanges);
+            std::sort(unallocWalk.begin(), unallocWalk.end(),
+                      [](const SectorRange& a, const SectorRange& b) { return a.start < b.start; });
         } else {
             uint64_t volSectors = scanEndSector > volumeStartSector
                 ? scanEndSector - volumeStartSector : 0;

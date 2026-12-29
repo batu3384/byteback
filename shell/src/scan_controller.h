@@ -395,6 +395,7 @@ protected:
         Type type = Type::Progress;
         bb_scan_progress progress{};
         uint32_t streamedCount = 0;
+        uint64_t resultsEpoch = 0;
         bb_scan_event_kind eventKind = BB_SCAN_EVENT_FAILED;
         QString error;
     };
@@ -564,6 +565,9 @@ private:
     std::shared_ptr<AsyncSessionHolder> activeStartHolder_;
     QFuture<AsyncStartOutcome> startScanFuture_;
     QVector<FacadeMessage> deferredFacadeMessages_;
+    std::atomic<uint64_t> resultsEpoch_{0};
+    std::atomic<uint32_t> pendingStreamedResults_{0};
+    std::atomic<bool> resultsFlushQueued_{false};
     bool sessionOpening_ = false;
     int openSessionGeneration_ = 0;
     std::shared_ptr<AsyncSessionHolder> activeOpenHolder_;

@@ -558,6 +558,38 @@ void bindExFilter(sqlite3_stmt* stmt, int& bind, const bb_file_filter* f) {
     }
 }
 
+bool ensureQueryDb(bb_scan_session* s, const char* fnName) {
+    if (s->queryDb) return true;
+    // READONLY: a missing scan db is an error, never a fresh empty file.
+    if (sqlite3_open_v2(s->dbPath.c_str(), &s->queryDb,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        sqlite3_close(s->queryDb);
+        s->queryDb = nullptr;
+        setError(std::string(fnName) + ": cannot open scan database: " + s->dbPath);
+        return false;
+    }
+    sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
+    sqlite3_exec(s->queryDb,
+                 "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; "
+                 "PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;",
+                 nullptr, nullptr, nullptr);
+    sqlite3_create_function(
+        s->queryDb, "bb_is_nsrl_md5", 1, SQLITE_UTF8, nullptr,
+        [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+            if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
+                sqlite3_result_int(ctx, 0);
+                return;
+            }
+            const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+            const int len = sqlite3_value_bytes(argv[0]);
+            const bool hit = txt && len == 32 &&
+                             byteback::api::isNsrlKnownMd5(txt, static_cast<size_t>(len));
+            sqlite3_result_int(ctx, hit ? 1 : 0);
+        },
+        nullptr, nullptr);
+    return true;
+}
+
 template <typename Fn>
 int runReadOnlyQuery(bb_scan_session* s, const char* fnName, uint32_t* generation, Fn&& body) {
     if (!s || !generation) {
@@ -569,30 +601,7 @@ int runReadOnlyQuery(bb_scan_session* s, const char* fnName, uint32_t* generatio
         return -1;
     }
     std::lock_guard<std::mutex> lock(s->queryMu);
-    if (!s->queryDb) {
-        if (sqlite3_open_v2(s->dbPath.c_str(), &s->queryDb,
-                            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-            sqlite3_close(s->queryDb);
-            s->queryDb = nullptr;
-            setError(std::string(fnName) + ": cannot open scan database: " + s->dbPath);
-            return -1;
-        }
-        sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
-        sqlite3_create_function(
-            s->queryDb, "bb_is_nsrl_md5", 1, SQLITE_UTF8, nullptr,
-            [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-                if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
-                    sqlite3_result_int(ctx, 0);
-                    return;
-                }
-                const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
-                const int len = sqlite3_value_bytes(argv[0]);
-                const bool hit = txt && len == 32 &&
-                                 byteback::api::isNsrlKnownMd5(txt, static_cast<size_t>(len));
-                sqlite3_result_int(ctx, hit ? 1 : 0);
-            },
-            nullptr, nullptr);
-    }
+    if (!ensureQueryDb(s, fnName)) return -1;
     for (int attempt = 0; attempt < 3; ++attempt) {
         const uint32_t before = s->resultsGeneration.load();
         if (!body(s->queryDb, s->scanId)) return -1;
@@ -760,7 +769,7 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
         else if (reason & 0x00000001) ev.eventType = "create";
         else                          ev.eventType = "touch";
         s->timelineBuffer.push_back(std::move(ev));
-        if (s->timelineBuffer.size() >= 500 && !flushTimeline(s)) {
+        if (s->timelineBuffer.size() >= 4096 && !flushTimeline(s)) {
             s->coordinator.requestStop();
         }
         return;
@@ -791,9 +800,13 @@ void scanFileFound(bb_scan_session* s, const byteback::FileRecord& fr) {
 
     // The flush must follow entry staging: flushFiles zips one pending entry
     // per buffered file, so a flush firing before this file's entry is
-    // staged (exactly the 500th-file boundary) would index past the end of
-    // pendingEntries.
-    if (s->fileBuffer.size() >= 500 && !flushFiles(s)) {
+    // staged would index past the end of pendingEntries.
+    // Flush early (500 rows) for the opening batches so live UI streaming and
+    // mid-metadata pause/resume stay immediately responsive, then ramp to 4096
+    // rows to cut WAL fsync commits 8x under PRAGMA synchronous=FULL on big scans.
+    const size_t flushThreshold =
+        (s->filesFound.load(std::memory_order_relaxed) <= 1000u) ? 500u : 4096u;
+    if (s->fileBuffer.size() >= flushThreshold && !flushFiles(s)) {
         s->coordinator.requestStop();
         return;
     }
@@ -1179,11 +1192,14 @@ void startLeg(bb_scan_session* s, const std::string& drivePath, byteback::ScanTa
     }
 
     auto onFileFound = [s](const byteback::FileRecord& fr) { scanFileFound(s, fr); };
-    auto onProgress = [s, thermalGuard](uint64_t cur, uint64_t total) {
-        if (!s->scanBadSectorsScratch.empty()) {
+    auto lastPublishedBadCount = std::make_shared<size_t>(0);
+    auto onProgress = [s, thermalGuard, lastPublishedBadCount](uint64_t cur, uint64_t total) {
+        const size_t curBad = s->scanBadSectorsScratch.size();
+        if (curBad != *lastPublishedBadCount) {
+            *lastPublishedBadCount = curBad;
             std::lock_guard<std::mutex> lk(s->badSectorMu);
             s->badSectorLbas = s->scanBadSectorsScratch;
-            s->badSectorCount = s->badSectorLbas.size();
+            s->badSectorCount = curBad;
         }
         scanProgress(s, cur, total);
         if (thermalGuard) {
@@ -2665,6 +2681,11 @@ void bb_scan_destroy(bb_scan_session* s) {
         std::lock_guard<std::mutex> lock(s->recoverMu);
         if (s->recoverThread.joinable()) s->recoverThread.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(s->previewMu);
+        s->previewReader.reset();
+        s->previewReaderBound = false;
+    }
     sqlite3_close(s->queryDb); // NULL-safe: no-op when no query ran
     s->store.close();
     delete s;
@@ -2683,31 +2704,7 @@ int bb_query_files(bb_scan_session* s, uint64_t afterFileId, uint32_t limit,
         return -1;
     }
     std::lock_guard<std::mutex> lock(s->queryMu);
-    if (!s->queryDb) {
-        // READONLY: a missing scan db is an error, never a fresh empty file.
-        if (sqlite3_open_v2(s->dbPath.c_str(), &s->queryDb,
-                            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-            sqlite3_close(s->queryDb);
-            s->queryDb = nullptr;
-            setError("bb_query_files: cannot open scan database: " + s->dbPath);
-            return -1;
-        }
-        sqlite3_busy_timeout(s->queryDb, byteback::kScanDbBusyTimeoutMs);
-        sqlite3_create_function(
-            s->queryDb, "bb_is_nsrl_md5", 1, SQLITE_UTF8, nullptr,
-            [](sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-                if (argc != 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
-                    sqlite3_result_int(ctx, 0);
-                    return;
-                }
-                const char* txt = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
-                const int len = sqlite3_value_bytes(argv[0]);
-                const bool hit = txt && len == 32 &&
-                                 byteback::api::isNsrlKnownMd5(txt, static_cast<size_t>(len));
-                sqlite3_result_int(ctx, hit ? 1 : 0);
-            },
-            nullptr, nullptr);
-    }
+    if (!ensureQueryDb(s, "bb_query_files")) return -1;
     // The generation is read before and after the page. RESET clears rows
     // before it bumps, so a page whose generation holds across the read
     // contains only that generation's rows. Otherwise the read is retried.
@@ -3179,7 +3176,7 @@ int bb_query_folders(bb_scan_session* s, bb_folder_entry* out, uint32_t max_coun
             "FROM files WHERE scan_id = ? "
             "AND source != 'carver_duplicate' AND source NOT IN (";
         sql += byteback::discoverySourcesSqlInList();
-        sql += ") GROUP BY parent_dir ORDER BY cnt DESC, parent_dir ASC LIMIT ?;";
+        sql += ") GROUP BY parent_dir COLLATE NOCASE ORDER BY cnt DESC, parent_dir COLLATE NOCASE ASC LIMIT ?;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             setError(std::string("bb_query_folders: ") + sqlite3_errmsg(db));

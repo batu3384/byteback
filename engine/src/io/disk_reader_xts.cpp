@@ -20,6 +20,7 @@ struct XtsCipherContext {
     BitLockerCbcSchedule blCbc;
     LuksCbcEssivSchedule luksEssivSched;
     VeraCryptXtsSchedule vcXts;
+    wd_bridge::WdBridgeSchedule wdBridge;
 
     ~XtsCipherContext() {
         volatile uint8_t* p = keySnapshot;
@@ -133,14 +134,21 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
                                    cipherMode_ == DiskCipherMode::BitLockerAes128CbcElephant)
                                       ? 16u : 32u;
 
-    if (!isWdBridge && (!xtsCtx_ || !xtsCtx_->matches(cipherMode_, xtsKey_, xtsKeyLen_, isLuksEssiv))) {
+    if (!xtsCtx_ || !xtsCtx_->matches(cipherMode_, xtsKey_, xtsKeyLen_, isLuksEssiv)) {
         auto ctx = std::make_shared<crypto::XtsCipherContext>();
         ctx->mode = cipherMode_;
         ctx->keyLen = xtsKeyLen_;
         ctx->luksEssiv = isLuksEssiv;
         std::memcpy(ctx->keySnapshot, xtsKey_, xtsKeyLen_);
         bool ok = false;
-        if (isLuksEssiv) {
+        if (isWdBridge) {
+            wd_bridge::Chip chip = wd_bridge::Chip::None;
+            if (cipherMode_ == DiskCipherMode::WdInitio1607) chip = wd_bridge::Chip::Initio1607;
+            else if (cipherMode_ == DiskCipherMode::WdJMicron538) chip = wd_bridge::Chip::JMicron538;
+            else if (cipherMode_ == DiskCipherMode::WdSymwave6316) chip = wd_bridge::Chip::Symwave6316;
+            else if (cipherMode_ == DiskCipherMode::WdOxford943) chip = wd_bridge::Chip::Oxford943;
+            ok = ctx->wdBridge.init(chip, xtsKey_, xtsKeyLen_, true);
+        } else if (isLuksEssiv) {
             ok = ctx->luksEssivSched.init(xtsKey_, xtsKeyLen_);
         } else if (isBitLockerCbc) {
             ok = ctx->blCbc.init(xtsKey_, xtsKeyLen_, cbcAesKeyBytes, withElephant);
@@ -184,13 +192,9 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
                 pos += skip;
                 continue;
             }
-            wd_bridge::Chip chip = wd_bridge::Chip::None;
-            if (cipherMode_ == DiskCipherMode::WdInitio1607) chip = wd_bridge::Chip::Initio1607;
-            else if (cipherMode_ == DiskCipherMode::WdJMicron538) chip = wd_bridge::Chip::JMicron538;
-            else if (cipherMode_ == DiskCipherMode::WdSymwave6316) chip = wd_bridge::Chip::Symwave6316;
-            else if (cipherMode_ == DiskCipherMode::WdOxford943) chip = wd_bridge::Chip::Oxford943;
-            wd_bridge::cryptSector(chip, xtsKey_, xtsKeyLen_, buffer + pos, buffer + pos, unitBytes, false);
-            pos += unitBytes;
+            const size_t fullBytes = static_cast<size_t>((remaining / unitBytes) * unitBytes);
+            xtsCtx_->wdBridge.cryptSector(buffer + pos, buffer + pos, fullBytes, false);
+            pos += static_cast<uint32_t>(fullBytes);
             continue;
         }
         if (isLuksEssiv) {
@@ -222,6 +226,17 @@ void DiskReader::maybeDecryptXts(uint64_t offsetBytes, uint32_t sizeBytes, uint8
             const uint32_t skip = static_cast<uint32_t>(
                 std::min<uint64_t>(16 - (unitOff64 % 16), remaining));
             pos += skip;
+            continue;
+        }
+
+        if (!isVeraCryptCustom && unitOff64 == 0 && remaining >= unitBytes &&
+            (unitBytes % tweakUnitBytes) == 0) {
+            const size_t numUnits = static_cast<size_t>(remaining / unitBytes);
+            const uint64_t firstTweak = rel / tweakUnitBytes;
+            const uint64_t tweakStep = static_cast<uint64_t>(unitBytes / tweakUnitBytes);
+            xtsCtx_->aesXts.cryptUnits(firstTweak, tweakStep, unitBytes,
+                                       buffer + pos, buffer + pos, numUnits, false);
+            pos += static_cast<uint32_t>(numUnits * static_cast<size_t>(unitBytes));
             continue;
         }
 

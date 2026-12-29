@@ -6,6 +6,7 @@
 #include <QSize>
 
 #ifdef _WIN32
+#include <QThreadStorage>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -27,6 +28,48 @@ constexpr qint64 kMaxPixels = 100LL * 1024 * 1024;
 constexpr int kAllocationLimitMb = 128;
 
 #ifdef _WIN32
+// Per-worker-thread COM + IWICImagingFactory cache cleaned up cleanly when
+// QThreadPool workers exit via QThreadStorage (avoids per-thumbnail CoInitializeEx
+// and CoCreateInstance churn without touching DllMain/loader-lock teardown).
+struct WicThreadContext {
+    bool coInited = false;
+    IWICImagingFactory* factory = nullptr;
+
+    WicThreadContext()
+    {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(coHr)) {
+            coInited = true;
+        } else if (coHr != RPC_E_CHANGED_MODE) {
+            return;
+        }
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&factory));
+    }
+
+    ~WicThreadContext()
+    {
+        if (factory) {
+            factory->Release();
+            factory = nullptr;
+        }
+        if (coInited) {
+            CoUninitialize();
+            coInited = false;
+        }
+    }
+};
+
+IWICImagingFactory* threadWicFactory()
+{
+    static QThreadStorage<WicThreadContext*> storage;
+    if (!storage.hasLocalData()) {
+        storage.setLocalData(new WicThreadContext());
+    }
+    WicThreadContext* ctx = storage.localData();
+    return ctx ? ctx->factory : nullptr;
+}
+
 // Windows Imaging Component (WIC) fallback for HEIC, AVIF, TIFF, and Camera RAW
 // (DNG/CR2/CR3/NEF/ARW) whenever Qt's built-in image plugins cannot decode the stream.
 QImage decodeWithWic(const QByteArray& bytes, int maxEdge)
@@ -34,14 +77,12 @@ QImage decodeWithWic(const QByteArray& bytes, int maxEdge)
     if (bytes.isEmpty() || maxEdge <= 0) {
         return {};
     }
-    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+    IWICImagingFactory* factory = threadWicFactory();
+    if (!factory) {
         return {};
     }
-    const bool needUninit = SUCCEEDED(coHr);
 
     QImage result;
-    IWICImagingFactory* factory = nullptr;
     IWICStream* stream = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
@@ -51,10 +92,6 @@ QImage decodeWithWic(const QByteArray& bytes, int maxEdge)
     IWICMetadataQueryReader* meta = nullptr;
 
     do {
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_PPV_ARGS(&factory))) || !factory) {
-            break;
-        }
         if (FAILED(factory->CreateStream(&stream)) || !stream) {
             break;
         }
@@ -147,8 +184,6 @@ QImage decodeWithWic(const QByteArray& bytes, int maxEdge)
     if (frame) frame->Release();
     if (decoder) decoder->Release();
     if (stream) stream->Release();
-    if (factory) factory->Release();
-    if (needUninit) CoUninitialize();
     return result;
 }
 #endif
