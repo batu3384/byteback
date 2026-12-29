@@ -64,12 +64,12 @@
         <translation>Dahili depolama</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="688"/>
+        <location filename="../qml/DrivePage.qml" line="691"/>
         <source>Drop a disk image here</source>
         <translation>Bir disk görüntüsünü buraya bırakın</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="732"/>
+        <location filename="../qml/DrivePage.qml" line="738"/>
         <source>RECENT SESSIONS</source>
         <translation>SON OTURUMLAR</translation>
     </message>
@@ -81,57 +81,57 @@
     </message>
     <message>
         <location filename="../qml/DrivePage.qml" line="115"/>
-        <location filename="../qml/DrivePage.qml" line="687"/>
+        <location filename="../qml/DrivePage.qml" line="690"/>
         <source>Drop disk image file to start configuring recovery.</source>
         <translation>Kurtarma ayarlarına geçmek için disk imajı dosyasını bırakın.</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="708"/>
+        <location filename="../qml/DrivePage.qml" line="714"/>
         <source>Browse image file</source>
         <translation>İmaj dosyası seç</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="741"/>
+        <location filename="../qml/DrivePage.qml" line="747"/>
         <source>View all</source>
         <translation>Tümünü gör</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="818"/>
+        <location filename="../qml/DrivePage.qml" line="824"/>
         <source>%1 files</source>
         <translation>%1 dosya</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="891"/>
+        <location filename="../qml/DrivePage.qml" line="897"/>
         <source>Could not unlock this session.</source>
         <translation>Bu oturumun kilidi açılamadı.</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="914"/>
+        <location filename="../qml/DrivePage.qml" line="920"/>
         <source>Unlock saved session</source>
         <translation>Kayıtlı oturumun kilidini aç</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="924"/>
+        <location filename="../qml/DrivePage.qml" line="930"/>
         <source>This saved session belongs to an encrypted drive. Enter its password to continue.</source>
         <translation>Bu kayıtlı oturum şifreli bir sürücüye ait. Devam etmek için parolasını girin.</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="933"/>
+        <location filename="../qml/DrivePage.qml" line="939"/>
         <source>Password or recovery key</source>
         <translation>Parola veya kurtarma anahtarı</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="934"/>
+        <location filename="../qml/DrivePage.qml" line="940"/>
         <source>Password for encrypted session</source>
         <translation>Şifreli oturum parolası</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="956"/>
+        <location filename="../qml/DrivePage.qml" line="962"/>
         <source>Cancel</source>
         <translation>İptal</translation>
     </message>
     <message>
-        <location filename="../qml/DrivePage.qml" line="967"/>
+        <location filename="../qml/DrivePage.qml" line="973"/>
         <source>Unlock</source>
         <translation>Kilidi aç</translation>
     </message>
@@ -360,7 +360,7 @@
     </message>
     <message>
         <location filename="../qml/ExpertDrivePage.qml" line="223"/>
-        <location filename="../qml/ExpertDrivePage.qml" line="2238"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2285"/>
         <source>Live</source>
         <translation>Mevcut</translation>
     </message>
@@ -527,559 +527,559 @@
         <translation>Disk ve Mobil Araçlar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="722"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="735"/>
         <source>Choose a drive or disk image above to inspect SMART health, partitions, lost partitions, or VSS snapshots before scanning.</source>
         <translation>Taramadan önce SMART sağlığını, bölümleri, kayıp bölümleri veya VSS anlık görüntülerini incelemek için yukarıdan bir sürücü veya disk imajı seçin.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="731"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="744"/>
         <source>Reading the partition table and SMART health...</source>
         <translation>Bölüm tablosu ve SMART sağlığı okunuyor...</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="786"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="807"/>
         <source>No partition table found on this source</source>
         <translation>Bu kaynakta bölüm tablosu bulunamadı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="787"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="808"/>
         <source>%1 partition(s)</source>
         <translation>%1 bölüm</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="821"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="864"/>
         <source>Partition %1  %2</source>
         <translation>Bölüm %1  %2</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="829"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="872"/>
         <source>Active</source>
         <translation>Etkin</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="841"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="886"/>
         <source>Starts at sector %1, %2</source>
         <translation>Sektör %1 konumunda başlıyor, %2</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="870"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="917"/>
         <source>Lost partitions</source>
         <translation>Kayıp bölümler</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="879"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="926"/>
         <source>Reads the whole source to find partitions the table no longer lists. This can take hours on a large drive.</source>
         <translation>Tablonun artık listelemediği bölümleri bulmak için tüm kaynağı okur. Büyük bir sürücüde saatler sürebilir.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="889"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="936"/>
         <source>Search whole source</source>
         <translation>Tüm kaynağı ara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="890"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="937"/>
         <source>Search whole source for lost partitions</source>
         <translation>Kayıp bölümler için tüm kaynağı tara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="899"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="946"/>
         <source>Stop search</source>
         <translation>Aramayı durdur</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="919"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="966"/>
         <source>Searching %1 %</source>
         <translation>Aranıyor %1 %</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="939"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="986"/>
         <source>%1 lost partition(s) found</source>
         <translation>%1 kayıp bölüm bulundu</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="951"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="998"/>
         <source>Lost partition %1  %2  starts at sector %3, %4</source>
         <translation>Kayıp bölüm %1  %2  sektör %3 konumunda başlıyor, %4</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="985"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1032"/>
         <source>SMART health</source>
         <translation>SMART sağlığı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1065"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1112"/>
         <source>SMART attributes</source>
         <translation>SMART öznitelikleri</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1078"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1125"/>
         <source>ID</source>
         <translation>ID</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1085"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1132"/>
         <source>Attribute</source>
         <translation>Öznitelik</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1093"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1140"/>
         <source>Value / worst / threshold</source>
         <translation>Değer / en kötü / eşik</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1101"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1148"/>
         <source>Raw</source>
         <translation>Ham</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1109"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1156"/>
         <source>Flags</source>
         <translation>Bayraklar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1169"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1216"/>
         <source>Pre-failure</source>
         <translation>Arıza öncesi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1169"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1216"/>
         <source>Advisory</source>
         <translation>Bilgilendirici</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1204"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1251"/>
         <source>Scan bad-sector map</source>
         <translation>Tarama bozuk sektör haritası</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1209"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1256"/>
         <source>%1 bad sector(s)</source>
         <translation>%1 bozuk sektör</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1222"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1269"/>
         <source>Sample unreadable LBAs: %1</source>
         <translation>Örnek okunamayan LBA adresleri: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1223"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1270"/>
         <source>No unreadable sectors recorded during the active scan.</source>
         <translation>Etkin tarama sırasında okunamayan sektör kaydedilmedi.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1261"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1308"/>
         <source>Filesystem journal timeline</source>
         <translation>Dosya sistemi günlük zaman çizelgesi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1266"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1313"/>
         <source>%1 event(s)</source>
         <translation>%1 olay</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1279"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1326"/>
         <source>No NTFS USN journal timeline events were recorded for this session.</source>
         <translation>Bu oturum için NTFS USN günlük zaman çizelgesi olayı kaydedilmedi.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1325"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1372"/>
         <source>File signature catalog</source>
         <translation>Dosya imza kataloğu</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1330"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1377"/>
         <source>%1 formats · %2 signatures</source>
         <translation>%1 biçim · %2 imza</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1346"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1393"/>
         <source>Custom overlay active: %1</source>
         <translation>Özel ek katalog etkin: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1347"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1394"/>
         <source>Load an additional JSON signature file to carve proprietary or custom binary formats.</source>
         <translation>Özel veya tescilli ikili dosya biçimlerini kurtarmak için ek bir JSON imza dosyası yükleyin.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1359"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1406"/>
         <source>Load custom signatures (.json)</source>
         <translation>Özel imzalar yükle (.json)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1369"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1416"/>
         <source>Clear overlay</source>
         <translation>Ek kataloğu temizle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1415"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1462"/>
         <source>Volume Shadow Copies (VSS)</source>
         <translation>Birim Gölge Kopyaları (VSS)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1420"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1467"/>
         <source>%1 snapshot(s)</source>
         <translation>%1 anlık görüntü</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1432"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1479"/>
         <source>Enumerates live Windows VSS snapshots and offline raw on-disk VSS shadow stores from disk images.</source>
         <translation>Canlı Windows VSS anlık görüntülerini ve disk imajlarındaki çevrimdışı ham VSS gölge depolarını listeler.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1440"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1487"/>
         <source>Scanning VSS…</source>
         <translation>VSS taranıyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1440"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1487"/>
         <source>Discover VSS snapshots</source>
         <translation>VSS anlık görüntülerini tara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1489"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1536"/>
         <source>Scan snapshot</source>
         <translation>Anlık görüntüyü tara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1531"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1578"/>
         <source>NSRL hash filter &amp; NTFS EFS decryption</source>
         <translation>NSRL özet filtresi ve NTFS EFS şifre çözme</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1543"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1590"/>
         <source>Load NSRL hash set</source>
         <translation>NSRL özet kümesi yükle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1543"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1590"/>
         <source>Loading NSRL…</source>
         <translation>NSRL yükleniyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1554"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1601"/>
         <source>Clear NSRL</source>
         <translation>NSRL temizle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1568"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1615"/>
         <source>%1 known-good hashes</source>
         <translation>%1 bilinen güvenli özet</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1593"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1640"/>
         <source>Change .PFX</source>
         <translation>.PFX değiştir</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1593"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1640"/>
         <source>Select EFS .PFX certificate</source>
         <translation>EFS .PFX sertifikası seç</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1603"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1650"/>
         <source>.PFX password</source>
         <translation>.PFX parolası</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1605"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1652"/>
         <source>EFS certificate password</source>
         <translation>EFS sertifika parolası</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1612"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1659"/>
         <source>Load EFS key</source>
         <translation>EFS anahtarını yükle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1612"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1659"/>
         <source>Loading EFS…</source>
         <translation>EFS yükleniyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1622"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1669"/>
         <source>Clear EFS</source>
         <translation>EFS temizle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1681"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1728"/>
         <source>Standalone corrupt photo &amp; video repair</source>
         <translation>Bağımsız bozuk fotoğraf ve video onarımı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1690"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1737"/>
         <source>Repairs unplayable MP4/MOV/BRAW/INSV clips and damaged JPEG/PNG/TIFF/RAW images. Optionally provide a healthy sample from the same camera.</source>
         <translation>Oynatılamayan MP4/MOV/BRAW/INSV kliplerini ve hasarlı JPEG/PNG/TIFF/RAW görsellerini onarır. İsteğe bağlı olarak aynı kameradan sağlam örnek verebilirsiniz.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1701"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1748"/>
         <source>Corrupt file selected</source>
         <translation>Bozuk dosya seçildi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1701"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1748"/>
         <source>1. Corrupt file</source>
         <translation>1. Bozuk dosya</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1709"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1756"/>
         <source>Reference selected</source>
         <translation>Referans seçildi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1709"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1756"/>
         <source>2. Healthy sample (optional)</source>
         <translation>2. Sağlam örnek (isteğe bağlı)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1717"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1764"/>
         <source>Output selected</source>
         <translation>Çıktı yolu seçildi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1717"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1764"/>
         <source>3. Output path</source>
         <translation>3. Çıktı yolu</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1726"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1773"/>
         <source>Repairing…</source>
         <translation>Onarılıyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1726"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1773"/>
         <source>Repair file</source>
         <translation>Dosyayı onar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1770"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1817"/>
         <source>WinPE rescue media, SMART monitor &amp; Recovery Vault</source>
         <translation>WinPE kurtarma medyası, SMART izleyici ve Kurtarma Kasası</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1776"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1823"/>
         <source>Vault: %1 / %2</source>
         <translation>Kasa: %1 / %2</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1795"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1842"/>
         <source>Build WinPE rescue ISO</source>
         <translation>WinPE kurtarma ISO oluştur</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1803"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1850"/>
         <source>USB (e.g. E:)</source>
         <translation>USB (örn. E:)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1804"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1851"/>
         <source>WinPE USB drive letter</source>
         <translation>WinPE USB sürücü harfi</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1812"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1859"/>
         <source>Build WinPE USB</source>
         <translation>WinPE USB oluştur</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1820"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1867"/>
         <source>Background SMART alerts</source>
         <translation>Arka plan SMART uyarıları</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1827"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1874"/>
         <source>Recovery Vault guard</source>
         <translation>Kurtarma Kasası koruması</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1834"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1881"/>
         <source>Start Vault &amp; SMART monitor at Windows login</source>
         <translation>Windows açılışında Kasa ve SMART izleyiciyi başlat</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1841"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1888"/>
         <source>Add Explorer folder right-click menu</source>
         <translation>Explorer klasör sağ tık menüsüne ekle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1850"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1897"/>
         <source>Protect folder</source>
         <translation>Klasör koru</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1858"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1905"/>
         <source>Open vault (%1)</source>
         <translation>Kasayı aç (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1894"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1941"/>
         <source>Protected folders</source>
         <translation>Korunan klasörler</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1927"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1974"/>
         <source>Remove</source>
         <translation>Kaldır</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1946"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="1993"/>
         <source>Recent immutable Vault versions</source>
         <translation>Son değişmez Kasa sürümleri</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="1981"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2028"/>
         <source>Restore</source>
         <translation>Geri yükle</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2003"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2050"/>
         <source>Install Windows Service (Session 0)</source>
         <translation>Windows Hizmeti Kur (Oturum 0)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2011"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2058"/>
         <source>Remove Windows Service</source>
         <translation>Windows Hizmetini Kaldır</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2058"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2105"/>
         <source>Forensic &amp; disk utilities</source>
         <translation>Adli bilişim ve disk araçları</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2067"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2114"/>
         <source>Extract live and deleted records from iOS/Android SQLite databases (SMS, Contacts, Calls, WhatsApp), find exact duplicate files by SHA-256, or inspect folder space usage.</source>
         <translation>iOS/Android SQLite veritabanlarından (SMS, Kişiler, Aramalar, WhatsApp) mevcut ve silinmiş kayıtları çıkarın, SHA-256 ile birebir yinelenen dosyaları bulun veya klasör alan kullanımını inceleyin.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2079"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2126"/>
         <source>Mobile SQLite forensics…</source>
         <translation>Mobil SQLite analizi…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2089"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2136"/>
         <source>Find duplicate files…</source>
         <translation>Yinelenen dosyaları bul…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2099"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2146"/>
         <source>Analyze disk space…</source>
         <translation>Disk alanını analiz et…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2158"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2205"/>
         <source>Dismiss export status</source>
         <translation>Dışa aktarma durumunu kapat</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2193"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2240"/>
         <source>Mobile SQLite: %1</source>
         <translation>Mobil SQLite: %1</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2197"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2244"/>
         <source>%1 live</source>
         <translation>%1 mevcut</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2204"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2251"/>
         <source>%1 deleted / WAL</source>
         <translation>%1 silinmiş / WAL</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2215"/>
-        <location filename="../qml/ExpertDrivePage.qml" line="2402"/>
-        <location filename="../qml/ExpertDrivePage.qml" line="2553"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2262"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2449"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2600"/>
         <source>Export CSV…</source>
         <translation>CSV dışa aktar…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2229"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2276"/>
         <source>All (%1)</source>
         <translation>Tümü (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2247"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2294"/>
         <source>Deleted / WAL</source>
         <translation>Silinmiş / WAL</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2257"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2304"/>
         <source>Search contact or message…</source>
         <translation>Kişi veya mesaj ara…</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2258"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2305"/>
         <source>Search mobile SQLite records</source>
         <translation>Mobil SQLite kayıtlarında ara</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2269"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2316"/>
         <source>No SQLite records match the current filter.</source>
         <translation>Geçerli filtreyle eşleşen SQLite kaydı yok.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2382"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2429"/>
         <source>Duplicate files</source>
         <translation>Yinelenen dosyalar</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2386"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2433"/>
         <source>%1 group(s)</source>
         <translation>%1 grup</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2392"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2439"/>
         <source>%1 wasted</source>
         <translation>%1 boşa harcanan</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2413"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2460"/>
         <source>No duplicate files were found in the selected folder.</source>
         <translation>Seçilen klasörde yinelenen dosya bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2470"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2517"/>
         <source>%1 copies</source>
         <translation>%1 kopya</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2481"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2528"/>
         <source>%1 reclaimable</source>
         <translation>%1 geri kazanılabilir</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2533"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2580"/>
         <source>Disk space breakdown</source>
         <translation>Disk alanı dağılımı</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2543"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2590"/>
         <source>%1 file(s)</source>
         <translation>%1 dosya</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2564"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2611"/>
         <source>No files were found in the selected folder.</source>
         <translation>Seçilen klasörde dosya bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2618"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2665"/>
         <source>%1 files · </source>
         <translation>%1 dosya · </translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2670"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2717"/>
         <source>Back</source>
         <translation>Geri</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2695"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2742"/>
         <source>Create disk image</source>
         <translation>Disk imajı oluştur</translation>
     </message>
     <message>
-        <location filename="../qml/ExpertDrivePage.qml" line="2678"/>
+        <location filename="../qml/ExpertDrivePage.qml" line="2725"/>
         <source>Reload</source>
         <translation>Yeniden yükle</translation>
     </message>
@@ -1933,373 +1933,380 @@
 <context>
     <name>ExpertTools</name>
     <message>
-        <location filename="../src/expert_tools.cpp" line="437"/>
+        <location filename="../src/expert_tools.cpp" line="441"/>
         <source>Verifying E01 image digest…</source>
         <translation>E01 imaj özeti doğrulanıyor…</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="463"/>
+        <location filename="../src/expert_tools.cpp" line="467"/>
         <source>E01 verification failed.</source>
         <translation>E01 doğrulaması başarısız oldu.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="469"/>
+        <location filename="../src/expert_tools.cpp" line="473"/>
         <source>E01 verified (MD5: %1)</source>
         <translation>E01 doğrulandı (MD5: %1)</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="470"/>
+        <location filename="../src/expert_tools.cpp" line="474"/>
         <source>E01 image has no stored digest.</source>
         <translation>E01 imajında kayıtlı özet bulunmuyor.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="471"/>
+        <location filename="../src/expert_tools.cpp" line="475"/>
         <source>E01 verification failed (stored MD5: %1)</source>
         <translation>E01 doğrulaması başarısız (kayıtlı MD5: %1)</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="528"/>
+        <location filename="../src/expert_tools.cpp" line="532"/>
         <source>Could not connect to remote agent.</source>
         <translation>Uzak aracıya bağlanılamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="587"/>
+        <location filename="../src/expert_tools.cpp" line="591"/>
         <source>RAID layout detection failed.</source>
         <translation>RAID düzeni algılanamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="652"/>
+        <location filename="../src/expert_tools.cpp" line="656"/>
         <source>RAID preview requires between 2 and 64 members.</source>
         <translation>RAID önizlemesi için 2 ila 64 üye gerekir.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="670"/>
+        <location filename="../src/expert_tools.cpp" line="674"/>
         <source>Member order must contain %1 zero-based indices (0 to %2).</source>
         <translation>Üye sırası %1 adet sıfır tabanlı dizin (0 - %2) içermelidir.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="707"/>
+        <location filename="../src/expert_tools.cpp" line="711"/>
         <source>Member order must use zero-based indices (0 to %1), not 1-based member numbers.</source>
         <translation>Üye sırası 1 tabanlı üye numaraları değil, sıfır tabanlı dizinler (0 - %1) kullanmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="709"/>
+        <location filename="../src/expert_tools.cpp" line="713"/>
         <source>Member order must be a unique permutation of zero-based indices (0 to %1).</source>
         <translation>Üye sırası sıfır tabanlı dizinlerin (0 - %1) benzersiz bir permütasyonu olmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="752"/>
+        <location filename="../src/expert_tools.cpp" line="756"/>
         <source>Could not preview RAID candidate.</source>
         <translation>RAID adayı önizlenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="800"/>
+        <location filename="../src/expert_tools.cpp" line="804"/>
         <source>Search stopped. Start it again to search from the beginning.</source>
         <translation>Arama durduruldu. Baştan aramak için yeniden başlatın.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="803"/>
+        <location filename="../src/expert_tools.cpp" line="807"/>
         <source>Lost partition search failed.</source>
         <translation>Kayıp bölüm araması başarısız oldu.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="895"/>
+        <location filename="../src/expert_tools.cpp" line="899"/>
         <source>Could not start disk imaging.</source>
         <translation>Disk imajı oluşturma başlatılamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="974"/>
+        <location filename="../src/expert_tools.cpp" line="978"/>
         <source>The image could not be written. Check the destination and try again.</source>
         <translation>İmaj yazılamadı. Hedefi kontrol edip yeniden deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1002"/>
+        <location filename="../src/expert_tools.cpp" line="1006"/>
         <source>Could not start disk cloning.</source>
         <translation>Disk klonlama başlatılamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1053"/>
+        <location filename="../src/expert_tools.cpp" line="1057"/>
         <source>Could not generate partition repair preview.</source>
         <translation>Bölüm onarım önizlemesi oluşturulamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1072"/>
+        <location filename="../src/expert_tools.cpp" line="1076"/>
         <source>Writing undo backup and applying partition table...</source>
         <translation>Geri alma yedeği yazılıyor ve bölüm tablosu uygulanıyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1104"/>
+        <location filename="../src/expert_tools.cpp" line="1108"/>
         <source>Could not apply partition table repair.</source>
         <translation>Bölüm tablosu onarımı uygulanamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1107"/>
+        <location filename="../src/expert_tools.cpp" line="1111"/>
         <source>Partition table updated. Verified undo backup saved.</source>
         <translation>Bölüm tablosu güncellendi. Doğrulanmış geri alma yedeği kaydedildi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1122"/>
+        <location filename="../src/expert_tools.cpp" line="1126"/>
         <source>Restoring partition table from undo backup...</source>
         <translation>Bölüm tablosu geri alma yedeğinden geri yükleniyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1152"/>
+        <location filename="../src/expert_tools.cpp" line="1156"/>
         <source>Could not restore partition table from undo backup.</source>
         <translation>Bölüm tablosu geri alma yedeğinden geri yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1155"/>
+        <location filename="../src/expert_tools.cpp" line="1159"/>
         <source>Original partition table restored from verified undo backup.</source>
         <translation>Orijinal bölüm tablosu doğrulanmış geri alma yedeğinden geri yüklendi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1177"/>
+        <location filename="../src/expert_tools.cpp" line="1181"/>
         <source>Enter an even number of hexadecimal digits (e.g. 55 AA).</source>
         <translation>Çift sayıda onaltılık basamak girin (örn. 55 AA).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1188"/>
+        <location filename="../src/expert_tools.cpp" line="1192"/>
         <source>Invalid hex byte &apos;%1&apos;.</source>
         <translation>Geçersiz hex baytı &apos;%1&apos;.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1196"/>
+        <location filename="../src/expert_tools.cpp" line="1200"/>
         <source>Patch length must be between 1 and 65,536 bytes.</source>
         <translation>Yama uzunluğu 1 ile 65.536 bayt arasında olmalıdır.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1205"/>
+        <location filename="../src/expert_tools.cpp" line="1209"/>
         <source>Writing undo backup and patching %1 byte(s)...</source>
         <translation>Geri alma yedeği yazılıyor ve %1 bayt yamalanıyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1240"/>
+        <location filename="../src/expert_tools.cpp" line="1244"/>
         <source>Could not apply sector patch.</source>
         <translation>Sektör yaması uygulanamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1243"/>
+        <location filename="../src/expert_tools.cpp" line="1247"/>
         <source>Patched %1 byte(s) at 0x%2. Verified undo backup saved.</source>
         <translation>0x%2 konumunda %1 bayt yamalandı. Doğrulanmış geri alma yedeği kaydedildi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1260"/>
+        <location filename="../src/expert_tools.cpp" line="1264"/>
         <source>Restoring original bytes from undo backup...</source>
         <translation>Orijinal baytlar geri alma yedeğinden geri yükleniyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1290"/>
+        <location filename="../src/expert_tools.cpp" line="1294"/>
         <source>Could not restore original bytes from undo backup.</source>
         <translation>Orijinal baytlar geri alma yedeğinden geri yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1293"/>
+        <location filename="../src/expert_tools.cpp" line="1297"/>
         <source>Original bytes restored from verified undo backup.</source>
         <translation>Orijinal baytlar doğrulanmış geri alma yedeğinden geri yüklendi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1342"/>
+        <location filename="../src/expert_tools.cpp" line="1346"/>
         <source>Could not load NSRL hash database.</source>
         <translation>NSRL özet veritabanı yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1416"/>
+        <location filename="../src/expert_tools.cpp" line="1420"/>
         <source>Could not load EFS certificate.</source>
         <translation>EFS sertifikası yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1419"/>
+        <location filename="../src/expert_tools.cpp" line="1423"/>
         <source>EFS certificate loaded: %1</source>
         <translation>EFS sertifikası yüklendi: %1</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1474"/>
+        <location filename="../src/expert_tools.cpp" line="1478"/>
         <source>Could not enumerate VSS snapshots.</source>
         <translation>VSS anlık görüntüleri listelenemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1499"/>
+        <location filename="../src/expert_tools.cpp" line="1503"/>
         <source>Repairing media file…</source>
         <translation>Medya dosyası onarılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1529"/>
+        <location filename="../src/expert_tools.cpp" line="1533"/>
+        <location filename="../src/expert_tools.cpp" line="1672"/>
         <source>Media file repair failed.</source>
         <translation>Medya dosyası onarılamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1533"/>
+        <location filename="../src/expert_tools.cpp" line="1537"/>
         <source>File is already intact.</source>
         <translation>Dosya zaten sağlam.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1534"/>
+        <location filename="../src/expert_tools.cpp" line="1538"/>
+        <location filename="../src/expert_tools.cpp" line="1654"/>
         <source>Media file repaired successfully.</source>
         <translation>Medya dosyası başarıyla onarıldı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1545"/>
+        <location filename="../src/expert_tools.cpp" line="1664"/>
+        <source>File is already intact or no repairable defect was found.</source>
+        <translation>Dosya zaten sağlam veya onarılabilecek bir bozulma bulunamadı.</translation>
+    </message>
+    <message>
+        <location filename="../src/expert_tools.cpp" line="1738"/>
         <source>Choose a removable USB drive letter (e.g. E:) first.</source>
         <translation>Önce çıkarılabilir bir USB sürücü harfi (örn. E:) seçin.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1546"/>
+        <location filename="../src/expert_tools.cpp" line="1739"/>
         <source>Choose an output .iso path first.</source>
         <translation>Önce bir çıktı .iso yolu seçin.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1554"/>
+        <location filename="../src/expert_tools.cpp" line="1747"/>
         <source>Invalid characters in target path.</source>
         <translation>Hedef yolda geçersiz karakterler var.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1572"/>
+        <location filename="../src/expert_tools.cpp" line="1765"/>
         <source>WinPE builder script (scripts/build-winpe-usb.ps1) not found.</source>
         <translation>WinPE oluşturma betiği (scripts/build-winpe-usb.ps1) bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1587"/>
+        <location filename="../src/expert_tools.cpp" line="1780"/>
         <source>Launched elevated WinPE builder for %1</source>
         <translation>%1 için yönetici yetkili WinPE oluşturucu başlatıldı</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1589"/>
+        <location filename="../src/expert_tools.cpp" line="1782"/>
         <source>Could not start elevated PowerShell (UAC cancelled or denied).</source>
         <translation>Yönetici yetkili PowerShell başlatılamadı (UAC iptal edildi veya reddedildi).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1593"/>
+        <location filename="../src/expert_tools.cpp" line="1786"/>
         <source>WinPE bootable media creation is only available on Windows.</source>
         <translation>Önyüklenebilir WinPE medyası oluşturma yalnızca Windows üzerinde kullanılabilir.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1609"/>
+        <location filename="../src/expert_tools.cpp" line="1802"/>
         <source>Saving undo backup and patching field &apos;%1&apos;...</source>
         <translation>Geri alma yedeği kaydediliyor ve &apos;%1&apos; alanı yamalanıyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1646"/>
+        <location filename="../src/expert_tools.cpp" line="1839"/>
         <source>Could not patch hex template field.</source>
         <translation>Hex şablon alanı yamalanamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1649"/>
+        <location filename="../src/expert_tools.cpp" line="1842"/>
         <source>Updated field &apos;%1&apos; at 0x%2 (undo backup saved).</source>
         <translation>0x%2 konumundaki &apos;%1&apos; alanı güncellendi (geri alma yedeği kaydedildi).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1696"/>
+        <location filename="../src/expert_tools.cpp" line="1889"/>
         <source>Could not extract mobile artifacts.</source>
         <translation>Mobil bulgular çıkarılamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1734"/>
+        <location filename="../src/expert_tools.cpp" line="1927"/>
         <source>Could not scan folder for duplicate files.</source>
         <translation>Klasör yinelenen dosyalar için taranamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1772"/>
+        <location filename="../src/expert_tools.cpp" line="1965"/>
         <source>Could not analyze folder space.</source>
         <translation>Klasör alanı analiz edilemedi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1789"/>
+        <location filename="../src/expert_tools.cpp" line="1982"/>
         <source>Installing BytebackVaultService...</source>
         <translation>BytebackVaultService kuruluyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1790"/>
+        <location filename="../src/expert_tools.cpp" line="1983"/>
         <source>Removing BytebackVaultService...</source>
         <translation>BytebackVaultService kaldırılıyor...</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1807"/>
+        <location filename="../src/expert_tools.cpp" line="2000"/>
         <source>Background vault agent executable (byteback-vault-agent.exe) was not found in the application directory.</source>
         <translation>Arka plan kasa aracısı yürütülebilir dosyası (byteback-vault-agent.exe) uygulama dizininde bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1813"/>
+        <location filename="../src/expert_tools.cpp" line="2006"/>
         <source>Install Byteback into Program Files before registering the Windows background vault service. Running a LocalSystem service from a user-writable folder or symlink is not permitted.</source>
         <translation>Windows arka plan kasa hizmetini kaydetmeden önce Byteback&apos;i Program Files dizinine kurun. Bir LocalSystem hizmetinin kullanıcının yazabileceği bir klasörden veya sembolik bağlantıdan çalıştırılmasına izin verilmez.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1831"/>
+        <location filename="../src/expert_tools.cpp" line="2024"/>
         <source>Could not launch elevated vault agent (error %1).</source>
         <translation>Yönetici yetkili kasa aracısı başlatılamadı (hata %1).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1849"/>
+        <location filename="../src/expert_tools.cpp" line="2042"/>
         <source>BytebackVaultService installed and started (Windows Session 0 Service).</source>
         <translation>BytebackVaultService kuruldu ve başlatıldı (Windows Oturum 0 Hizmeti).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1850"/>
+        <location filename="../src/expert_tools.cpp" line="2043"/>
         <source>BytebackVaultService removed.</source>
         <translation>BytebackVaultService kaldırıldı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1853"/>
+        <location filename="../src/expert_tools.cpp" line="2046"/>
         <source>Failed to install BytebackVaultService (exit code %1).</source>
         <translation>BytebackVaultService kurulamadı (çıkış kodu %1).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1855"/>
+        <location filename="../src/expert_tools.cpp" line="2048"/>
         <source>Failed to remove BytebackVaultService (exit code %1).</source>
         <translation>BytebackVaultService kaldırılamadı (çıkış kodu %1).</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1860"/>
+        <location filename="../src/expert_tools.cpp" line="2053"/>
         <source>Timed out waiting for BytebackVaultService installation.</source>
         <translation>BytebackVaultService kurulumu beklenirken zaman aşımına uğradı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1861"/>
+        <location filename="../src/expert_tools.cpp" line="2054"/>
         <source>Timed out waiting for BytebackVaultService removal.</source>
         <translation>BytebackVaultService kaldırılması beklenirken zaman aşımına uğradı.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1866"/>
+        <location filename="../src/expert_tools.cpp" line="2059"/>
         <source>Requested elevated installation of BytebackVaultService (Windows Session 0 Service).</source>
         <translation>BytebackVaultService (Windows Oturum 0 Hizmeti) için yönetici kurulumu istendi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1867"/>
+        <location filename="../src/expert_tools.cpp" line="2060"/>
         <source>Requested elevated removal of BytebackVaultService.</source>
         <translation>BytebackVaultService hizmetinin kaldırılması için yönetici onayı istendi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1829"/>
+        <location filename="../src/expert_tools.cpp" line="2022"/>
         <source>Administrator elevation was cancelled or denied.</source>
         <translation>Yönetici yükseltmesi iptal edildi veya reddedildi.</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="300"/>
+        <location filename="../src/expert_tools.cpp" line="304"/>
         <source>copying</source>
         <translation>kopyalanıyor</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="303"/>
+        <location filename="../src/expert_tools.cpp" line="307"/>
         <source>trimming</source>
         <translation>daraltılıyor</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="306"/>
+        <location filename="../src/expert_tools.cpp" line="310"/>
         <source>scraping</source>
         <translation>kazınıyor</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="309"/>
+        <location filename="../src/expert_tools.cpp" line="313"/>
         <source>retrying</source>
         <translation>yeniden deneniyor</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="312"/>
-        <location filename="../src/expert_tools.cpp" line="1016"/>
+        <location filename="../src/expert_tools.cpp" line="316"/>
+        <location filename="../src/expert_tools.cpp" line="1020"/>
         <source>cloning</source>
         <translation>klonlanıyor</translation>
     </message>
     <message>
-        <location filename="../src/expert_tools.cpp" line="1891"/>
+        <location filename="../src/expert_tools.cpp" line="2084"/>
         <source>Windows System Service is only available on Windows.</source>
         <translation>Windows Sistem Hizmeti yalnızca Windows üzerinde kullanılabilir.</translation>
     </message>
@@ -2307,185 +2314,376 @@
 <context>
     <name>Main</name>
     <message>
-        <location filename="../qml/Main.qml" line="829"/>
+        <location filename="../qml/Main.qml" line="899"/>
         <source>Dark</source>
         <translation>Koyu</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="830"/>
+        <location filename="../qml/Main.qml" line="900"/>
         <source>Light</source>
         <translation>Açık</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="828"/>
+        <location filename="../qml/Main.qml" line="898"/>
         <source>Auto</source>
         <translation>Otomatik</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="811"/>
-        <location filename="../qml/Main.qml" line="813"/>
+        <location filename="../qml/Main.qml" line="881"/>
+        <location filename="../qml/Main.qml" line="883"/>
         <source>Expert mode</source>
         <translation>Uzman modu</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="843"/>
+        <location filename="../qml/Main.qml" line="913"/>
         <source>Switch colour theme between Auto, Dark, and Light</source>
         <translation>Renk temasını Otomatik, Koyu ve Açık arasında değiştir</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="875"/>
+        <location filename="../qml/Main.qml" line="945"/>
         <source>Switch language between Turkish and English</source>
         <translation>Dili Türkçe ve İngilizce arasında değiştir</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="859"/>
-        <location filename="../qml/Main.qml" line="886"/>
+        <location filename="../qml/Main.qml" line="929"/>
+        <location filename="../qml/Main.qml" line="956"/>
         <source>About</source>
         <translation>Hakkında</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="139"/>
+        <location filename="../qml/Main.qml" line="147"/>
         <source>Choose a disk image to search</source>
         <translation>Aranacak disk imajını seçin</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="204"/>
+        <location filename="../qml/Main.qml" line="212"/>
         <source>Read-only recovery</source>
         <translation>Salt-okunur kurtarma</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="239"/>
+        <location filename="../qml/Main.qml" line="247"/>
         <source>RECOVERY</source>
         <translation>KURTARMA</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="251"/>
-        <location filename="../qml/Main.qml" line="253"/>
-        <location filename="../qml/Main.qml" line="290"/>
+        <location filename="../qml/Main.qml" line="259"/>
+        <location filename="../qml/Main.qml" line="261"/>
+        <location filename="../qml/Main.qml" line="298"/>
         <source>Drives</source>
         <translation>Sürücüler</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="322"/>
-        <location filename="../qml/Main.qml" line="324"/>
-        <location filename="../qml/Main.qml" line="349"/>
+        <location filename="../qml/Main.qml" line="330"/>
+        <location filename="../qml/Main.qml" line="332"/>
+        <location filename="../qml/Main.qml" line="357"/>
         <source>Open disk image</source>
         <translation>Disk imajı aç</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="372"/>
-        <location filename="../qml/Main.qml" line="374"/>
-        <location filename="../qml/Main.qml" line="411"/>
+        <location filename="../qml/Main.qml" line="380"/>
+        <location filename="../qml/Main.qml" line="382"/>
+        <location filename="../qml/Main.qml" line="419"/>
         <source>Recent sessions</source>
         <translation>Son oturumlar</translation>
     </message>
     <message>
         <location filename="../qml/Main.qml" line="452"/>
+        <location filename="../qml/Main.qml" line="454"/>
+        <location filename="../qml/Main.qml" line="491"/>
+        <source>Media repair</source>
+        <translation>Medya onarımı</translation>
+    </message>
+    <message>
+        <location filename="../qml/Main.qml" line="522"/>
         <source>EXPERT TOOLS</source>
         <translation>UZMAN ARAÇLARI</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="465"/>
-        <location filename="../qml/Main.qml" line="467"/>
-        <location filename="../qml/Main.qml" line="504"/>
+        <location filename="../qml/Main.qml" line="535"/>
+        <location filename="../qml/Main.qml" line="537"/>
+        <location filename="../qml/Main.qml" line="574"/>
         <source>RAID &amp; Volumes</source>
         <translation>RAID ve Birimler</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="528"/>
-        <location filename="../qml/Main.qml" line="530"/>
-        <location filename="../qml/Main.qml" line="567"/>
+        <location filename="../qml/Main.qml" line="598"/>
+        <location filename="../qml/Main.qml" line="600"/>
+        <location filename="../qml/Main.qml" line="637"/>
         <source>Drive details</source>
         <translation>Sürücü ayrıntıları</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="591"/>
-        <location filename="../qml/Main.qml" line="593"/>
-        <location filename="../qml/Main.qml" line="630"/>
+        <location filename="../qml/Main.qml" line="661"/>
+        <location filename="../qml/Main.qml" line="663"/>
+        <location filename="../qml/Main.qml" line="700"/>
         <source>Create disk image</source>
         <translation>Disk imajı oluştur</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="654"/>
-        <location filename="../qml/Main.qml" line="656"/>
-        <location filename="../qml/Main.qml" line="693"/>
+        <location filename="../qml/Main.qml" line="724"/>
+        <location filename="../qml/Main.qml" line="726"/>
+        <location filename="../qml/Main.qml" line="763"/>
         <source>Raw byte inspector</source>
         <translation>Ham bayt inceleyici</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="752"/>
+        <location filename="../qml/Main.qml" line="822"/>
         <source>Search paused</source>
         <translation>Arama duraklatıldı</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="752"/>
+        <location filename="../qml/Main.qml" line="822"/>
         <source>Searching…</source>
         <translation>Aranıyor…</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="777"/>
+        <location filename="../qml/Main.qml" line="847"/>
         <source>%1 files found</source>
         <translation>%1 dosya bulundu</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1011"/>
+        <location filename="../qml/Main.qml" line="1081"/>
         <source>Read-only data recovery</source>
         <translation>Salt okunur veri kurtarma</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1028"/>
+        <location filename="../qml/Main.qml" line="1098"/>
         <source>Free and open-source recovery. See the LICENSE file included with Byteback for the MIT License.</source>
         <translation>Ücretsiz ve açık kaynaklı veri kurtarma. MIT Lisansı için Byteback ile gelen LICENSE dosyasına bakın.</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1050"/>
+        <location filename="../qml/Main.qml" line="1120"/>
         <source>Save diagnostics</source>
         <translation>Tanılama kaydet</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1060"/>
+        <location filename="../qml/Main.qml" line="1130"/>
         <source>Close</source>
         <translation>Kapat</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1106"/>
+        <location filename="../qml/Main.qml" line="1176"/>
         <source>Operation still running</source>
         <translation>İşlem hâlâ sürüyor</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1116"/>
+        <location filename="../qml/Main.qml" line="1186"/>
         <source>Closing Byteback now will stop the active operation. Are you sure you want to exit?</source>
         <translation>Byteback şimdi kapatılırsa etkin işlem durdurulur. Çıkmak istediğinize emin misiniz?</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1126"/>
+        <location filename="../qml/Main.qml" line="1196"/>
         <source>Keep running</source>
         <translation>Çalışmaya devam et</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1133"/>
+        <location filename="../qml/Main.qml" line="1203"/>
         <source>Stop and exit</source>
         <translation>Durdur ve çık</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1149"/>
+        <location filename="../qml/Main.qml" line="1219"/>
         <source>Save diagnostics to a new file</source>
         <translation>Tanılamayı yeni bir dosyaya kaydet</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1151"/>
+        <location filename="../qml/Main.qml" line="1221"/>
         <source>Text files (*.txt)</source>
         <translation>Metin dosyaları (*.txt)</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1154"/>
+        <location filename="../qml/Main.qml" line="1224"/>
         <source>Diagnostics saved.</source>
         <translation>Tanılama kaydedildi.</translation>
     </message>
     <message>
-        <location filename="../qml/Main.qml" line="1155"/>
+        <location filename="../qml/Main.qml" line="1225"/>
         <source>Could not save diagnostics. Choose a new text file on a different drive.</source>
         <translation>Tanılama kaydedilemedi. Farklı bir sürücüde yeni bir metin dosyası seçin.</translation>
+    </message>
+</context>
+<context>
+    <name>MediaRepairPage</name>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="74"/>
+        <source>Repaired</source>
+        <translation>Onarıldı</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="75"/>
+        <source>Already intact</source>
+        <translation>Zaten sağlam</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="76"/>
+        <source>Failed</source>
+        <translation>Başarısız</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="77"/>
+        <source>Queued</source>
+        <translation>Sırada</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="89"/>
+        <source>Select damaged photos, videos, or audio files</source>
+        <translation>Hasarlı fotoğraf, video veya ses dosyalarını seçin</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="92"/>
+        <source>Supported media (*.mp4 *.mov *.m4v *.braw *.insv *.ts *.mts *.m2ts *.h264 *.h265 *.avi *.mkv *.webm *.jpg *.jpeg *.png *.webp *.heic *.avif *.tif *.tiff *.dng *.cr2 *.cr3 *.nef *.arw *.orf *.rw2 *.wav *.flac *.mp3)</source>
+        <translation>Desteklenen medya (*.mp4 *.mov *.m4v *.braw *.insv *.ts *.mts *.m2ts *.h264 *.h265 *.avi *.mkv *.webm *.jpg *.jpeg *.png *.webp *.heic *.avif *.tif *.tiff *.dng *.cr2 *.cr3 *.nef *.arw *.orf *.rw2 *.wav *.flac *.mp3)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="93"/>
+        <location filename="../qml/MediaRepairPage.qml" line="103"/>
+        <source>All files (*)</source>
+        <translation>Tüm dosyalar (*)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="100"/>
+        <source>Select a healthy sample file from the same camera</source>
+        <translation>Aynı kameradan sağlam bir örnek dosya seçin</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="102"/>
+        <source>Camera sample (*.mp4 *.mov *.m4v *.jpg *.jpeg)</source>
+        <translation>Kamera örneği (*.mp4 *.mov *.m4v *.jpg *.jpeg)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="110"/>
+        <source>Choose a folder for repaired copies</source>
+        <translation>Onarılan kopyalar için bir klasör seçin</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="136"/>
+        <source>Add files</source>
+        <translation>Dosya ekle</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="146"/>
+        <source>Stop</source>
+        <translation>Durdur</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="146"/>
+        <source>Repair files</source>
+        <translation>Dosyaları onar</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="173"/>
+        <source>Media repair</source>
+        <translation>Medya onarımı</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="182"/>
+        <source>Repair unplayable videos, damaged photos, camera RAW files, and audio clips. Originals are never modified.</source>
+        <translation>Oynatılamayan videoları, hasarlı fotoğrafları, kamera RAW dosyalarını ve ses kliplerini onarın. Orijinal dosyalar asla değiştirilmez.</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="260"/>
+        <source>Output folder for repaired copies</source>
+        <translation>Onarılan kopyalar için çıktı klasörü</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="269"/>
+        <source>Choose a destination folder before starting</source>
+        <translation>Başlamadan önce bir hedef klasör seçin</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="279"/>
+        <source>Choose…</source>
+        <translation>Seç…</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="310"/>
+        <source>Healthy camera sample (optional)</source>
+        <translation>Sağlam kamera örneği (isteğe bağlı)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="321"/>
+        <source>Optional working video or photo from the same camera for severe header damage</source>
+        <translation>Ağır üstbilgi hasarında aynı kameradan sağlam bir video veya fotoğraf (isteğe bağlı)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="335"/>
+        <source>Clear</source>
+        <translation>Temizle</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="344"/>
+        <source>Select…</source>
+        <translation>Seç…</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="371"/>
+        <source>Repairing %1 of %2 files…</source>
+        <translation>%2 dosyadan %1 tanesi onarılıyor…</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="372"/>
+        <source>Processed %1 of %2 files</source>
+        <translation>%2 dosyadan %1 tanesi işlendi</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="431"/>
+        <source>Repair queue (%1)</source>
+        <translation>Onarım kuyruğu (%1)</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="432"/>
+        <source>Repair queue</source>
+        <translation>Onarım kuyruğu</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="443"/>
+        <source>Clear all</source>
+        <translation>Tümünü temizle</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="482"/>
+        <source>Drop damaged media files here</source>
+        <translation>Hasarlı medya dosyalarını buraya bırakın</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="492"/>
+        <source>Supports 4K/8K MP4, MOV, AVCHD/TS, AVI, MKV/WebM, JPEG, PNG, WebP, HEIC/AVIF, TIFF/RAW, Canon CR3, WAV, FLAC, and MP3.</source>
+        <translation>4K/8K MP4, MOV, AVCHD/TS, AVI, MKV/WebM, JPEG, PNG, WebP, HEIC/AVIF, TIFF/RAW, Canon CR3, WAV, FLAC ve MP3 desteklenir.</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="503"/>
+        <source>Browse files</source>
+        <translation>Dosyalara göz at</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="654"/>
+        <source>Repair report &amp; preview</source>
+        <translation>Onarım raporu ve önizleme</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="664"/>
+        <source>Select a processed file from the queue to inspect its repair details, open the repaired copy, or preview recovered images.</source>
+        <translation>Onarım ayrıntılarını incelemek, onarılan kopyayı açmak veya kurtarılan görüntüleri önizlemek için kuyruktan işlenmiş bir dosya seçin.</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="765"/>
+        <source>Original size</source>
+        <translation>Orijinal boyut</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="788"/>
+        <source>Repaired size</source>
+        <translation>Onarılan boyut</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="823"/>
+        <source>Open file</source>
+        <translation>Dosyayı aç</translation>
+    </message>
+    <message>
+        <location filename="../qml/MediaRepairPage.qml" line="832"/>
+        <source>Show folder</source>
+        <translation>Klasörü göster</translation>
     </message>
 </context>
 <context>
@@ -3180,7 +3378,7 @@
         <location filename="../src/results_model.cpp" line="553"/>
         <location filename="../src/results_model.cpp" line="657"/>
         <location filename="../src/results_model.cpp" line="802"/>
-        <location filename="../src/scan_controller.cpp" line="1883"/>
+        <location filename="../src/scan_controller.cpp" line="1930"/>
         <source>File #</source>
         <translation>Dosya #</translation>
     </message>
@@ -3193,18 +3391,18 @@
         <translation>%2 içinden %1 gösteriliyor · %3 seçili</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="337"/>
-        <location filename="../qml/ResultsPage.qml" line="339"/>
+        <location filename="../qml/ResultsPage.qml" line="336"/>
+        <location filename="../qml/ResultsPage.qml" line="338"/>
         <source>Folders</source>
         <translation>Klasörler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="403"/>
+        <location filename="../qml/ResultsPage.qml" line="401"/>
         <source>Select matching</source>
         <translation>Eşleşenleri seç</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="411"/>
+        <location filename="../qml/ResultsPage.qml" line="409"/>
         <source>Clear</source>
         <translation>Temizle</translation>
     </message>
@@ -3224,263 +3422,263 @@
         <translation>Tablo görünümü</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="463"/>
+        <location filename="../qml/ResultsPage.qml" line="461"/>
         <source>All</source>
         <translation>Tümü</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="464"/>
+        <location filename="../qml/ResultsPage.qml" line="462"/>
         <source>Images</source>
         <translation>Görseller</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="465"/>
+        <location filename="../qml/ResultsPage.qml" line="463"/>
         <source>Documents</source>
         <translation>Belgeler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="466"/>
+        <location filename="../qml/ResultsPage.qml" line="464"/>
         <source>Video</source>
         <translation>Video</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="467"/>
+        <location filename="../qml/ResultsPage.qml" line="465"/>
         <source>Audio</source>
         <translation>Ses</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="468"/>
+        <location filename="../qml/ResultsPage.qml" line="466"/>
         <source>Archives</source>
         <translation>Arşivler</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="469"/>
+        <location filename="../qml/ResultsPage.qml" line="467"/>
         <source>Other</source>
         <translation>Diğer</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="380"/>
+        <location filename="../qml/ResultsPage.qml" line="378"/>
         <source>Filter by name or folder…</source>
         <translation>Ad veya klasöre göre filtrele…</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="381"/>
+        <location filename="../qml/ResultsPage.qml" line="379"/>
         <source>Filter files by name or folder</source>
         <translation>Dosyaları ada veya klasöre göre süz</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="396"/>
+        <location filename="../qml/ResultsPage.qml" line="394"/>
         <source>Filters</source>
         <translation>Filtreler</translation>
     </message>
     <message>
+        <location filename="../qml/ResultsPage.qml" line="347"/>
         <location filename="../qml/ResultsPage.qml" line="349"/>
-        <location filename="../qml/ResultsPage.qml" line="351"/>
         <source>Preview</source>
         <translation>Önizleme</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="424"/>
+        <location filename="../qml/ResultsPage.qml" line="422"/>
         <source>Drive letter for virtual mount</source>
         <translation>Sanal bağlama için sürücü harfi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="434"/>
+        <location filename="../qml/ResultsPage.qml" line="432"/>
         <source>Unmount %1</source>
         <translation>%1 bağlantısını kes</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="435"/>
+        <location filename="../qml/ResultsPage.qml" line="433"/>
         <source>Mount as drive</source>
         <translation>Sürücü olarak bağla</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="435"/>
+        <location filename="../qml/ResultsPage.qml" line="433"/>
         <source>Mounting…</source>
         <translation>Bağlanıyor…</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="497"/>
+        <location filename="../qml/ResultsPage.qml" line="495"/>
         <source>File state filter</source>
         <translation>Dosya durumu süzgeci</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="498"/>
+        <location filename="../qml/ResultsPage.qml" line="496"/>
         <source>All states</source>
         <translation>Tüm durumlar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="512"/>
+        <location filename="../qml/ResultsPage.qml" line="510"/>
         <source>File size filter</source>
         <translation>Dosya boyutu filtresi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="513"/>
+        <location filename="../qml/ResultsPage.qml" line="511"/>
         <source>All sizes</source>
         <translation>Tüm boyutlar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="513"/>
+        <location filename="../qml/ResultsPage.qml" line="511"/>
         <source>&lt; 1 MB</source>
         <translation>&lt; 1 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="513"/>
+        <location filename="../qml/ResultsPage.qml" line="511"/>
         <source>1–10 MB</source>
         <translation>1–10 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="513"/>
+        <location filename="../qml/ResultsPage.qml" line="511"/>
         <source>10–100 MB</source>
         <translation>10–100 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="513"/>
+        <location filename="../qml/ResultsPage.qml" line="511"/>
         <source>&gt; 100 MB</source>
         <translation>&gt; 100 MB</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="542"/>
+        <location filename="../qml/ResultsPage.qml" line="540"/>
         <source>Modified date filter</source>
         <translation>Değiştirme tarihi filtresi</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="543"/>
+        <location filename="../qml/ResultsPage.qml" line="541"/>
         <source>Any time</source>
         <translation>Herhangi bir zaman</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="543"/>
+        <location filename="../qml/ResultsPage.qml" line="541"/>
         <source>Last 7 days</source>
         <translation>Son 7 gün</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="543"/>
+        <location filename="../qml/ResultsPage.qml" line="541"/>
         <source>Last 30 days</source>
         <translation>Son 30 gün</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="543"/>
+        <location filename="../qml/ResultsPage.qml" line="541"/>
         <source>Last year</source>
         <translation>Son 1 yıl</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="569"/>
+        <location filename="../qml/ResultsPage.qml" line="567"/>
         <source>Sort order</source>
         <translation>Sıralama düzeni</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Default order</source>
         <translation>Varsayılan düzen</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Best chance</source>
         <translation>En iyi şans</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Largest first</source>
         <translation>Önce en büyük</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Smallest first</source>
         <translation>Önce en küçük</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Name A–Z</source>
         <translation>Ad A–Z</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="570"/>
+        <location filename="../qml/ResultsPage.qml" line="568"/>
         <source>Newest first</source>
         <translation>Önce en yeni</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="597"/>
+        <location filename="../qml/ResultsPage.qml" line="595"/>
         <source>Show duplicates</source>
         <translation>Kopyaları göster</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="584"/>
+        <location filename="../qml/ResultsPage.qml" line="582"/>
         <source>jpg, png…</source>
         <translation>jpg, png…</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="585"/>
+        <location filename="../qml/ResultsPage.qml" line="583"/>
         <source>Filter by file extensions</source>
         <translation>Dosya uzantılarına göre süz</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="605"/>
+        <location filename="../qml/ResultsPage.qml" line="603"/>
         <source>Hide known system files</source>
         <translation>Bilinen sistem dosyalarını gizle</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="614"/>
+        <location filename="../qml/ResultsPage.qml" line="612"/>
         <source>Reset filters</source>
         <translation>Filtreleri sıfırla</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="682"/>
+        <location filename="../qml/ResultsPage.qml" line="680"/>
         <source>FOLDERS</source>
         <translation>KLASÖRLER</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="703"/>
+        <location filename="../qml/ResultsPage.qml" line="701"/>
         <source>Expand</source>
         <translation>Genişlet</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="712"/>
+        <location filename="../qml/ResultsPage.qml" line="710"/>
         <source>Expand all folders</source>
         <translation>Tüm klasörleri genişlet</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="729"/>
+        <location filename="../qml/ResultsPage.qml" line="727"/>
         <source>Collapse</source>
         <translation>Daralt</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="738"/>
+        <location filename="../qml/ResultsPage.qml" line="736"/>
         <source>Collapse all folders</source>
         <translation>Tüm klasörleri daralt</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="859"/>
+        <location filename="../qml/ResultsPage.qml" line="857"/>
         <source>Expand or collapse folder</source>
         <translation>Klasörü genişlet veya daralt</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="899"/>
+        <location filename="../qml/ResultsPage.qml" line="897"/>
         <source>Select all files in this folder</source>
         <translation>Bu klasördeki tüm dosyaları seç</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1421"/>
+        <location filename="../qml/ResultsPage.qml" line="1417"/>
         <source>Previous</source>
         <translation>Önceki</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1432"/>
+        <location filename="../qml/ResultsPage.qml" line="1428"/>
         <source>Page %1 of %2</source>
         <translation>Sayfa %1/%2</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1439"/>
+        <location filename="../qml/ResultsPage.qml" line="1435"/>
         <source>Next</source>
         <translation>Sonraki</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1457"/>
+        <location filename="../qml/ResultsPage.qml" line="1453"/>
         <source>Resume search</source>
         <translation>Aramaya devam et</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1469"/>
+        <location filename="../qml/ResultsPage.qml" line="1465"/>
         <source>Back to scan</source>
         <translation>Taramaya dön</translation>
     </message>
@@ -3501,75 +3699,75 @@
     </message>
     <message>
         <location filename="../qml/ResultsPage.qml" line="93"/>
-        <location filename="../qml/ResultsPage.qml" line="498"/>
+        <location filename="../qml/ResultsPage.qml" line="496"/>
         <source>Deleted</source>
         <translation>Silinmiş</translation>
     </message>
     <message>
         <location filename="../qml/ResultsPage.qml" line="93"/>
-        <location filename="../qml/ResultsPage.qml" line="498"/>
+        <location filename="../qml/ResultsPage.qml" line="496"/>
         <source>Existing</source>
         <translation>Mevcut</translation>
     </message>
     <message>
         <location filename="../qml/ResultsPage.qml" line="92"/>
-        <location filename="../qml/ResultsPage.qml" line="498"/>
+        <location filename="../qml/ResultsPage.qml" line="496"/>
         <source>Reconstructed</source>
         <translation>Yeniden oluşturulmuş</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="783"/>
+        <location filename="../qml/ResultsPage.qml" line="781"/>
         <source>All folders (%1)</source>
         <translation>Tüm klasörler (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1063"/>
+        <location filename="../qml/ResultsPage.qml" line="1061"/>
         <source>FILE</source>
         <translation>DOSYA</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1157"/>
-        <location filename="../qml/ResultsPage.qml" line="1267"/>
+        <location filename="../qml/ResultsPage.qml" line="1153"/>
+        <location filename="../qml/ResultsPage.qml" line="1263"/>
         <source>Select %1</source>
         <translation>%1 seç</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1482"/>
+        <location filename="../qml/ResultsPage.qml" line="1478"/>
         <source>Recover selected (%1)</source>
         <translation>Seçilenleri kurtar (%1)</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1483"/>
+        <location filename="../qml/ResultsPage.qml" line="1479"/>
         <source>Recover selected</source>
         <translation>Seçilenleri kurtar</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1469"/>
+        <location filename="../qml/ResultsPage.qml" line="1465"/>
         <source>Back to start</source>
         <translation>Başa dön</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="637"/>
+        <location filename="../qml/ResultsPage.qml" line="635"/>
         <source>Could not load this page of files.</source>
         <translation>Bu dosya sayfası yüklenemedi.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="638"/>
+        <location filename="../qml/ResultsPage.qml" line="636"/>
         <source>Try again</source>
         <translation>Tekrar dene</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1386"/>
+        <location filename="../qml/ResultsPage.qml" line="1382"/>
         <source>No recoverable files were found on this drive.</source>
         <translation>Bu sürücüde kurtarılabilir dosya bulunamadı.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1388"/>
+        <location filename="../qml/ResultsPage.qml" line="1384"/>
         <source>No files match the current filter.</source>
         <translation>Geçerli filtreye uyan dosya yok.</translation>
     </message>
     <message>
-        <location filename="../qml/ResultsPage.qml" line="1389"/>
+        <location filename="../qml/ResultsPage.qml" line="1385"/>
         <source>Files will appear here as they are found.</source>
         <translation>Dosyalar bulundukça burada görünecek.</translation>
     </message>
@@ -3605,7 +3803,7 @@
     </message>
     <message>
         <location filename="../src/scan_controller.cpp" line="773"/>
-        <location filename="../src/scan_controller.cpp" line="1137"/>
+        <location filename="../src/scan_controller.cpp" line="1181"/>
         <source>Scan failed</source>
         <translation>Tarama başarısız oldu</translation>
     </message>
@@ -3645,82 +3843,82 @@
         <translation>Tüm dosyalar (*)</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1435"/>
-        <location filename="../src/scan_controller.cpp" line="1508"/>
+        <location filename="../src/scan_controller.cpp" line="1482"/>
+        <location filename="../src/scan_controller.cpp" line="1555"/>
         <source>Finish or stop the active operation before opening another session.</source>
         <translation>Başka bir oturum açmadan önce etkin işlemi tamamlayın veya durdurun.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1439"/>
-        <location filename="../src/scan_controller.cpp" line="1514"/>
+        <location filename="../src/scan_controller.cpp" line="1486"/>
+        <location filename="../src/scan_controller.cpp" line="1561"/>
         <source>Invalid session identifier.</source>
         <translation>Geçersiz oturum kimliği.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1446"/>
-        <location filename="../src/scan_controller.cpp" line="1523"/>
+        <location filename="../src/scan_controller.cpp" line="1493"/>
+        <location filename="../src/scan_controller.cpp" line="1570"/>
         <source>This saved session is missing or unreadable.</source>
         <translation>Bu kayıtlı oturum eksik veya okunamıyor.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1451"/>
-        <location filename="../src/scan_controller.cpp" line="1530"/>
+        <location filename="../src/scan_controller.cpp" line="1498"/>
+        <location filename="../src/scan_controller.cpp" line="1577"/>
         <source>This saved session metadata is incomplete.</source>
         <translation>Bu kayıtlı oturumun bilgileri eksik.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1470"/>
-        <location filename="../src/scan_controller.cpp" line="1607"/>
+        <location filename="../src/scan_controller.cpp" line="1517"/>
+        <location filename="../src/scan_controller.cpp" line="1654"/>
         <source>Enter the password to open this encrypted session.</source>
         <translation>Bu şifreli oturumu açmak için parolayı girin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1745"/>
+        <location filename="../src/scan_controller.cpp" line="1792"/>
         <source>Not enough free space in the chosen folder. Free up space or pick another drive.</source>
         <translation>Seçilen klasörde yeterli boş alan yok. Yer açın veya başka bir sürücü seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1747"/>
+        <location filename="../src/scan_controller.cpp" line="1794"/>
         <source>The chosen folder could not be found. Pick an existing folder on another drive.</source>
         <translation>Seçilen klasör bulunamadı. Başka bir sürücüde var olan bir klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1750"/>
+        <location filename="../src/scan_controller.cpp" line="1797"/>
         <source>This folder is on the drive you are recovering from. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma yapılan sürücü üzerinde. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1752"/>
+        <location filename="../src/scan_controller.cpp" line="1799"/>
         <source>This folder cannot be used for recovery. Choose a folder on a different drive.</source>
         <translation>Bu klasör kurtarma için kullanılamaz. Farklı bir sürücüde klasör seçin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1825"/>
+        <location filename="../src/scan_controller.cpp" line="1872"/>
         <source>Recovered</source>
         <translation>Kurtarıldı</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1825"/>
+        <location filename="../src/scan_controller.cpp" line="1872"/>
         <source>Recovered (repaired)</source>
         <translation>Kurtarıldı (onarıldı)</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1831"/>
+        <location filename="../src/scan_controller.cpp" line="1878"/>
         <source>Not recovered. The file&apos;s data is no longer on this drive.</source>
         <translation>Kurtarılamadı. Dosyanın verisi artık bu sürücüde değil.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1834"/>
+        <location filename="../src/scan_controller.cpp" line="1881"/>
         <source>Not recovered. The file could not be saved to this folder.</source>
         <translation>Kurtarılamadı. Dosya bu klasöre kaydedilemedi.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1838"/>
+        <location filename="../src/scan_controller.cpp" line="1885"/>
         <source>Skipped. A file with the same name already exists.</source>
         <translation>Atlandı. Aynı adlı bir dosya zaten var.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="1841"/>
+        <location filename="../src/scan_controller.cpp" line="1888"/>
         <source>Not recovered. Recovery stopped. Any partial copy is incomplete.</source>
         <translation>Kurtarılamadı. Kurtarma durduruldu. Kısmi kopyalar eksiktir.</translation>
     </message>
@@ -3732,13 +3930,13 @@
     <message>
         <location filename="../src/hex_inspector.cpp" line="159"/>
         <location filename="../src/hex_inspector.cpp" line="164"/>
-        <location filename="../src/scan_controller.cpp" line="1967"/>
+        <location filename="../src/scan_controller.cpp" line="2014"/>
         <source>No scan session is active.</source>
         <translation>Etkin bir tarama oturumu yok.</translation>
     </message>
     <message>
         <location filename="../src/hex_inspector.cpp" line="151"/>
-        <location filename="../src/scan_controller.cpp" line="1972"/>
+        <location filename="../src/scan_controller.cpp" line="2019"/>
         <source>No source drive or image is loaded.</source>
         <translation>Yüklü bir kaynak sürücü veya imaj yok.</translation>
     </message>
@@ -3754,7 +3952,7 @@
     </message>
     <message>
         <location filename="../src/hex_inspector.cpp" line="190"/>
-        <location filename="../src/scan_controller.cpp" line="2128"/>
+        <location filename="../src/scan_controller.cpp" line="2175"/>
         <source>Enter a hex or text pattern to search.</source>
         <translation>Aramak için bir onaltılık desen veya metin girin.</translation>
     </message>
@@ -3775,8 +3973,8 @@
     </message>
     <message>
         <location filename="../src/report_exporter.cpp" line="130"/>
-        <location filename="../src/scan_controller.cpp" line="2296"/>
-        <location filename="../src/scan_controller.cpp" line="2300"/>
+        <location filename="../src/scan_controller.cpp" line="2343"/>
+        <location filename="../src/scan_controller.cpp" line="2347"/>
         <source>Start a scan first; there is no activity log yet.</source>
         <translation>Önce bir tarama başlatın; henüz etkinlik günlüğü yok.</translation>
     </message>
@@ -3817,7 +4015,7 @@
     </message>
     <message>
         <location filename="../src/report_exporter.cpp" line="294"/>
-        <location filename="../src/scan_controller.cpp" line="2393"/>
+        <location filename="../src/scan_controller.cpp" line="2440"/>
         <source>Choose a destination file path.</source>
         <translation>Bir hedef dosya yolu seçin.</translation>
     </message>
@@ -3852,45 +4050,45 @@
         <translation>CSV dosyası yazılırken hata oluştu.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2311"/>
+        <location filename="../src/scan_controller.cpp" line="2358"/>
         <source>Checking activity log…</source>
         <translation>Etkinlik günlüğü denetleniyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2359"/>
-        <location filename="../src/scan_controller.cpp" line="2397"/>
+        <location filename="../src/scan_controller.cpp" line="2406"/>
+        <location filename="../src/scan_controller.cpp" line="2444"/>
         <source>Export failed. Choose a folder on a different drive and try again.</source>
         <translation>Dışa aktarma başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2366"/>
+        <location filename="../src/scan_controller.cpp" line="2413"/>
         <source>Exporting CSV…</source>
         <translation>CSV dışa aktarılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2378"/>
-        <location filename="../src/scan_controller.cpp" line="2401"/>
+        <location filename="../src/scan_controller.cpp" line="2425"/>
+        <location filename="../src/scan_controller.cpp" line="2448"/>
         <source>Export failed. Choose another folder and try again.</source>
         <translation>Dışa aktarma başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2379"/>
-        <location filename="../src/scan_controller.cpp" line="2467"/>
+        <location filename="../src/scan_controller.cpp" line="2426"/>
+        <location filename="../src/scan_controller.cpp" line="2514"/>
         <source>Saved %1</source>
         <translation>Kaydedildi: %1</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2446"/>
+        <location filename="../src/scan_controller.cpp" line="2493"/>
         <source>Report failed. Choose a folder on a different drive and try again.</source>
         <translation>Rapor başarısız. Farklı bir sürücüde klasör seçip tekrar deneyin.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2453"/>
+        <location filename="../src/scan_controller.cpp" line="2500"/>
         <source>Writing report…</source>
         <translation>Rapor yazılıyor…</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2466"/>
+        <location filename="../src/scan_controller.cpp" line="2513"/>
         <source>Report failed. Choose another folder and try again.</source>
         <translation>Rapor başarısız. Başka bir klasör seçip tekrar deneyin.</translation>
     </message>
@@ -3956,22 +4154,22 @@
         <translation>Satır içi ses önizlemesi yalnızca Windows üzerinde kullanılabilir.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2572"/>
+        <location filename="../src/scan_controller.cpp" line="2619"/>
         <source>Complete a scan before mounting a virtual drive.</source>
         <translation>Sanal sürücü bağlamadan önce bir taramayı tamamlayın.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2577"/>
+        <location filename="../src/scan_controller.cpp" line="2624"/>
         <source>Finish the active scan or recovery before mounting a virtual drive.</source>
         <translation>Sanal sürücü bağlamadan önce etkin taramayı veya kurtarmayı tamamlayın.</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2583"/>
+        <location filename="../src/scan_controller.cpp" line="2630"/>
         <source>Mounting virtual drive...</source>
         <translation>Sanal sürücü bağlanıyor...</translation>
     </message>
     <message>
-        <location filename="../src/scan_controller.cpp" line="2593"/>
+        <location filename="../src/scan_controller.cpp" line="2640"/>
         <source>Mounted %1 (%2 files, read-only)</source>
         <translation>%1 bağlandı (%2 dosya, salt okunur)</translation>
     </message>
@@ -4574,47 +4772,47 @@
 <context>
     <name>VirtualDriveMount</name>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="526"/>
+        <location filename="../src/virtual_mount_win.cpp" line="532"/>
         <source>No active scan session to mount.</source>
         <translation>Bağlanacak etkin tarama oturumu yok.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="531"/>
+        <location filename="../src/virtual_mount_win.cpp" line="537"/>
         <source>Virtual drive mounting is only supported on Windows.</source>
         <translation>Sanal sürücü bağlama yalnızca Windows üzerinde desteklenir.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="538"/>
+        <location filename="../src/virtual_mount_win.cpp" line="544"/>
         <source>No free drive letters available between D: and Z:.</source>
         <translation>D: ile Z: arasında kullanılabilir boş sürücü harfi yok.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="549"/>
+        <location filename="../src/virtual_mount_win.cpp" line="555"/>
         <source>Choose a free drive letter between D: and Z:.</source>
         <translation>D: ile Z: arasında boş bir sürücü harfi seçin.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="555"/>
+        <location filename="../src/virtual_mount_win.cpp" line="561"/>
         <source>WinFsp runtime (winfsp-x64.dll) is not installed. Install WinFsp from https://winfsp.dev to mount scan results as a virtual drive.</source>
         <translation>WinFsp çalışma zamanı (winfsp-x64.dll) kurulu değil. Tarama sonuçlarını sanal sürücü olarak bağlamak için https://winfsp.dev adresinden WinFsp kurun.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="569"/>
+        <location filename="../src/virtual_mount_win.cpp" line="575"/>
         <source>Installed WinFsp DLL is missing required exports.</source>
         <translation>Kurulu WinFsp DLL dosyasında gerekli dışa aktarımlar eksik.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="710"/>
+        <location filename="../src/virtual_mount_win.cpp" line="716"/>
         <source>WinFsp failed to create virtual filesystem (status 0x%1).</source>
         <translation>WinFsp sanal dosya sistemi oluşturamadı (durum 0x%1).</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="723"/>
+        <location filename="../src/virtual_mount_win.cpp" line="729"/>
         <source>Could not mount at %1 - drive letter may already be in use.</source>
         <translation>%1 konumuna bağlanamadı — sürücü harfi zaten kullanımda olabilir.</translation>
     </message>
     <message>
-        <location filename="../src/virtual_mount_win.cpp" line="734"/>
+        <location filename="../src/virtual_mount_win.cpp" line="740"/>
         <source>Could not start WinFsp virtual drive dispatcher.</source>
         <translation>WinFsp sanal sürücü dağıtıcısı başlatılamadı.</translation>
     </message>
@@ -4622,32 +4820,32 @@
 <context>
     <name>byteback::shell::HealthVaultService</name>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="243"/>
+        <location filename="../src/health_vault_service.cpp" line="247"/>
         <source>Byteback SMART Health Alert</source>
         <translation>Byteback SMART Sağlık Uyarısı</translation>
     </message>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="244"/>
+        <location filename="../src/health_vault_service.cpp" line="248"/>
         <source>%1 reported %2 (%3 C). Back up data immediately.</source>
         <translation>%1, %2 (%3 °C) bildirdi. Verilerinizi hemen yedekleyin.</translation>
     </message>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="261"/>
+        <location filename="../src/health_vault_service.cpp" line="265"/>
         <source>Backed up %1 version(s) at %2</source>
         <translation>%1 sürüm yedeklendi (%2)</translation>
     </message>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="458"/>
+        <location filename="../src/health_vault_service.cpp" line="462"/>
         <source>Cannot add Vault storage folder or its parent.</source>
         <translation>Kasa depolama klasörü veya üst klasörü eklenemez.</translation>
     </message>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="630"/>
+        <location filename="../src/health_vault_service.cpp" line="634"/>
         <source>Protect with Byteback Recovery Vault</source>
         <translation>Byteback Kurtarma Kasası ile koru</translation>
     </message>
     <message>
-        <location filename="../src/health_vault_service.cpp" line="1006"/>
+        <location filename="../src/health_vault_service.cpp" line="1010"/>
         <source>Byteback Health Monitor</source>
         <translation>Byteback Sağlık İzleyici</translation>
     </message>

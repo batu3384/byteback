@@ -164,6 +164,7 @@ qt_add_qml_module(byteback-shell
     qml/PreviewPane.qml
     qml/RecoveryPage.qml
     qml/SessionsPage.qml
+    qml/MediaRepairPage.qml
     qml/ExpertPage.qml
     qml/ExpertDrivePage.qml
     qml/ExpertResultsPage.qml

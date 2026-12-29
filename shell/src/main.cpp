@@ -303,7 +303,8 @@ int runProductionQmlSmoke()
         QStringLiteral("AppNotice.qml"), QStringLiteral("StatusBadge.qml"),
         QStringLiteral("StepBar.qml"), QStringLiteral("DrivePage.qml"), QStringLiteral("ScanTypePage.qml"),
         QStringLiteral("ScanningPage.qml"), QStringLiteral("ResultsPage.qml"), QStringLiteral("PreviewPane.qml"),
-        QStringLiteral("RecoveryPage.qml"), QStringLiteral("SessionsPage.qml"), QStringLiteral("ExpertPage.qml"),
+        QStringLiteral("RecoveryPage.qml"), QStringLiteral("SessionsPage.qml"), QStringLiteral("MediaRepairPage.qml"),
+        QStringLiteral("ExpertPage.qml"),
         QStringLiteral("ExpertDrivePage.qml"), QStringLiteral("ExpertResultsPage.qml"),
         QStringLiteral("ExpertImagePage.qml"), QStringLiteral("RaidPage.qml"),
         QStringLiteral("RemoteConnectDialog.qml")};

@@ -26,7 +26,8 @@ ApplicationWindow {
     readonly property bool operationActive: scanActive ||
                                             scanController.recoveryRunning ||
                                             scanController.tools.imageRunning ||
-                                            scanController.tools.raidSearching
+                                            scanController.tools.raidSearching ||
+                                            scanController.tools.repairBatchRunning
     property string activeSection: "drives"
     property bool forceClose: false
 
@@ -83,6 +84,13 @@ ApplicationWindow {
         window.activeSection = "sessions"
         stack.pop(null)
         stack.push(Qt.resolvedUrl("SessionsPage.qml"), {scan: scanController})
+    }
+
+    function navigateMediaRepair() {
+        if (window.operationActive || window.activeSection === "mediaRepair") return
+        window.activeSection = "mediaRepair"
+        stack.pop(null)
+        stack.push(Qt.resolvedUrl("MediaRepairPage.qml"), {scan: scanController})
     }
 
     function navigateRaid() {
@@ -429,6 +437,68 @@ ApplicationWindow {
                     TapHandler {
                         enabled: !window.operationActive
                         onTapped: window.navigateSessions()
+                    }
+                }
+
+                // Media Repair Studio (accessible in both Consumer & Expert modes)
+                Rectangle {
+                    width: parent.width
+                    height: 32
+                    radius: Theme.radius.control
+                    color: window.activeSection === "mediaRepair" ? window.tokens.surfaceActive
+                         : navRepairHover.hovered ? window.tokens.surfaceHover : "transparent"
+                    opacity: window.operationActive ? 0.45 : 1.0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Media repair")
+                    ToolTip.visible: window.compactRail && navRepairHover.hovered
+                    ToolTip.text: qsTr("Media repair")
+
+                    Behavior on color { ColorAnimation { duration: Theme.anim.fast } }
+
+                    Rectangle {
+                        visible: window.activeSection === "mediaRepair"
+                        width: 2
+                        height: 14
+                        radius: 1
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: window.tokens.accent
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: window.compactRail ? 13 : 10
+                        anchors.rightMargin: 10
+                        spacing: 9
+
+                        AppIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "wrench"
+                            size: 15
+                            color: window.activeSection === "mediaRepair" ? window.tokens.text : window.tokens.textMuted
+                        }
+
+                        Text {
+                            visible: !window.compactRail
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(40, parent.width - 28)
+                            elide: Text.ElideRight
+                            font.pixelSize: Theme.fontSize.body
+                            font.weight: window.activeSection === "mediaRepair" ? Font.DemiBold : Font.Normal
+                            color: window.activeSection === "mediaRepair" ? window.tokens.text : window.tokens.textSecondary
+                            textFormat: Text.PlainText
+                            text: qsTr("Media repair")
+                        }
+                    }
+
+                    HoverHandler {
+                        id: navRepairHover
+                        cursorShape: window.operationActive ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        enabled: !window.operationActive
+                        onTapped: window.navigateMediaRepair()
                     }
                 }
 

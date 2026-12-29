@@ -4,6 +4,7 @@
 #include "expert_format.h"
 
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -11,6 +12,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QUrl>
 #include <QVariantMap>
 #include <QtConcurrent>
 
@@ -240,6 +242,7 @@ ExpertTools::~ExpertTools()
     // search/imaging jobs, and join every QFuture before destroying members.
     shuttingDown_.store(true, std::memory_order_release);
     lostStop_.store(true, std::memory_order_release);
+    repairBatchStop_.store(true, std::memory_order_release);
     if (imageJob_) {
         bb_image_stop(imageJob_);
     }
@@ -256,6 +259,7 @@ ExpertTools::~ExpertTools()
     waitFuture(ewfVerifyFuture_);
     waitFuture(vssFuture_);
     waitFuture(repairFuture_);
+    waitFuture(repairBatchFuture_);
     waitFuture(partRepairFuture_);
     waitFuture(partApplyFuture_);
     waitFuture(hexPatchFuture_);
@@ -1536,6 +1540,195 @@ void ExpertTools::repairMediaFile(const QString& corruptPath, const QString& ref
         return out;
     });
     watcher->setFuture(repairFuture_);
+}
+
+namespace {
+
+bool isPreviewableImageExt(const QString& extLower)
+{
+    return extLower == QLatin1String("jpg") || extLower == QLatin1String("jpeg") ||
+           extLower == QLatin1String("png") || extLower == QLatin1String("webp") ||
+           extLower == QLatin1String("bmp") || extLower == QLatin1String("gif") ||
+           extLower == QLatin1String("tif") || extLower == QLatin1String("tiff");
+}
+
+QString outputExtensionForRepair(const QString& srcExtLower, const QString& summary)
+{
+    if (srcExtLower == QLatin1String("ts") || srcExtLower == QLatin1String("mts") ||
+        srcExtLower == QLatin1String("m2ts") || srcExtLower == QLatin1String("h264") ||
+        srcExtLower == QLatin1String("h265") || srcExtLower == QLatin1String("264") ||
+        srcExtLower == QLatin1String("265")) {
+        return QStringLiteral("mp4");
+    }
+    if (srcExtLower == QLatin1String("cr3") &&
+        summary.contains(QLatin1String("JPEG"), Qt::CaseInsensitive)) {
+        return QStringLiteral("jpg");
+    }
+    return srcExtLower.isEmpty() ? QStringLiteral("bin") : srcExtLower;
+}
+
+QString uniqueRepairedOutputPath(const QString& outputDir, const QFileInfo& srcInfo,
+                                 const QString& extOverride)
+{
+    const QDir dir(outputDir);
+    const QString stem = srcInfo.completeBaseName().isEmpty()
+        ? QStringLiteral("media")
+        : srcInfo.completeBaseName();
+    const QString ext = extOverride.isEmpty() ? srcInfo.suffix().toLower() : extOverride;
+    const QString dotExt = ext.isEmpty() ? QString() : (QLatin1Char('.') + ext);
+    QString candidate = dir.filePath(stem + QStringLiteral("_repaired") + dotExt);
+    int suffix = 2;
+    while (QFileInfo::exists(candidate) && suffix < 10000) {
+        candidate = dir.filePath(stem + QStringLiteral("_repaired_%1").arg(suffix++) + dotExt);
+    }
+    return QDir::cleanPath(candidate);
+}
+
+} // namespace
+
+void ExpertTools::startMediaRepairBatch(const QStringList& corruptPaths,
+                                        const QString& referencePath,
+                                        const QString& outputDir)
+{
+    const QString cleanOutDir = outputDir.trimmed();
+    if (repairBatchRunning_ || corruptPaths.isEmpty() || cleanOutDir.isEmpty()) return;
+
+    QStringList validInputs;
+    for (const QString& raw : corruptPaths) {
+        const QString t = raw.trimmed();
+        if (!t.isEmpty() && !validInputs.contains(t)) {
+            validInputs.append(t);
+        }
+    }
+    if (validInputs.isEmpty()) return;
+
+    const int gen = ++repairBatchGeneration_;
+    repairBatchStop_.store(false, std::memory_order_release);
+    repairBatchRunning_ = true;
+    repairBatchDone_ = 0;
+    repairBatchTotal_ = static_cast<int>(validInputs.size());
+    repairBatchResults_.clear();
+    emit mediaRepairBatchChanged();
+
+    const QString cleanRef = referencePath.trimmed();
+    QPointer<ExpertTools> weak(this);
+    std::atomic<bool>* stopFlag = &repairBatchStop_;
+    std::atomic<bool>* shuttingDown = &shuttingDown_;
+    retireFuture(repairBatchFuture_);
+
+    repairBatchFuture_ = QtConcurrent::run([weak, gen, validInputs, cleanRef, cleanOutDir,
+                                            stopFlag, shuttingDown] {
+        const QByteArray rUtf8 = cleanRef.toUtf8();
+        int done = 0;
+        for (const QString& inputPath : validInputs) {
+            if (shuttingDown->load(std::memory_order_acquire) ||
+                stopFlag->load(std::memory_order_acquire)) {
+                break;
+            }
+            const QFileInfo srcInfo(inputPath);
+            const QString srcExt = srcInfo.suffix().toLower();
+            const QString targetExt = outputExtensionForRepair(srcExt, QString());
+            const QString outPath = uniqueRepairedOutputPath(cleanOutDir, srcInfo, targetExt);
+
+            char summaryBuf[512] = {};
+            const QByteArray cUtf8 = inputPath.toUtf8();
+            const QByteArray oUtf8 = outPath.toUtf8();
+            const int rc = bb_repair_media_file(
+                cUtf8.constData(),
+                rUtf8.isEmpty() ? nullptr : rUtf8.constData(),
+                oUtf8.constData(),
+                summaryBuf, sizeof(summaryBuf));
+
+            QVariantMap row;
+            row.insert(QStringLiteral("inputPath"), inputPath);
+            row.insert(QStringLiteral("fileName"), srcInfo.fileName());
+            row.insert(QStringLiteral("outputPath"), rc == 0 ? outPath : QString());
+            row.insert(QStringLiteral("inputBytes"), static_cast<qulonglong>(srcInfo.size()));
+
+            if (rc == 0) {
+                const QFileInfo outInfo(outPath);
+                const QString outExt = outInfo.suffix().toLower();
+                row.insert(QStringLiteral("status"), QStringLiteral("repaired"));
+                row.insert(QStringLiteral("summary"),
+                           summaryBuf[0] ? QString::fromUtf8(summaryBuf)
+                                         : tr("Media file repaired successfully."));
+                row.insert(QStringLiteral("outputBytes"), static_cast<qulonglong>(outInfo.size()));
+                row.insert(QStringLiteral("isImage"), isPreviewableImageExt(outExt));
+                row.insert(QStringLiteral("previewUrl"),
+                           isPreviewableImageExt(outExt) ? QUrl::fromLocalFile(outPath).toString()
+                                                         : QString());
+            } else if (rc == 1) {
+                row.insert(QStringLiteral("status"), QStringLiteral("intact"));
+                row.insert(QStringLiteral("summary"),
+                           summaryBuf[0] ? QString::fromUtf8(summaryBuf)
+                                         : tr("File is already intact or no repairable defect was found."));
+                row.insert(QStringLiteral("outputBytes"), static_cast<qulonglong>(0));
+                row.insert(QStringLiteral("isImage"), false);
+                row.insert(QStringLiteral("previewUrl"), QString());
+            } else {
+                const QString err = QString::fromUtf8(bb_last_error());
+                row.insert(QStringLiteral("status"), QStringLiteral("failed"));
+                row.insert(QStringLiteral("summary"),
+                           err.isEmpty() ? tr("Media file repair failed.") : err);
+                row.insert(QStringLiteral("outputBytes"), static_cast<qulonglong>(0));
+                row.insert(QStringLiteral("isImage"), false);
+                row.insert(QStringLiteral("previewUrl"), QString());
+            }
+
+            ++done;
+            if (shuttingDown->load(std::memory_order_acquire)) break;
+            QMetaObject::invokeMethod(weak, [weak, gen, row, done] {
+                if (!weak || weak->shuttingDown_.load(std::memory_order_acquire) ||
+                    gen != weak->repairBatchGeneration_) {
+                    return;
+                }
+                weak->repairBatchResults_.append(row);
+                weak->repairBatchDone_ = done;
+                emit weak->mediaRepairBatchChanged();
+            }, Qt::QueuedConnection);
+        }
+
+        if (!shuttingDown->load(std::memory_order_acquire)) {
+            QMetaObject::invokeMethod(weak, [weak, gen] {
+                if (!weak || weak->shuttingDown_.load(std::memory_order_acquire) ||
+                    gen != weak->repairBatchGeneration_) {
+                    return;
+                }
+                weak->repairBatchRunning_ = false;
+                emit weak->mediaRepairBatchChanged();
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void ExpertTools::stopMediaRepairBatch()
+{
+    repairBatchStop_.store(true, std::memory_order_release);
+}
+
+void ExpertTools::clearMediaRepairBatch()
+{
+    if (repairBatchRunning_) return;
+    repairBatchResults_.clear();
+    repairBatchDone_ = 0;
+    repairBatchTotal_ = 0;
+    emit mediaRepairBatchChanged();
+}
+
+void ExpertTools::openMediaPath(const QString& path)
+{
+    if (path.trimmed().isEmpty()) return;
+    QDesktopServices::openUrl(QUrl::fromLocalFile(path.trimmed()));
+}
+
+void ExpertTools::revealMediaPath(const QString& path)
+{
+    if (path.trimmed().isEmpty()) return;
+    const QFileInfo fi(path.trimmed());
+    const QString folder = fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath();
+    if (!folder.isEmpty()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+    }
 }
 
 void ExpertTools::launchWinPeBuilder(const QString& targetPath, bool isUsb)

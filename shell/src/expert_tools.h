@@ -109,6 +109,10 @@ class ExpertTools : public QObject
     Q_PROPERTY(bool repairRunning READ repairRunning NOTIFY mediaRepairChanged)
     Q_PROPERTY(bool repairOk READ repairOk NOTIFY mediaRepairChanged)
     Q_PROPERTY(QString repairMessage READ repairMessage NOTIFY mediaRepairChanged)
+    Q_PROPERTY(bool repairBatchRunning READ repairBatchRunning NOTIFY mediaRepairBatchChanged)
+    Q_PROPERTY(int repairBatchDone READ repairBatchDone NOTIFY mediaRepairBatchChanged)
+    Q_PROPERTY(int repairBatchTotal READ repairBatchTotal NOTIFY mediaRepairBatchChanged)
+    Q_PROPERTY(QVariantList repairBatchResults READ repairBatchResults NOTIFY mediaRepairBatchChanged)
     Q_PROPERTY(bool partRepairLoading READ partRepairLoading NOTIFY partRepairChanged)
     Q_PROPERTY(QString partRepairJson READ partRepairJson NOTIFY partRepairChanged)
     Q_PROPERTY(QString partRepairError READ partRepairError NOTIFY partRepairChanged)
@@ -173,6 +177,10 @@ public:
     bool repairRunning() const;
     bool repairOk() const;
     QString repairMessage() const;
+    bool repairBatchRunning() const { return repairBatchRunning_; }
+    int repairBatchDone() const { return repairBatchDone_; }
+    int repairBatchTotal() const { return repairBatchTotal_; }
+    QVariantList repairBatchResults() const { return repairBatchResults_; }
     bool partRepairLoading() const;
     QString partRepairJson() const;
     QString partRepairError() const;
@@ -247,6 +255,14 @@ public:
     // Standalone corrupt photo/video repair with optional donor reference.
     Q_INVOKABLE void repairMediaFile(const QString& corruptPath, const QString& referencePath,
                                      const QString& outputPath);
+    // Batch Media Repair Studio queue with per-file structured summaries.
+    Q_INVOKABLE void startMediaRepairBatch(const QStringList& corruptPaths,
+                                           const QString& referencePath,
+                                           const QString& outputDir);
+    Q_INVOKABLE void stopMediaRepairBatch();
+    Q_INVOKABLE void clearMediaRepairBatch();
+    Q_INVOKABLE void openMediaPath(const QString& path);
+    Q_INVOKABLE void revealMediaPath(const QString& path);
     // Launches scripts/build-winpe-usb.ps1 elevated (UAC) to build a WinPE ISO or USB.
     Q_INVOKABLE void launchWinPeBuilder(const QString& targetPath, bool isUsb = false);
     // Polls the live rescue snapshot into the image heatmap properties.
@@ -275,6 +291,7 @@ signals:
     void efsChanged();
     void vssChanged();
     void mediaRepairChanged();
+    void mediaRepairBatchChanged();
     void partRepairChanged();
     void hexPatchChanged();
     void winPeChanged();
@@ -363,6 +380,13 @@ private:
     QString repairMessage_;
     int repairGeneration_ = 0;
     QFuture<MediaRepairOutcome> repairFuture_;
+    bool repairBatchRunning_ = false;
+    int repairBatchDone_ = 0;
+    int repairBatchTotal_ = 0;
+    QVariantList repairBatchResults_;
+    int repairBatchGeneration_ = 0;
+    std::atomic<bool> repairBatchStop_{false};
+    QFuture<void> repairBatchFuture_;
     bool partRepairLoading_ = false;
     QString partRepairJson_;
     QString partRepairError_;
