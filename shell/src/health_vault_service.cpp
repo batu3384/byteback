@@ -189,14 +189,16 @@ QString HealthVaultService::normalizeCliFolderArgument(const QString& rawArg)
 
     // Normalize backslashes on all platforms so Windows Explorer arguments clean consistently.
     s.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    s = QDir::cleanPath(s);
     while (s.size() > 1 && s.endsWith(QLatin1Char('/'))) {
         if (s.size() == 3 && s[1] == QLatin1Char(':')) break;
         s.chop(1);
     }
+    // Preserve Windows drive root slash even on POSIX where QDir::cleanPath("D:/") returns "D:".
     if (s.size() == 2 && s[0].isLetter() && s[1] == QLatin1Char(':')) {
         s.append(QLatin1Char('/'));
     }
-    return QDir::cleanPath(s);
+    return s;
 }
 
 QString HealthVaultService::findRegisteredRootForPath(const QString& dirPath) const
