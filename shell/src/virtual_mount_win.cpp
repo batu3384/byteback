@@ -470,9 +470,15 @@ std::wstring caseFoldWin32Name(const std::wstring& s)
             return out;
         }
     }
-    return QString::fromStdWString(s).toCaseFolded().toStdWString();
+    QString qs = QString::fromStdWString(s);
+    // Unicode CaseFolding.txt full folding rule: U+0130 ('İ') -> "i\u0307"
+    // (Qt's QString::toCaseFolded uses 1:1 simple folding and leaves U+0130 unchanged).
+    qs.replace(QChar(0x0130), QStringLiteral("i\u0307"));
+    return qs.toCaseFolded().toStdWString();
 #else
-    return QString::fromStdWString(s).toCaseFolded().toStdWString();
+    QString qs = QString::fromStdWString(s);
+    qs.replace(QChar(0x0130), QStringLiteral("i\u0307"));
+    return qs.toCaseFolded().toStdWString();
 #endif
 }
 
