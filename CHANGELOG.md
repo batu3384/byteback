@@ -3,7 +3,123 @@
 All notable changes to this project are documented here. Version `0.1.x` is pre-1.0;
 pre-1.0 during the consumer/Qt transition.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-29
+
+Comprehensive forensic hardening, real on-disk specification parity across 20
+filesystems and containers, OpenSuperClone-class hardware imaging, BGC 2.0 /
+ACR 2.0, 50M-file $O(1)$-RAM scalability, modular Qt 6.8.3 desktop architecture,
+and standalone `byteback-vault-agent` (Waves 0–7 engineering audit & competitive
+parity sprint).
+
+### Security & Forensic Boundary (Wave 0)
+
+- **Hardened expert write APIs & forensic audit chain:** `bb_apply_sector_patch`,
+  `bb_patch_hex_template_field`, `bb_apply_partition_table_repair`, and
+  `bb_clone_disk_raw` enforce mandatory unique non-existent `undo_backup_path != source`,
+  hash-chained `AuditLogger` write entries, multi-disk OS/EFI/boot/pagefile guards,
+  fail-closed `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`, 4Kn Primary + Secondary
+  GPT updates, and POSIX `S_ISBLK` symlink verification while keeping all default
+  source opens strictly read-only (`GENERIC_READ` / `O_RDONLY`).
+- **Network & process hardening:** `byteback-agent` now binds to `127.0.0.1` by
+  default, enforces a 128-bit minimum PSK, caps concurrent sessions via a worker
+  pool (max 8) with socket timeouts, and rate-limits authentication by peer IP
+  (`AuthThrottle`, cap 4,096). HTTP sources block decimal/octal/IPv4-mapped IPv6
+  SSRF addresses and redirects.
+- **Zero elevated external tool or temp leaks:** Removed elevated
+  `SearchPathW("adb.exe")` probing and `%TEMP%` plaintext `.ab` writes; extraction
+  runs strictly in memory (`MemoryTarIsoVolume`) with DSE-proof `volatile`
+  key scrubbing (`scrubBytes`) across all cryptographic modules.
+- **Standalone `byteback-vault-agent` & WinPE support:** Extracted background
+  Recovery Vault and SMART monitoring into a lightweight `Qt6Core`-only,
+  `asInvoker` `byteback-vault-agent` binary (Windows Session 0 SCM service with
+  `%ProgramFiles%` non-reparse ACL validation + `%PROGRAMDATA%\Byteback\vault.ini`
+  config sync, plus UAC-free logon daemon, root `folderTag` preservation, and
+  retention/quota pruning). Added `/DELAYLOAD:mfplat.dll` and
+  `/DELAYLOAD:mfreadwrite.dll` for minimal WinPE boot compatibility.
+
+### Real On-Disk Containers, Cryptography & SIMD RAID (Wave 1)
+
+- **Authentic EnCase EWF-E01 & full AFF4 v1.0:** Rewrote `EwfWriter`/`EwfReader`
+  to the authentic EnCase EWF-E01 (`libewf`-compatible) specification with a
+  read-only legacy Byteback fallback; upgraded AFF4 v1.0 to full Zip64, multi-bevy,
+  `aff4:Map`, Snappy/LZ4/Deflate, and $O(1)$-RAM streaming writes.
+- **Streaming virtual disks:** Extended streaming reads (`>64 MiB`) to dirty-log
+  and differencing VHDX/VHD/VDI, text-descriptor VMDK, QCOW2, and encrypted
+  DMG v2 (`encrcdsa`) with 4Kn sector geometry.
+- **Production cryptography:** Completed BitLocker Elephant diffuser (`e1[15]=0x80`,
+  4Kn, `.BEK`, Clear Key), full VeraCrypt (bit-sliced Serpent, MDS Twofish,
+  Camellia, official `EAInit` cascades, cached `XtsCipherContext`, system
+  encryption, Whirlpool/SHA-256/512/BLAKE2s, hidden volumes), LUKS1/2 (`sha1`/`sha512`,
+  `aes-cbc-essiv`, `iv-large-sectors`, Argon2id), FileVault2 (`nx_omap` `APSB`,
+  `CRYPTO_SW_ID`), OpenZFS native (`PBKDF2-SHA256` + `HKDF-SHA512` + AES-GCM/CCM),
+  real Linux eCryptFS, and real WD USB Bridge (`WDv1`/`SYMW`/`INIC`/`OXFD`).
+- **SIMD RAID & enterprise volume managers:** Added AVX2/SSSE3/SSE2/NEON
+  $\text{GF}(2^8)$ RAID-6 reconstruction, OpenZFS RAID-Z2/Z3 tail-row fixes,
+  Storage Spaces direct/tiered parity, LDM degraded RAID-5/RAID-1, LVM2
+  `dm-raid`/`dm-thin` wiring, and an analytical entropy-filtered RAID detector.
+
+### Hardware-Safe I/O, Imager & 0.5s SSD TRIM Probe (Wave 2)
+
+- **OpenSuperClone-class hardware I/O:** Added `FILE_FLAG_NO_BUFFERING`/`O_DIRECT`,
+  Direct SCSI/ATA Pass-Through with volatile SCT ERC and `WedgedIoReaper`,
+  weak-head `SlowZoneLearner`, $O(\log R)$ `RescueMap`, and a 64+ TiB 2-level
+  sparse `RuntimeImageVolume` with sector bisection and atomic `.rtmap`/`.map`
+  persistence.
+- **0.5-second SSD TRIM/DRAT/DZAT pre-flight probe (`bb_probe_trim_status`):**
+  Probes ATA `IDENTIFY` word 69 / NVMe `DLFEAT` plus stratified free-space
+  entropy in ~0.5 s to warn honestly when deleted sectors are hardware-zeroed.
+
+### 20 Real-Spec Filesystems (Wave 3)
+
+- **Full kernel-spec coverage across 20 filesystems:** NTFS (real LFS `'RSTR'`/`'RCRD'`
+  `$LogFile` redo/undo, `$MFT` Record 0 `$ATTRIBUTE_LIST`, full `$I30`, live
+  `thumbcache`, streaming WOF XPRESS/LZX-32K, EFS `.PFX`, MS-DEDUP `CKHR`/XPRESS
+  recovery wiring, USN v2/v3, raw+live VSS), FAT12/16/32 & exFAT (4Kn + `SetChecksum`
+  orphan dir carving), ext2/3/4 (`meta_bg`, JBD2 disk-extent recovery, 64-bit,
+  `/Lost`), XFS (sparse, `0xFFFF` slack, `xlog`), Btrfs (live degraded RAID1/5/6,
+  inline compressed, CoW dedup), OpenZFS (recursive datasets/snapshots, dynamic
+  SA `LAYOUTS`, `BP_IS_EMBEDDED`, gang blocks), ReFS 3.14 (real Container Table +
+  `RefsPageChecksum` CRC64/CRC32C + Dedup), APFS (`decmpfs` LZVN/zlib, OMAP `ok_xid`
+  checkpoints, multi-level Fusion Middle Tree), HFS+/HFSX (`>16 MiB` streaming
+  journal, `decmpfs`, hard links), F2FS (ping-pong `nat_bitmap` + `nat_journal` +
+  `i_nid[2..4]`), VMFS-5/6 (64-bit `Le64` + 512 MiB LFB), BSD UFS1/UFS2 (`ib[2]`),
+  ISO 9660 (4Kn multi-extent), and UDF (`long_ad`, AED, deleted FIDs).
+
+### Streaming Carver, BGC 2.0, ACR 2.0 & 50M-File Scale (Waves 4–5)
+
+- **Carver, BGC 2.0 & ACR 2.0:** Added zero-I/O in-buffer `"BM"`/`AC-3` pre-filter,
+  400+ streaming parsers with `>1 MiB` `StreamWindow`, 64 MiB work-stealing
+  parallel carver, BGC 2.0 algebraic ZIP/PDF & PNG/JPEG break-point solvers, and
+  ACR 2.0 camera video reconstruction (multi-slice, B-frame `ctts`, 10-bit 4:2:2
+  `hvcC`, 96 kHz LPCM `srat`, GoPro/DJI/Sony telemetry demuxer, Canon `.crm`, AV1 OBU).
+- **Scale & mobile/SQLite forensics:** Replaced global scan-phase atomics with
+  session-scoped `ScanPhaseState`, upgraded `DedupIndex` to an $O(\log N)$ AVL
+  interval tree, enabled $O(1)$-RAM keyset `bb_scan_resume`, external-content FTS5,
+  lock-free 128-bit MD5 + Bloom NSRL filtering, UTF-16/overflow/WAL SQLite
+  forensics + iOS 16–18 `attributedBody` + modern WhatsApp + read-only Win32 WPD
+  COM MTP.
+
+### Modular Qt 6.8.3 Shell, UX & Cross-Platform Verification (Waves 6–7)
+
+- **Modular C++ architecture:** Split `ScanController` and `ExpertTools` into
+  `session_store`, `report_exporter`, `hex_inspector` (with live Data Interpreter),
+  and `media_audio_player`, coordinated under a unified `SessionReadLease` with
+  fully asynchronous KDF/NSRL/EFS/SQLite/audio tasks.
+- **UX & WinFsp hardening:** Unlocked pre-scan left-rail access to all Expert
+  tools, added visual `DrivesModel` pickers, 0.5s SSD TRIM banner on `ScanTypePage`,
+  hierarchical expandable tri-state `FolderTreeModel`, arrow-key `PreviewPane`
+  sync, Grid PDF/Video thumbnails with 64 MiB LRU cache, interactive Mobile
+  SQLite / Duplicate / Disk Space forensic tables with CSV export, and hardened
+  WinFsp virtual mount (Win32 path sanitization, Unicode case folding, 250K cap).
+- **Verification & release gates:**
+  - **C ABI:** 80 pinned public `bb_*` functions and 23 layout-pinned structs.
+  - **Engine:** `1,653/1,657` GoogleTest cases passed (`4` optional/admin skipped, `0` failed, `~51 s` Release).
+  - **Qt 6.8.3 Shell:** `27/27` CTest checks passed (`0` failed, `~6.3 s` Release),
+    including `shell_i18n` automated mojibake + zero-unfinished gate (`896/896` EN/TR,
+    `0` unfinished, `0` mojibake), `shell_health_vault`, `shell_results_paging`,
+    `shell_scan_hex_interpreter_and_csv`, and `shell_vault_agent_version`.
+  - **Per-platform checksums:** `SHA256SUMS-windows.txt`, `SHA256SUMS-linux.txt`,
+    `SHA256SUMS-macos.txt`, and Rescue ISO `SHA256SUMS.txt`.
 
 ### Added (Full Competitive Parity Sprint — Phases O–T)
 
@@ -385,170 +501,7 @@ First public release for Windows: a Qt 6 / QML application on the C++ recovery e
 - The installer is not code-signed; SmartScreen warns on first run (see `docs/INSTALL-WINDOWS.md`).
 - macOS is not supported yet.
 
-## [Unreleased]
-
-### Added (Full Competitive Parity Sprint — Phases O–T)
-
-- **Phase O (`ea86a6d`) — ZFS End-to-End Unlock, RAID-4/Reverse/Delay & Storage Spaces Multi-Group:**
-  - Wired `BB_ENCRYPTION_ZFS_NATIVE` (`7`) and `BB_UNLOCK_ZFS_NATIVE` (`10`) end-to-end across C ABI pins,
-    `api_scan.cpp`, `DiskReader`, and `ZfsPoolVolume` (`zfs:` multi-vdev pool assembly + native AES-GCM/CCM).
-  - Added `RaidLevel::RAID4` (`10`), `VirtualRaid::setParityDelay(1..256)`, and `VirtualRaid::setReverseLayout(bool)`
-    with `delay=`/`reverse=` URI parsing.
-  - Upgraded Storage Spaces to multi-parity-group (`1..16`) and GF(256) dual-parity (`16..32` data columns).
-- **Phase P (`9b4a1d7`) — Enterprise NAS, Linux & Hardware Bridge Crypto:**
-  - Added LVM2 Thin Provisioning (`dm-thin` 2-level B-tree + `LvmThinVolume`).
-  - Added Linux eCryptFS decryption (`BB_ENCRYPTION_ECRYPTFS = 8`, `BB_UNLOCK_ECRYPTFS = 11`, `ecryptfs:` URI, Tag-3 + FNEK).
-  - Added Western Digital USB Hardware Bridge decryption (Initio 1607, JMicron 538, Symwave 6316, Oxford 943;
-    `BB_ENCRYPTION_WD_BRIDGE = 9`, `BB_UNLOCK_WD_BRIDGE = 12`).
-  - Added Encrypted Apple DMG v2 (`encrcdsa` PBKDF2-SHA1 + 3DES/AES-CBC + HMAC-SHA1) payload extraction.
-- **Phase Q (`715c0c9`) — Modern Filesystems (F2FS, Apple Fusion Drive, ReFS 3.14 & Dedup):**
-  - Added Linux F2FS read-only filesystem parser (superblock, NAT, direct/indirect/inline data & dentries, deleted
-    inode sweep) + `f2fs_superblock` hex template.
-  - Added Apple Fusion Drive tiering (`ApfsFusionVolume`, `nx_fusion_mt_oid` Middle Tree redirect, `fusion:<ssd>|<hdd>` URI).
-  - Added ReFS 3.14 & ReFS Data Deduplication (`$REPARSE_POINT 0xC0` `IO_REPARSE_TAG_DEDUP` chunk-store reassembly).
-- **Phase R (`9e6cfcf`) — Hardware-Safe Imaging, AFF4 Container & ACR Camera Video:**
-  - Added `RuntimeImageVolume` (`bb_scan_set_runtime_image`) sparse single-read cache + `.rtmap` + ddrescue `.map`.
-  - Added `ThermalGuard` (`bb_scan_set_thermal_limit`) SMART temperature auto-pause & cooldown resume.
-  - Added selective Win32 I/O error-code skip/retry policy (`bb_set_io_error_policy`).
-  - Added AFF4 1.0 forensic container reader & writer (`aff4_source.cpp`, Stored/Deflate/LZ4) auto-opened by `DiskReader`.
-  - Upgraded ACR camera video reconstruction with Sony XAVC, Canon CRM, GoPro, DJI, Insta360 profiles, gyro trailer
-    preservation, and moovless multi-cluster fragmented H.264/HEVC synthesis.
-- **Phase S (`fbe1cb9`) — SQLite/Mobile Forensics, Android `.ab`, Utilities, Template Patcher & Windows SCM Service:**
-  - Added raw SQLite 3 freeblock/unallocated/freelist/WAL deleted-record forensics + iOS/WhatsApp mobile artifact
-    parser (`bb_extract_mobile_artifacts`).
-  - Added Android `.ab` (`ANDROID BACKUP` plain + AES-256-CBC PBKDF2-HMAC-SHA1) TAR extractor (`androidab:` URI),
-    root ADB block-device probe, and direct iOS USB (`idevice_id`/`idevicebackup2`) hooks.
-  - Added `bb_find_duplicates` (size -> partial SHA-256 -> full SHA-256), `bb_analyze_folder_space`, and
-    `bb_patch_hex_template_field` (template-guided field editor with automatic GPT Header CRC-32 recalculation).
-  - Added true Windows Session 0 SCM service CLI (`--install-service`, `--uninstall-service`, `--vault-service`).
-- **Phase T — Qt 6.8.3 UI Integration, Turkish i18n & Full Regression Verification:**
-  - Wired ZFS/eCryptFS/WD unlock policy & prompts, thermal auto-pause & live runtime copy (`ScanTypePage.qml`),
-    RAID-4/Reverse/Delay & Apple Fusion Drive (`RaidPage.qml`), `f2fs_superblock` template + inline field patcher +
-    multi-step undo stack (`ExpertPage.qml`), Windows SCM service controls + Mobile SQLite / Duplicate / Disk Space
-    utility cards (`ExpertDrivePage.qml`), and synced video+audio preview playback (`PreviewPane.qml`).
-  - Updated `shell/translations/byteback_tr.ts` to `706/706` (100%, `0` unfinished).
-  - Verified full engine suite (`1,411/1,415` passed, `4` optional/admin skipped, `0` failed), full Qt shell suite
-    (`25/25` passed, `0` failed), and `scripts/package-windows.ps1 -Version 2.0.0` Qt-free `PATH` smoke test
-    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=207`, `SMOKE_OK`, exit `0`).
-
-### Added (Competitor Benchmark Parity — Phases J–N)
-
-- **Phase J (`7b22489`) — 400+ Active Structurally-Bounded Signature Formats:**
-  - Added 190+ real, overflow-safe, fail-closed structural size parsers in
-    `engine/src/carver/parsers/pro_format_parsers.cpp` (container delegates, Netpbm/ASTC/RAS/FITS/BPG/DDS/KTX,
-    cinema/RAW including Nikon `.nraw`/`.nev`, 3D/CAD `3ds`/`e57`/`las`/`usdc`/`abc`, ML/DB `safetensors`/`npy`/`mmdb`/`pod5`,
-    archives/game packs, fonts/certs) with zero unbounded fallbacks, crossing **400+ active unique formats**
-    and **800+ active signatures** (`test_signature_carve.cpp` verified).
-- **Phase K (`e5e407e`) — Enterprise Storage & Crypto Parity:**
-  - **VeraCrypt Camellia-256 & Camellia-Serpent:** Added `VeraCryptCipher::Camellia` and `CamelliaSerpent`
-    backed by vendored mbedTLS (`mbedtls/camellia.h`), verified against RFC 3713 Appendix A 256-bit vector.
-  - **ZFS Multi-Vdev & Native AES-GCM/CCM:** Resolved `dvaVdev > 0` across multi-vdev pools (`walkZfsMultiVdev`)
-    and added native OpenZFS `BP_IS_ENCRYPTED` PBKDF2-SHA1 + AES-128/192/256-GCM/CCM block decryption.
-  - **Storage Spaces Dirty Parity Journal:** Added `"SJRN"` CRC-32-verified journal overlay parsing & sequence
-    precedence in `StorageSpacesVolume::read()`.
-  - **BSD UFS1/UFS2:** Added read-only `<ufs/ffs/fs.h>` / `<ufs/ufs/dinode.h>` LE/BE filesystem parser
-    (live tree, directory slack, deleted inode sweep) plus `ufs_superblock` hex inspector template.
-- **Phase L (`a76ca83`) — Encrypted iOS 10.2+ Backup Keybag Decryption:**
-  - Added self-contained XML + binary `bplist00` `Manifest.plist` parser, Apple `BackupKeyBag` TLV parser,
-    double PBKDF2-HMAC (SHA-256 -> SHA-1), RFC 3394 AES-KeyWrap unwrap, 100% in-memory `sqlite3_deserialize`
-    `Manifest.db` unlock, and streaming AES-256-CBC per-file recovery (`BB_ENCRYPTION_IOS_BACKUP = 6`,
-    `BB_UNLOCK_IOS_BACKUP = 9`).
-- **Phase M (`317476e`, `3a6acd0`) — Undo-Backed Hex Sector Patcher, Persistent Vault Daemon & Explorer Menu:**
-  - Added `bb_apply_sector_patch` / `bb_restore_sector_patch_undo` (1..65,536 bytes, mandatory CRC-32-verified
-    `"BBHXUNDO"` undo backup written before mutation, fail-closed active Windows system-disk & container guard).
-  - Added headless `--vault-daemon` (separate per-user lock, `HKCU\...\Run\BytebackVault` autostart toggle) and
-    `--add-vault-folder <dir>` CLI entrypoints plus Explorer directory context menu (`HKCU` toggle + machine-wide
-    registration/cleanup in `installer/byteback.nsi`).
-  - Wired encrypted iOS backup unlock (`ScanTypePage.qml`, `unlock_policy.cpp`), Hex Sector Patcher UI with
-    double-confirm popup & undo + `ufs_superblock` template (`ExpertPage.qml`), autostart & Explorer context menu
-    toggles (`ExpertDrivePage.qml`), and `665/665` (100%, `0` unfinished) Turkish translations.
-- **Phase N — Full Regression & Qt-Free Portable Package Verification:**
-  - Verified full engine suite (`1,393/1,397` passed, `4` optional/admin skipped, `0` failed), full Qt shell
-    suite (`25/25` passed, `0` failed), and `scripts/package-windows.ps1` portable bundle with Qt-free `PATH`
-    (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=202`, `SMOKE_OK`, exit `0`).
-
-### Added & Hardened (Adversarial Audit Remediation — Phases A–I)
-
-- **Phase A (`9181008`) — Memory Safety, Security & C ABI Hardening:**
-  - Fixed `bb_raid_detect_ex` / `bb_raid_detect` buffer overflow (`count > 16` rejected and clamped),
-    `bb_repair_media_file` canonical source/destination & policy guards (prevents overwriting evidence),
-    JSON-escaping + `-2` buffer-overflow status + cancellable scan on `bb_repair_partition_table_preview`,
-    32-bit/64-bit integer overflow guards in `bitlocker_unlock.cpp`, `ntfs_efs_dedup.cpp`, and
-    `video_reconstructor.cpp`.
-- **Phase B (`cc7a0b5`) — BitLocker, RAID-Inside-Crypto & Full VeraCrypt:**
-  - Fixed `bb_scan_create_ex` upper bound to allow `BB_UNLOCK_BITLOCKER_BEK (7)` and
-    `BB_UNLOCK_BITLOCKER_CLEARKEY (8)`.
-  - Implemented real BitLocker `FVE_ENTRY_VOLUME_HEADER_BLOCK (0x0007)` 16-sector plaintext overlay
-    so unlocked Windows BitLocker volumes scan cleanly.
-  - Fixed BitLocker Elephant Diffuser (`0x8000`/`0x8001`) full-sector `sectorKey[i & 31u]` XOR and
-    `tweakKeyLen = aesKeyBytes` (AES-128 vs AES-256).
-  - Enabled `bb_detect_encryption` / `bb_detect_encryption_at` on assembled RAID sets (`raid:...`).
-  - Added full VeraCrypt cipher suite: Serpent-256, Twofish-256, all 8 multi-cipher cascades,
-    Whirlpool-512 PRF, and hidden-volume header offset `65536` (sector 62).
-- **Phase C (`abab253`) — NTFS WOF LZX-32K, EFS `.PFX`, Server Dedup, Raw/Live VSS & NSRL:**
-  - Added NTFS WOF LZX-32K (`method == 1`) decompression alongside XPRESS 4K/8K/16K/Huffman.
-  - Implemented real PKCS#12 `.PFX` private-key decryption + RSA-OAEP/PKCS#1 v1.5 FEK unwrap + AES-256/3DES/DESX
-    stream decryption for NTFS `$EFS` files.
-  - Implemented real Windows Server Data Deduplication TLV reparse parser + `BCHP`/`STMP` chunk store
-    reassembly.
-  - Wired offline raw `{3808876b-...}` VSS snapshot block overlay (`vss:raw@...`) and live VSS device
-    scanning (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`) end-to-end.
-  - Added persistent SQLite-backed NSRL hash cache + `bb_scan_set_hide_known_os` filtering.
-- **Phase D (`7e7dd51`) — ZFS, VMFS-6, Storage Spaces, Btrfs & Enterprise RAID:**
-  - Fixed ZFS ZSTD (`kCompZstd == 16`) recovery + `8ull + csize` wrap guard + ZFS RAID-Z2/Z3 partial
-    tail-row Horner reconstruction (`r` data columns) and `childPartStart` bounds checking.
-  - Implemented real 64-bit VMFS-6 4 KiB File Descriptors, 512 MiB LFB addressing, and multi-extent
-    logical volume assembly.
-  - Upgraded Storage Spaces with heterogeneous SSD+HDD tier slab mapping and 4Kn GPT partition offset
-    handling; added degraded Btrfs RAID5/6 parity rebuild; added ReFS Alternate Data Streams (`ADS`).
-  - Opened `RAID50 (7)`, `RAID60 (8)`, `RAID5E (9)`, `span=`, `uint64_t` 64-member bitmask, recursive
-    layered RAID, and live physical drive RAID members in C ABI and engine.
-- **Phase E (`894e7b7`) — Signature Catalog Integrity, Video, Media Repair, Raw Clone & Partition Apply:**
-  - Deduplicated `resources/signatures-pro.json` (`569 -> 352`, zero `<?xml ` text magics) and removed
-    the fake `parseValidatedBinary` catch-all (honest **639 active structurally-bounded signatures
-    across 216 unique formats**, plus custom JSON overlay).
-  - Fixed `writeMvhd nextTrackId`, added ProRes/MJPEG streaming fast-paths and `.mov` output for ProRes.
-  - Fixed Big-Endian TIFF `SHORT` (`type == 3`) `StripByteCounts` read/write + IFD cycle guard +
-    JPEG `sosLen` guard + streamed `repairMp4WithReference`.
-  - Implemented real Win32 direct physical drive writer for `bb_clone_disk_raw` (volume lock/dismount,
-    `FILE_FLAG_NO_BUFFERING|WRITE_THROUGH`, page-aligned `VirtualAlloc`, CA-037 bisection, fail-closed
-    system-disk & `std::from_chars` guards), Split-RAW CA-037 bisection, `bb_image_options_v3` /
-    `bb_image_start_v3` (Split-RAW, E01 compression 0..9, forensic metadata), and real
-    `bb_apply_partition_table_repair` + `bb_restore_partition_table_undo` (MBR + UEFI GPT with
-    CRC-32-verified `"BBPTUNDO"` undo backup).
-- **Phase F (`f511795`) — SQLite Indexing, FTS5 Search & AVX2 Portability:**
-  - Added precomputed `parent_dir` column + lowercase `extension` normalization + composite indexes
-    (`idx_files_scan_parent_dir`, `idx_files_scan_ext`) while preserving `user_version = 4` and
-    `PRAGMA synchronous = FULL`.
-  - Replaced UDF-scanning `bb_query_folders` with indexed `GROUP BY parent_dir`, wired `files_fts`
-    FTS5 search into `appendExFilterSql`, deduplicated and statement-reused `bb_query_selected_bytes`,
-    and added `_mm256_zeroupper()` + GCC/Clang target dispatch in `simd_scan.h`.
-- **Phase G (`d7a023c`) — Mobile & Network Recovery Sources (Windows):**
-  - Added zero-copy virtual ISO-9660/Joliet `LogicalIsoVolume`, iOS unencrypted iTunes/Finder backup
-    discovery & `Manifest.db` reconstruction (`iosbackup:`), Windows Portable Devices COM MTP &
-    non-blocking ADB Android discovery (`android:`), Windows iSCSI LUN / mapped SMB share discovery
-    and `smb://` URI normalization, plus `bb_list_mobile_sources` exposed on `DrivePage`.
-- **Phase H (`071ab9c`) — WinFsp Mount, Immutable Recovery Vault, WinPE UAC, Previews & Qt Shell:**
-  - Fixed WinFsp 2.x ABI (`static_assert` pinned), stack UAF on `&impl_->iface`, `Flags = 0x0206`,
-    directory pagination (`.`, `..`, `upper_bound`, conditional EOF), real timestamps, and dynamic
-    drive letter selection (`AUTO` + picker combo) off the GUI thread.
-  - Hardened `HealthVaultService`: deterministic SHA-256 `folderTag`, immutable timestamped version
-    history with SHA-256 dedup against latest, recursive watch, off-GUI-thread snapshotting, canonical
-    self-exclusion, Win32 `HWND_MESSAGE` timed tray balloon alerts, and per-version Restore UI.
-  - Upgraded previews: 32 MiB image cap, 2048px lightbox, WIC EXIF orientation + TIFF/RAW fallback,
-    real OLE2 CFBF FAT/MiniFAT stream text reader (UTF-16LE + Turkish CP1254), ZIP/TAR/7z archive
-    content listing, 100% in-memory Media Foundation + WinMM audio preview (zero `%TEMP%` writes),
-    video frame-step Play/Pause, and 64-bit stride/overflow guards in `video_preview.cpp`.
-  - Hardened WinPE builder (`scripts/build-winpe-usb.ps1` bundled in `package-windows.ps1`, UAC
-    `ShellExecuteW("runas")`, removable-only USB guard blocking `C:`, env-var path passing,
-    `QT_QUICK_BACKEND=software`).
-  - Wired all Expert/RAID/Consumer UI flows: VSS `"Scan snapshot"`, WinPE USB + ISO, Vault folder
-    remove + version restore, Split-RAW + E01 compression/metadata, destructive clone double-confirm
-    popup, Partition Repair Apply + Undo, 6 enterprise hex templates, RAID 64-member + live physical
-    drive input + `ScanTypePage` unlock routing, `.BEK`/Clear-Key/VeraCrypt keyfile badges, plain-language
-    `"Hide known system files"` toggle, and `645/645` (100%, 0 unfinished) Turkish translations.
-
-### Added (Earlier Pre-Audit Features) (expert view, after 1.0.0)
+### Historical Pre-1.1 / Post-1.0 Notes (expert view, after 1.0.0)
 
 - Disk image of a source (raw or E01 with an MD5 digest). Refused when the
   destination exists, lies on the source disk, cannot be classified, or lacks room.

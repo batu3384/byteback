@@ -1,25 +1,23 @@
 # Roadmap
 
-## Delivered (v1.0.0 – v1.1.0)
+## Delivered Milestones (v1.0.0 – v2.1.0)
 
-| Phase | Status | What it delivered |
+| Release | Status | What it delivered |
 |---|---|---|
-| 1. Core extraction | Done | `byteback-core` static library and layout-pinned C facade (`byteback_api.h`) |
-| 2. Qt 6 shell foundation | Done | Native Qt 6.8 / QML shell, live drive enumeration, end-to-end scan lifecycle |
-| 3A. Consumer flow | Done | Drive → Search → Results → Recover flow, 500-row paged results, SSD notice, plain-language CI gate |
-| 3B. Previews | Done | Worker-decoded session-isolated thumbnails + inline UTF-8 text, Office XML (`DOCX/XLSX/PPTX/ODT`), and Camera RAW/TIFF embedded-JPEG preview |
-| 3C. Recovery & encryption | Done | Per-file outcomes, pause/resume, BitLocker (password / 48-digit recovery key / FVEK) and LUKS1/2 unlock with x86-64 AES-NI |
-| 4. Expert & forensic suite | Done | File/raw hex inspector + search + Shannon entropy, SHA-256 audit verification, CSV & HTML case reports, drive details (partitions, ATA/NVMe SMART, USN timeline, lost partitions), stoppable content search, resumable RAW/E01 imaging + `.E01` verify, RAID `0/1/1E/5/6/10/JBOD` + LVM2 + LDM builder |
-| 5. Windows 1.1 Studio UI & hardening | Done | Recessed-rail Carbon Studio (Dark) & Swiss Alabaster (Light) UI with Win11 DWM titlebar sync, 100% EN/TR (`446/446`), 30-day saved sessions, protected Program Files NSIS installer, portable ZIP, 1,064 engine tests + 22 shell tests |
+| **v1.0.0** (2026-12-11) | Done | `byteback-core` static library, layout-pinned C facade (`byteback_api.h`), native Qt 6 / QML consumer flow, 500-row paged results, SSD notice, plain-language CI gate, BitLocker & LUKS1 unlock |
+| **v1.1.0** (2026-12-12) | Done | Carbon Studio (Dark) & Swiss Alabaster (Light) UI with Win11 DWM titlebar sync, 100% EN/TR localization, 30-day saved sessions, Expert suite (hex inspector, RAID `0/1/1E/5/6/10/JBOD` + LVM2 + LDM, RAW/E01 imaging, ATA/NVMe SMART, USN timeline, content search, CSV/HTML reports), protected Program Files NSIS installer |
+| **v2.0.0** (2026-12-13) | Done | Cross-platform native macOS (`.dmg`) & Linux (`.deb`/portable) builds, read-only TLS 1.3 LAN `byteback-agent`, QEMU-verified bootable Debian rescue ISO, ReFS B+tree recovery, APFS FileVault2, LUKS2 Argon2id, streaming virtual disks, CycloneDX SBOMs & provenance attestations |
+| **v2.1.0** (2026-12-29) | Done | **Waves 0–7 engineering audit & competitive parity:** 20 real-spec filesystems (NTFS LFS `$LogFile`/WOF/EFS/Dedup/VSS, FAT/exFAT 4Kn, ext2/3/4 `meta_bg`/JBD2, XFS, Btrfs degraded RAID1/5/6, OpenZFS, ReFS 3.14, APFS Fusion/`decmpfs`, HFS+, F2FS, VMFS-5/6, BSD UFS1/2, ISO 9660, UDF); authentic `libewf`-compatible EnCase EWF-E01 & full AFF4 v1.0; full BitLocker/VeraCrypt/LUKS/FileVault2/OpenZFS/eCryptFS/WD Bridge crypto + AVX2/NEON $\text{GF}(2^8)$ RAID-6; OpenSuperClone-class hardware I/O & 0.5s SSD TRIM/DZAT probe (`bb_probe_trim_status`); 400+ streaming parsers + BGC 2.0 + ACR 2.0; $O(\log N)$ AVL `DedupIndex` + $O(1)$-RAM keyset resume + SQLite/iOS 16–18/WhatsApp/WPD COM MTP; modular Qt 6.8.3 controllers, pre-scan Expert access, standalone `Qt6Core`-only `asInvoker` `byteback-vault-agent`, WinPE `/DELAYLOAD`, **80 pinned C ABI functions / 23 pinned structs**, **1,653+ engine tests**, **27 shell tests**, **896/896 (100%) EN/TR (`0` mojibake)** |
 
-## Upcoming Competitor-Parity Roadmap (v1.2 – v2.0)
+## Engineering Plans & Audit Ledgers
 
-See the full phase-by-phase engineering specification in [docs/COMPETITOR_PARITY_ROADMAP.md](../docs/COMPETITOR_PARITY_ROADMAP.md):
+- **v2.1.0 Waves 0–7 Audit & Remediation Master Plan:** [docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md](../docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md)
+- **v1.2–v2.0 Historical Competitor-Parity Roadmap:** [docs/COMPETITOR_PARITY_ROADMAP.md](../docs/COMPETITOR_PARITY_ROADMAP.md)
+- **v1.1–v2.0 Delivery Ledger:** [PLAN.md](../PLAN.md)
 
-| Phase | Target | Focus |
-|---|---|---|
-| **Phase 1 (v1.2)** | Carving & Media | 350+ validated file signatures + fragmented MP4/MOV/Camera `moov` reconstruction + JPEG/RAW repair |
-| **Phase 2 (v1.3)** | Rich Previews & UX | Native PDF page rendering, live video/audio preview, hex structure templates, multi-tab workspace |
-| **Phase 3 (v1.4)** | Bad-Sector Imaging | `ddrescue`-class multi-pass imaging (scrape, trim, reverse pass, persistent mapfile, bad-sector heatmap) |
-| **Phase 4 (v1.5)** | Advanced Storage & FS | Windows Storage Spaces, ZFS read-only parser, Btrfs RAID5/6 + subvolumes/snapshots, APFS FileVault2, full ReFS B+tree |
-| **Phase 5 (v2.0)** | Cross-Platform & Trust | macOS (`.dmg`) & Linux (`.AppImage`/`.deb`) native builds, Windows/macOS code signing, remote network agent |
+## Forward Backlog (Post-v2.1.0)
+
+- **Code Signing & Notarization:** Activate Authenticode (Windows) and Apple Developer signing/notarization (macOS) once release certificates are provisioned.
+- **macOS Universal2 Packaging:** Ship dual arm64 + x86_64 `.dmg` bundles alongside Apple silicon builds.
+- **Expanded Continuous Fuzzing Corpora:** Maintain and grow persistent libFuzzer corpora across all 20 filesystem parsers, containers, and carver modules.
+- **Out-of-Process Parser Sandboxing (Research):** Evaluate privilege-separated parser workers for untrusted disk images on desktop platforms.

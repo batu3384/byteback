@@ -1,4 +1,6 @@
-# Byteback — Kapsamlı Denetim, Rakip Analizi ve v1.1 Geliştirme Planı
+# Byteback — Kapsamlı Denetim, Rakip Analizi ve v1.1–v2.0 Geliştirme Planı
+
+> **v2.1.0 Güncel Denetim ve Düzeltme Kayıt Defteri:** Dalga 0–7 kapsamlı mühendislik denetimi, gerçek on-disk standartlara geçiş, OpenSuperClone-sınıfı donanım G/Ç, BGC 2.0 / ACR 2.0, 50M-dosya ölçeklenmesi, modüler Qt 6.8.3 mimarisi ve `byteback-vault-agent` ayrıntıları için [docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md](docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md) dosyasına bakın.
 
 Motor, facade, Qt arayüzü, paketleme, CI ve belgelerin uçtan uca düşmanca (adversarial) ve kod düzeyinde doğrulanan denetiminden çıkan bulguları; kritik motor/güvenlik düzeltmeleri → motor algoritma ve performans yükseltmesi (Faz P) → rakip paritesi (Faz D/E/F) → sağlamlık ve modern arayüz yenilemesi (Faz G/U) → belge/CI düzeni (Faz H) → tam doğrulama ve tek `v1.1.0` yayını (Faz I) sırasıyla, dosya ve test düzeyinde uygulanabilir bir plana dönüştürür.
 
@@ -242,4 +244,16 @@ Disk Drill 6.3, R-Studio 9.5 Technician, UFS Explorer Pro 10 ve DMDE 4.4 karşı
 | Faz Q | `715c0c9` | Linux F2FS salt-okunur parser + `f2fs_superblock` şablonu, Apple Fusion Drive (`ApfsFusionVolume` + `nx_fusion_mt_oid` Middle Tree + `fusion:` URI), ReFS 3.14 & ReFS Data Deduplication (`$REPARSE_POINT 0xC0`) (`77/77` test). |
 | Faz R | `9e6cfcf` | `RuntimeImageVolume` canlı tek-okuma önbellek imajı + `.rtmap`/`.map` (`bb_scan_set_runtime_image`), `ThermalGuard` aşırı ısınma oto-duraklatma (`bb_scan_set_thermal_limit`), seçici Win32 I/O hata kodu atlama/tekrar (`bb_set_io_error_policy`), AFF4 1.0 okuyucu/yazıcı (`aff4_source.cpp`), ACR moovsuz parçalanmış kamera video sentezi + Sony XAVC/Canon CRM/Insta360 gyro trailer (`62/62` test). |
 | Faz S | `fbe1cb9` | SQLite silinmiş satır/freeblock/freelist/WAL adli analizi + iOS/WhatsApp mobil eser çıkarıcı (`bb_extract_mobile_artifacts`), Android `.ab` (düz + AES-256-CBC PBKDF2) + root ADB & iOS USB kancaları, `bb_find_duplicates`, `bb_analyze_folder_space`, oto-GPT-CRC-32 şablon alan yamalayıcı (`bb_patch_hex_template_field`), gerçek Windows Oturum 0 SCM hizmeti (`--install-service`/`--uninstall-service`/`--vault-service`) (`27/27` test). |
-| Faz T | *(bu commit)* | Qt 6.8.3 UI bağlama (`ScanTypePage`, `RaidPage`, `ExpertPage` etkileşimli şablon editörü + çok adımlı geri alma, `ExpertDrivePage` SCM servisi + mobil/yinelenen/alan araçları, `PreviewPane` senkron video+ses), `706/706` (%100, `0` unfinished) Türkçe çeviri, tam motor (`1411/1415`, `0` hata, `61.55 s`), tam kabuk (`25/25`, `0` hata, `11.39 s`) ve Qt-bağımsız `v2.0.0` taşınabilir paket `--smoke` (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=207`, `SMOKE_OK`, exit `0`). |
+| Faz T | *(tamamlandı)* | Qt 6.8.3 UI bağlama (`ScanTypePage`, `RaidPage`, `ExpertPage` etkileşimli şablon editörü + çok adımlı geri alma, `ExpertDrivePage` SCM servisi + mobil/yinelenen/alan araçları, `PreviewPane` senkron video+ses), `706/706` (%100, `0` unfinished) Türkçe çeviri, tam motor (`1411/1415`, `0` hata, `61.55 s`), tam kabuk (`25/25`, `0` hata, `11.39 s`) ve Qt-bağımsız `v2.0.0` taşınabilir paket `--smoke` (`RESOURCE_SIGNATURES=617`, `QML_SMOKE_OK text=207`, `SMOKE_OK`, exit `0`). |
+
+---
+
+## v2.1.0 Kapsamlı Mühendislik Denetimi ve İyileştirme Kaydı (2026-12-29)
+
+v2.1.0 kapsamındaki **Dalga 0–7** uçtan uca mimari denetim, gerçek on-disk standart geçişi ve doğrulama defteri [docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md](docs/ENGINEERING_AUDIT_AND_MASTER_PLAN.md) belgesinde tutulmaktadır. Özet doğrulanmış metrikler:
+
+- **Motor GoogleTest paketi:** **1,653+ test** (`1,653/1,657` geçti, `4` opsiyonel/yönetici atlandı, `0` hata; `~51 s` Release).
+- **Qt 6.8.3 Shell CTest paketi:** **27/27 geçti** (`0` hata; `~6.3 s` Release) — `shell_smoke`, `shell_scan_smoke`, `shell_plain_language`, `shell_ssd_gate`, `shell_i18n` (otomatik mojibake + zero-unfinished kapısı), `shell_health_vault` (`Qt6Core`-only), `shell_results_paging`, `shell_scan_hex_interpreter_and_csv`, `shell_vault_agent_version` dahil.
+- **Yerelleştirme:** **896/896 (%100) İngilizce & Türkçe** (`0` unfinished, `0` mojibake).
+- **C ABI yüzeyi:** **80 sabitlenmiş public `bb_*` fonksiyonu** ve **23 layout-pinned yapı** (`api_layout_pins.cpp` & `test_api_header.cpp`).
+- **Temel mimari teslimatlar:** Sertleştirilmiş uzman yazma sınırları + `AuditLogger` yazma kaydı + `byteback-agent` `127.0.0.1`/128-bit PSK/havuz/throttle; gerçek `libewf`-uyumlu EnCase EWF-E01 & tam AFF4 v1.0 & 20 gerçek-spec dosya sistemi; AVX2/SSSE3/SSE2/NEON $\text{GF}(2^8)$ RAID-6 & tam VeraCrypt/BitLocker/LUKS/FileVault2/OpenZFS/eCryptFS/WD Bridge; OpenSuperClone-sınıfı donanım G/Ç & 0.5 sn SSD TRIM/DZAT ön-tanı (`bb_probe_trim_status`); 400+ akışlı carver + BGC 2.0 + ACR 2.0; O(log N) AVL `DedupIndex` + O(1)-RAM keyset resume + SQLite/iOS 16–18/WhatsApp/WPD COM MTP; modüler Qt 6.8.3 denetleyicileri + ayrık `Qt6Core`-only `asInvoker` `byteback-vault-agent` + WinPE `/DELAYLOAD:mfplat.dll;mfreadwrite.dll`.
